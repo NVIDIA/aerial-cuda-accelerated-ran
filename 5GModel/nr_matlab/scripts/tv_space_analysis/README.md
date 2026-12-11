@@ -57,7 +57,3 @@ The script expects lines in the format produced by `ls -alh` (or `ls -alhR`): ea
 - Other TVnr_ and non-TVnr_ .h5 rows
 - Grand total and a short summary block
 - Parsing warnings/errors if any
-
-## Relation to shell script
-
-The behavior matches `5GModel/nr_matlab/test/analyze_tv_space.sh`. This Python package can be used instead of the shell script for easier editing, testing, and running without a heredoc.

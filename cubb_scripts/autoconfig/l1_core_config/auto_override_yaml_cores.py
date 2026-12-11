@@ -32,11 +32,14 @@ config_mappings = {
         "ul_worker_threads": ["cuphydriver_config", "workers_ul"],
         "dl_worker_threads": ["cuphydriver_config", "workers_dl"],
         "dl_debug_thread": ["cuphydriver_config", "debug_worker"],
+        "ul_pcap_capture_thread": (
+            ["cuphydriver_config", "ul_pcap_capture_thread_cpu_affinity"],
+            ["cuphydriver_config", "pcap_logger_thread_cpu_affinity"],
+        ),
     },
     "l2adapter": {
         "l2a_timer_thread": ["timer_thread_config", "cpu_affinity"],
         "l2a_message_processing_thread": ["message_thread_config", "cpu_affinity"],
-        "l2a_nonslot_lp_thread": ["nonslot_lp_thread_config", "cpu_affinity"],
         "l2a_pcap_capture_thread": (
             ["transport", "app_config", "pcap_shm_caching_cpu_core"],
             ["transport", "app_config", "pcap_file_saving_cpu_core"],
@@ -75,6 +78,10 @@ config_mappings = {
         "tbonly_re_pdump_client_thread": ["ru_emulator", "aerial_fh_pdump_client_thread"],
     },
 }
+
+#Input keys that only some logical core files define. When absent, the output
+# parameter keeps the value from its own yaml without a warning.
+OPTIONAL_INPUT_KEYS: set[str] = {"ul_pcap_capture_thread"}
 
 def conditional_print(message, quiet=False):
     if not quiet:
@@ -158,6 +165,8 @@ def overwrite_yaml(yaml_file, overrides, input_data, quiet):
     conditional_print(f"Setting values in output file {yaml_file}", quiet)
     for key, override_keys in overrides.items():
         if key not in input_data:
+            if key in OPTIONAL_INPUT_KEYS:
+                continue
             print(f"WARNING :: Could not find {key} in input yaml. Will not set {override_keys} in output file {yaml_file}.")
             continue
 

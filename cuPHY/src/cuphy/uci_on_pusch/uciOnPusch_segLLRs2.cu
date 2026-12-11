@@ -448,8 +448,29 @@ void kernelSelect(uint16_t nCsi2Ues, csi2ToUserMap_t* pCsi2ToUserMapCpu, cuphyPu
    kernelNodeParamsDriver.sharedMemBytes = (dynShMem + 15) & ~15; // ensure it is multiple of 16
 }
 
-void computeCsi1AndHarqReGrids(harqAndCsi1RePrms_t& harqAndCsiRePrms, PerTbParams& uePrms, cuphyPuschRxUeGrpPrms_t& ueGrpPrms)
+cuphyStatus_t computeCsi1AndHarqReGrids(harqAndCsi1RePrms_t& harqAndCsiRePrms, PerTbParams& uePrms, cuphyPuschRxUeGrpPrms_t& ueGrpPrms)
 {
+   // Validate the original widths before narrowing or indexing fixed symbol arrays.
+   const uint32_t symbolCount = uint32_t{ueGrpPrms.nDataSym} +
+       (ueGrpPrms.nDmrsCdmGrpsNoData == 1 ? uint32_t{ueGrpPrms.nDmrsSyms} : 0U);
+   if(symbolCount == 0 || symbolCount > MAX_ND_SUPPORTED ||
+      ueGrpPrms.nDmrsSyms == 0 || ueGrpPrms.nDmrsSyms > N_MAX_DMRS_SYMS ||
+      ueGrpPrms.dmrsCnt < ueGrpPrms.nDmrsSyms || ueGrpPrms.dmrsCnt > N_MAX_DMRS_SYMS ||
+      ueGrpPrms.dataCnt == 0 || ueGrpPrms.dataCnt > OFDM_SYMBOLS_PER_SLOT)
+   {
+      return CUPHY_STATUS_INVALID_ARGUMENT;
+   }
+   const uint32_t firstSymbol = std::min(ueGrpPrms.dataSymLoc[0], ueGrpPrms.dmrsSymLoc[0]);
+   if(ueGrpPrms.dataSymLoc[0] >= OFDM_SYMBOLS_PER_SLOT) return CUPHY_STATUS_INVALID_ARGUMENT;
+   for(uint32_t i = 0; i < ueGrpPrms.nDmrsSyms; ++i)
+   {
+      const uint32_t symbol = ueGrpPrms.dmrsSymLoc[i];
+      if(symbol >= OFDM_SYMBOLS_PER_SLOT || symbol < firstSymbol ||
+         (ueGrpPrms.nDmrsCdmGrpsNoData == 1 && symbol - firstSymbol >= symbolCount))
+      {
+         return CUPHY_STATUS_INVALID_ARGUMENT;
+      }
+   }
    // RE allocation parameters:
    uint32_t* pNumUnassignedBitsInSymbol = harqAndCsiRePrms.nUnassignedBitsInSymbol;
    uint16_t* pNumUnassignedResInSymbol  = harqAndCsiRePrms.nUnassignedResInSymbol;
@@ -471,23 +492,17 @@ void computeCsi1AndHarqReGrids(harqAndCsi1RePrms_t& harqAndCsiRePrms, PerTbParam
    uint16_t nBitsHarq   = uePrms.nBitsHarq;
    
    // User group parameters:
-   uint8_t  nDataSym           =  ueGrpPrms.nDataSym;
    uint8_t  nDmrsSyms          =  ueGrpPrms.nDmrsSyms;
-   uint8_t* pDataSymLoc        =  ueGrpPrms.dataSymLoc;
    uint8_t* pDmrsSymLoc        =  ueGrpPrms.dmrsSymLoc;
    uint16_t nPrb               =  ueGrpPrms.nPrb;
    uint8_t  nDmrsCdmGrpsNoData = ueGrpPrms.nDmrsCdmGrpsNoData;
 
    // Determine number of symbols containing SCH and/or UCI
-   if(nDmrsCdmGrpsNoData == 1){
-      nSym = nDataSym + nDmrsSyms;
-   }else{
-      nSym = nDataSym;
-   }
+   nSym = static_cast<uint8_t>(symbolCount);
 
    // Determine first symbol in slot containing SCH and/or UCI
    uint8_t startSymInSlot = 0;
-   startSymInSlot = std::min(pDataSymLoc[0], pDmrsSymLoc[0]); // work for both nDmrsCdmGrpsNoData = 1 and nDmrsCdmGrpsNoData = 2 
+   startSymInSlot = static_cast<uint8_t>(firstSymbol);
 
    // Determine which symbols contain DMRS
    for(int symIdx = 0; symIdx < nSym; ++symIdx){
@@ -644,10 +659,11 @@ void computeCsi1AndHarqReGrids(harqAndCsi1RePrms_t& harqAndCsiRePrms, PerTbParam
    harqAndCsiRePrms.nBitsPerRe   =  nBitsPerRe;
    harqAndCsiRePrms.nBitsPerSym  =  nBitsPerSym;
    harqAndCsiRePrms.nResPerSym   =  nResPerSym;
+   return CUPHY_STATUS_SUCCESS;
 }
 
 
-void  uciOnPuschSegLLRs2::setup( uint16_t                             nCsi2Ues,
+cuphyStatus_t uciOnPuschSegLLRs2::setup( uint16_t                             nCsi2Ues,
                                  uint16_t*                            pCsi2UeIdxs,
                                  PerTbParams*                         pTbPrmsCpu,
                                  PerTbParams*                         pTbPrmsGpu,
@@ -661,31 +677,39 @@ void  uciOnPuschSegLLRs2::setup( uint16_t                             nCsi2Ues,
                                  cuphyUciOnPuschSegLLRs2LaunchCfg_t*  pLaunchCfg,
                                  cudaStream_t                         strm)
 {
+   if(nCsi2Ues > MAX_N_TBS_PER_CELL_GROUP_SUPPORTED || nUeGrps > MAX_N_USER_GROUPS_SUPPORTED)
+   {
+      return CUPHY_STATUS_INVALID_ARGUMENT;
+   }
    // pipeline parameters
    pCpuDynDesc->pUePrmsGpu    = pTbPrmsGpu;
    pCpuDynDesc->pUeGrpPrmsGpu = pUeGrpPrmsGpu;
 
-   // input buffer addrs
-   for(int ueGrpIdx = 0; ueGrpIdx < nUeGrps; ++ueGrpIdx)
-   {
-      auto                     tensorDesc       = static_cast<tensor_desc&> (*pTensorPrmsEqOutLLRs[ueGrpIdx].desc);
-      const tensor_layout_any& tEqOutLLRsLayout = tensorDesc.layout();
-      void*                    tEqOutLLRsAddr   = pTensorPrmsEqOutLLRs[ueGrpIdx].pAddr;
-
-      pCpuDynDesc->tEqOutLLRs[ueGrpIdx] = std::move(tensor_ref_any<CUPHY_R_16F>(tEqOutLLRsAddr, tEqOutLLRsLayout.dimensions.begin(), tEqOutLLRsLayout.strides.begin()));
-   }
-
    for(int csi2Idx = 0; csi2Idx < nCsi2Ues; ++csi2Idx)
    {
       uint16_t ueIdx    = pCsi2UeIdxs[csi2Idx];
-      int16_t  ueGrpIdx = pTbPrmsCpu[ueIdx].userGroupIndex;
+      if(ueIdx >= MAX_N_TBS_PER_CELL_GROUP_SUPPORTED) return CUPHY_STATUS_INVALID_ARGUMENT;
+      const uint32_t ueGrpIdx = pTbPrmsCpu[ueIdx].userGroupIndex;
+      if(ueGrpIdx >= nUeGrps) return CUPHY_STATUS_INVALID_ARGUMENT;
 
       // set indicies
       pCpuDynDesc->csi2ToUserMapArray[csi2Idx].ueIdx    = ueIdx;
       pCpuDynDesc->csi2ToUserMapArray[csi2Idx].ueGrpIdx = ueGrpIdx;
 
       // compute CSI-P1 and HARQ resource element grids for the user
-     computeCsi1AndHarqReGrids(pCpuDynDesc->harqAndCsi1RePrmsArray[csi2Idx], pTbPrmsCpu[ueIdx], pUeGrpPrmsCpu[ueGrpIdx]);
+      const auto status = computeCsi1AndHarqReGrids(
+          pCpuDynDesc->harqAndCsi1RePrmsArray[csi2Idx], pTbPrmsCpu[ueIdx], pUeGrpPrmsCpu[ueGrpIdx]);
+      if(status != CUPHY_STATUS_SUCCESS) return status;
+   }
+
+   // Input buffer addresses are consumed only after all referenced groups pass.
+   for(int ueGrpIdx = 0; ueGrpIdx < nUeGrps; ++ueGrpIdx)
+   {
+      if(pTensorPrmsEqOutLLRs[ueGrpIdx].desc == nullptr) return CUPHY_STATUS_INVALID_ARGUMENT;
+      auto& tensorDesc = static_cast<tensor_desc&>(*pTensorPrmsEqOutLLRs[ueGrpIdx].desc);
+      const tensor_layout_any& layout = tensorDesc.layout();
+      pCpuDynDesc->tEqOutLLRs[ueGrpIdx] = tensor_ref_any<CUPHY_R_16F>(
+          pTensorPrmsEqOutLLRs[ueGrpIdx].pAddr, layout.dimensions.begin(), layout.strides.begin());
    }
 
    // save pointer to GPU descriptor
@@ -723,6 +747,7 @@ void  uciOnPuschSegLLRs2::setup( uint16_t                             nCsi2Ues,
        NVLOGI_FMT(NVLOG_PUSCH, "{}: symIdx {} reGrid_csi1.nRes {} reGrid_csi1.ReStride {} reGrid_csi1.rmBufferOffset {}", __FUNCTION__, symIdx, pCsi1ReGrid[symIdx].nRes, pCsi1ReGrid[symIdx].ReStride, pCsi1ReGrid[symIdx].rmBufferOffset);
     }
 #endif
+   return CUPHY_STATUS_SUCCESS;
 }
 
 

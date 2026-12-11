@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,6 +18,7 @@
 #ifndef _INTEGER_RING_H_
 #define _INTEGER_RING_H_
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdatomic.h>
 
@@ -30,15 +31,26 @@ extern "C" {
 #define NV_NAME_MAX_LEN 32
 #define NV_NAME_SUFFIX_MAX_LEN 16
 
-/** Lock-free array queue header */
+#define NVIPC_CACHE_LINE_SIZE 64
+
+/** Lock-free array queue header. Consumer and producer fields sit on separate cache lines. */
 typedef struct
 {
-    atomic_ulong head;      //!< Points to earliest enqueued element
-    atomic_ulong tail;      //!< Points to latest enqueued element
-    atomic_ulong enq_count; //!< Total enqueue count (for debug)
-    atomic_ulong deq_count; //!< Total dequeue count (for debug)
-    atomic_ulong queue[];   //!< Queue array data
+    _Alignas(NVIPC_CACHE_LINE_SIZE) atomic_ulong head; //!< Points to earliest enqueued element (consumer)
+    atomic_ulong deq_count;                           //!< Total dequeue count (for debug)
+
+    _Alignas(NVIPC_CACHE_LINE_SIZE) atomic_ulong tail; //!< Points to latest enqueued element (producer)
+    atomic_ulong enq_count;                           //!< Total enqueue count (for debug)
+
+    _Alignas(NVIPC_CACHE_LINE_SIZE) atomic_ulong queue[]; //!< Queue array data
 } array_queue_header_t;
+
+_Static_assert(_Alignof(array_queue_header_t) == NVIPC_CACHE_LINE_SIZE,
+               "array_queue_header_t must be cache-line aligned");
+_Static_assert(offsetof(array_queue_header_t, tail) - offsetof(array_queue_header_t, head) == NVIPC_CACHE_LINE_SIZE,
+               "head and tail must be on separate cache lines");
+_Static_assert(offsetof(array_queue_header_t, queue) == 2 * NVIPC_CACHE_LINE_SIZE,
+               "queue[] must start on its own cache line after the producer fields");
 
 /**
  * Lock-free array queue interface
@@ -69,8 +81,15 @@ static inline int32_t align_8(int32_t num)
     return (num + 7) & 0xFFFFFFF8;
 }
 
-/** Calculate memory size needed for queue header. For calculating the size of the header memory pool. */
-#define ARRAY_QUEUE_HEADER_SIZE(queue_len) (align_8(sizeof(array_queue_header_t) + sizeof(atomic_ulong) * (queue_len)))
+/** Align number to the cache line size */
+static inline int32_t align_cache_line(int32_t num)
+{
+    return (num + NVIPC_CACHE_LINE_SIZE - 1) & ~(NVIPC_CACHE_LINE_SIZE - 1);
+}
+
+/** Calculate memory size needed for queue header. For calculating the size of the header memory pool.
+ *  Rounded to a cache line so back-to-back headers in one segment each start on their own line. */
+#define ARRAY_QUEUE_HEADER_SIZE(queue_len) (align_cache_line(sizeof(array_queue_header_t) + sizeof(atomic_ulong) * (queue_len)))
 
 /**
  * Open array queue

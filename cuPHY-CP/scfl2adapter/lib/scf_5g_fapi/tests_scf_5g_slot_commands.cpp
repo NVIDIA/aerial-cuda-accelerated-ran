@@ -25,6 +25,7 @@
 
 #include "tests_scf_5g_slot_commands_utils.hpp"
 #include "scf_5g_slot_commands_pdsch_csirs.hpp"
+#include "slot_command/slot_command_test_layout.hpp"
 
 namespace scf_5g_fapi {
     uint16_t getPdschCsirsPrbOverlap(
@@ -653,7 +654,7 @@ TEST_P(FhCbTest,fhcb_test)
     int pattern_slot_number = std::get<1>(GetParam());
     std::string launch_pattern_file = std::get<0>(GetParam());
     GTEST_COUT << "Testing with TV: " << launch_pattern_file << " slot number: " << pattern_slot_number << std::endl;
-    auto cell_grp_cmd = std::make_shared<cell_group_command>();
+    auto cell_grp_cmd = std::make_shared<cell_group_command>(slot_command_api::make_test_slot_command_layout());
     std::shared_ptr<slot_command_api::cell_sub_command> sp_cell_sub_cmds[MAX_CELLS_PER_SLOT];
     std::shared_ptr<slot_command_api::cell_sub_command> sp_cell_sub_cmds_ref[MAX_CELLS_PER_SLOT];
     for (int k=0; k<MAX_CELLS_PER_SLOT; k++)
@@ -744,7 +745,7 @@ static void CustomArguments(benchmark::internal::Benchmark* b) {
 }
 
 static void BM_scfl2adapter_fhcb_basic_csirs_pdsch(benchmark::State& state) {
-    auto cell_grp_cmd = std::make_shared<cell_group_command>();
+    auto cell_grp_cmd = std::make_shared<cell_group_command>(slot_command_api::make_test_slot_command_layout());
     std::shared_ptr<slot_command_api::cell_sub_command> sp_cell_sub_cmds[MAX_CELLS_PER_SLOT];
     std::shared_ptr<slot_command_api::cell_sub_command> sp_cell_sub_cmds_ref[MAX_CELLS_PER_SLOT];
     for (int k=0; k<MAX_CELLS_PER_SLOT; k++)

@@ -17,6 +17,7 @@ set(TARGET_SCF cuphycontroller_scf)
 
 set(SOURCES cuphycontroller_scf.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/yamlparser.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/../src/ulpi_profile_parse.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/../src/cuphydriver.cpp
 )
 

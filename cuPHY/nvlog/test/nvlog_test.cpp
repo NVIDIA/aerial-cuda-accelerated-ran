@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -190,7 +190,7 @@ int main(int argc, char* argv[])
 
     NVLOGW_FMT(ITAG, "Testing log performance with INF log level");
 
-    for (int k=0; k<NVLOG_FMTLOG_NUM_TAGS; k++)
+    for (size_t k = 0; k < NVLOG_FMTLOG_NUM_TAGS; k++)
     {
 #ifdef NVIPC_FMTLOG_ENABLE
         g_nvlog_component_levels[k] = fmtlog::INF;

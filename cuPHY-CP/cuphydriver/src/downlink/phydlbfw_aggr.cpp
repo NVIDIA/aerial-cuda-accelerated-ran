@@ -24,6 +24,7 @@
 #include "nvlog.hpp"
 #include "exceptions.hpp"
 #include "phydlbfw_aggr.hpp"
+#include "ml_bfw_config_loader.hpp"
 #define getName(var)  #var
 
 //#define DLBFW_H5DUMP
@@ -46,6 +47,7 @@ PhyDlBfwAggr::PhyDlBfwAggr(
     channel_name.assign("DL_BFW");//TODO :Assign DLBFW equivalent
 
     data_in.pChEstInfo = (cuphySrsChEstBuffInfo_t*) calloc(slot_command_api::MAX_SRS_CHEST_BUFFERS, sizeof(cuphySrsChEstBuffInfo_t));
+    data_in.nChEstInfo = slot_command_api::MAX_SRS_CHEST_BUFFERS;
     for(int i = 0; i < slot_command_api::MAX_SRS_CHEST_BUFFERS; i++)
     {
         #if 0
@@ -115,8 +117,29 @@ int PhyDlBfwAggr::createPhyObj()
 #endif
 
     stat_params.enableBatchedMemcpy = pdctx->getUseBatchedMemcpy();
-    cuphyStatus_t  status = cuphyCreateBfwTx(handle.get(), &stat_params, s_channel);
-    std::string cuphy_ch_create_name = "cuphyCreateBfwTx";
+
+    // Startup resolves and validates the optional configuration once. Keep object
+    // creation free of file I/O and use the immutable driver-context snapshot.
+    const nv::MlBfwConfig& ml_bfw_config = pdctx->getMlBfwConfig();
+    const auto graph_mode = pdctx->getEnableDlCuphyGraphs() != 0
+        ? nv::DlBfwGraphMode::graph : nv::DlBfwGraphMode::stream;
+    const nv::BfwCreationPlan bfw_plan = nv::planBfwCreation(ml_bfw_config, graph_mode);
+    stat_params.dlBfwModule = bfw_plan.module;
+    stat_params.mlBfw = bfw_plan.apiConfig();
+
+    NVLOGI_FMT(TAG, "DL BFW module selected: {}", bfw_plan.usesMlbf() ? "MLBF" : "rZF");
+    if(bfw_plan.usesMlbf())
+    {
+        NVLOGI_FMT(TAG, "MLBF configuration: model_lib_path={}, batch_capacity={}",
+                   bfw_plan.model_library, bfw_plan.batch_capacity);
+    }
+    const auto status{nv::createDlBfwTx(bfw_plan,
+        [&] { return cuphyCreateBfwTx(handle.get(), &stat_params, s_channel); },
+        [](const std::string_view library, const std::string_view advice) {
+            NVLOGE_FMT(TAG, AERIAL_CUPHY_API_EVENT,
+                       "ML-BFW creation failed for model_lib_path='{}'. {}", library, advice);
+        })};
+    const std::string cuphy_ch_create_name = "cuphyCreateBfwTx";
     checkPhyChannelObjCreationError(status,cuphy_ch_create_name);
 
     //pCuphyTracker = (const cuphyMemoryFootprint*)cuphyGetMemoryFootprintTrackerPrachRx(handle);
@@ -127,12 +150,14 @@ int PhyDlBfwAggr::createPhyObj()
 }
 
 PhyDlBfwAggr::~PhyDlBfwAggr(){
-    
-    cuphyStatus_t status = cuphyDestroyBfwTx(*(handle).get());
-    if(status != CUPHY_STATUS_SUCCESS)
+    if(*handle)
     {
-        NVLOGE_FMT(TAG, AERIAL_CUPHY_API_EVENT, "Error! cuphyDestroyBfwTx = {}", cuphyGetErrorString(status));
-        // PHYDRIVER_THROW_EXCEPTIONS(-1, "cuphyDestroyBfwTx");
+        const cuphyStatus_t status = cuphyDestroyBfwTx(*handle);
+        if(status != CUPHY_STATUS_SUCCESS)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHY_API_EVENT, "Error! cuphyDestroyBfwTx = {}", cuphyGetErrorString(status));
+            // PHYDRIVER_THROW_EXCEPTIONS(-1, "cuphyDestroyBfwTx");
+        }
     }
 };
 
@@ -251,4 +276,3 @@ int PhyDlBfwAggr::validate() {
 #endif        
     return ret;
 }
-

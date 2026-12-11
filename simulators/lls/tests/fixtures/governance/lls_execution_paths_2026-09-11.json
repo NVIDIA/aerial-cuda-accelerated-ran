@@ -1,0 +1,23 @@
+{
+  "schema": "lls.execution-paths.v1",
+  "source_revision": "ac8370cbb2b20498921afa1236ce84132eeab5d9",
+  "transaction_owner": "aerial_lls.sim.session.executor.SlotExecutor",
+  "session_facade": "aerial_lls.sim.session.session.SimulationSession",
+  "paths": {
+    "ssb": {"driver": "aerial_lls.sim.drivers.downlink.ssb.SsbWorkflowDriver", "composite": false},
+    "pdcch": {"driver": "aerial_lls.sim.drivers.downlink.pdcch.PdcchWorkflowDriver", "composite": false},
+    "pdsch": {"driver": "aerial_lls.sim.drivers.downlink.pdsch.PdschWorkflowDriver", "composite": false},
+    "csirs": {"driver": "aerial_lls.sim.drivers.downlink.csirs.CsirsWorkflowDriver", "composite": false},
+    "prach": {"driver": "aerial_lls.sim.drivers.uplink.prach.PrachWorkflowDriver", "composite": false},
+    "pucch": {"driver": "aerial_lls.sim.drivers.uplink.pucch.PucchWorkflowDriver", "composite": false},
+    "pusch": {"driver": "aerial_lls.sim.drivers.uplink.pusch.PuschWorkflowDriver", "composite": false},
+    "srs": {"driver": "aerial_lls.sim.drivers.uplink.srs.SrsWorkflowDriver", "composite": false},
+    "bfw": {"driver": "aerial_lls.sim.drivers.derived.bfw.BfwWorkflowDriver", "composite": false},
+    "dlmix": {"driver": "aerial_lls.sim.drivers.downlink.common.DownlinkWorkflowDriver", "composite": true},
+    "ulmix": {"driver": "aerial_lls.sim.drivers.uplink.ulmix.UlMixWorkflowDriver", "composite": true},
+    "runsim": {"driver": "aerial_lls.sim.runsim.executor.RunSimWorkflowDriver", "composite": true, "unit": "logical-slot"}
+  },
+  "accepted_result": "aerial_lls.sim.result.SlotExecutionResult",
+  "completion": "aerial_lls.runtime.completion.CompletionToken",
+  "observation_pipeline": "aerial_lls.runtime.observation_pipeline.AcceptedResultPipeline"
+}

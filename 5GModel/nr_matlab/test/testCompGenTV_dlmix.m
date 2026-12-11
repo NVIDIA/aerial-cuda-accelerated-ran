@@ -96,11 +96,12 @@ compact_TV_FAPI_only = setdiff(compact_TV_FAPI_only, compact_TV_perf_pattern_cuB
 
 % non-performance pattern compact TVs
 compact_TV_non_perf_pattern = [103, 120:128, 130:135, 141, 142, 143, 144, 150:189, 190, 192:195, 204, 205, 228, 229, 296:461, ...
-                                500, 501, 502, ...
+                                480, 481, 482, ...
                                 20000:29999]; % mMIMO, multi-cell
 
-% combine both compact TV sets
-compact_TC = [compact_TV_non_perf_pattern, compact_TV_perf_pattern];
+% combine compact TV sets; compact GPU TVs may fall outside compact_cells but
+% must still be generated as cuPHY and FAPI TVs for the cuBB GPU test bench
+compact_TC = [compact_TV_non_perf_pattern, compact_TV_perf_pattern, compact_TV_perf_pattern_cuBB_gpu];
 compact_TC = unique(compact_TC);
 
 % full set: for each perf pattern only generate full_cells cells per config
@@ -132,8 +133,8 @@ selected_TC(TcIdx) = [];
 
 % special TCs for different use cases
 HARQ_TC = [150:189];
-MIMO_64TR_TC = [190, 192:195, 281, 296:461, 11252:11431, 12232:13966, 20000:21309];
-negative_TC = [500, 501, 502, 20584, 20585, 20594, 20595, 20831, 20950:20989, 21270:21309, 13547:13696, 13802:13951];
+MIMO_64TR_TC = [190, 192:195, 281, 296:461, 11252:11431, 12232:14011, 20000:21309];
+negative_TC = [480, 481, 482, 20584, 20585, 20594, 20595, 20831, 20950:20989, 21270:21309, 13547:13696, 13802:13951];
 
 if isnumeric(caseSet)
     TcToTest = caseSet;
@@ -179,6 +180,8 @@ CellIdxInPatternMap = containers.Map('KeyType','int32', 'ValueType','any');
 pdschDynamicBfMap = containers.Map('KeyType','int32', 'ValueType','any');
 enableIdentityPrecoderMap = containers.Map('KeyType','int32', 'ValueType','any');
 enableCsiRs32PortsMap = containers.Map('KeyType','int32', 'ValueType','any');
+DuplexModeMap = containers.Map('KeyType','int32', 'ValueType','int32');
+ueSnrMap = containers.Map('KeyType','int32', 'ValueType','any');  % for setting per-UE SNR in dB, one value per PDSCH UE in CFG order (UE-side receive check only)
 
 % Import CSI-RS type constants from centralized source
 csirsType = cfgCsirsType();
@@ -449,9 +452,9 @@ CFG = {...
     461      1      10       {}     {61 62}  num2cell([478:483])         {79 80 81};
 
   % negative TVs for robustness
-    500     6       1       {}   {30 39}      num2cell([21:36])         {}; % PDSCH overlapping with PDCCH
-    501     7       1       {}   {}       num2cell([21:28,37:44])       {}; % PDSCH allocations overlapping
-    502     0       4      {10}  {}                        {}           {}; % SSB outside of BWP
+    480     6       1       {}   {30 39}      num2cell([21:36])         {}; % PDSCH overlapping with PDCCH
+    481     7       1       {}   {}       num2cell([21:28,37:44])       {}; % PDSCH allocations overlapping
+    482     0       4      {10}  {}                        {}           {}; % SSB outside of BWP
 
     % 64TR integration SU-MIMO 1-UEG 40 slots 
   % TC#  slotIdx   cell    ssb      pdcch              pdsch            csirs
@@ -4295,7 +4298,7 @@ CFG = {...
     end
     % end pattern 102: 1 UE SU-MIMO, 4 layers, MCS 27, 256QAM, PDSCH only (reduced PRB), 24C
                   
-    %% pattern 103: multichannel, 6 UE FDM, 4 layers, MCS 27, 256QAM, PDCCH + PDSCH + TRS + CSI-RS, 24C
+    %% pattern 103: multichannel, 6 UE FDM, 4 layers, MCS 27, 256QAM, PDCCH + PDSCH + TRS + CSI-RS, 40C
     % DL slot SFN%2=0: PDSCH cfg 1226:1231 (sym1-12) + TRS + CQI (CSI-RS sym 13)
     % DL slot SFN%2=1: PDSCH cfg 1232:1237 (sym1-13) + TRS
     % S slot: PDSCH cfg 1238:1243 (sym1-5)
@@ -4305,7 +4308,7 @@ CFG = {...
                             % TC#  slotIdx   cell    ssb      pdcch      pdsch       csirs
     row_count = length(CFG);
     % Group A: SFN%2=0 D slots (sym 1-12 PDSCH + TRS + CQI CSI-RS), TRS beam 0, CSI beam [1,2,3,4]
-    for i = 7520:7543
+    for i = 7520:7559
         row_count = row_count + 1;
         if mod(i,2) == 0
             CFG(row_count, 1:7) = { i    0         1         {}        {88,89,90}   num2cell(1226:1231)   {10,11,13}};
@@ -4314,11 +4317,11 @@ CFG = {...
         end
         TrsBeamIdxMap(i) = 0;
         CsiBeamIdxMap(i) = [1, 2, 3, 4];
-        CellIdxInPatternMap(i) = mod(i-7520, 24);
+        CellIdxInPatternMap(i) = mod(i-7520, 40);
         enableIdentityPrecoderMap(i) = 1;
     end
     % Group B: SFN%2=1 D slots (sym 1-13 PDSCH + TRS, no CQI), TRS beam 5
-    for i = 7544:7567
+    for i = 7560:7599
         row_count = row_count + 1;
         if mod(i,2) == 0
             CFG(row_count, 1:7) = { i    0         1         {}        {88,89,90}   num2cell(1232:1237)   {10,11}};
@@ -4326,19 +4329,147 @@ CFG = {...
             CFG(row_count, 1:7) = { i    0         1         {}        {88,89,90}   num2cell(1232:1237)   {14,15}};
         end
         TrsBeamIdxMap(i) = 5;
-        CellIdxInPatternMap(i) = mod(i-7520, 24);
+        CellIdxInPatternMap(i) = mod(i-7520, 40);
         enableIdentityPrecoderMap(i) = 1;
     end
     % Group C: S slots (sym 1-5 PDSCH, PDCCH only)
-    for i = 7568:7591
+    for i = 7600:7639
         row_count = row_count + 1;
         CFG(row_count, 1:7) = { i    0         1         {}        {88,89,90}   num2cell(1238:1243)   {}};
-        CellIdxInPatternMap(i) = mod(i-7520, 24);
+        CellIdxInPatternMap(i) = mod(i-7520, 40);
         enableIdentityPrecoderMap(i) = 1;
     end
-    % end pattern 103: multichannel, 6 UE FDM, 4 layers, 24C
+    % end pattern 103: multichannel, 6 UE FDM, 4 layers, 40C
 
-    % [7592:7871] are available for future DLMIX TVs
+    %% pattern 107: 20 MHz FDD, 6 UE FDM, 4 layers, 36C
+    % Group A: frame 0, PDSCH symbols 3-12, TRS and CQI CSI-RS
+    row_count = length(CFG);
+    for i = 7640:7675
+        row_count = row_count + 1;
+        if mod(i,2) == 0
+            CFG(row_count, 1:7) = {i 0 16 {} {91,92} num2cell(1244:1249) {27,28,32}};
+        else
+            CFG(row_count, 1:7) = {i 0 16 {} {91,92} num2cell(1244:1249) {29,30,32}};
+        end
+        TrsBeamIdxMap(i) = 0;
+        CsiBeamIdxMap(i) = [1, 2, 3, 4];
+        CellIdxInPatternMap(i) = mod(i-7640, 36);
+        enableIdentityPrecoderMap(i) = 1;
+        DuplexModeMap(i) = int32(0);
+    end
+    % Group B: frame 1, PDSCH symbols 3-13, TRS only
+    for i = 7676:7711
+        row_count = row_count + 1;
+        if mod(i,2) == 0
+            CFG(row_count, 1:7) = {i 0 16 {} {91,92} num2cell(1250:1255) {27,28}};
+        else
+            CFG(row_count, 1:7) = {i 0 16 {} {91,92} num2cell(1250:1255) {29,30}};
+        end
+        TrsBeamIdxMap(i) = 5;
+        CellIdxInPatternMap(i) = mod(i-7676, 36);
+        enableIdentityPrecoderMap(i) = 1;
+        DuplexModeMap(i) = int32(0);
+    end
+    % end pattern 107
+
+    %% pattern 109: multichannel, heterogeneous 6 UE FDM (Cat-A x2, Cat-B x2, Cat-C, Cat-D), PDCCH + PDSCH + TRS + CSI-RS, 40C
+    % Same control channels as pattern 103; only PDSCH is replaced by the heterogeneous UE mix over PRBs 0-272.
+    % Cat-A: QPSK MCS 4, 1 layer; Cat-B: 16QAM MCS 10, 2 layers; Cat-C: 64QAM MCS 18, 2 layers; Cat-D: 256QAM MCS 25, 4 layers (MCS table 2)
+    % SNR: per-UE A 5.5 dB, B 10.25 dB, C 17.4 dB, D 26 dB, same as UL (UE-side receive check only, DL TVs are gNB TX)
+    % DL slot SFN%2=0: PDSCH cfg 1256:1261 (sym1-12) + TRS + CQI (CSI-RS sym 13)
+    % DL slot SFN%2=1: PDSCH cfg 1262:1267 (sym1-13) + TRS
+    % S slot: PDSCH cfg 1268:1273 (sym1-5)
+    % PDCCH: cfg {88,89,90}
+    % TRS: cfg {10,11} (even cell sym 6,10), {14,15} (odd cell sym 5,9)
+    % CQI CSI-RS: cfg {13} (sym 13, SFN%2=0 only)
+                            % TC#  slotIdx   cell    ssb      pdcch      pdsch       csirs
+    row_count = length(CFG);
+    % Group A: SFN%2=0 D slots (sym 1-12 PDSCH + TRS + CQI CSI-RS), TRS beam 0, CSI beam [1,2,3,4]
+    for i = 8872:8911
+        row_count = row_count + 1;
+        if mod(i,2) == 0
+            CFG(row_count, 1:7) = { i    0         1         {}        {88,89,90}   num2cell(1256:1261)   {10,11,13}};
+        else
+            CFG(row_count, 1:7) = { i    0         1         {}        {88,89,90}   num2cell(1256:1261)   {14,15,13}};
+        end
+        TrsBeamIdxMap(i) = 0;
+        CsiBeamIdxMap(i) = [1, 2, 3, 4];
+        CellIdxInPatternMap(i) = mod(i-8872, 40);
+        ueSnrMap(i) = [5.5 5.5 10.25 10.25 17.4 26];
+        enableIdentityPrecoderMap(i) = 1;
+    end
+    % Group B: SFN%2=1 D slots (sym 1-13 PDSCH + TRS, no CQI), TRS beam 5
+    for i = 8912:8951
+        row_count = row_count + 1;
+        if mod(i,2) == 0
+            CFG(row_count, 1:7) = { i    0         1         {}        {88,89,90}   num2cell(1262:1267)   {10,11}};
+        else
+            CFG(row_count, 1:7) = { i    0         1         {}        {88,89,90}   num2cell(1262:1267)   {14,15}};
+        end
+        TrsBeamIdxMap(i) = 5;
+        CellIdxInPatternMap(i) = mod(i-8872, 40);
+        ueSnrMap(i) = [5.5 5.5 10.25 10.25 17.4 26];
+        enableIdentityPrecoderMap(i) = 1;
+    end
+    % Group C: S slots (sym 1-5 PDSCH, PDCCH only)
+    for i = 8952:8991
+        row_count = row_count + 1;
+        CFG(row_count, 1:7) = { i    0         1         {}        {88,89,90}   num2cell(1268:1273)   {}};
+        CellIdxInPatternMap(i) = mod(i-8872, 40);
+        ueSnrMap(i) = [5.5 5.5 10.25 10.25 17.4 26];
+        enableIdentityPrecoderMap(i) = 1;
+    end
+    % end pattern 109: multichannel, heterogeneous 6 UE FDM, 40C
+
+    %% pattern 110: pattern 109 confined to PRBs 0-135, PDCCH + PDSCH + TRS + CSI-RS, 40C
+    % Same UE categories as pattern 109; PDSCH, PDCCH, TRS and CQI CSI-RS all moved inside PRBs 0-135 of the 273-PRB carrier.
+    % SNR: per-UE A 5.6 dB, B 10.25 dB, C 17.5 dB, D 26.2 dB, same as UL (UE-side receive check only)
+    % DL slot SFN%2=0: PDSCH cfg 1274:1279 (sym1-12) + TRS + CQI (CSI-RS sym 13)
+    % DL slot SFN%2=1: PDSCH cfg 1280:1285 (sym1-13) + TRS
+    % S slot: PDSCH cfg 1286:1291 (sym1-5)
+    % PDCCH: cfg {93,94,95} (22 CCEs on PRBs 0-131)
+    % TRS: cfg {136,137} (even cell sym 6,10), {138,139} (odd cell sym 5,9), PRBs 0-135
+    % CQI CSI-RS: cfg {140} (sym 13, SFN%2=0 only), PRBs 0-135
+                            % TC#  slotIdx   cell    ssb      pdcch      pdsch       csirs
+    row_count = length(CFG);
+    % Group A: SFN%2=0 D slots (sym 1-12 PDSCH + TRS + CQI CSI-RS), TRS beam 0, CSI beam [1,2,3,4]
+    for i = 8992:9031
+        row_count = row_count + 1;
+        if mod(i,2) == 0
+            CFG(row_count, 1:7) = { i    0         1         {}        {93,94,95}   num2cell(1274:1279)   {136,137,140}};
+        else
+            CFG(row_count, 1:7) = { i    0         1         {}        {93,94,95}   num2cell(1274:1279)   {138,139,140}};
+        end
+        TrsBeamIdxMap(i) = 0;
+        CsiBeamIdxMap(i) = [1, 2, 3, 4];
+        CellIdxInPatternMap(i) = mod(i-8992, 40);
+        ueSnrMap(i) = [5.6 5.6 10.25 10.25 17.5 26.2];
+        enableIdentityPrecoderMap(i) = 1;
+    end
+    % Group B: SFN%2=1 D slots (sym 1-13 PDSCH + TRS, no CQI), TRS beam 5
+    for i = 9032:9071
+        row_count = row_count + 1;
+        if mod(i,2) == 0
+            CFG(row_count, 1:7) = { i    0         1         {}        {93,94,95}   num2cell(1280:1285)   {136,137}};
+        else
+            CFG(row_count, 1:7) = { i    0         1         {}        {93,94,95}   num2cell(1280:1285)   {138,139}};
+        end
+        TrsBeamIdxMap(i) = 5;
+        CellIdxInPatternMap(i) = mod(i-8992, 40);
+        ueSnrMap(i) = [5.6 5.6 10.25 10.25 17.5 26.2];
+        enableIdentityPrecoderMap(i) = 1;
+    end
+    % Group C: S slots (sym 1-5 PDSCH, PDCCH only)
+    for i = 9072:9111
+        row_count = row_count + 1;
+        CFG(row_count, 1:7) = { i    0         1         {}        {93,94,95}   num2cell(1286:1291)   {}};
+        CellIdxInPatternMap(i) = mod(i-8992, 40);
+        ueSnrMap(i) = [5.6 5.6 10.25 10.25 17.5 26.2];
+        enableIdentityPrecoderMap(i) = 1;
+    end
+    % end pattern 110: heterogeneous 6 UE FDM within PRBs 0-135, 40C
+
+    % [7712:7871] are available for future DLMIX TVs
 
                             % TC#  slotIdx   cell    ssb      pdcch      pdsch       csirs
     %% pattern 60: 7 beams, 100 MHz (273 PRBs), 40C, ave cell, OTA, disjoint PDSCH and CSIRS
@@ -4542,7 +4673,7 @@ CFG = {...
     end
     % end pattern 61
 
-    % [8872:9471] are available for future DLMIX TVs
+    % [9112:9471] are available for future DLMIX TVs
     
     % 59 c/e can share the same DL TVs. Here create 59c 40C to work with 59 c/e 40C UL
                             % TC#  slotIdx   cell    ssb      pdcch      pdsch       csirs
@@ -6442,6 +6573,50 @@ CFG = {...
     end
     % end pattern 201: 4 UE MU-MIMO, 4 layers per UE, MCS 27, 256QAM, PDSCH only, 15C
 
+    %% pattern 203: multichannel, 16 UE MU-MIMO, 1 layer per UE, MCS 27, 256QAM, PDCCH + PDSCH (mMIMO) + TRS + CSI-RS, 15C
+    % Pattern 103 control channels with even-cell TRS moved to symbols 4,8 to avoid double-symbol DMRS.
+    % DL slot SFN%2=0: PDSCH cfg 3085:3100 (sym1-12) + TRS + CQI (CSI-RS sym 13)
+    % DL slot SFN%2=1: PDSCH cfg 3101:3116 (sym1-13) + TRS
+    % S slot: PDSCH cfg 3117:3132 (sym1-5)
+    % PDCCH: cfg {88,89,90}
+    % TRS: cfg {134,135} (even cell, sym 4,8), {14,15} (odd cell, sym 5,9)
+    % CQI CSI-RS: cfg {94} (8 ports, row 6, sym 13, SFN%2=0 only)
+                            % TC#  slotIdx   cell    ssb      pdcch      pdsch       csirs
+    row_count = length(CFG);
+    % Group A: SFN%2=0 D slots (sym 1-12 PDSCH + TRS + CQI CSI-RS), TRS beam 0, CSI beams [1:4,6:9]
+    for i = 13967:13981
+        row_count = row_count + 1;
+        if mod(mod(i-13967, 15), 2) == 0  % even cell: TRS symbols 4,8; odd cell: symbols 5,9
+            CFG(row_count, 1:7) = { i    0        10         {}        {88,89,90}   num2cell(3085:3100)   {134,135,94}};
+        else
+            CFG(row_count, 1:7) = { i    0        10         {}        {88,89,90}   num2cell(3085:3100)   {14,15,94}};
+        end
+        TrsBeamIdxMap(i) = 0;
+        CsiBeamIdxMap(i) = [1:4, 6:9];
+        CellIdxInPatternMap(i) = mod(i-13967, 15);
+        pdschDynamicBfMap(i) = 1;
+    end
+    % Group B: SFN%2=1 D slots (sym 1-13 PDSCH + TRS, no CQI), TRS beam 5
+    for i = 13982:13996
+        row_count = row_count + 1;
+        if mod(mod(i-13967, 15), 2) == 0  % even cell: TRS symbols 4,8; odd cell: symbols 5,9
+            CFG(row_count, 1:7) = { i    0        10         {}        {88,89,90}   num2cell(3101:3116)   {134,135}};
+        else
+            CFG(row_count, 1:7) = { i    0        10         {}        {88,89,90}   num2cell(3101:3116)   {14,15}};
+        end
+        TrsBeamIdxMap(i) = 5;
+        CellIdxInPatternMap(i) = mod(i-13967, 15);
+        pdschDynamicBfMap(i) = 1;
+    end
+    % Group C: S slots (sym 1-5 PDSCH, PDCCH only)
+    for i = 13997:14011
+        row_count = row_count + 1;
+        CFG(row_count, 1:7) = { i    0        10         {}        {88,89,90}   num2cell(3117:3132)   {}};
+        CellIdxInPatternMap(i) = mod(i-13967, 15);
+        pdschDynamicBfMap(i) = 1;
+    end
+    % end pattern 203: multichannel, 16 UE MU-MIMO, 1 layer per UE, PDCCH + PDSCH (mMIMO) + TRS + CSI-RS, 15C
+
     % NOTE: use getLargestTvNum(CFG, threshold) to see the current largest DLMIX TV numbers for <threshold and >= threshold
     %       Search for "available for future DLMIX TVs" to find the avaiable DLMIX TV numbers smaller than that
     largestTvNum = getLargestTvNum(CFG, 20000);
@@ -6493,6 +6668,8 @@ CFG_Cell = {...
     1      244            41       16      64;    % 14
     % 64TR 60 MHz
     1      160            41       16      64;    % 15
+    % pattern 107: 20 MHz FDD
+    0      106            41        4       1;    % 16
     };
 
 CFG_SSB = {...
@@ -6666,6 +6843,16 @@ CFG_PDCCH = { ...
    89, 273,   0,   0,    1,    2,    1,    2,    2,   0,      6,    0,        {0},        {0},       {0},  {4 4 4 4 4},      {39},   {[zeros(1,24) ones(1, 20)]};
    % pattern 103: DCI1_1 x1, AggLvl 1, non-interleaved (1 CCE = 6 PRBs, interleaving disabled for AggLvl 1 compatibility)
    90, 273,   0,   0,    1,    2,    0,    2,    0,   0,      1,    0,        {0},        {0},       {0},  {1},              {39},   {[zeros(1,44) ones(1, 1)]};
+   % pattern 107: three-symbol PDCCH, 45 CCEs across PRBs 0-89
+   91, 106,   0,   0,    3,    2,    1,    3,    2,   0,      6,    0,        {0},        {0},       {0},  {4 4 4 4 4 4},    {39},   {[ones(1,8) zeros(1,10)]};
+   92, 106,   0,   0,    3,    2,    0,    2,    0,   0,      6,    0,        {0},        {0},       {0},  {4 4 4 4 4 1},    {39},   {[zeros(1,8) ones(1,7) zeros(1,3)]};
+   % pattern 110: same DCI count as pattern 103 squeezed into PRBs 0-131 (22 one-symbol CCEs fit in 136 PRBs)
+   % pattern 110: DCI0_1 x6, AggLvl 2, interleaverSize=2, regBundleSize=2 (12 CCEs = PRBs 0-71)
+   93, 273,   0,   0,    1,    2,    1,    2,    2,   0,      6,    0,        {0},        {0},       {0},  {2 2 2 2 2 2},    {39},   {ones(1, 12)};
+   % pattern 110: DCI1_1 x4, AggLvl 2, interleaverSize=2, regBundleSize=2 (8 CCEs = PRBs 72-119)
+   94, 273,   0,   0,    1,    2,    1,    2,    2,   0,      4,    0,        {0},        {0},       {0},  {2 2 2 2},        {39},   {[zeros(1,12) ones(1, 8)]};
+   % pattern 110: DCI1_1 x2, AggLvl 1, non-interleaved (2 CCEs = PRBs 120-131)
+   95, 273,   0,   0,    1,    2,    0,    2,    0,   0,      2,    0,        {0},        {0},       {0},  {1 1},            {39},   {[zeros(1,20) ones(1, 2)]};
   };
 % NOTE: For HARQ test cases, coresetMap will be overwritting based on aggregation level (using mapOnes and mapZeros)
 
@@ -8201,6 +8388,67 @@ CFG_PDSCH = {...
     1241,  1,       27,  4, 138,  46,  1,      5,     0,    0,    273,     3,    0,     41,     2,      1,     1,     41,      2,   0,   3;
     1242,  1,       27,  4, 184,  46,  1,      5,     0,    0,    273,     4,    0,     41,     2,      1,     1,     41,      2,   0,   4;
     1243,  1,       27,  4, 230,  43,  1,      5,     0,    0,    273,     5,    0,     41,     2,      1,     1,     41,      2,   0,   5;
+    % pattern 107: 6 UE FDM, 4 layers, symbols 3-12, PRBs 0-105
+    1244,  1,       27,  4,   0,  18,  3,     10,     0,    0,    106,     0,    0,     41,     3,      1,     1,     41,      2,   0,   0;
+    1245,  1,       27,  4,  18,  18,  3,     10,     0,    0,    106,     1,    0,     41,     3,      1,     1,     41,      2,   0,   1;
+    1246,  1,       27,  4,  36,  18,  3,     10,     0,    0,    106,     2,    0,     41,     3,      1,     1,     41,      2,   0,   2;
+    1247,  1,       27,  4,  54,  18,  3,     10,     0,    0,    106,     3,    0,     41,     3,      1,     1,     41,      2,   0,   3;
+    1248,  1,       27,  4,  72,  18,  3,     10,     0,    0,    106,     4,    0,     41,     3,      1,     1,     41,      2,   0,   4;
+    1249,  1,       27,  4,  90,  16,  3,     10,     0,    0,    106,     5,    0,     41,     3,      1,     1,     41,      2,   0,   5;
+    % pattern 107: 6 UE FDM, 4 layers, symbols 3-13, PRBs 0-105
+    1250,  1,       27,  4,   0,  18,  3,     11,     0,    0,    106,     0,    0,     41,     3,      1,     1,     41,      2,   0,   0;
+    1251,  1,       27,  4,  18,  18,  3,     11,     0,    0,    106,     1,    0,     41,     3,      1,     1,     41,      2,   0,   1;
+    1252,  1,       27,  4,  36,  18,  3,     11,     0,    0,    106,     2,    0,     41,     3,      1,     1,     41,      2,   0,   2;
+    1253,  1,       27,  4,  54,  18,  3,     11,     0,    0,    106,     3,    0,     41,     3,      1,     1,     41,      2,   0,   3;
+    1254,  1,       27,  4,  72,  18,  3,     11,     0,    0,    106,     4,    0,     41,     3,      1,     1,     41,      2,   0,   4;
+    1255,  1,       27,  4,  90,  16,  3,     11,     0,    0,    106,     5,    0,     41,     3,      1,     1,     41,      2,   0,   5;
+    % pattern 109: heterogeneous 6 UE FDM, MCS table 2: Cat-A x2 (QPSK MCS 4, 1 layer), Cat-B x2 (16QAM MCS 10, 2 layers), Cat-C (64QAM MCS 18, 2 layers), Cat-D (256QAM MCS 25, 4 layers)
+    % PRBs 0-272: A 14+14, B 28+26, C 136, D 55 (10/20/50/20%, even PRB boundaries); Cat-A stays on LDPC BG2
+% cfg#  mcsTable  mcs  nl  rb0  Nrb  sym0   Nsym   SCID  BWP0   nBWP   RNTI  rvIdx dataScId  dmrs0  maxLen addPos dmrsScId nCdm port0 idxUeg
+    % pattern 109: OFDM symbol 1-12
+    1256,  1,        4,  1,   0,  14,  1,     12,     0,    0,    273,     0,    0,     41,     2,      1,     1,     41,      2,   0,   0;
+    1257,  1,        4,  1,  14,  14,  1,     12,     0,    0,    273,     1,    0,     41,     2,      1,     1,     41,      2,   0,   1;
+    1258,  1,       10,  2,  28,  28,  1,     12,     0,    0,    273,     2,    0,     41,     2,      1,     1,     41,      2,   0,   2;
+    1259,  1,       10,  2,  56,  26,  1,     12,     0,    0,    273,     3,    0,     41,     2,      1,     1,     41,      2,   0,   3;
+    1260,  1,       18,  2,  82, 136,  1,     12,     0,    0,    273,     4,    0,     41,     2,      1,     1,     41,      2,   0,   4;
+    1261,  1,       25,  4, 218,  55,  1,     12,     0,    0,    273,     5,    0,     41,     2,      1,     1,     41,      2,   0,   5;
+    % pattern 109: OFDM symbol 1-13
+    1262,  1,        4,  1,   0,  14,  1,     13,     0,    0,    273,     0,    0,     41,     2,      1,     1,     41,      2,   0,   0;
+    1263,  1,        4,  1,  14,  14,  1,     13,     0,    0,    273,     1,    0,     41,     2,      1,     1,     41,      2,   0,   1;
+    1264,  1,       10,  2,  28,  28,  1,     13,     0,    0,    273,     2,    0,     41,     2,      1,     1,     41,      2,   0,   2;
+    1265,  1,       10,  2,  56,  26,  1,     13,     0,    0,    273,     3,    0,     41,     2,      1,     1,     41,      2,   0,   3;
+    1266,  1,       18,  2,  82, 136,  1,     13,     0,    0,    273,     4,    0,     41,     2,      1,     1,     41,      2,   0,   4;
+    1267,  1,       25,  4, 218,  55,  1,     13,     0,    0,    273,     5,    0,     41,     2,      1,     1,     41,      2,   0,   5;
+    % pattern 109: OFDM symbol 1-5 (S slot)
+    1268,  1,        4,  1,   0,  14,  1,      5,     0,    0,    273,     0,    0,     41,     2,      1,     1,     41,      2,   0,   0;
+    1269,  1,        4,  1,  14,  14,  1,      5,     0,    0,    273,     1,    0,     41,     2,      1,     1,     41,      2,   0,   1;
+    1270,  1,       10,  2,  28,  28,  1,      5,     0,    0,    273,     2,    0,     41,     2,      1,     1,     41,      2,   0,   2;
+    1271,  1,       10,  2,  56,  26,  1,      5,     0,    0,    273,     3,    0,     41,     2,      1,     1,     41,      2,   0,   3;
+    1272,  1,       18,  2,  82, 136,  1,      5,     0,    0,    273,     4,    0,     41,     2,      1,     1,     41,      2,   0,   4;
+    1273,  1,       25,  4, 218,  55,  1,      5,     0,    0,    273,     5,    0,     41,     2,      1,     1,     41,      2,   0,   5;
+    % pattern 110: pattern 109 UE categories within PRBs 0-135: A 8+6, B 14+14, C 68, D 26 (10/20/50/20%, even PRB boundaries)
+% cfg#  mcsTable  mcs  nl  rb0  Nrb  sym0   Nsym   SCID  BWP0   nBWP   RNTI  rvIdx dataScId  dmrs0  maxLen addPos dmrsScId nCdm port0 idxUeg
+    % pattern 110: OFDM symbol 1-12
+    1274,  1,        4,  1,   0,   8,  1,     12,     0,    0,    273,     0,    0,     41,     2,      1,     1,     41,      2,   0,   0;
+    1275,  1,        4,  1,   8,   6,  1,     12,     0,    0,    273,     1,    0,     41,     2,      1,     1,     41,      2,   0,   1;
+    1276,  1,       10,  2,  14,  14,  1,     12,     0,    0,    273,     2,    0,     41,     2,      1,     1,     41,      2,   0,   2;
+    1277,  1,       10,  2,  28,  14,  1,     12,     0,    0,    273,     3,    0,     41,     2,      1,     1,     41,      2,   0,   3;
+    1278,  1,       18,  2,  42,  68,  1,     12,     0,    0,    273,     4,    0,     41,     2,      1,     1,     41,      2,   0,   4;
+    1279,  1,       25,  4, 110,  26,  1,     12,     0,    0,    273,     5,    0,     41,     2,      1,     1,     41,      2,   0,   5;
+    % pattern 110: OFDM symbol 1-13
+    1280,  1,        4,  1,   0,   8,  1,     13,     0,    0,    273,     0,    0,     41,     2,      1,     1,     41,      2,   0,   0;
+    1281,  1,        4,  1,   8,   6,  1,     13,     0,    0,    273,     1,    0,     41,     2,      1,     1,     41,      2,   0,   1;
+    1282,  1,       10,  2,  14,  14,  1,     13,     0,    0,    273,     2,    0,     41,     2,      1,     1,     41,      2,   0,   2;
+    1283,  1,       10,  2,  28,  14,  1,     13,     0,    0,    273,     3,    0,     41,     2,      1,     1,     41,      2,   0,   3;
+    1284,  1,       18,  2,  42,  68,  1,     13,     0,    0,    273,     4,    0,     41,     2,      1,     1,     41,      2,   0,   4;
+    1285,  1,       25,  4, 110,  26,  1,     13,     0,    0,    273,     5,    0,     41,     2,      1,     1,     41,      2,   0,   5;
+    % pattern 110: OFDM symbol 1-5 (S slot)
+    1286,  1,        4,  1,   0,   8,  1,      5,     0,    0,    273,     0,    0,     41,     2,      1,     1,     41,      2,   0,   0;
+    1287,  1,        4,  1,   8,   6,  1,      5,     0,    0,    273,     1,    0,     41,     2,      1,     1,     41,      2,   0,   1;
+    1288,  1,       10,  2,  14,  14,  1,      5,     0,    0,    273,     2,    0,     41,     2,      1,     1,     41,      2,   0,   2;
+    1289,  1,       10,  2,  28,  14,  1,      5,     0,    0,    273,     3,    0,     41,     2,      1,     1,     41,      2,   0,   3;
+    1290,  1,       18,  2,  42,  68,  1,      5,     0,    0,    273,     4,    0,     41,     2,      1,     1,     41,      2,   0,   4;
+    1291,  1,       25,  4, 110,  26,  1,      5,     0,    0,    273,     5,    0,     41,     2,      1,     1,     41,      2,   0,   5;
 };
 
 % append generated PXSCH config
@@ -8621,6 +8869,50 @@ cfgUeg.prgSize = 2;
 CFG_PDSCH_temp = genPxschUegCfg(cfgUeg);
 CFG_PDSCH = [CFG_PDSCH; CFG_PDSCH_temp];
 
+% 64TR MU-MIMO, 1 UEG, 16 UEs per UEG, 1 layer per UE, PDSCH prb 0~272, OFDM symbol 1~12 (SFN%2=0 D slots), 100 MHz, CFG 3085:3100 (pattern 203)
+cfgUeg = baseCfgUeg;
+cfgUeg.pxsch_cfg_idx = CFG_PDSCH{end, 1} + 1;
+cfgUeg.nUeg = 1;
+cfgUeg.nUePerUeg = 16;
+cfgUeg.startPrb = 0;
+cfgUeg.endPrb = 272;
+cfgUeg.sym0 = 1;
+cfgUeg.Nsym = 12;
+cfgUeg.nl = 1;
+cfgUeg.prgSize = 2;
+CFG_PDSCH_temp = genPxschUegCfg(cfgUeg);
+% Keep maxLen=2/addPos=1; pattern 203 TRS avoids DMRS symbols 2,3,10,11.
+CFG_PDSCH = [CFG_PDSCH; CFG_PDSCH_temp];
+
+% 64TR MU-MIMO, 1 UEG, 16 UEs per UEG, 1 layer per UE, PDSCH prb 0~272, OFDM symbol 1~13 (SFN%2=1 D slots), 100 MHz, CFG 3101:3116 (pattern 203)
+cfgUeg = baseCfgUeg;
+cfgUeg.pxsch_cfg_idx = CFG_PDSCH{end, 1} + 1;
+cfgUeg.nUeg = 1;
+cfgUeg.nUePerUeg = 16;
+cfgUeg.startPrb = 0;
+cfgUeg.endPrb = 272;
+cfgUeg.sym0 = 1;
+cfgUeg.Nsym = 13;
+cfgUeg.nl = 1;
+cfgUeg.prgSize = 2;
+CFG_PDSCH_temp = genPxschUegCfg(cfgUeg);
+% Keep maxLen=2/addPos=1; pattern 203 TRS avoids DMRS symbols 2,3,10,11.
+CFG_PDSCH = [CFG_PDSCH; CFG_PDSCH_temp];
+
+% 64TR MU-MIMO, 1 UEG, 16 UEs per UEG, 1 layer per UE, PDSCH prb 0~272, OFDM symbol 1~5 (S slots), 100 MHz, CFG 3117:3132 (pattern 203)
+cfgUeg = baseCfgUeg;
+cfgUeg.pxsch_cfg_idx = CFG_PDSCH{end, 1} + 1;
+cfgUeg.nUeg = 1;
+cfgUeg.nUePerUeg = 16;
+cfgUeg.startPrb = 0;
+cfgUeg.endPrb = 272;
+cfgUeg.sym0 = 1;
+cfgUeg.Nsym = 5;
+cfgUeg.nl = 1;
+cfgUeg.prgSize = 2;
+CFG_PDSCH_temp = genPxschUegCfg(cfgUeg);
+CFG_PDSCH = [CFG_PDSCH; CFG_PDSCH_temp];
+
 % Check if first column (pxsch_cfg_idx) values are unique
 first_col = cell2mat(CFG_PDSCH(:,1));
 if length(unique(first_col)) ~= length(first_col)
@@ -8878,6 +9170,15 @@ CFG_CSIRS = {...
     131,  2,  5,  1,   2,    0,    160,   2,   3,   41,   {[0 0 0 1 0 0]}; % 8 port, row 5 sym 2, 3, ZP CSI-RS; modified from 114
     132,  1,  16, 1,   2,    0,    160,   4,   5,   41,   {ones(1,12)}; % 32-port, row 16 sym 4, 5; modified from 115
     133,  2,  16, 1,   2,    0,    160,   2,   3,   41,   {ones(1,12)}; % 32-port, row 16 sym 2, 3, ZP CSI-RS; modified from 116
+    % Pattern 203 even-cell TRS: four-symbol spacing, clear of DMRS at 2,3,10,11.
+    134,  0,  1,  0,   3,    0,    273,   4,   8,   41,   {ones(1,12)};
+    135,  0,  1,  0,   3,    0,    273,   8,   8,   41,   {ones(1,12)};
+    % pattern 110: TRS / CQI CSI-RS of pattern 103 confined to PRBs 0-135
+    136,  0,  1,  0,   3,     0,   136,   6,    8,   41,   {ones(1,12)}; % TRS on symbol 6; modified from 10
+    137,  0,  1,  0,   3,     0,   136,   10,   8,   41,   {ones(1,12)}; % TRS on symbol 10; modified from 11
+    138,  0,  1,  0,   3,     0,   136,   5,    8,   41,   {ones(1,12)}; % TRS on symbol 5; modified from 14
+    139,  0,  1,  0,   3,     0,   136,   9,    8,   41,   {ones(1,12)}; % TRS on symbol 9; modified from 15
+    140,  1,  4,  1,   2,     0,   136,   13,   8,   41,   {ones(1,12)}; % F08 at symbol 13 (CQI); modified from 13
 };
 
 CFG_PRACH = {...
@@ -8906,6 +9207,12 @@ fprintf('DLMIX: genTV = %d, testCompliance = %d, caseSet = %s\n', genTV, testCom
 fprintf('\nTC#   slotIdx   cell    ssb  pdcch  pdsch  csirs\n');
 fprintf('------------------------------------------------\n');
 
+simCtrlDefaults = cfgSimCtrl();
+tvDirName = simCtrlDefaults.genTV.tvDirName;
+if ~isfolder(tvDirName)
+    mkdir(tvDirName);
+end
+
 parfor n = 1:NallTest
     testAlloc = [];
     testAlloc.dl = 1;
@@ -8914,7 +9221,7 @@ parfor n = 1:NallTest
     caseNum =CFG{idxSet, 1};
     slotIdx = CFG{idxSet, 2};
     if ismember(caseNum, TcToTest) && (mod(caseNum, subSetMod(2)) == subSetMod(1))
-        rng(caseNum);
+        rng(caseNum, 'threefry');
         SysPar = initSysPar(testAlloc);
         SysPar.SimCtrl.relNum = relNum;
         SysPar.SimCtrl.N_frame = 1;
@@ -8931,6 +9238,7 @@ parfor n = 1:NallTest
             SysPar.SimCtrl.genTV.slotIdx = slotIdx;
             SysPar.SimCtrl.genTV.forceSlotIdxFlag = 1;
             SysPar.SimCtrl.genTV.enable = 1;
+            SysPar.SimCtrl.genTV.genYamlCfg = 0;
             if caseNum < 1000
                 SysPar.SimCtrl.genTV.TVname = sprintf('TVnr_%04d', caseNum);
             else
@@ -8957,13 +9265,18 @@ parfor n = 1:NallTest
         end
         SysPar.carrier.Nant_gNB = CFG_Cell{idxCfg, 4};
         SysPar.carrier.Nant_UE = CFG_Cell{idxCfg, 5};
+        if DuplexModeMap.isKey(caseNum)
+            SysPar.carrier.duplex = DuplexModeMap(caseNum);
+            % initUE resolves the placeholder PRACH config even when this DL TV has no PRACH allocation.
+            SysPar.prach{1}.configurationIndex = 19;
+        end
 
         if ismember(caseNum, MIMO_64TR_TC) && (SysPar.carrier.Nant_UE < 32)
             error('Case %d: Nant_UE must be greater than or equal to 32 for MIMO 64TR TCs.  Please review the cell configuration.', caseNum);
         end
         
          % FAPI override for negative test cases
-        if (caseNum == 502)
+        if (caseNum == 482)
             SysPar.SimCtrl.negTV.enable = 1;  % enable negTV 
             SysPar.SimCtrl.negTV.pduFieldName = {'SsbOffsetPointA'};
             SysPar.SimCtrl.negTV.pduFieldValue = {2*SysPar.carrier.N_grid_size_mu + 20};
@@ -9218,7 +9531,7 @@ parfor n = 1:NallTest
         % config PDCCH
         cfg = CFG{idxSet, 5};
         
-        if ismember(caseNum, [150:189, 7520:7591, MIMO_64TR_TC]) % HARQ TC, 64TR, pattern 103
+        if ismember(caseNum, [150:189, 7520:7639, 7640:7711, 8872:9111, MIMO_64TR_TC]) % HARQ TC, 64TR, patterns 103, 107, 109 and 110
             mapZeros = zeros(1,14); % track for all OFDM symbols
             idx_dci = 0;
             idx_ue_cur = 0;
@@ -9239,19 +9552,24 @@ parfor n = 1:NallTest
                 SysPar.pdcch{idxDLUL}.numDlDci = nPdcch;
                 SysPar.pdcch{idxDLUL}.isCSS =  CFG_PDCCH{idxCfg, 12};
                 SysPar.pdcch{idxDLUL}.forceCceIndex = 1;
-                if ismember(idxCfg, [25:38, 53, 55, 57, 61, 63, 64, 66, 67, 69, 70, 72, 73, 75, 80, 81, 83, 84, 86, 89, 90]) % 64TR + pattern 103
+                if ismember(idxCfg, [25:38, 53, 55, 57, 61, 63, 64, 66, 67, 69, 70, 72, 73, 75, 80, 81, 83, 84, 86, 89, 90, 92, 94, 95]) % 64TR + patterns 103, 107 and 110
                     SysPar.pdcch{idxDLUL}.dciUL = 0;
-                elseif ismember(idxCfg, [39:52, 54, 56, 58, 62, 65, 68, 71, 74, 82, 85, 88])
+                elseif ismember(idxCfg, [39:52, 54, 56, 58, 62, 65, 68, 71, 74, 82, 85, 88, 91, 93])
                     SysPar.pdcch{idxDLUL}.dciUL = 1;
                 end
                 ofdmSymbolIdx = SysPar.pdcch{idxDLUL}.StartSymbolIndex + (0:SysPar.pdcch{idxDLUL}.DurationSymbols-1);
-                % One zero-prefix per CFG_PDCCH entry (vs prior cores/symbols); DCIs pack back-to-back on PRBs.
-                coresetMapMerged = zeros(1, max(mapZeros(ofdmSymbolIdx+1)));
-                for idxPdcch = 1:nPdcch
-                    coresetMapMerged = [coresetMapMerged, ones(1, aggL(idxPdcch))]; %#ok<AGROW>
-                end
-                if nPdcch > 0
-                    mapZeros(ofdmSymbolIdx+1) = max(mapZeros(ofdmSymbolIdx+1)) + sum(aggL);
+                if ismember(caseNum, 7640:7711)
+                    % Three-symbol CORESETs carry three CCEs per six-PRB bitmap group.
+                    coresetMapMerged = cell2mat(CFG_PDCCH{idxCfg, 18});
+                else
+                    % One zero-prefix per CFG_PDCCH entry (vs prior cores/symbols); DCIs pack back-to-back on PRBs.
+                    coresetMapMerged = zeros(1, max(mapZeros(ofdmSymbolIdx+1)));
+                    for idxPdcch = 1:nPdcch
+                        coresetMapMerged = [coresetMapMerged, ones(1, aggL(idxPdcch))]; %#ok<AGROW>
+                    end
+                    if nPdcch > 0
+                        mapZeros(ofdmSymbolIdx+1) = max(mapZeros(ofdmSymbolIdx+1)) + sum(aggL);
+                    end
                 end
                 SysPar.pdcch{idxDLUL}.coresetMap = coresetMapMerged;
                 SysPar.pdcch{idxDLUL}.idxUE = idx_ue_cur + (0:nPdcch-1);
@@ -9370,8 +9688,8 @@ parfor n = 1:NallTest
                     % HARQ TC
                     if ismember(idxCfg, [25:52])
                         aggL = cell2mat(CFG_PDCCH{idxCfg, 16});
-                        SysPar.pdcch{1}.DCI{idxDCI}.cceIndex = sum(aggL(1:idxDCI-1));
-                        SysPar.pdcch{1}.forceCceIndex = 1;
+                        SysPar.pdcch{idx}.DCI{idxDCI}.cceIndex = sum(aggL(1:idxDCI-1));
+                        SysPar.pdcch{idx}.forceCceIndex = 1;
                     end
                 end
 
@@ -9819,7 +10137,7 @@ parfor n = 1:NallTest
             SysPar.pdsch{idx}.idxUeg = CFG_PDSCH{idxCfg, 21};
 
             % negative test case, overlapping PRBs
-            if (caseNum == 501)
+            if (caseNum == 481)
                 SysPar.pdsch{idx}.idxUeg = idx-1;
             end
 
@@ -9836,8 +10154,9 @@ parfor n = 1:NallTest
                         SysPar.pdsch{idx}.prcdBf = 0;
                 end
 
-                % precoding hack, using identity matrix
-                if ismember(caseNum, [1208:7519 7872:8271]) || (enableIdentityPrecoderMap.isKey(caseNum) && enableIdentityPrecoderMap(caseNum) == 1)
+                % precoding hack, using identity matrix; the 4x4 identity only fits 4-layer UEs, so
+                % 1/2-layer UEs (e.g. patterns 109/110 Cat-A/B/C) keep the 4-port codebook precoder above
+                if SysPar.pdsch{idx}.nrOfLayers == 4
                     SysPar.pdsch{idx}.prcdBf = 14;
                 end
             end            
@@ -10066,8 +10385,9 @@ parfor n = 1:NallTest
                 end
             end
                 
-        elseif caseNum >= 1304   % cell config to tell the max value of numPrachFdOccasion accross different slot. 
-                                 % TVs larger than 1304 all have a max of 4 PRACH in the pattern
+        elseif caseNum >= 1304 && ~DuplexModeMap.isKey(caseNum)
+                                 % Cell config tells the maximum numPrachFdOccasion across slots.
+                                 % Legacy TDD TVs larger than 1304 have a maximum of four PRACH occasions.
             SysPar.prach{1}.configurationIndex = 158;
             SysPar.prach{1}.restrictedSet = 0;
             SysPar.prach{1}.rootSequenceIndex = 0;
@@ -10103,16 +10423,6 @@ parfor n = 1:NallTest
         
 
         
-        % save SysPar into Cfg_<TC#>.yaml config file
-        if SysPar.SimCtrl.genTV.genYamlCfg
-            if caseNum < 1000
-                fileName = sprintf('Cfg_%04d.yaml', caseNum);
-            else
-                fileName = sprintf('Cfg_DLMIX_%04d.yaml', caseNum);
-            end
-            WriteYaml(fileName, SysPar);
-        end
-                
         if strcmp(compTvMode, 'genCfg')
             fileName = sprintf('cfg-%04d.yaml', caseNum);
             WriteYaml(fileName, SysPar);
@@ -10128,7 +10438,7 @@ parfor n = 1:NallTest
             SysPar.Chan{1}.SNR = 100;
             SysPar.SimCtrl.timeDomainSim = 1;
             
-             if ismember(caseNum, [190,192:194,280,281,296,12232:13966,20560:20831,20840:20861,20870:21309])  % nrSim pattern 90624~90636,90638~90662 and perf pattern 69,69a,69b,69c,69d,69e,71,73,75,77,79,81,83,85,87,89,91,201
+             if ismember(caseNum, [190,192:194,280,281,296,12232:14011,20560:20831,20840:20861,20870:21309])  % nrSim pattern 90624~90636,90638~90662 and perf pattern 69,69a,69b,69c,69d,69e,71,73,75,77,79,81,83,85,87,89,91,201,203
                 SysPar.SimCtrl.genTV.fhMsgMode = 2; % enable modulation compression
                 if enableCsiRs32PortsMap.isKey(caseNum) && enableCsiRs32PortsMap(caseNum) == 1
                     SysPar.SimCtrl.nPort_enable_csirs_compression = 32;
@@ -10206,7 +10516,32 @@ parfor n = 1:NallTest
             SysPar.SimCtrl.negTV.pduFieldName = {'numPRGs', 'prgSize'};
             SysPar.SimCtrl.negTV.pduFieldValue = {35, 8};
         end
-                
+
+        % per-UE SNR: DL noise is added per UE, so set each PDSCH UE's channel SNR; UEs without an entry keep Chan{1}
+        if ueSnrMap.isKey(caseNum)
+            ueSnr = ueSnrMap(caseNum);
+            if length(ueSnr) ~= testAlloc.pdsch
+                error('ueSnrMap(%d) has %d entries but the TC has %d PDSCH UEs', caseNum, length(ueSnr), testAlloc.pdsch);
+            end
+            for idxUe = length(SysPar.Chan)+1 : SysPar.SimCtrl.N_UE
+                SysPar.Chan{idxUe} = SysPar.Chan{1};
+            end
+            for idxUe = 1 : length(ueSnr)
+                SysPar.Chan{idxUe}.SNR = ueSnr(idxUe);
+            end
+        end
+
+        % save final SysPar passed to nrSimulator into Cfg_<TC#>.yaml
+        if SysPar.SimCtrl.genTV.genYamlCfg
+            if caseNum < 1000
+                fileName = sprintf('Cfg_%04d.yaml', caseNum);
+            else
+                fileName = sprintf('Cfg_DLMIX_%04d.yaml', caseNum);
+            end
+            fileName = fullfile(tvDirName, fileName);
+            WriteYaml(fileName, SysPar);
+        end
+
         [SysPar, UE, gNB] = nrSimulator(SysPar);
 
 

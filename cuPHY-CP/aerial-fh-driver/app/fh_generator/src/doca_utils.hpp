@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -38,20 +38,10 @@ struct order_sem_info
     uint32_t pkts;
 };
 
-struct doca_rx_items {
-	struct doca_gpu *gpu_dev;		/* GPU device */
-	struct doca_dev *ddev;			/* Network DOCA device */
-	struct doca_ctx *eth_rxq_ctx;		/* DOCA Ethernet receive queue context */
-	struct doca_eth_rxq *eth_rxq_cpu;	/* DOCA Ethernet receive queue CPU handler */
-	struct doca_gpu_eth_rxq *eth_rxq_gpu;	/* DOCA Ethernet receive queue GPU handler */
-	struct doca_mmap *pkt_buff_mmap;	/* DOCA mmap to receive packet with DOCA Ethernet queue */
-	void *gpu_pkt_addr;			/* DOCA mmap GPU memory address */
-	uint16_t dpdk_queue_idx;
-
-	struct doca_gpu_semaphore *sem_cpu;	/* One semaphore per queue to report stats, CPU handler*/
-	struct doca_gpu_semaphore_gpu *sem_gpu;	/* One semaphore per queue to report stats, GPU handler*/
-	int nitems;
-};
+// Use the driver's doca_rx_items_t (aerial-fh-driver/doca_structs.hpp, pulled
+// in via api.hpp). A local copy of this struct previously drifted and
+// mis-read sem_gpu as the flow_queue_id (0x100/0x101), hanging the UL
+// receive kernel inside doca_gpu_dev_semaphore_set_packet_info.
 
 struct RXKernelParams{
     struct doca_gpu_eth_rxq *rxq_info_gpu[fh_gen::kMaxCells];

@@ -15,8 +15,9 @@
 
 [build-system]
 requires = [
-    "setuptools>=61.0.0",
-    "wheel",
+    "setuptools==81.0.0",
+    "wheel==0.48.0",
+    "packaging==26.3",
 ]
 build-backend = "setuptools.build_meta"
 
@@ -24,24 +25,31 @@ build-backend = "setuptools.build_meta"
 name = "pyaerial"
 dynamic = ["version"]
 description = "NVIDIA pyAerial library"
+readme = "README.md"
+license = "LicenseRef-PyAerial-Distribution"
+license-files = ["licenses/*"]
 authors = [
     { name = "NVIDIA" },
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
-    "gpu3gppchan==0.1.4",
+    "gpu3gppchan==0.1.8",
     "numpy",
     "tqdm>=4.67.3",
-    "cuda-python==13.3.1",
+    "cuda-python==13.5.0",
     "cupy-cuda13x>=13.6.0",
     "protobuf>=6.33.5",
     "h5py==3.15.1",
     "pandas==2.3.3",
     "matplotlib",
-    "cuda-toolkit[cudart,cublas,cufft,curand,cusolver,cusparse,nvjitlink]==13.*",
+    "cuda-toolkit[cudart,cublas,cufft,cupti,curand,cusolver,cusparse,nvjitlink]==13.*",
 ]
 
 [project.optional-dependencies]
+# Keep the TensorRT library and Python bindings pins aligned.
+trt = [
+    "tensorrt-cu13-libs==10.14.1.48.post1",
+]
 ml = [
     "torch==2.12.1+cu132",
     "tensorrt==10.14.1.48.post1",

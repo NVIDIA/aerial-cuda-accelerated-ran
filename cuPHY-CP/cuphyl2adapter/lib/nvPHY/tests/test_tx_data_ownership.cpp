@@ -15,29 +15,50 @@
  * limitations under the License.
  */
 
+// TX_DATA ownership: a slot's TX_DATA is returned to nvIPC exactly once, when the
+// next slot that maps to the same ring entry arrives (FapiSlotMessageStorage::
+// retire_tx_data), and only once the owner slot's L2A parser tasks have drained.
+
 #include <gtest/gtest.h>
 
-#include <atomic>
 #include <cstdint>
-#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
 #include <thread>
-#include <vector>
+#include <tuple>
 
 #include "nv_fapi_message_storage.hpp"
 #include "nv_phy_mac_transport.hpp"
+#include "nv_tx_data_retire.hpp"
+#include "release_counting_transports.hpp"
 #include "scf_5g_fapi.h"
-#include "tx_data_ownership_tracker.hpp"
 
 namespace
 {
 
+using nv::TxDataRetireAction;
+using nv::test::CountingReleaseTransport;
+using nv::test::DeletingReleaseTransport;
+
+/// Ring entries are reused every SLOT_STORAGE_DEPTH slots.
+constexpr uint32_t kDepth = static_cast<uint32_t>(nv::SLOT_STORAGE_DEPTH);
+
+/// Packed SFN/slot (upper 16 bits SFN, lower 16 bits slot), as sfn_slot_t lays it out.
+[[nodiscard]] constexpr uint32_t packed_slot(uint16_t sfn, uint16_t slot) noexcept
+{
+    return (static_cast<uint32_t>(sfn) << 16U) | slot;
+}
+
+constexpr uint32_t kSlotN  = packed_slot(100, 4);
+constexpr uint32_t kSlotN4 = packed_slot(100, static_cast<uint16_t>(4 + kDepth));
+
 /**
  * @brief Build a minimal TX_DATA FAPI message descriptor for storage tests.
- *
- * @param[in] cell_id  Cell id stamped on the descriptor (default 0).
- * @return Descriptor with msg_id = SCF_FAPI_TX_DATA_REQUEST and the given cell_id.
+ * @param[in] cell_id  Cell id stamped on the descriptor.
+ * @return Descriptor with msg_id = SCF_FAPI_TX_DATA_REQUEST.
  */
-nv::phy_mac_msg_desc make_tx_data_msg(uint16_t cell_id = 0)
+[[nodiscard]] nv::phy_mac_msg_desc make_tx_data_msg(uint16_t cell_id)
 {
     nv::phy_mac_msg_desc msg{};
     msg.msg_id  = SCF_FAPI_TX_DATA_REQUEST;
@@ -45,306 +66,228 @@ nv::phy_mac_msg_desc make_tx_data_msg(uint16_t cell_id = 0)
     return msg;
 }
 
-// CountingReleaseTransport / DeletingReleaseTransport are shared with
-// test_nvphy_fapi_tasks.cpp; they live in tx_data_ownership_tracker.hpp to avoid
-// duplicate definitions drifting out of sync.
-using nv::test::CountingReleaseTransport;
-using nv::test::DeletingReleaseTransport;
+// ---------------------------------------------------------------------------
+// Pure decision: tx_data_retire_action
+// ---------------------------------------------------------------------------
 
-class TxDataOwnershipTest : public ::testing::Test
+struct RetireCase final
+{
+    const char*             name;
+    std::optional<uint32_t> owner;
+    uint32_t                incoming;
+    nv::OwnerTasksDrained   drained;
+    TxDataRetireAction      expected;
+};
+
+class TxDataRetireActionTest : public ::testing::TestWithParam<RetireCase>
+{
+};
+
+TEST_P(TxDataRetireActionTest, MatchesTable)
+{
+    const RetireCase& c = GetParam();
+    EXPECT_EQ(nv::tx_data_retire_action(c.owner, c.incoming, c.drained), c.expected) << c.name;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TxDataOwnership,
+    TxDataRetireActionTest,
+    ::testing::Values(
+        // Lane already released (or never bound): nothing to do, drained or not.
+        RetireCase{"NoOwnerDrained", std::nullopt, kSlotN4, nv::OwnerTasksDrained{true}, TxDataRetireAction::None},
+        RetireCase{"NoOwnerBusy", std::nullopt, kSlotN4, nv::OwnerTasksDrained{false}, TxDataRetireAction::None},
+        // Early bind already retired the old owner and claimed the lane: the tick must not touch it.
+        RetireCase{"IncomingOwnsLane", kSlotN4, kSlotN4, nv::OwnerTasksDrained{true}, TxDataRetireAction::None},
+        RetireCase{"IncomingOwnsLaneBusy", kSlotN4, kSlotN4, nv::OwnerTasksDrained{false}, TxDataRetireAction::None},
+        // Older owner, parser done: release.
+        RetireCase{"OldOwnerDrained", kSlotN, kSlotN4, nv::OwnerTasksDrained{true}, TxDataRetireAction::Release},
+        // Older owner still being parsed: keep.
+        RetireCase{"OldOwnerBusy", kSlotN, kSlotN4, nv::OwnerTasksDrained{false}, TxDataRetireAction::Hold}),
+    [](const ::testing::TestParamInfo<RetireCase>& param_info) { return std::string{param_info.param.name}; });
+
+// SLOT.indication(S) leads S's air time by slot_advance slots, and the entry is reused
+// SLOT_STORAGE_DEPTH (4) slots later: the release follows air time only for an advance of 0..3.
+TEST(TxDataOwnership, RetireFollowsAirTimeOnlyForAdvanceBelowRingDepth)
+{
+    EXPECT_TRUE(nv::tx_data_retire_after_air_time(0));
+    EXPECT_TRUE(nv::tx_data_retire_after_air_time(3));
+    EXPECT_FALSE(nv::tx_data_retire_after_air_time(4));
+    EXPECT_FALSE(nv::tx_data_retire_after_air_time(5));
+}
+
+// ---------------------------------------------------------------------------
+// FapiSlotMessageStorage TX_DATA lane ownership
+// ---------------------------------------------------------------------------
+
+class TxDataLaneTest : public ::testing::Test
 {
 protected:
-    static constexpr uint32_t kRing = 1U;
+    static constexpr uint16_t kCells = 3;
 
     void SetUp() override
     {
-        // TxDataRingBuffer / FapiSlotMessageStorage hold atomics (non-assignable),
-        // so rely on fresh per-test construction and only (re)bind the slot here.
-        tracker_.reset(kRing);
-        store_.reset_for_slot(0x0001'0002u);
-        ASSERT_EQ(store_.store_message(make_tx_data_msg()), nv::StoreResult::Stored);
+        store_.reset_for_slot(kSlotN);
+        for(uint16_t cell = 0; cell < kCells; ++cell)
+        {
+            ASSERT_EQ(store_.store_message(make_tx_data_msg(cell)), nv::StoreResult::Stored);
+        }
     }
 
-    nv::test::TxDataOwnershipTracker tracker_{};
-    nv::TxDataRingBuffer             ring_{};
-    nv::FapiSlotMessageStorage       store_{8};
+    nv::FapiSlotMessageStorage store_{8};
+    CountingReleaseTransport   transport_{};
 };
 
-} // namespace
-
-TEST_F(TxDataOwnershipTest, ReplayBuild_SplitPhaseArmXorDirectArm)
+TEST_F(TxDataLaneTest, BindMakesTheSlotTheOwner)
 {
-    nv::test::try_arm_launch_h2d_success(tracker_, ring_, kRing, true);
-    tracker_.assert_arm_contract(/*replay_build=*/true, /*direct_mode=*/false, kRing);
-
-    tracker_.reset(kRing);
-    nv::test::try_arm_direct_enqueue_success(
-        tracker_, ring_, kRing, /*replay_build=*/true, /*direct_mode=*/true, /*ret=*/0, /*phy_list_size=*/1);
-    tracker_.assert_arm_contract(/*replay_build=*/true, /*direct_mode=*/true, kRing);
+    EXPECT_EQ(store_.tx_data_owner(), std::optional<uint32_t>{kSlotN});
+    EXPECT_TRUE(store_.accepts_tx_data_for(kSlotN));
+    EXPECT_FALSE(store_.accepts_tx_data_for(kSlotN4));
 }
 
-TEST_F(TxDataOwnershipTest, NoReplayBuild_ArmOnlyInsideLaunchTxDataH2d)
+// Finalize releases the other lanes and unbinds; TX_DATA must survive until the entry is reused.
+TEST_F(TxDataLaneTest, UnbindKeepsTxDataAndOwner)
 {
-    nv::test::try_arm_launch_h2d_success(tracker_, ring_, kRing, true);
-    tracker_.assert_arm_contract(/*replay_build=*/false, /*direct_mode=*/false, kRing);
-
-    tracker_.reset(kRing);
-    ring_.set_deferred(kRing, false);
-    nv::test::try_arm_direct_enqueue_success(
-        tracker_, ring_, kRing, /*replay_build=*/false, /*direct_mode=*/true, /*ret=*/0, /*phy_list_size=*/1);
-    EXPECT_EQ(tracker_.stats(kRing).arm_count, 0);
-    EXPECT_FALSE(ring_.is_deferred(kRing));
+    store_.unbind();
+    EXPECT_FALSE(store_.has_slot());
+    EXPECT_EQ(store_.tx_data_count(), kCells);
+    EXPECT_EQ(store_.tx_data_owner(), std::optional<uint32_t>{kSlotN});
 }
 
-TEST_F(TxDataOwnershipTest, NoReplayBuild_EnqueueChannelTasksNeverArms)
+TEST_F(TxDataLaneTest, RetireReleasesEveryBufferExactlyOnce)
 {
-    // Models a GT-12162-style adjacent arm in enqueue_channel_tasks — the tracker
-    // must flag it as a forbidden production arm site.
-    nv::test::try_arm_enqueue_channel_tasks(tracker_, ring_, kRing, true);
-    EXPECT_EQ(tracker_.stats(kRing).arm_site, nv::test::ArmSite::EnqueueChannelTasks);
-    EXPECT_TRUE(tracker_.arm_site_is_forbidden(kRing));
+    store_.unbind();
+    EXPECT_EQ(store_.retire_tx_data(kSlotN4, nv::OwnerTasksDrained{true}, transport_),
+              TxDataRetireAction::Release);
+    EXPECT_EQ(transport_.release_count.load(), kCells);
+    EXPECT_EQ(store_.tx_data_count(), 0U);
+    EXPECT_FALSE(store_.tx_data_owner().has_value());
+
+    // A second trigger for the same reuse (tick after an early bind, or vice versa) frees nothing.
+    EXPECT_EQ(store_.retire_tx_data(kSlotN4, nv::OwnerTasksDrained{true}, transport_), TxDataRetireAction::None);
+    EXPECT_EQ(transport_.release_count.load(), kCells);
 }
 
-TEST_F(TxDataOwnershipTest, NeverBothArmSitesInOneSlot)
+// Parser of slot N still running at N+4's tick: keep the buffers, release once it drains.
+TEST_F(TxDataLaneTest, HoldKeepsBuffersUntilTheOwnerDrains)
 {
-    nv::test::try_arm_launch_h2d_success(tracker_, ring_, kRing, true);
-    nv::test::try_arm_direct_enqueue_success(
-        tracker_, ring_, kRing, /*replay_build=*/true, /*direct_mode=*/true, /*ret=*/0, /*phy_list_size=*/1);
-    // Arming both sites for one slot is a contract violation.
-    EXPECT_TRUE(tracker_.has_violation());
-    EXPECT_EQ(tracker_.stats(kRing).arm_count, 2);
+    EXPECT_EQ(store_.retire_tx_data(kSlotN4, nv::OwnerTasksDrained{false}, transport_),
+              TxDataRetireAction::Hold);
+    EXPECT_EQ(transport_.release_count.load(), 0);
+    EXPECT_EQ(store_.tx_data_count(), kCells);
+    EXPECT_EQ(store_.tx_data_owner(), std::optional<uint32_t>{kSlotN});
+
+    const uint32_t next_reuse = packed_slot(100, static_cast<uint16_t>(4 + 2 * kDepth));
+    EXPECT_EQ(store_.retire_tx_data(next_reuse, nv::OwnerTasksDrained{true}, transport_), TxDataRetireAction::Release);
+    EXPECT_EQ(transport_.release_count.load(), kCells);
 }
 
-TEST_F(TxDataOwnershipTest, AbandonPath_DisarmOnce_InlineReleaseOnce_NoCallback)
+// L2 one slot ahead: N+4 binds (after retiring N) before N+4's tick, whose retire must leave
+// N+4's freshly stored TX_DATA alone.
+TEST_F(TxDataLaneTest, EarlyBindThenTickLeavesTheNewOwnerAlone)
 {
-    // Abandon path (enqueue failure): launch never armed, so no prior arm here.
-    nv::test::abandon_tx_data_h2d_state(tracker_, ring_, kRing);
+    store_.unbind();
+    ASSERT_EQ(store_.retire_tx_data(kSlotN4, nv::OwnerTasksDrained{true}, transport_), TxDataRetireAction::Release);
+    store_.reset_for_slot(kSlotN4);
+    ASSERT_EQ(store_.store_message(make_tx_data_msg(0)), nv::StoreResult::Stored);
 
-    CountingReleaseTransport tw{};
-    nv::test::inline_release_tx_data_if_not_deferred(ring_, store_, tw, kRing, &tracker_);
-    EXPECT_EQ(tw.release_count.load(), 1);
-    EXPECT_EQ(tracker_.stats(kRing).callback_count, 0);
-    tracker_.assert_slot_lifecycle_clean(kRing);
+    EXPECT_EQ(store_.retire_tx_data(kSlotN4, nv::OwnerTasksDrained{true}, transport_), TxDataRetireAction::None);
+    EXPECT_EQ(store_.tx_data_count(), 1U);
+    EXPECT_EQ(transport_.release_count.load(), kCells);
 }
 
-TEST_F(TxDataOwnershipTest, SecondCallbackIsViolation)
+// A TX_DATA.request for slot N that shows up after N's lane was retired must not be stored:
+// nothing would ever release it.
+TEST_F(TxDataLaneTest, RetiredOwnerNoLongerAcceptsTxData)
 {
-    nv::test::try_arm_launch_h2d_success(tracker_, ring_, kRing, true);
-    CountingReleaseTransport tw{};
-
-    EXPECT_EQ(nv::test::callback_release_deferred_strict(tracker_, ring_, store_, tw, kRing),
-              nv::test::CallbackGateResult::Released);
-    EXPECT_EQ(nv::test::callback_release_deferred_strict(tracker_, ring_, store_, tw, kRing),
-              nv::test::CallbackGateResult::Violation);
-    EXPECT_EQ(tracker_.stats(kRing).callback_count, 2);
-    EXPECT_TRUE(tracker_.has_violation());
+    ASSERT_EQ(store_.retire_tx_data(kSlotN4, nv::OwnerTasksDrained{true}, transport_), TxDataRetireAction::Release);
+    EXPECT_TRUE(store_.has_slot());
+    EXPECT_FALSE(store_.accepts_tx_data_for(kSlotN));
 }
 
-TEST_F(TxDataOwnershipTest, CallbackWithoutArmIsViolation)
+// Finalize unbinds slot N but keeps its TX_DATA. A late message for N is recognized (the
+// store path drops it instead of rebinding, which would clear() the lane unreleased), and
+// the next reuse of the entry still releases every buffer.
+TEST_F(TxDataLaneTest, FinalizedOwnerIsRecognizedAndStillRetiresOnReuse)
 {
-    CountingReleaseTransport tw{};
-    EXPECT_EQ(nv::test::callback_release_deferred_strict(tracker_, ring_, store_, tw, kRing),
-              nv::test::CallbackGateResult::Violation);
-    EXPECT_EQ(tracker_.stats(kRing).callback_count, 1);
-    EXPECT_TRUE(tracker_.has_violation());
+    EXPECT_FALSE(store_.is_released_owner(kSlotN)) << "still bound: not finalized yet";
+
+    store_.unbind();
+    EXPECT_TRUE(store_.is_released_owner(kSlotN));
+    EXPECT_FALSE(store_.is_released_owner(kSlotN4));
+    EXPECT_EQ(store_.tx_data_count(), kCells) << "a dropped straggler leaves the lane intact";
+
+    EXPECT_EQ(store_.retire_tx_data(kSlotN4, nv::OwnerTasksDrained{true}, transport_),
+              TxDataRetireAction::Release);
+    EXPECT_EQ(transport_.release_count.load(), kCells);
+    EXPECT_FALSE(store_.is_released_owner(kSlotN));
 }
 
-TEST_F(TxDataOwnershipTest, DoubleArmIsViolation)
+TEST_F(TxDataLaneTest, ReleaseAllAtTeardownReleasesAndClearsOwner)
 {
-    nv::test::try_arm_launch_h2d_success(tracker_, ring_, kRing, true);
-    tracker_.record_arm(kRing, nv::test::ArmSite::LaunchH2D);
-    EXPECT_TRUE(tracker_.has_violation());
+    store_.release_all(transport_);
+    EXPECT_EQ(transport_.release_count.load(), kCells);
+    EXPECT_FALSE(store_.tx_data_owner().has_value());
 }
 
-TEST_F(TxDataOwnershipTest, DirectMode_ArmWithoutEnqueueSuccessIsForbidden)
-{
-    nv::test::try_arm_direct_enqueue_success(
-        tracker_, ring_, kRing, /*replay_build=*/true, /*direct_mode=*/true, /*ret=*/-1, /*phy_list_size=*/1);
-    EXPECT_EQ(tracker_.stats(kRing).arm_count, 0);
-    nv::test::try_arm_direct_enqueue_success(
-        tracker_, ring_, kRing, /*replay_build=*/true, /*direct_mode=*/true, /*ret=*/0, /*phy_list_size=*/0);
-    EXPECT_EQ(tracker_.stats(kRing).arm_count, 0);
-}
-
-TEST_F(TxDataOwnershipTest, NoReplay_ProcessPhyCommandsArmIsForbidden)
-{
-    nv::test::try_arm_direct_enqueue_success(
-        tracker_, ring_, kRing, /*replay_build=*/false, /*direct_mode=*/true, /*ret=*/0, /*phy_list_size=*/2);
-    EXPECT_EQ(tracker_.stats(kRing).arm_count, 0);
-    EXPECT_FALSE(ring_.is_deferred(kRing));
-}
-
-TEST_F(TxDataOwnershipTest, NoReplay_EnqueueChannelTasksArmIsForbidden)
-{
-    nv::test::try_arm_launch_h2d_success(tracker_, ring_, kRing, true);
-    tracker_.reset(kRing);
-    nv::test::try_arm_enqueue_channel_tasks(tracker_, ring_, kRing, true);
-    EXPECT_EQ(tracker_.stats(kRing).arm_site, nv::test::ArmSite::EnqueueChannelTasks);
-}
-
-TEST_F(TxDataOwnershipTest, AbandonThenCallbackIsViolation)
-{
-    nv::test::try_arm_launch_h2d_success(tracker_, ring_, kRing, true);
-    nv::test::abandon_tx_data_h2d_state(tracker_, ring_, kRing);
-
-    CountingReleaseTransport tw{};
-    EXPECT_EQ(nv::test::callback_release_deferred_strict(tracker_, ring_, store_, tw, kRing),
-              nv::test::CallbackGateResult::Violation);
-}
-
-TEST(DeferredTxDataRelease, ConcurrentCallbackAndInlineReleaseExactlyOnce)
-{
-    constexpr uint32_t kRing = 0U;
-    nv::FapiSlotMessageStorage store(8);
-    store.reset_for_slot(0x0002'0003u);
-    ASSERT_EQ(store.store_message(make_tx_data_msg()), nv::StoreResult::Stored);
-
-    nv::TxDataRingBuffer ring{};
-    ring.set_deferred(kRing, true);
-
-    CountingReleaseTransport tw{};
-    std::atomic_int       inline_attempts{0};
-
-    const auto inline_fn = [&ring, kRing, &store, &tw, &inline_attempts] {
-        if(ring.is_deferred(kRing))
-        {
-            inline_attempts.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        store.release_lane(nv::FapiSlotMessageStorage::MsgType::TX_DATA, tw);
-    };
-
-    const auto callback_fn = [&ring, kRing, &store, &tw] {
-        if(!ring.is_deferred(kRing))
-        {
-            return;
-        }
-        store.release_lane(nv::FapiSlotMessageStorage::MsgType::TX_DATA, tw);
-        ring.set_deferred(kRing, false);
-        ring.reset(kRing);
-    };
-
-    std::jthread t1(inline_fn);
-    std::jthread t2(callback_fn);
-
-    // Join before asserting: release_count / store / ring state below are written
-    // by the two threads, so reading them before join would both race (the
-    // non-atomic store/ring reads vs. the callback thread's writes) and observe a
-    // half-finished interleaving. After join, exactly-once must hold regardless of
-    // which thread won — release_lane claims the lane atomically and the deferred
-    // callback always performs the single release.
-    t1.join();
-    t2.join();
-
-    EXPECT_EQ(tw.release_count.load(), 1);
-    EXPECT_EQ(store.tx_data_count(), 0u);
-    EXPECT_FALSE(ring.is_deferred(kRing));
-    // Single-shot inline path: it checks is_deferred once and either records one
-    // attempt (saw deferred) or performs a no-op release (saw the cleared flag),
-    // so the attempt count is bounded by 1.
-    EXPECT_LE(inline_attempts.load(), 1);
-}
-
-TEST(DeferredTxDataRelease, InlineSkipsWhileDeferred_CallbackReleasesOnce)
-{
-    constexpr uint32_t kRing = 2U;
-    nv::FapiSlotMessageStorage store(8);
-    store.reset_for_slot(0x0003'0004u);
-    ASSERT_EQ(store.store_message(make_tx_data_msg()), nv::StoreResult::Stored);
-
-    nv::TxDataRingBuffer             ring{};
-    nv::test::TxDataOwnershipTracker tracker{};
-    ring.set_deferred(kRing, true);
-
-    CountingReleaseTransport tw{};
-    nv::test::inline_release_tx_data_if_not_deferred(ring, store, tw, kRing);
-    EXPECT_EQ(tw.release_count.load(), 0);
-    EXPECT_EQ(store.tx_data_count(), 1u);
-
-    EXPECT_EQ(nv::test::callback_release_deferred_strict(tracker, ring, store, tw, kRing),
-              nv::test::CallbackGateResult::Released);
-    EXPECT_EQ(store.tx_data_count(), 0u);
-    tracker.assert_slot_lifecycle_clean(kRing);
-}
-
-TEST(DeferredTxDataRelease, DuplicateReleaseLaneIsNoOpAfterFirstClaim)
+// ASan: a retired descriptor is never released a second time.
+TEST(TxDataOwnership, RetiredDescriptorsAreNotReleasedTwice)
 {
     nv::FapiSlotMessageStorage store(8);
-    store.reset_for_slot(0x0004'0005u);
-    ASSERT_EQ(store.store_message(make_tx_data_msg()), nv::StoreResult::Stored);
+    store.reset_for_slot(kSlotN);
+    ASSERT_EQ(store.store_message(make_tx_data_msg(0)), nv::StoreResult::Stored);
 
-    DeletingReleaseTransport tw{};
-    store.release_lane(nv::FapiSlotMessageStorage::MsgType::TX_DATA, tw);
-    store.release_lane(nv::FapiSlotMessageStorage::MsgType::TX_DATA, tw);
-    EXPECT_EQ(tw.delete_count.load(), 1);
-    EXPECT_EQ(store.tx_data_count(), 0u);
+    DeletingReleaseTransport transport{};
+    EXPECT_EQ(store.retire_tx_data(kSlotN4, nv::OwnerTasksDrained{true}, transport), TxDataRetireAction::Release);
+    EXPECT_EQ(store.retire_tx_data(kSlotN4, nv::OwnerTasksDrained{true}, transport), TxDataRetireAction::None);
+    store.release_all(transport);
+    EXPECT_EQ(transport.delete_count.load(), 1);
 }
 
-TEST(DeferredTxDataRelease, AbandonPathClearsDeferredAndReleasesInline)
+// ---------------------------------------------------------------------------
+// Concurrency: the timer thread's tick retire races the msg thread's early bind
+// of slot N+4 (retire, rebind, store). Both run under the ring-entry mutex, as in
+// PHY_module. Every interleaving must release slot N's buffers exactly once and
+// leave N+4's TX_DATA stored and owned.
+// ---------------------------------------------------------------------------
+
+TEST(TxDataOwnership, TickRetireVsEarlyBindReleasesOldOwnerExactlyOnce)
 {
-    nv::test::TxDataOwnershipTracker tracker{};
-    constexpr uint32_t               kRing = 1U;
-    nv::TxDataRingBuffer             ring{};
-    nv::FapiSlotMessageStorage       store(8);
-    store.reset_for_slot(0x0005'0006u);
-    ASSERT_EQ(store.store_message(make_tx_data_msg()), nv::StoreResult::Stored);
-
-    ring.set_deferred(kRing, true);
-    nv::test::abandon_tx_data_h2d_state(tracker, ring, kRing);
-
-    CountingReleaseTransport tw{};
-    nv::test::inline_release_tx_data_if_not_deferred(ring, store, tw, kRing, &tracker);
-    EXPECT_EQ(tw.release_count.load(), 1);
-    EXPECT_EQ(tracker.stats(kRing).callback_count, 0);
-}
-
-TEST(DeferredTxDataRelease, MultithreadedInlineVsSingleCallbackStress)
-{
-    constexpr int kIterations = 200;
+    constexpr int      kIterations = 500;
+    constexpr uint16_t kCells      = 4;
 
     for(int iter = 0; iter < kIterations; ++iter)
     {
         nv::FapiSlotMessageStorage store(8);
-        store.reset_for_slot(0x0010'0000u + static_cast<uint32_t>(iter));
-        ASSERT_EQ(store.store_message(make_tx_data_msg()), nv::StoreResult::Stored);
+        store.reset_for_slot(kSlotN);
+        for(uint16_t cell = 0; cell < kCells; ++cell)
+        {
+            ASSERT_EQ(store.store_message(make_tx_data_msg(cell)), nv::StoreResult::Stored);
+        }
+        store.unbind();
 
-        nv::TxDataRingBuffer ring{};
-        ring.set_deferred(0U, true);
+        std::mutex               entry_mutex;
+        CountingReleaseTransport transport{};
 
-        CountingReleaseTransport tw{};
-        std::atomic_bool          callback_done{false};
-
-        std::jthread callback_thread([&ring, &store, &tw, &callback_done] {
-            if(ring.is_deferred(0U))
-            {
-                store.release_lane(nv::FapiSlotMessageStorage::MsgType::TX_DATA, tw);
-                ring.set_deferred(0U, false);
-                ring.reset(0U);
-            }
-            callback_done.store(true, std::memory_order_release);
+        std::jthread tick_thread([&] {
+            const std::lock_guard lock{entry_mutex};
+            std::ignore = store.retire_tx_data(kSlotN4, nv::OwnerTasksDrained{true}, transport);
         });
-
-        std::jthread inline_thread([&ring, &store, &tw, &callback_done] {
-            while(!callback_done.load(std::memory_order_acquire))
+        std::jthread bind_thread([&] {
+            const std::lock_guard lock{entry_mutex};
+            if(store.retire_tx_data(kSlotN4, nv::OwnerTasksDrained{true}, transport) == TxDataRetireAction::Hold)
             {
-                if(!ring.is_deferred(0U))
-                {
-                    store.release_lane(nv::FapiSlotMessageStorage::MsgType::TX_DATA, tw);
-                    break;
-                }
+                return;
             }
+            store.reset_for_slot(kSlotN4);
+            std::ignore = store.store_message(make_tx_data_msg(0));
         });
+        tick_thread.join();
+        bind_thread.join();
 
-        // Join before asserting so release_count reflects the completed race, not a
-        // premature read. release_lane claims the lane atomically, so exactly one of
-        // the two threads frees the buffers; the deferred callback always wins the
-        // claim (deferred starts true, only the callback clears it), so the release
-        // count is exactly 1 — EXPECT_EQ, not EXPECT_LE, which would also pass on a
-        // silently-missing release.
-        callback_thread.join();
-        inline_thread.join();
-
-        EXPECT_EQ(tw.release_count.load(), 1);
-        EXPECT_EQ(store.tx_data_count(), 0u);
+        EXPECT_EQ(transport.release_count.load(), kCells) << "iteration " << iter;
+        EXPECT_EQ(store.tx_data_count(), 1U) << "iteration " << iter;
+        EXPECT_EQ(store.tx_data_owner(), std::optional<uint32_t>{kSlotN4}) << "iteration " << iter;
     }
 }
+
+} // namespace

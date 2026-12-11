@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -31,17 +31,21 @@ namespace ch_est {
 class ChestStream final : public IChestStream {
 public:
     /**
-     * @brief Construct channel estimate stream
-     * @param chEstLaunchCfgs channel estimate kernel launch configs
-     * @param earlyHarqModeEnabled true/false for Early HARQ mode
-     * @param chEstAlgo The channel estimate to use.
+     * Construct a channel-estimation stream launcher.
+     * @param[in] chEstLaunchCfgs channel estimate kernel launch configs
+     * @param[in] earlyHarqModeEnabled true/false for Early HARQ mode
+     * @param[in] chEstAlgo The channel estimate to use.
+     * @param[in] fullSlotPreLaunchIdx full-slot fused pre launch index, owned by the graph manager and
+     *        selected during setup; it must outlive this object
      */
     ChestStream(const gsl_lite::span<const cuphyPuschRxChEstLaunchCfgs_t> chEstLaunchCfgs,
                 const bool earlyHarqModeEnabled,
-                const cuphyPuschChEstAlgoType_t chEstAlgo) :
+                const cuphyPuschChEstAlgoType_t chEstAlgo,
+                const uint32_t& fullSlotPreLaunchIdx) :
             m_earlyHarqModeEnabled{earlyHarqModeEnabled},
             m_chEstAlgo{chEstAlgo},
-            m_chEstLaunchCfgs{chEstLaunchCfgs} {}
+            m_chEstLaunchCfgs{chEstLaunchCfgs},
+            m_fullSlotPreLaunchIdx{fullSlotPreLaunchIdx} {}
 
     /**
      * @brief Launch primary kernels
@@ -83,6 +87,7 @@ private:
     cuphyPuschChEstAlgoType_t m_chEstAlgo{};
     // Array - need span<> instead.
     const gsl_lite::span<const cuphyPuschRxChEstLaunchCfgs_t> m_chEstLaunchCfgs{};
+    const uint32_t& m_fullSlotPreLaunchIdx;
 };
 
 } // namespace ch_est

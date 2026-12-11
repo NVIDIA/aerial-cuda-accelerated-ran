@@ -291,27 +291,49 @@ int PhyPdschAggr::setup(
          //printParametersAggr(dyn_params.pCellGrpDynPrm);
          //printPdschDynamicCellGroupAggr(dyn_params.pCellGrpDynPrm); //cuphydriver nvlog version
          //printPdschDynPrmsAggr(&dyn_params); //cuphydriver nvlog version, included printPdschDynamicCellGroupAggr too
+        // Latch set by l1_submit_tb_h2d (STORE_REPLAY DriverH2D) and by
+        // l1_copy_TB_to_gpu_buf* (STORE_REPLAY-off). GPU_DATA never submits,
+        // so the flag stays false and this wait is skipped.
+        auto* h2dMgr = pdctx->getH2DCopyManager();
+        const bool tb_h2d_wait_required = h2dMgr->isPreponeEnabled();
+        if(tb_h2d_wait_required && h2dMgr->isThreadEnabled())
         {
-            auto* h2dMgr = pdctx->getH2DCopyManager();
-            if(h2dMgr->isPreponeEnabled())
+            if(waitH2dCopyCudaEventRec()<0)
             {
-                if(h2dMgr->isThreadEnabled())
-                {
-                    if(waitH2dCopyCudaEventRec()<0)
-                    {
-                        const int sfn  = aggr_slot_params->si->sfn_;
-                        const int slot = aggr_slot_params->si->slot_;
-                        NVLOGE_FMT(TAG, AERIAL_CUPHY_API_EVENT, "SFN {}, slot {}: Error! waitH2dCopyCudaEventRec timeout!", sfn, slot);
-                        return -1;
-                    }
-                }
-                CUDA_CHECK(cudaStreamWaitEvent(s_channel, h2dMgr->getCompleteEvent(aggr_slot_params->si->slot_), 0));
-                NVLOGD_FMT(TAG,
-                           "PhyPdschAggr::setup: batch H2D TB memcpy complete — "
-                           "SFN={} slot={}",
-                           aggr_slot_params->si->sfn_,
-                           aggr_slot_params->si->slot_);
+                const int sfn  = aggr_slot_params->si->sfn_;
+                const int slot = aggr_slot_params->si->slot_;
+                NVLOGE_FMT(TAG, AERIAL_CUPHY_API_EVENT, "SFN {}, slot {}: Error! waitH2dCopyCudaEventRec timeout!", sfn, slot);
+                return -1;
             }
+        }
+        // With CUPHYDRIVER_PDSCH_DEFER_TB_H2D_WAIT == 1: PDSCH setup does not read
+        // TB payload when TBs are in GPU buffers, so the wait for the cell group's
+        // batched TB H2D copy is enqueued after setup but before run. GPU setup work
+        // that does not use the copy engine can then overlap the batched copy instead
+        // of queueing behind it. Setup H2D copies still share the single H2D copy
+        // engine, so the PDSCH GPU setup duration can include part of the batched
+        // copy duration.
+        // The deferred wait is also enqueued on the error path: DL3 releases the
+        // TX_DATA IPC buffers once this stream completes, which must imply the copy
+        // has finished.
+        constexpr bool defer_tb_h2d_wait = (CUPHYDRIVER_PDSCH_DEFER_TB_H2D_WAIT == 1);
+        const auto enqueue_tb_h2d_wait = [&]() {
+            if(!tb_h2d_wait_required)
+            {
+                return;
+            }
+            CUDA_DRIVER_CHECK(cuStreamWaitEvent(s_channel,
+                                                h2dMgr->getCompleteEvent(aggr_slot_params->si->slot_),
+                                                CU_EVENT_WAIT_DEFAULT));
+            NVLOGD_FMT(TAG,
+                       "PhyPdschAggr::setup: enqueued stream wait on batched TB H2D copy event — "
+                       "SFN={} slot={}",
+                       aggr_slot_params->si->sfn_,
+                       aggr_slot_params->si->slot_);
+        };
+        if constexpr(!defer_tb_h2d_wait)
+        {
+            enqueue_tb_h2d_wait();
         }
         CUDA_DRIVER_CHECK(cuEventRecord(start_setup, s_channel));
         //cuphy::print_pdsch_dynamic(&dyn_params);
@@ -332,11 +354,19 @@ int PhyPdschAggr::setup(
                 MemtraceDisableScope md;
                 CUDA_DRIVER_CHECK(cuEventRecord(end_setup, s_channel));
             }
+            if constexpr(defer_tb_h2d_wait)
+            {
+                enqueue_tb_h2d_wait();
+            }
             return -1;
         }
         {
             MemtraceDisableScope md;
             CUDA_DRIVER_CHECK(cuEventRecord(end_setup, s_channel));
+        }
+        if constexpr(defer_tb_h2d_wait)
+        {
+            enqueue_tb_h2d_wait();
         }
 
         if(pdctx->getPdschFallback() == 1)
@@ -391,7 +421,7 @@ int PhyPdschAggr::run()
     return ret;
 }
 
-int PhyPdschAggr::callback(struct slot_command_api::slot_indication si)
+int PhyPdschAggr::callback([[maybe_unused]] const slot_command_api::slot_indication si)
 {
     PhyDriverCtx*                       pdctx    = StaticConversion<PhyDriverCtx>(pdh).get();
     slot_command_api::dl_slot_callbacks dl_cb;
@@ -400,19 +430,22 @@ int PhyPdschAggr::callback(struct slot_command_api::slot_indication si)
     Cell*    cell_list[MAX_CELLS_PER_SLOT];
     uint32_t cellCount = 0;
     pdctx->getCellList(cell_list, &cellCount);
-    if(cellCount == 0)
-        return EINVAL;
-
-    slot_command_api::pdsch_params* pparms = getDynParams();
-    dyn_params.pCellGrpDynPrm              = &pparms->cell_grp_info;
-    auto n_cells                           = pparms->cell_grp_info.nCells;
-    auto cell_metrics                      = pparms->cell_grp_info.pCellMetrics;
-
-    for(uint32_t cellIdx = 0; cellIdx < cellCount; cellIdx++)
+    // Zero-cell slot: skip the per-cell metrics loop but continue on so that
+    // dl_cb.callback_fn (which manages the non-STORE_REPLAY TB queue) still
+    // fires. Returning here would silently drop that side-effect.
+    if(cellCount > 0)
     {
-        auto& cell_ptr = cell_list[cellIdx];
-        cell_ptr->updateMetric(CellMetric::kPdschTxBytesTotal, cell_metrics[cellIdx].tbSize);
-        cell_ptr->updateMetric(CellMetric::kPdschTxTbTotal, cell_metrics[cellIdx].nTBs);
+        slot_command_api::pdsch_params* pparms = getDynParams();
+        dyn_params.pCellGrpDynPrm              = &pparms->cell_grp_info;
+        auto n_cells                           = pparms->cell_grp_info.nCells;
+        auto cell_metrics                      = pparms->cell_grp_info.pCellMetrics;
+
+        for(uint32_t cellIdx = 0; cellIdx < cellCount; cellIdx++)
+        {
+            auto& cell_ptr = cell_list[cellIdx];
+            cell_ptr->updateMetric(CellMetric::kPdschTxBytesTotal, cell_metrics[cellIdx].tbSize);
+            cell_ptr->updateMetric(CellMetric::kPdschTxTbTotal, cell_metrics[cellIdx].nTBs);
+        }
     }
 #endif
 
@@ -839,6 +872,15 @@ float PhyPdschAggr::getPdschH2DCopyTime(const uint8_t slot) {
     if (!mgr->isPreponeEnabled()) [[unlikely]] {
         return 0.0f;
     }
+#ifdef ENABLE_FAPI_STORE_REPLAY
+    // pTbInput is set only after a successful submit+merge. Without it the
+    // slot-keyed events belong to an earlier occupant.
+    const slot_command_api::pdsch_params* pdsch = getDynParams();
+    if(pdsch == nullptr || pdsch->tb_data.pTbInput[0] == nullptr)
+    {
+        return 0.0f;
+    }
+#endif
     const uint8_t slot_index = slot % MAX_PDSCH_TB_CPY_CUDA_EVENTS;
     return 1000.0f * GetCudaEventElapsedTime(mgr->getStartEvent(slot_index),
                                              mgr->getCompleteEvent(slot_index),

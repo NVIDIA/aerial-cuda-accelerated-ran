@@ -15,8 +15,10 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <vector>
 #include <queue>
+#include <limits>
 #include <inttypes.h>
 
 #include "nv_phy_driver_proxy.hpp"
@@ -51,17 +53,21 @@ void PHYDriverProxy::make(phydriver_handle driver, mplane_config& config)
     }
     std::call_once(sProxyFlag, [=]() {
         sProxy.reset(new PHYDriverProxy(driver, config));
+        NVLOGC_FMT(TAG, "PHYDriverProxy: cached pdsch_tb_source={}",
+                   wise_enum::to_string(sProxy->l1_pdsch_tb_source()));
     });
 }
 
-void PHYDriverProxy::make(thread_config* cfg, int max_cell_num)
+void PHYDriverProxy::make(thread_config* cfg, const int max_cell_num, const PdschTbSource pdsch_tb_source,
+                          const slot_command_api::pucch_capacity_overrides pucch_overrides)
 {
-    // Create simulate driver for l2adapter_standalone test
+    // Create simulate driver for standalone operation (no cuphydriver)
     std::call_once(sProxyFlag, [=]() {
-        sProxy.reset(new PHYDriverProxy(max_cell_num));
+        sProxy.reset(new PHYDriverProxy(max_cell_num, pdsch_tb_source, pucch_overrides));
         sSimulateDrv.reset(new SimulatePhyDriver(cfg));
     });
-    NVLOGC_FMT(TAG, "{}: Created PHYDriverProxy instance for L2SA test", __func__);
+    NVLOGC_FMT(TAG, "{}: Created standalone PHYDriverProxy, pdsch_tb_source={}",
+               __func__, wise_enum::to_string(pdsch_tb_source));
 }
 
 int PHYDriverProxy::l1_cell_create(cell_phy_info& cell)
@@ -130,6 +136,16 @@ int PHYDriverProxy::l1_enqueue_phy_work(slot_command& command, EnqueueSkipMask s
 }
 
 #ifdef ENABLE_FAPI_STORE_REPLAY
+void PHYDriverProxy::l1_release_unused_early_slot_maps(void* slot_map_dl, void* slot_map_ul)
+{
+    if (driver_ != nullptr)
+    {
+        ::l1_release_unused_early_slot_maps(driver_,
+                                            static_cast<SlotMapDl*>(slot_map_dl),
+                                            static_cast<SlotMapUl*>(slot_map_ul));
+    }
+}
+
 // Store-replay overload: forwards caller-bound DL/UL early slot maps to
 // ::l1_enqueue_phy_work (use_bound_early_maps). Docs on the declaration.
 int PHYDriverProxy::l1_enqueue_phy_work(slot_command& command,
@@ -526,26 +542,35 @@ void PHYDriverProxy:: l1_copy_TB_to_gpu_buf(uint16_t phy_cell_id, uint8_t * tb_b
     return;
 }
 
-int PHYDriverProxy::l1_stage_tb_h2d(const uint16_t phy_cell_id,
-                                    const uint8_t* shm_src,
-                                    const uint32_t len,
-                                    const uint8_t  slot_index,
-                                    uint8_t**      gpu_buf_out)
+int PHYDriverProxy::l1_stage_tb_h2d(const uint16_t                 phy_cell_id,
+                                    const std::span<const uint8_t> shm_src,
+                                    const uint8_t                  slot_index,
+                                    uint8_t**                      gpu_buf_out)
 {
     if (driver_ == nullptr)
     {
         return static_cast<int>(CUPHY_STATUS_INVALID_ARGUMENT);
     }
-    return ::l1_stage_tb_h2d(driver_, phy_cell_id, shm_src, len, slot_index, gpu_buf_out);
+    // The C entry point takes a uint32_t length; reject a span that would narrow.
+    if (shm_src.size() > std::numeric_limits<uint32_t>::max()) [[unlikely]]
+    {
+        return static_cast<int>(CUPHY_STATUS_INVALID_ARGUMENT);
+    }
+    // The C entry point keeps its const uint8_t* + uint32_t signature (public ABI);
+    // unwrap the span at this C++/C boundary.
+    return ::l1_stage_tb_h2d(driver_, phy_cell_id, shm_src.data(),
+                             static_cast<uint32_t>(shm_src.size()), slot_index, gpu_buf_out);
 }
 
-int PHYDriverProxy::l1_launch_tb_h2d(const uint16_t slot_in_frame)
+int PHYDriverProxy::l1_submit_tb_h2d(const uint16_t                        sfn,
+                                     const uint8_t                         slot,
+                                     const std::span<const l1_tb_h2d_copy> copies)
 {
     if (driver_ == nullptr)
     {
         return static_cast<int>(CUPHY_STATUS_INVALID_ARGUMENT);
     }
-    return ::l1_launch_tb_h2d(driver_, slot_in_frame);
+    return ::l1_submit_tb_h2d(driver_, sfn, slot, copies);
 }
 
 bool PHYDriverProxy::l1_get_h2d_copy_thread_enable() const noexcept
@@ -630,6 +655,51 @@ uint32_t PHYDriverProxy::l1_get_cell_group_num() {
     return cell_group_num;
 }
 
+uint32_t PHYDriverProxy::get_standalone_cell_capacity() const noexcept
+{
+    // Standalone mode has no real PHY driver; its capacity comes from the
+    // YAML-provisioned entries stored in config_.
+    if (driver_ != nullptr)
+    {
+        return 0;
+    }
+
+    return static_cast<uint32_t>(config_.size());
+}
+
+uint32_t PHYDriverProxy::get_processing_cell_count()
+{
+    // A real PHY driver supplies the configured cell count. Standalone mode
+    // has no real driver, so it derives the processing count from its capacity.
+    if (driver_ != nullptr)
+    {
+        return l1_get_cell_group_num();
+    }
+
+    return std::min(get_standalone_cell_capacity(), static_cast<uint32_t>(MAX_CELLS_PER_SLOT));
+}
+
+tl::expected<slot_command_api::pucch_capacity, int> PHYDriverProxy::l1_get_pucch_capacity()
+{
+    if (driver_ == nullptr)
+    {
+        return standalone_pucch_capacity_;
+    }
+    slot_command_api::pucch_capacity capacity{};
+    if(driver_ != nullptr)
+    {
+        const auto status = ::l1_get_pucch_capacity(driver_, &capacity.nMaxF0UciGrps,
+            &capacity.nMaxF1UciGrps, &capacity.nMaxF2Ucis, &capacity.nMaxF3Ucis,
+            &capacity.nMaxF4Ucis);
+        if(status != 0)
+        {
+            return tl::unexpected(status);
+        }
+    }
+
+    return capacity;
+}
+
 int PHYDriverProxy::l1_get_ch_segment_proc_enable_info(uint8_t* ch_seg_proc_enable) {
     if(driver_ != nullptr)
         return ::l1_get_ch_segment_proc_enable_info(driver_, ch_seg_proc_enable);
@@ -673,17 +743,14 @@ bool PHYDriverProxy::l1_get_aggr_obj_free_status()
         return false;
 }
 
-int PHYDriverProxy::l1_storeDBTPdu(uint16_t cell_id, void* data_buf)
+tl::expected<void, nv::DbtPduFault> PHYDriverProxy::l1_storeDBTPdu(uint16_t cell_id, std::span<const uint8_t> dbt_pdu)
 {
     if(driver_ != nullptr)
     {
-        return ::l1_storeDBTPduInFH(driver_, cell_id, data_buf);
+        return ::l1_storeDBTPduInFH(driver_, cell_id, dbt_pdu);
     }
-    else
-    {
-        // l2_adapter standalone mode, do nothing and return success
-        return 0;
-    }
+    // l2_adapter standalone mode, do nothing and return success
+    return {};
 }
 
 [[nodiscard]] int PHYDriverProxy::l1_resetDBTStorage(uint16_t cell_id)
@@ -800,20 +867,6 @@ uint8_t PHYDriverProxy::l1_get_enable_weighted_average_cfo()
         return 0;
 }
 
-uint8_t PHYDriverProxy::l1_get_cplane_processing_dl_batch_size()
-{
-    if (driver_ != nullptr)
-        return ::l1_get_cplane_processing_dl_batch_size(driver_);
-    return static_cast<uint8_t>(MAX_CELLS_PER_SLOT);
-}
-
-uint8_t PHYDriverProxy::l1_get_cplane_processing_ul_batch_size()
-{
-    if (driver_ != nullptr)
-        return ::l1_get_cplane_processing_ul_batch_size(driver_);
-    return static_cast<uint8_t>(MAX_CELLS_PER_SLOT);
-}
-
 bool PHYDriverProxy::l1_get_split_ul_cuda_streams()
 {
     if(driver_ != nullptr)
@@ -841,6 +894,42 @@ worker_id PHYDriverProxy::l1_get_ul_worker_id(int worker_index)
     if (driver_ != nullptr)
         return ::l1_get_ul_worker_id(driver_, worker_index);
     return INVALID_WORKER_ID;
+}
+
+int PHYDriverProxy::l1_get_dl_cplane_worker_count() noexcept
+{
+    if (driver_ != nullptr)
+    {
+        return ::l1_get_dl_cplane_worker_count(driver_);
+    }
+    return 0;
+}
+
+worker_id PHYDriverProxy::l1_get_dl_cplane_worker_id(int worker_index)
+{
+    if (driver_ != nullptr)
+    {
+        return ::l1_get_dl_cplane_worker_id(driver_, worker_index);
+    }
+    return INVALID_WORKER_ID;
+}
+
+bool PHYDriverProxy::l1_dl_core_affinity_enabled()
+{
+    if (driver_ != nullptr)
+    {
+        return ::l1_dl_core_affinity_enabled(driver_);
+    }
+    return false;
+}
+
+int PHYDriverProxy::l1_get_ul_cplane_worker_count()
+{
+    if (driver_ != nullptr)
+    {
+        return ::l1_get_ul_cplane_worker_count(driver_);
+    }
+    return 0;
 }
 
 uint8_t PHYDriverProxy::l1_get_cpu_task_tracing_mode() const noexcept

@@ -16,6 +16,7 @@
  */
 
 #include "comp_cwTreeTypes.hpp"
+#include "polar_op_list.hpp"
 #include "../cuphy_internal.h"
 #include "../polar_decoder/polar_cw_tree_layout.hpp"
 
@@ -35,6 +36,9 @@ using namespace cooperative_groups;
 
 namespace comp_tree
 {
+using cuphy::polar::makeOpEntry;
+using cuphy::polar::PolarNodeClass;
+
 template <typename T>
 CUDA_BOTH_INLINE constexpr T round_up_to_next(T val, T increment)
 {
@@ -638,11 +642,9 @@ compCwTreeTypesKernel(compCwTreeTypesDynDescr_t* pDynDescr)
     int16_t*  pRelSeqIdxsPruned = reinterpret_cast<int16_t*>(&pTileStartOffsets[N_MAX_THRD_TILES]);
     int8_t*   pCwBitTypes       = reinterpret_cast<int8_t*>(&pRelSeqIdxsPruned[REL_SEQ_IDX_BUF_LEN]);
     int8_t*   pCwTreeTypes      = &pCwBitTypes[N_MAX_CODED_BITS];
-    // node classes for the fast-SSC operation list: 0/1/2 as tree types, 4 = REP
-    // (all leaves frozen except the last), 5 = SPC (all info except the
-    // first), 3 = mixed (descend), 6 = contains a parity-check leaf (blocks
-    // fusion). Same binary-tree indexing as pCwTreeTypes.
-    int8_t*   pCwNodeClasses    = &pCwTreeTypes[N_MAX_TREE_TYPES];
+    // node classes for the operation lists (PolarNodeClass, polar_op_list.hpp),
+    // with the same binary-tree indexing as pCwTreeTypes.
+    PolarNodeClass* pCwNodeClasses = reinterpret_cast<PolarNodeClass*>(&pCwTreeTypes[N_MAX_TREE_TYPES]);
 
     //--------------------------------------------------------------------------------------------------------
     // Forbidden index interval computation
@@ -828,35 +830,106 @@ compCwTreeTypesKernel(compCwTreeTypesDynDescr_t* pDynDescr)
     }
 
     //--------------------------------------------------------------------------------------------------------
-    // Emit the successive-cancellation traversal operation list consumed by the polar
-    // decoder: one byte per visited pruned node, in bit order, stored in the
-    // SC operation-list region (see polar_cw_tree_layout.hpp). Entry layout:
-    // bits[3:0] = node stage, bits[5:4] = node type (0 frozen, 1 info, 2 parity).
+    // Fast-SSC node classes: like the tree types, but single-information REP
+    // subtrees (all leaves frozen except the last) and single-parity SPC
+    // subtrees (all info except the first) stay fused instead of mixed.
+    // Stage 0: classes are the bit types themselves, except parity-check
+    // leaves which block fusion.
+    __syncthreads();
+    {
+        int32_t clsStartIdx = nCodedBits - 2;
+        if(thrdIdxInBlk < nCodedBits)
+        {
+            const int8_t t = pCwBitTypes[thrdIdxInBlk];
+            pCwNodeClasses[clsStartIdx + thrdIdxInBlk] =
+                (t == 2) ? PolarNodeClass::hasParityLeaf : static_cast<PolarNodeClass>(t);
+        }
+        __syncthreads();
+
+        for(int32_t s = 1; s < n; s++)
+        {
+            int32_t stgSize = 1 << (n - s);
+            clsStartIdx     = stgSize - 2;
+            if(thrdIdxInBlk < stgSize)
+            {
+                int32_t childStartIdx = stgSize * 2 - 2;
+                const PolarNodeClass cL = pCwNodeClasses[childStartIdx + 2 * thrdIdxInBlk];
+                const PolarNodeClass cR = pCwNodeClasses[childStartIdx + 2 * thrdIdxInBlk + 1];
+                PolarNodeClass       cls;
+                if(cL == PolarNodeClass::rate0 && cR == PolarNodeClass::rate0) { cls = PolarNodeClass::rate0; }
+                else if(cL == PolarNodeClass::rate1 && cR == PolarNodeClass::rate1) { cls = PolarNodeClass::rate1; }
+                else if(cL == PolarNodeClass::rate0 &&
+                        ((s == 1 && cR == PolarNodeClass::rate1) || cR == PolarNodeClass::rep))
+                {
+                    cls = PolarNodeClass::rep;
+                }
+                else if(cR == PolarNodeClass::rate1 &&
+                        ((s == 2 && cL == PolarNodeClass::rep) || cL == PolarNodeClass::spc))
+                {
+                    cls = PolarNodeClass::spc; // a (frozen, info) pair is an SPC node of size 2
+                }
+                else { cls = PolarNodeClass::mixed; }
+                pCwNodeClasses[clsStartIdx + thrdIdxInBlk] = cls;
+            }
+            __syncthreads();
+        }
+    }
+
+    //--------------------------------------------------------------------------------------------------------
+    // Emit the two operation lists. Both walk the leaves and, for each leaf,
+    // ascend to the largest ancestor that is still a single fusible node; the
+    // thread owning a node's first leaf emits one entry for it. Entries are
+    // packed by makeOpEntry (polar_op_list.hpp).
     //
-    // The node visited for leaf j is its highest ancestor whose subtree is
-    // uniform (type != 3); type 3 is monotone towards the root, so the walk up
-    // can stop at the first mixed ancestor. Only the first leaf of each visited
-    // node emits an entry; stream compaction orders entries by leaf index.
+    // Ascend from leaf j to its maximal fusible ancestor. `blockSpc` stops the
+    // ascent at an SPC node, decomposing the SPC sub-tree into its constituent
+    // nodes.
+    const PolarNodeClass leafCls =
+        (thrdIdxInBlk < nCodedBits)
+            ? ((pCwNodeClasses[(nCodedBits - 2) + thrdIdxInBlk] == PolarNodeClass::hasParityLeaf)
+                   ? PolarNodeClass::parityLeaf // a lone parity-check leaf decodes like a hard-decision leaf
+                   : pCwNodeClasses[(nCodedBits - 2) + thrdIdxInBlk])
+            : PolarNodeClass::rate0;
+    auto ascendToFusibleNode = [&](bool blockSpc, PolarNodeClass& nodeCls, int32_t& nodeStage) {
+        const uint32_t j = thrdIdxInBlk;
+        nodeCls          = leafCls;
+        nodeStage        = 0;
+        while(nodeStage < (n - 1))
+        {
+            const int32_t parentRowStart = (1 << (n - nodeStage - 1)) - 2;
+            const PolarNodeClass parentCls = pCwNodeClasses[parentRowStart + (j >> (nodeStage + 1))];
+            if(parentCls == PolarNodeClass::mixed || parentCls == PolarNodeClass::hasParityLeaf ||
+               (blockSpc && parentCls == PolarNodeClass::spc))
+            {
+                break;
+            }
+            nodeCls = parentCls;
+            nodeStage++;
+        }
+    };
+
+    // Operation list consumed by the LIST decoder, in the first operation-list
+    // region (see polar_cw_tree_layout.hpp). Same emission as the fast-SSC list
+    // below, except that SPC sub-trees are NOT fused: such a node is emitted as
+    // its constituent nodes, which the list decoder then traverses.
+    //
+    // Rationale: fusing REP nodes is free for the list decoder (measured BLER
+    // identical to no fusion, ~1.18x faster), but fusing SPC nodes costs it
+    // error-correction performance at every size measured -- a fused SPC node
+    // offers the list a few candidates around the Wagner solution, while
+    // traversing the sub-tree lets it keep paths differing in many positions
+    // inside the node. The SC decoder keeps no candidates and so has no such
+    // loss; it keeps the fully fused list below, worth 22-57% to it.
     bool    opPred  = false;
     uint8_t opEntry = 0;
     if(thrdIdxInBlk < nCodedBits)
     {
-        const uint32_t j        = thrdIdxInBlk;
-        int8_t         nodeType = pCwTreeTypes[(nCodedBits - 2) + j];
+        PolarNodeClass nodeCls   = PolarNodeClass::rate0;
         int32_t        nodeStage = 0;
-        while(nodeStage < (n - 1))
-        {
-            const int32_t parentRowStart = (1 << (n - nodeStage - 1)) - 2;
-            const int8_t  parentType     = pCwTreeTypes[parentRowStart + (j >> (nodeStage + 1))];
-            if(parentType == 3)
-            {
-                break;
-            }
-            nodeType = parentType;
-            nodeStage++;
-        }
-        opPred  = ((j & ((1u << nodeStage) - 1)) == 0);
-        opEntry = static_cast<uint8_t>(nodeStage | (nodeType << 4));
+        ascendToFusibleNode(true, nodeCls, nodeStage);
+
+        opPred  = ((thrdIdxInBlk & ((1u << nodeStage) - 1)) == 0);
+        opEntry = makeOpEntry(static_cast<uint8_t>(nodeStage), nodeCls);
     }
 
     int32_t opThrdOffset = 0;
@@ -868,68 +941,18 @@ compCwTreeTypesKernel(compCwTreeTypesDynDescr_t* pDynDescr)
         pTreeTypesOutput[cuphy::polar::PolarCwTreeLayout::scOpListOffset(nCodedBits) + opPos] = opEntry;
     }
 
-    //--------------------------------------------------------------------------------------------------------
-    // Fast-SSC node classes: like the tree types, but single-information REP
-    // subtrees (all leaves frozen except the last) and single-parity SPC
-    // subtrees (all info except the first) stay fused instead of mixed.
-    // Stage 0: classes are the bit types themselves, except parity-check
-    // leaves which block fusion.
-    __syncthreads();
-    {
-        int32_t clsStartIdx = nCodedBits - 2;
-        if(thrdIdxInBlk < nCodedBits)
-        {
-            int8_t t = pCwBitTypes[thrdIdxInBlk];
-            pCwNodeClasses[clsStartIdx + thrdIdxInBlk] = (t == 2) ? 6 : t;
-        }
-        __syncthreads();
-
-        for(int32_t s = 1; s < n; s++)
-        {
-            int32_t stgSize = 1 << (n - s);
-            clsStartIdx     = stgSize - 2;
-            if(thrdIdxInBlk < stgSize)
-            {
-                int32_t childStartIdx = stgSize * 2 - 2;
-                int8_t  cL            = pCwNodeClasses[childStartIdx + 2 * thrdIdxInBlk];
-                int8_t  cR            = pCwNodeClasses[childStartIdx + 2 * thrdIdxInBlk + 1];
-                int8_t  cls;
-                if(cL == 0 && cR == 0)                                { cls = 0; }
-                else if(cL == 1 && cR == 1)                           { cls = 1; }
-                else if(cL == 0 && ((s == 1 && cR == 1) || cR == 4))  { cls = 4; } // REP
-                else if(cR == 1 && ((s == 2 && cL == 4) || cL == 5))  { cls = 5; } // SPC ((0,1) pair == SPC of size 2)
-                else                                                  { cls = 3; }
-                pCwNodeClasses[clsStartIdx + thrdIdxInBlk] = cls;
-            }
-            __syncthreads();
-        }
-    }
-
-    // Emit the fast-SSC operation list into its own region (see
-    // polar_cw_tree_layout.hpp): identical emission to the SC operation list,
-    // but ascending through any non-mixed class (0/1/4/5), so REP/SPC subtrees
-    // appear as single entries.
+    // Operation list for the SC decoder, in its own region (see
+    // polar_cw_tree_layout.hpp): the same ascent with no SPC threshold, so
+    // every REP/SPC sub-tree is one entry.
     bool    fssPred  = false;
     uint8_t fssEntry = 0;
     if(thrdIdxInBlk < nCodedBits)
     {
-        const uint32_t j        = thrdIdxInBlk;
-        int8_t         nodeCls  = pCwNodeClasses[(nCodedBits - 2) + j];
-        if(nodeCls == 6) { nodeCls = 2; } // lone parity-check leaf decodes like a hard-decision leaf
+        PolarNodeClass nodeCls   = PolarNodeClass::rate0;
         int32_t        nodeStage = 0;
-        while(nodeStage < (n - 1))
-        {
-            const int32_t parentRowStart = (1 << (n - nodeStage - 1)) - 2;
-            const int8_t  parentCls      = pCwNodeClasses[parentRowStart + (j >> (nodeStage + 1))];
-            if(parentCls == 3 || parentCls == 6)
-            {
-                break;
-            }
-            nodeCls = parentCls;
-            nodeStage++;
-        }
-        fssPred  = ((j & ((1u << nodeStage) - 1)) == 0);
-        fssEntry = static_cast<uint8_t>(nodeStage | (nodeCls << 4));
+        ascendToFusibleNode(false, nodeCls, nodeStage);
+        fssPred  = ((thrdIdxInBlk & ((1u << nodeStage) - 1)) == 0);
+        fssEntry = makeOpEntry(static_cast<uint8_t>(nodeStage), nodeCls);
     }
 
     int32_t fssThrdOffset = 0;

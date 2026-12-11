@@ -52,8 +52,6 @@ struct dl_slot_timings {
     t_ns end_t_dl_bfw_setup[DL_MAX_CELLS_PER_SLOT];           ///< End of DL BFW setup per cell
     t_ns start_t_dl_pdcchdl_setup[DL_MAX_CELLS_PER_SLOT];     ///< Start of PDCCH DL setup per cell
     t_ns end_t_dl_pdcchdl_setup[DL_MAX_CELLS_PER_SLOT];       ///< End of PDCCH DL setup per cell
-    t_ns start_t_dl_pdcchul_setup[DL_MAX_CELLS_PER_SLOT];     ///< Start of PDCCH UL setup per cell
-    t_ns end_t_dl_pdcchul_setup[DL_MAX_CELLS_PER_SLOT];       ///< End of PDCCH UL setup per cell
     t_ns start_t_dl_pbch_setup[DL_MAX_CELLS_PER_SLOT];        ///< Start of PBCH setup per cell
     t_ns end_t_dl_pbch_setup[DL_MAX_CELLS_PER_SLOT];          ///< End of PBCH setup per cell
     t_ns start_t_dl_csirs_compl[DL_MAX_CELLS_PER_SLOT];       ///< Start of CSI-RS completion processing per cell
@@ -62,8 +60,6 @@ struct dl_slot_timings {
     t_ns end_t_dl_pdsch_compl[DL_MAX_CELLS_PER_SLOT];         ///< End of PDSCH completion processing per cell
     t_ns start_t_dl_pdcchdl_compl[DL_MAX_CELLS_PER_SLOT];     ///< Start of PDCCH DL completion processing per cell
     t_ns end_t_dl_pdcchdl_compl[DL_MAX_CELLS_PER_SLOT];       ///< End of PDCCH DL completion processing per cell
-    t_ns start_t_dl_pdcchul_compl[DL_MAX_CELLS_PER_SLOT];     ///< Start of PDCCH UL completion processing per cell
-    t_ns end_t_dl_pdcchul_compl[DL_MAX_CELLS_PER_SLOT];       ///< End of PDCCH UL completion processing per cell
     t_ns start_t_dl_pbch_compl[DL_MAX_CELLS_PER_SLOT];        ///< Start of PBCH completion processing per cell
     t_ns end_t_dl_pbch_compl[DL_MAX_CELLS_PER_SLOT];          ///< End of PBCH completion processing per cell
     t_ns start_t_dl_bfw_compl[DL_MAX_CELLS_PER_SLOT];         ///< Start of DL BFW completion processing per cell
@@ -91,13 +87,11 @@ struct dl_slot_timings {
     t_ns start_t_dl_bfw_run[DL_MAX_CELLS_PER_SLOT];           ///< Start of BFW run per cell
     t_ns start_t_dl_csirs_run[DL_MAX_CELLS_PER_SLOT];         ///< Start of CSI-RS run per cell
     t_ns start_t_dl_pdcchdl_run[DL_MAX_CELLS_PER_SLOT];       ///< Start of PDCCH DL run per cell
-    t_ns start_t_dl_pdcchul_run[DL_MAX_CELLS_PER_SLOT];       ///< Start of PDCCH UL run per cell
     t_ns start_t_dl_pbch_run[DL_MAX_CELLS_PER_SLOT];          ///< Start of PBCH run per cell
     t_ns end_t_dl_pdsch_run[DL_MAX_CELLS_PER_SLOT];           ///< End of PDSCH run per cell
     t_ns end_t_dl_bfw_run[DL_MAX_CELLS_PER_SLOT];             ///< End of BFW run per cell
     t_ns end_t_dl_csirs_run[DL_MAX_CELLS_PER_SLOT];           ///< End of CSI-RS run per cell
     t_ns end_t_dl_pdcchdl_run[DL_MAX_CELLS_PER_SLOT];         ///< End of PDCCH DL run per cell
-    t_ns end_t_dl_pdcchul_run[DL_MAX_CELLS_PER_SLOT];         ///< End of PDCCH UL run per cell
     t_ns end_t_dl_pbch_run[DL_MAX_CELLS_PER_SLOT];            ///< End of PBCH run per cell
 };
 
@@ -187,15 +181,14 @@ public:
      * @brief Assigns channel aggregators to this slot map.
      *
      * @param pdsch PDSCH aggregator pointer (can be nullptr)
-     * @param pdcch_dl PDCCH DL aggregator pointer (can be nullptr)
-     * @param pdcch_ul PDCCH UL aggregator pointer (can be nullptr)
+     * @param pdcch_dl PDCCH aggregator pointer (can be nullptr)
      * @param aggr_pbch PBCH aggregator pointer (can be nullptr)
      * @param csirs CSI-RS aggregator pointer (can be nullptr)
      * @param dlbfw DL BFW aggregator pointer (can be nullptr)
      * @param _aggr_slot_params Aggregated slot parameters
      * @return 0 on success, EINVAL if all aggregators are nullptr
      */
-    int                                                                           aggrSetPhy(PhyPdschAggr* pdsch, PhyPdcchAggr * pdcch_dl, PhyPdcchAggr * pdcch_ul, PhyPbchAggr * aggr_pbch, PhyCsiRsAggr * csirs,PhyDlBfwAggr* dlbfw ,slot_params_aggr * _aggr_slot_params);
+    int                                                                           aggrSetPhy(PhyPdschAggr* pdsch, PhyPdcchAggr * pdcch_dl, PhyPbchAggr * aggr_pbch, PhyCsiRsAggr * csirs,PhyDlBfwAggr* dlbfw ,slot_params_aggr * _aggr_slot_params);
     
     /**
      * @brief Gets the number of active cells in this slot.
@@ -348,7 +341,7 @@ public:
      *
      * @return Always returns 0
      */
-    int                                                                           addSlotEndTask();
+    int                                                                           addSlotEndTask(); ///< @return slot-end count after this increment
     
     /**
      * @brief Increments slot channel end counter.
@@ -508,6 +501,43 @@ public:
     void setNumDlcTasks(int v) noexcept { numDlcTasks_ = v; }
 
     /**
+     * Hand back an early C-plane slot map after a failed enqueue. Releases it once every
+     * C-plane batch fired against it has signalled: a batch still in flight would
+     * otherwise signal a released map and leave stale counts for its next user.
+     * A map that already owns PHY aggregators is released at once, as before.
+     */
+    void releaseAfterCplaneBatches();
+
+    /**
+     * @return true once aggrSetPhy() attached this slot's aggregators: the map then owns
+     *         them, and release() returns them to their pools.
+     */
+    [[nodiscard]] bool ownsPhyAggr() const noexcept
+    {
+        return aggr_pdsch != nullptr || aggr_pdcch_dl != nullptr || aggr_pbch != nullptr || aggr_csirs != nullptr || aggr_dlbfw != nullptr;
+    }
+
+    /**
+     * Call last in the C-plane batch-done handler with the count addSlotEndTask() returned.
+     * Normal flow: one compare, no memory access. After releaseAfterCplaneBatches() the
+     * count carries kCplaneAbandonBias and the last batch releases the map.
+     * @param[in] count_after Slot-end count right after this batch signalled.
+     */
+    void onCplaneBatchDone(const int count_after)
+    {
+        if(count_after >= kCplaneAbandonBias) [[unlikely]]
+        {
+            releaseAbandonedAfterLastBatch(count_after);
+        }
+    }
+
+    /**
+     * Record how many C-plane batches were fired against this map (set by fire_cplane_batch only).
+     * @param[in] n Batches fired so far for this slot.
+     */
+    void setCplaneBatchesFired(int n) noexcept { cplane_batches_fired_ = n; }
+
+    /**
      * Direct DL C-plane cell completions expected by U-plane.
      *
      * In the framework direct-C-plane path, peer-ready is signaled once per
@@ -573,8 +603,8 @@ public:
     MemFoot          mf;                                        ///< Memory footprint tracking for this slot map
 
     PhyPdschAggr * aggr_pdsch;                                  ///< PDSCH aggregator pointer (nullptr if not scheduled)
-    PhyPdcchAggr * aggr_pdcch_dl;                               ///< PDCCH DL aggregator pointer (nullptr if not scheduled)
-    PhyPdcchAggr * aggr_pdcch_ul;                               ///< PDCCH UL (DCI for UL grants) aggregator pointer (nullptr if not scheduled)
+    PhyPdcchAggr * aggr_pdcch_dl;                               ///< PDCCH aggregator pointer (nullptr if not scheduled); carries both DL_TTI DCIs and UL grants
+    bool           had_ul_dci{false};                           ///< Slot carried a UL_DCI.req; copied from pdcch_group_params at lease time, selects the FAPI message id in error reports
     PhyPbchAggr * aggr_pbch;                                    ///< PBCH aggregator pointer (nullptr if not scheduled)
     PhyCsiRsAggr * aggr_csirs;                                  ///< CSI-RS aggregator pointer (nullptr if not scheduled)
     PhyDlBfwAggr * aggr_dlbfw;                                  ///< DL beamforming weight aggregator pointer (nullptr if not scheduled)
@@ -621,6 +651,19 @@ private:
     int                                                      numTasksWaitDl2Tx_      = 0; ///< Precomputed num_tasks_to_wait for DL2Tx aggregator (see l1_enqueue_phy_work; honours EnqueueSkipMask).
     int                                                      numTasksWaitBufCleanup_ = 0; ///< Precomputed num_tasks_to_wait for DL buffer cleanup (see l1_enqueue_phy_work; honours EnqueueSkipMask).
     int                                                      numDlcTasks_            = 0; ///< Path-aware DL C-plane contributor count: legacy = num_dlc_tasks (workers), framework = batch_count. See getNumDlcTasks().
+    int                                                      cplane_batches_fired_ = 0;    ///< C-plane batches fired against this map (fire_cplane_batch only)
+    std::atomic<t_ns::rep>                                   atom_tainted_at_ns{0};        ///< When an error path last touched this map (0: untainted). Cleared only in reserve()
+    void                                                     releaseAbandonedAfterLastBatch(int count_after); ///< Release if this batch completed a handed-back map
+    /**
+     * Mark this map as touched by an error path (timeout, abort, failed enqueue): a late
+     * signal may land after release(), so reserve() quarantines the map, then clears its
+     * counters for the next user.
+     */
+    void markTainted() noexcept { atom_tainted_at_ns.store(Time::nowNs().count(), std::memory_order_relaxed); }
+    /// A tainted map is not reused for this long: longer than any slot-map wait and the 160 ms L1_RECOVERY limit.
+    static constexpr t_ns::rep kTaintQuarantineNs = 200'000'000;
+    /// Added to the slot-end count when a failed enqueue hands the map back; far above any real count.
+    static constexpr int kCplaneAbandonBias = 1048576; // 2^20
     int                                                      num_dl_cplane_peer_ready_targets_ = 0; ///< Direct DL C-plane cell completions expected by U-plane.
     t_ns                                                     slotRefTs_{};                ///< DL slot reference time (L2A tick). See getSlotRefTs().
 };

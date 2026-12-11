@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,6 +16,8 @@
  */
 
 #include "testbench_common.hpp"
+
+#include <cstdlib>
 
 testWorker::testWorker(std::string const& name, uint32_t workerId, int cpuId, int gpuId, int cpuThrdSchdPolicy, int cpuThrdPrio, uint32_t mpsSubctxSmCount, std::shared_ptr<testWrkrCmdQ>& cmdQ, std::shared_ptr<testWrkrRspQ>& rspQ, int uldlMode, uint32_t debugMessageLevel, bool useGreenContexts):
     m_name(name),
@@ -67,18 +69,41 @@ void testWorker::createCuCtx()
 {
     DEBUG_TRACE("%s id %d [tid %s][wrkrCtxId 0x%0lx currCtxId 0x%0lx]: createCuCtx pre context creation (mpsSubctxSmCount %u)\n", m_name.c_str(), m_wrkrId, getThreadIdStr().c_str(), getCuCtxId(), getCurrCuCtxId(), m_mpsSubctxSmCount);
 
+    const char* staticMpsPartition = std::getenv("CUDA_MPS_SM_PARTITION");
+    const bool useStaticMpsPartition = (staticMpsPartition != nullptr) && (staticMpsPartition[0] != '\0');
+
 #if CUDART_VERSION < 11040 // min CUDA version for MPS programmatic API
-    printf("MPS programmatic API support requires CUDA 11.4 or higher\n");
-    exit(EXIT_FAILURE);
+    if(!useStaticMpsPartition)
+    {
+        printf("MPS programmatic API support requires CUDA 11.4 or higher\n");
+        exit(EXIT_FAILURE);
+    }
 #endif
 
     static std::mutex ctxPartitionCfgMutex;
     {
         std::lock_guard<std::mutex> ctxPartitionCfgMutexLock(ctxPartitionCfgMutex);
-        printf("Make request m_wrkrId %d smCountRequested %d\n", m_wrkrId, m_mpsSubctxSmCount);
-        m_cuCtx.create(m_gpuId, m_mpsSubctxSmCount, &m_smCount);
-        printf("m_wrkrId %d smCountRequested %d smCountApplied %d\n", m_wrkrId, m_mpsSubctxSmCount, m_smCount);
-        m_cuCtx.bind();
+        if(useStaticMpsPartition)
+        {
+            // Static MPS owns the client's SM affinity. Adding per-context
+            // affinity at cuCtxCreate() is invalid, so create a regular context
+            // and query the partition-visible device size after it is current.
+            m_cuCtx.create(m_gpuId);
+            m_cuCtx.bind();
+            CU_CHECK(cuCtxSetFlags(CU_CTX_SCHED_SPIN | CU_CTX_MAP_HOST));
+
+            CUdevice device = 0;
+            CU_CHECK(cuDeviceGet(&device, m_gpuId));
+            CU_CHECK(cuDeviceGetAttribute(&m_smCount, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device));
+            printf("m_wrkrId %d staticMpsPartition %s smCountApplied %d\n", m_wrkrId, staticMpsPartition, m_smCount);
+        }
+        else
+        {
+            printf("Make request m_wrkrId %d smCountRequested %d\n", m_wrkrId, m_mpsSubctxSmCount);
+            m_cuCtx.create(m_gpuId, m_mpsSubctxSmCount, &m_smCount);
+            printf("m_wrkrId %d smCountRequested %d smCountApplied %d\n", m_wrkrId, m_mpsSubctxSmCount, m_smCount);
+            m_cuCtx.bind();
+        }
     }
     DEBUG_TRACE("%s id %d [tid %s][wrkrCtxId 0x%0lx currCtxId 0x%0lx]: createCuCtx post context creation\n", m_name.c_str(), m_wrkrId, getThreadIdStr().c_str(), getCuCtxId(), getCurrCuCtxId());
 
@@ -232,13 +257,15 @@ void testWorker::print(bool cbErrors, bool isPschTxRx, bool waitRsp)
     }
 }
 
-void testWorker::eval(bool cbErrors, bool isPschTxRx, bool waitRsp)
+void testWorker::eval(bool cbErrors, bool isPschTxRx, bool waitRsp,
+                      std::optional<uint64_t> timelineOriginNs)
 {
     // pack message
     auto shPtrPayload        = std::make_shared<commnTestEvalMsgPayload>();
     shPtrPayload->rsp        = waitRsp;
     shPtrPayload->cbErrors   = cbErrors;
     shPtrPayload->isPschTxRx = isPschTxRx;
+    shPtrPayload->timeline_origin_ns = timelineOriginNs;
 
     // send message to worker
     auto shPtrMsg = std::make_shared<testWrkrCmdMsg>(COMMON_TEST_WRKR_CMD_MSG_EVAL, m_wrkrId, shPtrPayload);

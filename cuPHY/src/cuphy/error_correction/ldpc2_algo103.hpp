@@ -33,13 +33,6 @@ class bg1_z384_p4_x2 : public ldpc::decode_algo
 public:
     explicit bg1_z384_p4_x2(ldpc::decoder& desc);
 
-    virtual cuphyStatus_t decode(ldpc::decoder&                     dec,
-                                 LDPC_output_t&                     tDst,
-                                 const_tensor_pair&                 tLLR,
-                                 const cuphy_optional<tensor_pair>& optSoftOutputs,
-                                 const cuphyLDPCDecodeConfigDesc_t& config,
-                                 cudaStream_t                       strm) override;
-
     virtual cuphyStatus_t decode_tb(ldpc::decoder&               dec,
                                     const cuphyLDPCDecodeDesc_t& decodeDesc,
                                     cudaStream_t                 strm) override;
@@ -58,8 +51,7 @@ public:
     // decode_algo::supported_config_desc().
     const char* supported_config_desc() const override
     {
-        return "the transport-block interface, and punctured input (it never "
-                   "loads the punctured columns V0/V1)";
+        return "punctured input (it never loads the punctured columns V0/V1)";
     }
     //------------------------------------------------------------------
     // decode_algo::requirements(). The machine-readable form of the string
@@ -67,8 +59,7 @@ public:
     [[nodiscard]]
     uint32_t requirements() const override
     {
-        return CUPHY_LDPC_ALGO_REQUIRES_PUNCTURED_INPUT |
-               CUPHY_LDPC_ALGO_REQUIRES_TB_INTERFACE;
+        return CUPHY_LDPC_ALGO_REQUIRES_PUNCTURED_INPUT;
     }
 };
 

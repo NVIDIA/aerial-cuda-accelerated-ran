@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Pattern: F08_20C_103 (4TR multichannel)
+# Source:  pattern 103 slot 14, no PRACH
+# Config:  20 cells, nRx=4, 8 UEs/cell FDM x 2L, 252 PRBs/cell, MCS27 + UCI
+# ULMIX:   8792-8811
+cells: 20
+slots:
+    - PUSCH:
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8792_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8793_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8794_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8795_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8796_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8797_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8798_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8799_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8800_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8801_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8802_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8803_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8804_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8805_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8806_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8807_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8808_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8809_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8810_PUSCH_gNB_CUPHY_s0p7.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_ULMIX_8811_PUSCH_gNB_CUPHY_s0p7.h5

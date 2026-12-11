@@ -24,6 +24,7 @@
 #include "cuda_fp16.h"
 #include "math_utils.cuh"
 #include "cuphy.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 
@@ -584,7 +585,7 @@ void pucchF0Rx::InitConstantMem(cudaStream_t strm)
    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_csPhaseRamp, csPhaseRamp, sizeof(csPhaseRamp), 0, cudaMemcpyHostToDevice, strm));
 }
 
-pucchF0Rx::pucchF0Rx(cudaStream_t strm)
+pucchF0Rx::pucchF0Rx(uint16_t nMaxGrps, cudaStream_t strm) : m_nMaxGrps(nMaxGrps)
 {
   std::lock_guard lockGuardConstMemInit(m_mutexConstMemInit);
   if(!isConstMemInited)
@@ -680,9 +681,9 @@ void pucchF0Rx::setup(cuphyTensorPrm_t*          pDataRx,                     //
 
       if(newGrpFlag == 1)
       {
-        if(CUPHY_PUCCH_F0_MAX_GRPS <= nUciGrps)
+        if(m_nMaxGrps <= nUciGrps)
         {
-            NVLOGE_FMT(NVLOG_PUCCH, AERIAL_CUPHY_EVENT, "Number of PF0 UCI groups is more than max allocation ({}).  Dropping additional groups.",CUPHY_PUCCH_F0_MAX_GRPS);
+            NVLOGE_FMT(NVLOG_PUCCH, AERIAL_CUPHY_EVENT, "Number of PF0 UCI groups is more than max allocation ({}).  Dropping additional groups.",m_nMaxGrps);
             continue;
         }
          // uci group prms:
@@ -730,10 +731,14 @@ void pucchF0Rx::setup(cuphyTensorPrm_t*          pDataRx,                     //
    pucchF0KernelArgs_t& kernelArgs = m_kernelArgs;
    kernelArgs.pDynDescr = reinterpret_cast<pucchF0RxDynDescr_t*>(pGpuDynDesc);
 
-   // Optional descriptor copy to GPU memory
+   // Optional descriptor copy to GPU memory. The FAM descriptor is copied as
+   // header + numUciGrps group entries (not sizeof(pucchF0RxDynDescr_t), which
+   // only covers the header).
    if(enableCpuToGpuDescrAsyncCpy)
    {
-      CUDA_CHECK(cudaMemcpyAsync(pGpuDynDesc, pCpuDynDesc, sizeof(pucchF0RxDynDescr_t), cudaMemcpyHostToDevice, strm));
+      const size_t descrBytes = offsetof(pucchF0RxDynDescr_t, uciGrpPrms) +
+                                static_cast<size_t>(nUciGrps) * sizeof(pucchF0UciGrpPrms_t);
+      CUDA_CHECK(cudaMemcpyAsync(pGpuDynDesc, pCpuDynDesc, descrBytes, cudaMemcpyHostToDevice, strm));
    }
 
    // select kernel (includes launch geometry). Populate launchCfg.
@@ -743,9 +748,10 @@ void pucchF0Rx::setup(cuphyTensorPrm_t*          pDataRx,                     //
    pLaunchCfg->kernelNodeParamsDriver.kernelParams   = &(pLaunchCfg->kernelArgs[0]);
 
 }
-
- void pucchF0Rx::getDescrInfo(size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)
+ void pucchF0Rx::getDescrInfo(uint16_t nMaxGrps, size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)
  {
-    dynDescrSizeBytes  = sizeof(pucchF0RxDynDescr_t);
-    dynDescrAlignBytes = alignof(pucchF0RxDynDescr_t);
+    const size_t raw = offsetof(pucchF0RxDynDescr_t, uciGrpPrms) +
+                       static_cast<size_t>(nMaxGrps) * sizeof(pucchF0UciGrpPrms_t);
+    dynDescrSizeBytes  = (raw + alignof(cuphyPucchCellPrm_t) - 1) & ~(alignof(cuphyPucchCellPrm_t) - 1);
+    dynDescrAlignBytes = std::max(alignof(pucchF0RxDynDescr_t), alignof(cuphyPucchCellPrm_t));
  }

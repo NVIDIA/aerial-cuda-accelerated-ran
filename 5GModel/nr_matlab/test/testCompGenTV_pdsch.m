@@ -208,7 +208,7 @@ CFG = {...
  3317,  1,        1,   3,  0,   273,  2,     12,     0,    0,    273,   35,    0,     21,     2,      1,     0,     13,      2,   0,   4,     0; %nl = 3, port0/nAnt
  3318,  1,        1,   3,  0,   273,  2,     12,     0,    0,    273,   35,    0,     21,     2,      1,     0,     13,      2,   1,   8,     0; %nl = 3, port0/nAnt
  3319,  1,        1,   4,  0,   273,  2,     12,     0,    0,    273,   35,    0,     21,     2,      1,     0,     13,      2,   0,  16,     0; %nl = 4, port0/nAnt   
- 3320,  1,        1,   4,  0,   273,  2,     12,     0,    0,    273,   35,    0,     21,     2,      1,     0,     13,      2,   4,  16,     0; %nl = 4, port0/nAnt    
+ 3320,  1,        1,   4,  0,   273,  2,     12,     0,    0,    273,   35,    0,     21,     2,      2,     0,     13,      2,   4,  16,     0; %nl = 4, port0/nAnt
  % test LBRM
  3321,  1,       20,   4,  0,   273,  0,     14,     0,    0,    273,   35,    1,     21,     2,      1,     0,     13,      2,   0,   4,     0; % N > Nref, rvIdx = 2
  3322,  1,       20,   4,  0,   273,  0,     14,     0,    0,    273,   35,    3,     21,     2,      1,     0,     13,      2,   0,   4,     0; % N > Nref, rvIdx = 4
@@ -265,6 +265,16 @@ CFG = {...
  % MU-MIMO > 16 layers 
  3362,  1,       27,   2,  20,  253,  2,     12,     0,    0,    273,   211,   0,     41,     2,      2,     1,     41,      2,   0,   32,     0; % nl 32 = 4 x 8
 
+ % 1024QAM single-UE MIMO. FAPI mcsTable=3 is TS 38.214 Table 5.1.3.1-4; MCS 26 is Qm=10, R=948/1024.
+ 3363,  3,        26,   1,  0,   52,  2,     12,     0,    0,     52,   35,   0,     21,     2,      1,     0,     13,      2,   0,    4,     0; % BFP,     4 antennas, 1 layer
+ 3364,  3,        26,   2,  0,   52,  2,     12,     0,    0,     52,   35,   0,     21,     2,      1,     0,     13,      2,   0,    4,     0; % BFP,     4 antennas, 2 layers
+ 3365,  3,        26,   3,  0,   52,  2,     12,     0,    0,     52,   35,   0,     21,     2,      1,     0,     13,      2,   0,    4,     0; % BFP,     4 antennas, 3 layers
+ 3366,  3,        26,   4,  0,   52,  2,     12,     0,    0,     52,   35,   0,     21,     2,      1,     0,     13,      2,   0,    4,     0; % BFP,     4 antennas, 4 layers
+ 3367,  3,        26,   1,  0,   52,  2,     12,     0,    0,     52,   35,   0,     21,     2,      1,     0,     13,      2,   0,    4,     0; % MODCOMP, 4 antennas, 1 layer
+ 3368,  3,        26,   2,  0,   52,  2,     12,     0,    0,     52,   35,   0,     21,     2,      1,     0,     13,      2,   0,    4,     0; % MODCOMP, 4 antennas, 2 layers
+ 3369,  3,        26,   3,  0,   52,  2,     12,     0,    0,     52,   35,   0,     21,     2,      1,     0,     13,      2,   0,    4,     0; % MODCOMP, 4 antennas, 3 layers
+ 3370,  3,        26,   4,  0,   52,  2,     12,     0,    0,     52,   35,   0,     21,     2,      1,     0,     13,      2,   0,    4,     0; % MODCOMP, 4 antennas, 4 layers
+
  % different BW
  % mu = 1
 % TC#   mcsTable  mcs  nl  rb0  Nrb  sym0   Nsym  SCID  BWP0   nBWP   RNTI  rvIdx dataScId  dmrs0  maxLen addPos dmrsScId nCdm port0 nAnt slotIdx
@@ -305,7 +315,7 @@ CFG = {...
  3507,  1,        1,   1,  0,   273,  2,     12,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0;  % Cfg from base case 3201, overwrite PDU with invalid targetCodeRate = 0
  3508,  1,        1,   1,  0,   273,  2,     12,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0;  % Cfg from base case 3201, overwrite PDU with invalid qamModOrder = 10
  3509,  1,        1,   1,  0,   273,  2,     12,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0;  % Cfg from base case 3201, overwrite PDU with invalid mcsIndex = 32
- 3510,  1,        1,   1,  0,   273,  2,     12,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0;  % Cfg from base case 3201, overwrite PDU with invalid mcsTable = 5
+ 3510,  1,        1,   1,  0,   273,  2,     12,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0;  % Cfg from base case 3201, overwrite PDU with invalid mcsTable = 6
  3511,  1,        1,   1,  0,   273,  2,     12,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0;  % Cfg from base case 3201, overwrite PDU with invalid rvIndex = 4
  3512,  1,        1,   1,  0,   273,  2,     12,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0;  % Cfg from base case 3201, overwrite PDU with invalid nrOfLayers = 5
  3513,  1,        1,   1,  0,   273,  2,     12,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0;  % Cfg from base case 3201, overwrite PDU with invalid refPoint = 2
@@ -689,9 +699,9 @@ INVALID_CFG = { ...
     3505,  -1,        -1,    -1,  -1,       2,     -1,     -1,    -1,   -1,     -1,     -1, -1,      -1,   -1,      -1,      -1,   -1,             -1,        -1,  -1, -1,      -1,   -1,  -1,      -1;  % base case 3201 with invalid CyclicPrefix = 2
     3506,  -1,        -1,    -1,  -1,      -1,      2,     -1,    -1,   -1,     -1,     -1, -1,      -1,   -1,      -1,      -1,   -1,             -1,        -1,  -1, -1,      -1,   -1,  -1,      -1;  % base case 3201 with invalid NrOfCodewords = 2
     3507,  -1,        -1,    -1,  -1,      -1,     -1,      0,    -1,   -1,     -1,     -1, -1,      -1,   -1,      -1,      -1,   -1,             -1,        -1,  -1, -1,      -1,   -1,  -1,      -1;  % base case 3201 with invalid targetCodeRate = 0
-    3508,  -1,        -1,    -1,  -1,      -1,     -1,     -1,    10,   -1,     -1,     -1, -1,      -1,   -1,      -1,      -1,   -1,             -1,        -1,  -1, -1,      -1,   -1,  -1,      -1;  % base case 3201 with invalid qamModOrder = 10
+    3508,  -1,        -1,    -1,  -1,      -1,     -1,     -1,    12,   -1,     -1,     -1, -1,      -1,   -1,      -1,      -1,   -1,             -1,        -1,  -1, -1,      -1,   -1,  -1,      -1;  % base case 3201 with invalid qamModOrder = 12
     3509,  -1,        -1,    -1,  -1,      -1,     -1,     -1,    -1,   32,     -1,     -1, -1,      -1,   -1,      -1,      -1,   -1,             -1,        -1,  -1, -1,      -1,   -1,  -1,      -1;  % base case 3201 with invalid mcsIndex = 32
-    3510,  -1,        -1,    -1,  -1,      -1,     -1,     -1,    -1,   -1,      5,     -1, -1,      -1,   -1,      -1,      -1,   -1,             -1,        -1,  -1, -1,      -1,   -1,  -1,      -1;  % base case 3201 with invalid mcsTable = 5
+    3510,  -1,        -1,    -1,  -1,      -1,     -1,     -1,    -1,   -1,      6,     -1, -1,      -1,   -1,      -1,      -1,   -1,             -1,        -1,  -1, -1,      -1,   -1,  -1,      -1;  % base case 3201 with invalid mcsTable = 6
     3511,  -1,        -1,    -1,  -1,      -1,     -1,     -1,    -1,   -1,     -1,      4, -1,      -1,   -1,      -1,      -1,   -1,             -1,        -1,  -1, -1,      -1,   -1,  -1,      -1;  % base case 3201 with invalid rvIndex = 4
     3512,  -1,        -1,    -1,  -1,      -1,     -1,     -1,    -1,   -1,     -1,     -1,  5,      -1,   -1,      -1,      -1,   -1,             -1,        -1,  -1, -1,      -1,   -1,  -1,      -1;  % base case 3201 with invalid nrOfLayers = 5
     3513,  -1,        -1,    -1,  -1,      -1,     -1,     -1,    -1,   -1,     -1,     -1, -1,       2,   -1,      -1,      -1,   -1,             -1,        -1,  -1, -1,      -1,   -1,  -1,      -1;  % base case 3201 with invalid refPoint = 2
@@ -724,6 +734,16 @@ fprintf('PDSCH: genTV = %d, testCompliance = %d, caseSet = %s, relNum = %d', gen
 fprintf('\nTC#   mcsTable  mcs  nl  rb0 Nrb  sym0   Nsym  SCID  BWP0   nBWP   RNTI  rvIdx dataScId dmrs0 maxLen addPos dmrsScId nCdm port0  nAnt slotIdx Pass Det\n');
 fprintf('------------------------------------------------------------------------------------------------------------------------------------------------------\n');
 
+isFullOrCompactCaseSet = (ischar(caseSet) || isstring(caseSet)) && ...
+    (strcmp(caseSet, 'full') || strcmp(caseSet, 'compact'));
+simCtrlDefaults = cfgSimCtrl;
+tvDirName = simCtrlDefaults.genTV.tvDirName;
+if genTV
+    if ~isfolder(tvDirName)
+        mkdir(tvDirName);
+    end
+end
+
 parfor n = 1:NallTest
     rbBitmap1=[];
     rbBitmap2=[];
@@ -735,13 +755,15 @@ parfor n = 1:NallTest
     idxSet = n;
     caseNum = CFG{idxSet, 1};
     if ismember(caseNum, TcToTest) && (mod(caseNum, subSetMod(2)) == subSetMod(1))
-        rng(caseNum);
+        rng(caseNum, 'threefry');
         SysPar = initSysPar(testAlloc);
         SysPar.SimCtrl.relNum = relNum;
         SysPar.SimCtrl.N_frame = 1;
         if genTV
             nTV = nTV + 1;
             SysPar.SimCtrl.genTV.enable = 1;
+            SysPar.SimCtrl.genTV.enableUE = 0;
+            SysPar.SimCtrl.genTV.genYamlCfg = 0;
             SysPar.SimCtrl.genTV.TVname = sprintf('TVnr_%04d', caseNum);
             if ismember(caseNum, disabled_TC)
                 SysPar.SimCtrl.genTV.TVname = sprintf('disabled_TVnr_%04d', caseNum);
@@ -947,7 +969,7 @@ parfor n = 1:NallTest
         elseif caseNum == 3262 % TxPower
             SysPar.pdsch{1}.powerControlOffset = 8 + 2;   % PDSCH/CSIRS = 2 dB         
             SysPar.pdsch{1}.powerControlOffsetSS = 0; % CSIRS/SSB = -3dB
-        elseif ismember(caseNum, [3263, 3356:3359]) % modComp
+        elseif ismember(caseNum, [3263, 3356:3359, 3367:3370]) % modComp
             SysPar.pdsch{1}.powerControlOffset = 8 + 2;   % PDSCH/CSIRS = 2 dB         
             SysPar.pdsch{1}.powerControlOffsetSS = 0; % CSIRS/SSB = -3dB            
             SysPar.SimCtrl.genTV.fhMsgMode = 2;
@@ -1803,7 +1825,7 @@ parfor n = 1:NallTest
                 SysPar.pdsch{1}.TBSize = 159749;
             end
         end
-        
+
         for idxUe = 1:length(SysPar.pdsch)
             digBFInterfaces = 1;
             switch SysPar.pdsch{idxUe}.prcdBf
@@ -1842,7 +1864,8 @@ parfor n = 1:NallTest
         end
 
         bypassDet = 0;
-        if strcmp(caseSet, 'full') || strcmp(caseSet, 'compact')
+        if (SysPar.SimCtrl.genTV.enableUE || isFullOrCompactCaseSet) && ...
+                ~ismember(caseNum, [3363:3370])
             SysPar.SimCtrl.enableUeRx = 1;
             % bypass detection for mu-MIMO case (CDM)
             if SysPar.pdsch{nUe}.idxUeg+1 < nUe
@@ -1857,12 +1880,6 @@ parfor n = 1:NallTest
         
         % update Nre_max which is used to calculate beta value in BFP
         SysPar.SimCtrl.oranComp.Nre_max = SysPar.carrier.N_grid_size_mu*12;
-        
-        % save SysPar into Cfg_<TC#>.yaml config file
-        if SysPar.SimCtrl.genTV.genYamlCfg
-            fileName = sprintf('Cfg_%04d.yaml', caseNum);
-            WriteYaml(fileName, SysPar);
-        end
         
         if SysPar.SimCtrl.genTV.enable && SysPar.SimCtrl.genTV.launchPattern
             if ~ismember(caseNum, disabled_TC)
@@ -1898,6 +1915,13 @@ parfor n = 1:NallTest
             end
         end
 
+        % save final SysPar passed to nrSimulator into Cfg_<TC#>.yaml
+        if SysPar.SimCtrl.genTV.genYamlCfg
+            fileName = sprintf('Cfg_%04d.yaml', caseNum);
+            fileName = fullfile(tvDirName, fileName);
+            WriteYaml(fileName, SysPar);
+        end
+
         [SysPar, UE, gNB] = nrSimulator(SysPar);        
                 
         Detected = 1;
@@ -1923,7 +1947,7 @@ parfor n = 1:NallTest
         
         testPass = 1;
         % bypass precoding TCs for DlTxBF enabled
-        if ismember(caseNum, [3248:3254, 3258:3260, 3264, 3287:3295, 3296, 3320, 3339, 3354, 3355]) || SysPar.SimCtrl.enableDlTxBf
+        if ismember(caseNum, [3248:3254, 3258:3260, 3264, 3287:3295, 3296, 3339, 3354, 3355]) || SysPar.SimCtrl.enableDlTxBf
             bypassCompTest = 1;
         else
             bypassCompTest = 0;
@@ -1939,7 +1963,6 @@ parfor n = 1:NallTest
             Xtf_nr = gNB.Phy.tx.Xtf;
 %             figure; plot(real(reshape(Xtf_nr(:,:,1),1,[]))); hold on;plot(real(reshape(Xtf_5g(:,:,1),1,[])));
             err_Xtf = sum(sum(sum(abs(Xtf_nr - Xtf_5g))));
-            
             testPass = (err_Xtf < 1e-4);
             if ~testPass
                 errCnt = errCnt + 1;

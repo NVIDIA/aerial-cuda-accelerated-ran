@@ -31,6 +31,7 @@ target_compile_options(cuphy_channels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:
 target_compile_options(cuphy_channels PRIVATE ${AERIAL_ARCH_TUNE_FLAGS})
 
 target_link_libraries(cuphy_channels PUBLIC cuphy_hdf5 cuphy gsl-lite::gsl-lite ${HDF5_C_LIBRARIES})
+target_link_libraries(cuphy_channels PRIVATE tl::expected)
 
 install(TARGETS cuphy_channels DESTINATION lib)
 install(FILES pusch_rx.hpp pdsch_tx.hpp pdcch_tx.hpp pucch_rx.hpp csirs_tx.hpp csirs_rx.hpp prach_rx.hpp ssb_tx.hpp bfw_tx.hpp srs_rx.hpp srs_tx.hpp DESTINATION include)

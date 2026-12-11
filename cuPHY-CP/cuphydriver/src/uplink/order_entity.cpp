@@ -18,14 +18,29 @@
 #define TAG (NVLOG_TAG_BASE_CUPHY_DRIVER + 20) // "DRV.ORDER_ENTITY"
 
 #include "order_entity.hpp"
+#include "aerial/casts/casts.hpp"
+#include "aerial/containers/static_vector.hpp"
+#include "ulpia_st9_rx.hpp"
 #include "cuda_driver_utils/cuda_driver_utils.hpp"
+
+// Defined in order_cuda_kernels.cu — orderKernelConfigParamsUlpia_t comes from order_entity.hpp → order_kernel_ulpia_params.hpp
+extern int launch_order_kernel_doca_ulpia(CUfunction func, cudaStream_t stream,
+                                          orderKernelConfigParamsUlpia_t* params, int num_cells);
 #include "context.hpp"
 #include "nvlog.hpp"
 #include "exceptions.hpp"
 #include "cuda_events.hpp"
+#include "cuda_driver_utils/cuda_graph_utils.hpp"
 #include "cuphyoam.hpp"
+#include <algorithm>
+#include <array>
+#include <type_traits>
 #include <typeinfo>
 #include <slot_command/slot_command.hpp>
+
+// Set to 1 to use the CUDA graph path in runOrder() instead of direct stream launches.
+// The graph path is functionally equivalent; event-record and kernel_write nodes are also included
+#define USE_ORDER_KERNEL_GRAPH 1
 
 OrderEntity::OrderEntity(phydriver_handle _pdh, GpuDevice* _gDev) :
     pdh(_pdh),
@@ -39,6 +54,13 @@ OrderEntity::OrderEntity(phydriver_handle _pdh, GpuDevice* _gDev) :
 
     PhyDriverCtx * pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
     pdctx->setUlCtx();
+
+    // Cells are configured before the order entities are constructed. Keep optional
+    // ULPI-A mappings out of the BAR1 budget when no cell uses that pipeline.
+    const auto cells = pdctx->getSortedCells();
+    ulpia_buffers_enabled_ = std::any_of(cells.begin(), cells.end(), [](const Cell* cell) {
+        return cell != nullptr && cell->isUlpiaEnabled();
+    });
 
     //End of order kernel for CPU thread
     start_cuphy_cpu_h.reset(new host_buf(1 * sizeof(uint32_t), gDev));
@@ -56,10 +78,17 @@ OrderEntity::OrderEntity(phydriver_handle _pdh, GpuDevice* _gDev) :
         mf.addGpuPinnedSize(start_cuphy->size_alloc);
     }
 
-    for(auto& order_kernel_exit_cond:order_kernel_exit_cond_gdr){
-        order_kernel_exit_cond.reset(gDev->newGDRbuf(sizeof(uint32_t)));
-        ((uint32_t*)(order_kernel_exit_cond->addrh()))[0] = ORDER_KERNEL_RUNNING;
-        mf.addGpuPinnedSize(order_kernel_exit_cond->size_alloc);
+    // Exit conditions of the PUSCH/PUCCH/PRACH, SRS and ULPI-A order kernels, one word per cell
+    // each, in one buffer so the host reads a range of cells in one copy. Initialised so the first
+    // slot on a fresh entity does not read leftover memory.
+    exit_cond_gdr.reset(gDev->newGDRbuf(sizeof(uint32_t) * UL_MAX_CELLS_PER_SLOT * 3));
+    mf.addGpuPinnedSize(exit_cond_gdr->size_alloc);
+    for(const ExitCondKind kind : {ExitCondKind::Pusch, ExitCondKind::Srs, ExitCondKind::Ulpia})
+    {
+        for(int i = 0; i < UL_MAX_CELLS_PER_SLOT; ++i)
+        {
+            ACCESS_ONCE(exitCondH(kind)[i]) = ORDER_KERNEL_RUNNING;
+        }
     }
 
     for(auto& start_cuphy:start_cuphy_srs_gdr){
@@ -68,22 +97,14 @@ OrderEntity::OrderEntity(phydriver_handle _pdh, GpuDevice* _gDev) :
         mf.addGpuPinnedSize(start_cuphy->size_alloc);
     }
 
-    for(auto& order_kernel_exit_cond:order_kernel_srs_exit_cond_gdr){
-        order_kernel_exit_cond.reset(gDev->newGDRbuf(sizeof(uint32_t)));
-        ((uint32_t*)(order_kernel_exit_cond->addrh()))[0] = ORDER_KERNEL_RUNNING;
-        mf.addGpuPinnedSize(order_kernel_exit_cond->size_alloc);
-    }    
+
+    // Per-cell counters the host reads back at release: ordered PRBs, early/on-time/late and
+    // dropped packets (PUSCH), plus the SRS counts. One buffer, so they are read in one copy.
+    cell_counters_gdr.reset(gDev->newGDRbuf(kSrsCountersOffset + sizeof(nv::SrsCellCounters) * UL_MAX_CELLS_PER_SLOT));
+    mf.addGpuPinnedSize(cell_counters_gdr->size_alloc);
+    memset(cell_counters_gdr->addrh(), 0, cell_counters_gdr->size());
 
     //Ordered PRBs
-    for(auto& oprbs_prach:ordered_prbs_prach){
-        oprbs_prach.reset(gDev->newGDRbuf(sizeof(uint32_t)));
-        mf.addGpuPinnedSize(oprbs_prach->size_alloc);
-    }
-    for(auto& oprbs_pusch:ordered_prbs_pusch){
-        oprbs_pusch.reset(gDev->newGDRbuf(sizeof(uint32_t)));
-        mf.addGpuPinnedSize(oprbs_pusch->size_alloc);
-    }
-
     for(auto& oprbs_srs:ordered_prbs_srs){
         oprbs_srs.reset(gDev->newGDRbuf(sizeof(uint32_t)));
         mf.addGpuPinnedSize(oprbs_srs->size_alloc);
@@ -122,22 +143,6 @@ OrderEntity::OrderEntity(phydriver_handle _pdh, GpuDevice* _gDev) :
     rx_queue_index->clear();
     mf.addGpuRegularSize(rx_queue_index->size_alloc);
 
-    //Early/On-time/Late RX packets
-    for(auto& early_rx_pkts:early_rx_packets){
-        early_rx_pkts.reset(gDev->newGDRbuf(sizeof(uint32_t)));
-        mf.addGpuPinnedSize(early_rx_pkts->size_alloc);
-        ACCESS_ONCE(*((uint32_t*)early_rx_pkts->addrh())) = 0;
-    }
-    for(auto& on_time_rx_pkts:on_time_rx_packets){
-        on_time_rx_pkts.reset(gDev->newGDRbuf(sizeof(uint32_t)));
-        mf.addGpuPinnedSize(on_time_rx_pkts->size_alloc);
-        ACCESS_ONCE(*((uint32_t*)on_time_rx_pkts->addrh())) = 0;
-    }
-    for(auto& late_rx_pkts:late_rx_packets){
-        late_rx_pkts.reset(gDev->newGDRbuf(sizeof(uint32_t)));
-        mf.addGpuPinnedSize(late_rx_pkts->size_alloc);
-        ACCESS_ONCE(*((uint32_t*)late_rx_pkts->addrh())) = 0;
-    }
     for(auto& rx_pkts_ts:rx_packets_ts){
         rx_pkts_ts.reset(gDev->newGDRbuf(ORDER_KERNEL_MAX_PKTS_PER_OFDM_SYM*ORAN_PUSCH_SYMBOLS_X_SLOT*sizeof(uint64_t)));
         mf.addGpuPinnedSize(rx_pkts_ts->size_alloc);
@@ -150,11 +155,6 @@ OrderEntity::OrderEntity(phydriver_handle _pdh, GpuDevice* _gDev) :
         rx_bts_count.reset(gDev->newGDRbuf(ORAN_PUSCH_SYMBOLS_X_SLOT*sizeof(uint32_t)));
         mf.addGpuPinnedSize(rx_bts_count->size_alloc);
     }
-    for(auto& rx_pkts_dropped_count:rx_packets_dropped_count){
-        rx_pkts_dropped_count.reset(gDev->newGDRbuf(sizeof(uint32_t)));
-        mf.addGpuPinnedSize(rx_pkts_dropped_count->size_alloc);
-        ACCESS_ONCE(*((uint32_t*)rx_pkts_dropped_count->addrh())) = 0;
-    }
 
     for(auto& rx_pkts_ts_earliest:rx_packets_ts_earliest){
         rx_pkts_ts_earliest.reset(gDev->newGDRbuf(ORAN_PUSCH_SYMBOLS_X_SLOT*sizeof(uint64_t)));
@@ -163,39 +163,6 @@ OrderEntity::OrderEntity(phydriver_handle _pdh, GpuDevice* _gDev) :
     for(auto& rx_pkts_ts_latest:rx_packets_ts_latest){
         rx_pkts_ts_latest.reset(gDev->newGDRbuf(ORAN_PUSCH_SYMBOLS_X_SLOT*sizeof(uint64_t)));
         mf.addGpuPinnedSize(rx_pkts_ts_latest->size_alloc);
-    }
-
-    //Early/On-time/Late RX packets for SRS
-    for(auto& early_rx_pkts_srs:early_rx_packets_srs){
-        early_rx_pkts_srs.reset(gDev->newGDRbuf(sizeof(uint32_t)));
-        mf.addGpuPinnedSize(early_rx_pkts_srs->size_alloc);
-        ACCESS_ONCE(*((uint32_t*)early_rx_pkts_srs->addrh())) = 0;
-    }
-    for(auto& on_time_rx_pkts_srs:on_time_rx_packets_srs){
-        on_time_rx_pkts_srs.reset(gDev->newGDRbuf(sizeof(uint32_t)));
-        mf.addGpuPinnedSize(on_time_rx_pkts_srs->size_alloc);
-        ACCESS_ONCE(*((uint32_t*)on_time_rx_pkts_srs->addrh())) = 0;
-    }
-    for(auto& late_rx_pkts_srs:late_rx_packets_srs){
-        late_rx_pkts_srs.reset(gDev->newGDRbuf(sizeof(uint32_t)));
-        mf.addGpuPinnedSize(late_rx_pkts_srs->size_alloc);
-        ACCESS_ONCE(*((uint32_t*)late_rx_pkts_srs->addrh())) = 0;
-    }
-
-    for(auto& rx_pkts_count_srs:rx_packets_count_srs){
-        rx_pkts_count_srs.reset(gDev->newGDRbuf(sizeof(uint32_t)));
-        mf.addGpuPinnedSize(rx_pkts_count_srs->size_alloc);
-        ACCESS_ONCE(*((uint32_t*)rx_pkts_count_srs->addrh())) = 0;
-    }
-    for(auto& rx_bts_count_srs:rx_bytes_count_srs){
-        rx_bts_count_srs.reset(gDev->newGDRbuf(sizeof(uint32_t)));
-        mf.addGpuPinnedSize(rx_bts_count_srs->size_alloc);
-        ACCESS_ONCE(*((uint32_t*)rx_bts_count_srs->addrh())) = 0;
-    }
-    for(auto& rx_pkts_dropped_count_srs:rx_packets_dropped_count_srs){
-        rx_pkts_dropped_count_srs.reset(gDev->newGDRbuf(sizeof(uint32_t)));
-        mf.addGpuPinnedSize(rx_pkts_dropped_count_srs->size_alloc);
-        ACCESS_ONCE(*((uint32_t*)rx_pkts_dropped_count_srs->addrh())) = 0;
     }
 
     for(auto& rx_pkts_ts:rx_packets_ts_srs){
@@ -238,11 +205,48 @@ OrderEntity::OrderEntity(phydriver_handle _pdh, GpuDevice* _gDev) :
     }
     std::fill(std::begin(eAxC_srs_num),std::end(eAxC_srs_num),0);
 
+    if(ulpia_buffers_enabled_)
+    {
+        for(auto& m : eAxC_ulpia_map_gdr){
+            m.reset(gDev->newGDRbuf(MAX_AP_PER_SLOT_SRS * sizeof(uint16_t)));
+            mf.addGpuPinnedSize(m->size_alloc);
+        }
+        std::fill(std::begin(eAxC_ulpia_num), std::end(eAxC_ulpia_num), 0);
+
+        for(auto& b : early_rx_packets_ulpia)        { b.reset(gDev->newGDRbuf(sizeof(uint32_t))); ACCESS_ONCE(*static_cast<uint32_t*>(b->addrh())) = 0; }
+        for(auto& b : on_time_rx_packets_ulpia)      { b.reset(gDev->newGDRbuf(sizeof(uint32_t))); ACCESS_ONCE(*static_cast<uint32_t*>(b->addrh())) = 0; }
+        for(auto& b : late_rx_packets_ulpia)         { b.reset(gDev->newGDRbuf(sizeof(uint32_t))); ACCESS_ONCE(*static_cast<uint32_t*>(b->addrh())) = 0; }
+        for(auto& b : rx_packets_count_ulpia)        { b.reset(gDev->newGDRbuf(sizeof(uint32_t))); ACCESS_ONCE(*static_cast<uint32_t*>(b->addrh())) = 0; }
+        for(auto& b : rx_bytes_count_ulpia)          { b.reset(gDev->newGDRbuf(sizeof(uint32_t))); ACCESS_ONCE(*static_cast<uint32_t*>(b->addrh())) = 0; }
+        for(auto& b : rx_packets_dropped_count_ulpia){ b.reset(gDev->newGDRbuf(sizeof(uint32_t))); ACCESS_ONCE(*static_cast<uint32_t*>(b->addrh())) = 0; }
+        for(auto& b : rx_packets_ts_earliest_ulpia)  { b.reset(gDev->newGDRbuf(sizeof(uint64_t))); ACCESS_ONCE(*static_cast<uint64_t*>(b->addrh())) = 0; }
+        for(auto& b : rx_packets_ts_latest_ulpia)    { b.reset(gDev->newGDRbuf(sizeof(uint64_t))); ACCESS_ONCE(*static_cast<uint64_t*>(b->addrh())) = 0; }
+        for(auto& b : cplane_rx_counts_ulpia)        { b.reset(gDev->newGDRbuf(sizeof(ulpia_cplane_rx_counts))); *static_cast<ulpia_cplane_rx_counts*>(b->addrh()) = ulpia_cplane_rx_counts{}; }
+        // Zeroed at allocation only: the kernel clears the records at its start in each slot that decodes ST10.
+        for(auto& b : st10_meas_ulpia)               { b.reset(gDev->newGDRbuf(ULPIA_ST10_MAX_UES * sizeof(ulpia_st10_ue_meas))); memset(b->addrh(), 0, ULPIA_ST10_MAX_UES * sizeof(ulpia_st10_ue_meas)); }
+        noise_var_grp_ulpia.reset(gDev->newGDRbuf(slot_command_api::MAX_PUSCH_UE_GROUPS * sizeof(float)));
+        memset(noise_var_grp_ulpia->addrh(), 0, slot_command_api::MAX_PUSCH_UE_GROUPS * sizeof(float));
+        for(auto& b : next_slot_early_rx_packets_ulpia)   { b.reset(gDev->newGDRbuf(sizeof(uint32_t))); ACCESS_ONCE(*static_cast<uint32_t*>(b->addrh())) = 0; }
+        for(auto& b : next_slot_on_time_rx_packets_ulpia) { b.reset(gDev->newGDRbuf(sizeof(uint32_t))); ACCESS_ONCE(*static_cast<uint32_t*>(b->addrh())) = 0; }
+        for(auto& b : next_slot_late_rx_packets_ulpia)    { b.reset(gDev->newGDRbuf(sizeof(uint32_t))); ACCESS_ONCE(*static_cast<uint32_t*>(b->addrh())) = 0; }
+        for(auto& b : next_slot_rx_packets_count_ulpia)   { b.reset(gDev->newGDRbuf(sizeof(uint32_t))); ACCESS_ONCE(*static_cast<uint32_t*>(b->addrh())) = 0; }
+        for(auto& b : next_slot_rx_bytes_count_ulpia)     { b.reset(gDev->newGDRbuf(sizeof(uint32_t))); ACCESS_ONCE(*static_cast<uint32_t*>(b->addrh())) = 0; }
+
+        for(auto& s : start_cuphy_ulpia_gdr)
+        {
+            s.reset(gDev->newGDRbuf(sizeof(uint32_t)));
+            static_cast<uint32_t*>(s->addrh())[0] = 0;
+        }
+
+        start_cuphy_ulpia_cpu_h.reset(new host_buf(1 * sizeof(uint32_t), gDev));
+        ACCESS_ONCE(*aerial::casts::assume_cast<uint32_t>(start_cuphy_ulpia_cpu_h->addr())) = 0;
+    }
 
     cell_order_list_size = 0;
 
     CUDA_DRIVER_CHECK(cuMemAllocHost((void**)&order_kernel_config_params, sizeof(orderKernelConfigParams_t)));
     CUDA_DRIVER_CHECK(cuMemAllocHost((void**)&order_kernel_config_params_srs, sizeof(orderKernelConfigParamsSrs_t)));
+    CUDA_DRIVER_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&order_kernel_config_params_ulpia), sizeof(orderKernelConfigParamsUlpia_t)));
     CUDA_DRIVER_CHECK(cuMemAllocHost((void**)&orderKernelConfigParamsCpuInitComms, sizeof(orderKernelConfigParamsCpuInitComms_t)));
 
     CUDA_DRIVER_CHECK(cuEventCreate(&start_idle, CU_EVENT_DEFAULT));
@@ -251,10 +255,18 @@ OrderEntity::OrderEntity(phydriver_handle _pdh, GpuDevice* _gDev) :
 
     CUDA_DRIVER_CHECK(cuEventCreate(&start_idle_srs, CU_EVENT_DEFAULT));
     CUDA_DRIVER_CHECK(cuEventCreate(&start_order_srs, CU_EVENT_DEFAULT));
-    CUDA_DRIVER_CHECK(cuEventCreate(&end_order_srs, CU_EVENT_DEFAULT));    
+    CUDA_DRIVER_CHECK(cuEventCreate(&end_order_srs, CU_EVENT_DEFAULT));
+
+    CUDA_DRIVER_CHECK(cuEventCreate(&start_order_ulpia, CU_EVENT_DEFAULT));
+    CUDA_DRIVER_CHECK(cuEventCreate(&end_order_ulpia, CU_EVENT_DEFAULT));
 
     setOrderLaunchedStatus(false);
     setOrderLaunchedStatusSrs(false);
+    setOrderLaunchedStatusUlpia(false);
+
+#if USE_ORDER_KERNEL_GRAPH
+    build_order_kernel_graphs();
+#endif
 }
 
 OrderEntity::~OrderEntity()
@@ -264,7 +276,13 @@ OrderEntity::~OrderEntity()
 
     CUDA_DRIVER_CHECK_NON_FATAL(cuMemFreeHost(order_kernel_config_params));
     CUDA_DRIVER_CHECK_NON_FATAL(cuMemFreeHost(order_kernel_config_params_srs));
+    CUDA_DRIVER_CHECK_NON_FATAL(cuMemFreeHost(order_kernel_config_params_ulpia));
     CUDA_DRIVER_CHECK_NON_FATAL(cuMemFreeHost(orderKernelConfigParamsCpuInitComms));
+
+    if (order_kernel_graph_exec_srs_) CUDA_DRIVER_CHECK_NON_FATAL(cuGraphExecDestroy(order_kernel_graph_exec_srs_));
+    if (order_kernel_graph_srs_)      CUDA_DRIVER_CHECK_NON_FATAL(cuGraphDestroy(order_kernel_graph_srs_));
+    if (order_kernel_graph_exec_ul_)  CUDA_DRIVER_CHECK_NON_FATAL(cuGraphExecDestroy(order_kernel_graph_exec_ul_));
+    if (order_kernel_graph_ul_)       CUDA_DRIVER_CHECK_NON_FATAL(cuGraphDestroy(order_kernel_graph_ul_));
 
     CUDA_DRIVER_CHECK_NON_FATAL(cuEventDestroy(start_idle));
     CUDA_DRIVER_CHECK_NON_FATAL(cuEventDestroy(start_order));
@@ -273,6 +291,116 @@ OrderEntity::~OrderEntity()
     CUDA_DRIVER_CHECK_NON_FATAL(cuEventDestroy(start_idle_srs));
     CUDA_DRIVER_CHECK_NON_FATAL(cuEventDestroy(start_order_srs));
     CUDA_DRIVER_CHECK_NON_FATAL(cuEventDestroy(end_order_srs));
+
+    CUDA_DRIVER_CHECK_NON_FATAL(cuEventDestroy(start_order_ulpia));
+    CUDA_DRIVER_CHECK_NON_FATAL(cuEventDestroy(end_order_ulpia));
+}
+
+
+void OrderEntity::build_order_kernel_graphs()
+{
+    PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+
+    CUDA_DRIVER_CHECK(cuCtxGetCurrent(&order_kernel_graph_ctx_));
+
+#if CUDA_VERSION >= 13040
+    // Early exit with an error if built with CTK >= 13.4 but running on an older driver (not recommended)
+    int driverVersion = 0;
+    CUDA_DRIVER_CHECK(cuDriverGetVersion(&driverVersion));
+    if(driverVersion < 13040)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "CUDA driver too old: it supports CUDA {}.{}, but this build (CUDA toolkit {}.{}) needs a driver supporting CUDA >= 13.4 for graph event record nodes associated with a context. Upgrade the driver or build with a CUDA < 13.4 toolkit.", driverVersion / 1000, (driverVersion % 1000) / 10, CUDA_VERSION / 1000, (CUDA_VERSION % 1000) / 10);
+        PHYDRIVER_THROW_EXCEPTIONS(EINVAL, "CUDA driver older than 13.4; order kernel graph event record nodes unsupported");
+    }
+#endif
+
+    // Helper: build a CUgraphNodeParams for an event-record node.
+    // Event handles are stable for the lifetime of OrderEntity so these nodes
+    // are built once with real events and never need cuGraphExecNodeSetParams.
+    auto make_event_node_params = [&](CUevent evt) {
+        CUgraphNodeParams p{};
+        p.type                 = CU_GRAPH_NODE_TYPE_EVENT_RECORD;
+        p.eventRecord.event    = evt;
+#if CUDA_VERSION >= 13040
+        p.eventRecord.ctx      = order_kernel_graph_ctx_;
+#endif
+        return p;
+    };
+
+    // Warmup kernel: no-arg placeholder for the kernel node.
+    // The real CUfunction, grid dims, and kernelParams are set each slot via
+    // cuGraphExecNodeSetParams before cuGraphLaunch.
+    // TODO: cuGraphExecNodeSetParams may trigger dynamic memory allocations on the
+    // first call when replacing the placeholder with the real kernel.
+    // Consider adjusting the kernel used during graph creation to avoid allocation
+    // in the critical path, if possible.
+    CUfunction warmup = pdctx->getGenericKernelFunctions().warmup_kernel;
+    auto kernel_p = make_kernel_node_params(warmup, 1, 1, 1, 1, 1, 1, 0, nullptr);
+
+    // kernel_write node: addr and value are stable across slots so this node is
+    // built once with real args and never needs cuGraphExecNodeSetParams.
+    // CUDA copies the parameter values from kernelParams at cuGraphAddNode time,
+    // so local vars below are fine.
+    CUfunction kw_func  = pdctx->getGenericKernelFunctions().kernel_write;
+    uint32_t   kw_value = 1;
+
+    // Build a 5-node linear graph for a given branch.
+    // Chain: [start_idle] → [start_order] → [kernel] → [end_order] → [kernel_write]
+    auto build_graph = [&](CUgraph& graph, CUgraphExec& exec,
+                           CUevent evt_idle, CUevent evt_order, CUevent evt_end,
+                           uint32_t* kw_addr,
+                           CUgraphNode& node_idle, CUgraphNode& node_order,
+                           CUgraphNode& node_kernel, CUgraphNode& node_end,
+                           CUgraphNode& node_kw) {
+        CUDA_DRIVER_CHECK(cuGraphCreate(&graph, 0));
+
+        auto p_idle  = make_event_node_params(evt_idle);
+        auto p_order = make_event_node_params(evt_order);
+        auto p_end   = make_event_node_params(evt_end);
+
+        void* kw_args[] = {&kw_addr, &kw_value};
+        auto p_kw = make_kernel_node_params(kw_func, 1, 1, 1, 1, 1, 1, 0, kw_args);
+
+#if CUDA_VERSION < 13040
+        if(pdctx->getUseGreenContexts() == 0)
+#endif
+        {
+            CUDA_DRIVER_CHECK(cuGraphAddNode(&node_idle,   graph, nullptr,     nullptr, 0, &p_idle));
+            CUDA_DRIVER_CHECK(cuGraphAddNode(&node_order,  graph, &node_idle,  nullptr, 1, &p_order));
+            CUDA_DRIVER_CHECK(cuGraphAddNode(&node_kernel, graph, &node_order, nullptr, 1, &kernel_p));
+            CUDA_DRIVER_CHECK(cuGraphAddNode(&node_end,    graph, &node_kernel,nullptr, 1, &p_end));
+            CUDA_DRIVER_CHECK(cuGraphAddNode(&node_kw,     graph, &node_end,   nullptr, 1, &p_kw));
+        }
+#if CUDA_VERSION < 13040
+        else
+        {
+            // If in green context mode, the graph only contains the order kernel, in order to avoid
+            // having event nodes in manually created graphs that may result in a perf. regression.
+            // kernel_write is also kept outside the graph, as it's preceded by an event record call.
+            CUDA_DRIVER_CHECK(cuGraphAddNode(&node_kernel, graph, nullptr, nullptr, 0, &kernel_p));
+        }
+#endif
+
+        CUDA_DRIVER_CHECK(cuGraphInstantiate(&exec, graph, 0));
+    };
+
+    build_graph(order_kernel_graph_srs_, order_kernel_graph_exec_srs_,
+                start_idle_srs, start_order_srs, end_order_srs,
+                (uint32_t*)start_cuphy_srs_cpu_h->addr(),
+                order_graph_event_node_start_idle_srs_,
+                order_graph_event_node_start_order_srs_,
+                order_kernel_graph_node_srs_,
+                order_graph_event_node_end_order_srs_,
+                order_graph_kernel_write_node_srs_);
+
+    build_graph(order_kernel_graph_ul_, order_kernel_graph_exec_ul_,
+                start_idle, start_order, end_order,
+                (uint32_t*)start_cuphy_cpu_h->addr(),
+                order_graph_event_node_start_idle_ul_,
+                order_graph_event_node_start_order_ul_,
+                order_kernel_graph_node_ul_,
+                order_graph_event_node_end_order_ul_,
+                order_graph_kernel_write_node_ul_);
 }
 
 phydriver_handle OrderEntity::getPhyDriverHandler(void) const
@@ -336,7 +464,8 @@ int OrderEntity::reserve(int32_t* cell_idx_list, uint8_t cell_idx_list_size, boo
         rx_pkts[cell_num]             = 0;
         eAxC_num[cell_num]            = 0;
         eAxC_prach_num[cell_num]      = 0;
-        eAxC_srs_num[cell_num]      = 0;
+        eAxC_srs_num[cell_num]        = 0;
+        eAxC_ulpia_num[cell_num]      = 0;
 
         // TODO FIXME HACK
         for(auto f : cell_ptr->geteAxCIdsPusch())
@@ -364,6 +493,32 @@ int OrderEntity::reserve(int32_t* cell_idx_list, uint8_t cell_idx_list_size, boo
         for(int tmp = eAxC_srs_num[cell_num]; tmp < MAX_AP_PER_SLOT_SRS; tmp++)
             ((uint16_t*)(eAxC_srs_map_gdr[cell_num]->addrh()))[tmp] = 0xFFFF;
 
+        if(ulpia_buffers_enabled_)
+        {
+            // Populate ULPI-A eAxC map from cell config
+            for(auto f : cell_ptr->geteAxCIdsUlpia())
+            {
+                // Cap against the layer extent the equalized IQ buffer was allocated with, not the
+                // SRS antenna-port cap. The kernel uses this map's index directly as the layer
+                // index into that buffer, so an entry past ORDER_KERNEL_ULPIA_MAX_LAYERS would
+                // address memory the allocation does not own. A profile can exceed it: the flat
+                // list is every group's representative plus members, so ulpi_default is 32.
+                if(eAxC_ulpia_num[cell_num] >= static_cast<int>(ORDER_KERNEL_ULPIA_MAX_LAYERS))
+                {
+                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                        "cell {} ULPI-A eAxC count exceeds the buffer layer extent ({}); extra IDs dropped",
+                        cell_id[cell_num], ORDER_KERNEL_ULPIA_MAX_LAYERS);
+                    break;
+                }
+                static_cast<uint16_t*>(eAxC_ulpia_map_gdr[cell_num]->addrh())[eAxC_ulpia_num[cell_num]] = f;
+                eAxC_ulpia_num[cell_num]++;
+            }
+            for(int tmp = eAxC_ulpia_num[cell_num]; tmp < MAX_AP_PER_SLOT_SRS; tmp++)
+            {
+                static_cast<uint16_t*>(eAxC_ulpia_map_gdr[cell_num]->addrh())[tmp] = 0xFFFF;
+            }
+        }
+
         NVLOGD_FMT(TAG,"cell_num({}),cell_id({})",cell_num,cell_id[cell_num]);
         cell_num++;
         cell_order_list[cell_order_list_size] = cell_idx;
@@ -388,9 +543,44 @@ void OrderEntity::release()
     mlock.unlock();
 }
 
-void OrderEntity::cleanup() {
+OrderEntity::RxCounts OrderEntity::readRxCounts(const int num_slot_cells)
+{
+    const nv::SrsCounters srs = srs_buffers_written ? nv::SrsCounters::Written : nv::SrsCounters::Reset;
+    return nv::snapshotRxCounts<UL_MAX_CELLS_PER_SLOT>(
+        std::max(num_slot_cells, cell_num), srs,
+        [this](nv::PuschCellCounters* dst, const std::size_t n) {
+            cell_counters_gdr->copyFromMapping(dst, 0, n * sizeof(nv::PuschCellCounters));
+        },
+        [this](nv::SrsCellCounters* dst, const std::size_t n) {
+            cell_counters_gdr->copyFromMapping(dst, kSrsCountersOffset, n * sizeof(nv::SrsCellCounters));
+        });
+}
+
+void OrderEntity::cleanup(const RxCounts& rx_counts) {
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
     int cell_idx;
+
+    // Only the SRS path of runOrder() and runOrderUlpia() write these buffers. When that path did
+    // not run, they still hold the values written below, so skip the GDR writes.
+    const bool reset_srs   = srs_buffers_written;
+    const bool reset_ulpia = ulpia_buffers_written;
+    const bool reset_rx_pkt_counts = (pdctx->getUlRxPktTracingLevel() != 0);
+
+    // Every counter read below comes from rx_counts, read by readRxCounts() before any GDR write
+    // of this release: a GDR read cannot pass posted GDR writes issued before it, so a read
+    // here would wait for the writes ahead of it to drain over PCIe.
+    nv::PuschCellCounters* const pusch_h = puschCountersH();
+    nv::SrsCellCounters* const   srs_h   = srsCountersH();
+
+    // Every metric updated below is a Prometheus counter, where the value is the increment. Adding 0
+    // leaves it unchanged, so skip those calls (lost PRBs are usually 0, and the SRS counts are 0 on
+    // slots without SRS).
+    const auto add_count = [](Cell* cell, const CellMetric metric, const uint64_t value) {
+        if(value != 0)
+        {
+            cell->updateMetric(metric, value);
+        }
+    };
 
     for(cell_idx=0;cell_idx<cell_num;cell_idx++)
     {
@@ -401,64 +591,105 @@ void OrderEntity::cleanup() {
             return;
         }
 
-        cell_ptr->updateMetric(CellMetric::kPrachLostPrbsTotal, prach_prbs_x_slot[cell_idx] - *((uint32_t*)ordered_prbs_prach[cell_idx]->addrh()));
-        cell_ptr->updateMetric(CellMetric::kPuschLostPrbsTotal, pusch_prbs_x_slot[cell_idx] - *((uint32_t*)ordered_prbs_pusch[cell_idx]->addrh()));
+        const nv::PuschCellCounters& pusch_counts = rx_counts.pusch[static_cast<std::size_t>(cell_idx)];
+        add_count(cell_ptr, CellMetric::kPrachLostPrbsTotal, prach_prbs_x_slot[cell_idx] - pusch_counts.ordered_prbs_prach);
+        add_count(cell_ptr, CellMetric::kPuschLostPrbsTotal, pusch_prbs_x_slot[cell_idx] - pusch_counts.ordered_prbs_pusch);
 
         if(cell_idx == 0) {
             NVLOGD_FMT(TAG,"[Order Kernel config Params After-1] pusch_eAxC_map({}),eAxC_pusch_num({})pusch_buffer({}),pusch_prb_x_slot({}),pusch_prb_stride({}),pusch_ordered_prbs({})",
                 (void*)order_kernel_config_params->pusch_eAxC_map[0],order_kernel_config_params->pusch_eAxC_num[0],(void*)order_kernel_config_params->pusch_buffer[0],
-                order_kernel_config_params->pusch_prb_x_slot[0],order_kernel_config_params->pusch_prb_stride[0],*((uint32_t*)ordered_prbs_pusch[0]->addrh()));
+                order_kernel_config_params->pusch_prb_x_slot[0],order_kernel_config_params->pusch_prb_stride[0],rx_counts.pusch[0].ordered_prbs_pusch);
             NVLOGD_FMT(TAG,"[Order Kernel config Params After-2] srs_eAxC_map({}),eAxC_srs_num({}),srs_buffer({}),srs_prb_x_slot({}),srs_prb_stride({}),srs_ordered_prbs({})",
                 (void*)order_kernel_config_params->srs_eAxC_map[0],order_kernel_config_params->srs_eAxC_num[0],(void*)order_kernel_config_params->srs_buffer[0],
                 order_kernel_config_params->srs_prb_x_slot[0],order_kernel_config_params->srs_prb_stride[0],*((uint32_t*)ordered_prbs_srs[0]->addrh()));
         }
 
-        cell_ptr->updateMetric(CellMetric::kEarlyUplanePackets, *((uint32_t*)early_rx_packets[cell_idx]->addrh()));
-        cell_ptr->updateMetric(CellMetric::kOnTimeUplanePackets, *((uint32_t*)on_time_rx_packets[cell_idx]->addrh()));
-        cell_ptr->updateMetric(CellMetric::kLateUplanePackets, *((uint32_t*)late_rx_packets[cell_idx]->addrh()));
+        add_count(cell_ptr, CellMetric::kEarlyUplanePackets, pusch_counts.early);
+        add_count(cell_ptr, CellMetric::kOnTimeUplanePackets, pusch_counts.on_time);
+        add_count(cell_ptr, CellMetric::kLateUplanePackets, pusch_counts.late);
 
-        ACCESS_ONCE(*((uint32_t*)early_rx_packets[cell_idx]->addrh())) = 0;
-        ACCESS_ONCE(*((uint32_t*)on_time_rx_packets[cell_idx]->addrh())) = 0;
-        ACCESS_ONCE(*((uint32_t*)late_rx_packets[cell_idx]->addrh())) = 0;
-        ACCESS_ONCE(*((uint32_t*)rx_packets_count[cell_idx]->addrh())) = 0;
-        ACCESS_ONCE(*((uint32_t*)rx_bytes_count[cell_idx]->addrh())) = 0;
-        ACCESS_ONCE(*((uint32_t*)rx_packets_dropped_count[cell_idx]->addrh())) = 0;
+        ACCESS_ONCE(pusch_h[cell_idx].early) = 0;
+        ACCESS_ONCE(pusch_h[cell_idx].on_time) = 0;
+        ACCESS_ONCE(pusch_h[cell_idx].late) = 0;
+        ACCESS_ONCE(pusch_h[cell_idx].dropped) = 0;
 
-        cell_ptr->updateMetric(CellMetric::kEarlyUplanePacketsSrs, *((uint32_t*)early_rx_packets_srs[cell_idx]->addrh()));
-        cell_ptr->updateMetric(CellMetric::kOnTimeUplanePacketsSrs, *((uint32_t*)on_time_rx_packets_srs[cell_idx]->addrh()));
-        cell_ptr->updateMetric(CellMetric::kLateUplanePacketsSrs, *((uint32_t*)late_rx_packets_srs[cell_idx]->addrh()));
+        const nv::SrsCellCounters& srs_counts = rx_counts.srs[static_cast<std::size_t>(cell_idx)];
+        add_count(cell_ptr, CellMetric::kEarlyUplanePacketsSrs, srs_counts.early);
+        add_count(cell_ptr, CellMetric::kOnTimeUplanePacketsSrs, srs_counts.on_time);
+        add_count(cell_ptr, CellMetric::kLateUplanePacketsSrs, srs_counts.late);
 
-        ACCESS_ONCE(*((uint32_t*)early_rx_packets_srs[cell_idx]->addrh())) = 0;
-        ACCESS_ONCE(*((uint32_t*)on_time_rx_packets_srs[cell_idx]->addrh())) = 0;
-        ACCESS_ONCE(*((uint32_t*)late_rx_packets_srs[cell_idx]->addrh())) = 0;
-        ACCESS_ONCE(*((uint32_t*)rx_packets_count_srs[cell_idx]->addrh())) = 0;
-        ACCESS_ONCE(*((uint32_t*)rx_bytes_count_srs[cell_idx]->addrh())) = 0;
-        ACCESS_ONCE(*((uint32_t*)rx_packets_dropped_count_srs[cell_idx]->addrh())) = 0;
+        if(reset_srs)
+        {
+            ACCESS_ONCE(srs_h[cell_idx].early) = 0;
+            ACCESS_ONCE(srs_h[cell_idx].on_time) = 0;
+            ACCESS_ONCE(srs_h[cell_idx].late) = 0;
+            ACCESS_ONCE(srs_h[cell_idx].rx_packets[0]) = 0;
+            ACCESS_ONCE(srs_h[cell_idx].rx_bytes[0]) = 0;
+            ACCESS_ONCE(srs_h[cell_idx].dropped) = 0;
+            ACCESS_ONCE(*((uint32_t*)start_cuphy_srs_gdr[cell_idx]->addrh()))  = 0;
+            ACCESS_ONCE(exitCondH(ExitCondKind::Srs)[cell_idx]) = ORDER_KERNEL_RUNNING;
+        }
         ACCESS_ONCE(*((uint32_t*)start_cuphy_gdr[cell_idx]->addrh()))  = 0;
         if(pdctx->cpuCommEnabled())
         {
-            ACCESS_ONCE(*((uint32_t*)order_kernel_exit_cond_gdr[cell_idx]->addrh())) = ORDER_KERNEL_IDLE;        
+            ACCESS_ONCE(exitCondH(ExitCondKind::Pusch)[cell_idx]) = ORDER_KERNEL_IDLE;        
         }
         else
         {
-            ACCESS_ONCE(*((uint32_t*)order_kernel_exit_cond_gdr[cell_idx]->addrh())) = ORDER_KERNEL_RUNNING;    
+            ACCESS_ONCE(exitCondH(ExitCondKind::Pusch)[cell_idx]) = ORDER_KERNEL_RUNNING;    
         }
-        ACCESS_ONCE(*((uint32_t*)start_cuphy_srs_gdr[cell_idx]->addrh()))  = 0;
-        ACCESS_ONCE(*((uint32_t*)order_kernel_srs_exit_cond_gdr[cell_idx]->addrh())) = ORDER_KERNEL_RUNNING;        
         ACCESS_ONCE(*((uint32_t*)start_cuphy_cpu_h->addr())) = 0;
         ACCESS_ONCE(*((uint32_t*)start_cuphy_srs_cpu_h->addr())) = 0;
-        for(int sym_idx=0;sym_idx<ORAN_PUSCH_SYMBOLS_X_SLOT;sym_idx++){
-            ACCESS_ONCE(*((uint32_t*)rx_packets_count[cell_idx]->addrh()+sym_idx))=0;
-            ACCESS_ONCE(*((uint32_t*)rx_bytes_count[cell_idx]->addrh()+sym_idx))=0;
-        }        
+        // The order kernels write the per-symbol packet/byte counts only when packet tracing is on
+        // (ul_rx_pkt_tracing_level), and the host reads them only then; with tracing off these
+        // 28 posted PCIe writes per cell would reset buffers nobody uses.
+        if(reset_rx_pkt_counts)
+        {
+            for(int sym_idx=0;sym_idx<ORAN_PUSCH_SYMBOLS_X_SLOT;sym_idx++){
+                ACCESS_ONCE(*((uint32_t*)rx_packets_count[cell_idx]->addrh()+sym_idx))=0;
+                ACCESS_ONCE(*((uint32_t*)rx_bytes_count[cell_idx]->addrh()+sym_idx))=0;
+            }
+        }
+        if(reset_ulpia)
+        {
+            ACCESS_ONCE(*static_cast<uint32_t*>(early_rx_packets_ulpia[cell_idx]->addrh()))              = 0;
+            ACCESS_ONCE(*static_cast<uint32_t*>(on_time_rx_packets_ulpia[cell_idx]->addrh()))            = 0;
+            ACCESS_ONCE(*static_cast<uint32_t*>(late_rx_packets_ulpia[cell_idx]->addrh()))               = 0;
+            ACCESS_ONCE(*static_cast<uint32_t*>(rx_packets_count_ulpia[cell_idx]->addrh()))              = 0;
+            ACCESS_ONCE(*static_cast<uint32_t*>(rx_bytes_count_ulpia[cell_idx]->addrh()))                = 0;
+            ACCESS_ONCE(*static_cast<uint32_t*>(rx_packets_dropped_count_ulpia[cell_idx]->addrh()))      = 0;
+            ACCESS_ONCE(*static_cast<uint32_t*>(next_slot_early_rx_packets_ulpia[cell_idx]->addrh()))    = 0;
+            ACCESS_ONCE(*static_cast<uint32_t*>(next_slot_on_time_rx_packets_ulpia[cell_idx]->addrh()))  = 0;
+            ACCESS_ONCE(*static_cast<uint32_t*>(next_slot_late_rx_packets_ulpia[cell_idx]->addrh()))     = 0;
+            ACCESS_ONCE(*static_cast<uint32_t*>(next_slot_rx_packets_count_ulpia[cell_idx]->addrh()))    = 0;
+            ACCESS_ONCE(*static_cast<uint32_t*>(next_slot_rx_bytes_count_ulpia[cell_idx]->addrh()))      = 0;
+            ACCESS_ONCE(static_cast<ulpia_cplane_rx_counts*>(cplane_rx_counts_ulpia[cell_idx]->addrh())->st9)  = 0;
+            ACCESS_ONCE(static_cast<ulpia_cplane_rx_counts*>(cplane_rx_counts_ulpia[cell_idx]->addrh())->st10) = 0;
+            ACCESS_ONCE(static_cast<ulpia_cplane_rx_counts*>(cplane_rx_counts_ulpia[cell_idx]->addrh())->st9_prbs) = 0;
+            ACCESS_ONCE(static_cast<ulpia_cplane_rx_counts*>(cplane_rx_counts_ulpia[cell_idx]->addrh())->st10_ues) = 0;
+            ACCESS_ONCE(exitCondH(ExitCondKind::Ulpia)[cell_idx])    = ORDER_KERNEL_RUNNING;
+            ACCESS_ONCE(*static_cast<uint32_t*>(start_cuphy_ulpia_gdr[cell_idx]->addrh()))               = 0;
+        }
+        st10_decoded_ulpia[cell_idx] = false;
     }
     for(int sym_idx=0;sym_idx<ORAN_PUSCH_SYMBOLS_X_SLOT;sym_idx++){
         ACCESS_ONCE(*((uint32_t*)sym_ord_done_mask_arr->addrh()+sym_idx))=0;
         ACCESS_ONCE(*((uint32_t*)num_order_cells_sym_mask_arr->addrh()+sym_idx))=0;
     }
-    
+    if(ulpia_buffers_enabled_)
+    {
+        ACCESS_ONCE(*aerial::casts::assume_cast<uint32_t>(start_cuphy_ulpia_cpu_h->addr())) = 0;
+    }
     setOrderLaunchedStatus(false);
     setOrderLaunchedStatusSrs(false);
+    setOrderLaunchedStatusUlpia(false);
+    noise_var_grp_written_ulpia = false;
+    // Cleared only here, after every cell's reset: the early return above leaves them set, so the
+    // next cleanup() still resets what this one skipped.
+    srs_buffers_written   = false;
+    ulpia_buffers_written = false;
+    srs_launch_unhealthy_.fill(0);
+    srs_skip_snapshot_ready_.store(false, std::memory_order_relaxed);
 }
 
 int OrderEntity::runOrder(
@@ -489,7 +720,8 @@ int OrderEntity::runOrder(
     uint8_t cell_count =0;
     CuphyOAM *oam = CuphyOAM::getInstance();
     t_ns t1 = Time::nowNs();
-    auto pcap_capture_cell_bitmask = oam->ul_pcap_arm_cell_bitmask.load();
+    const auto pcap_capture_cell_bitmask = oam->ul_pcap_arm_cell_bitmask.load();
+    uint64_t pcap_kernel_mask = 0;
     /////////////////////////////////////////////////////////////////
     ///////// Validate params before starting
     /////////////////////////////////////////////////////////////////
@@ -502,6 +734,11 @@ int OrderEntity::runOrder(
 
     if(srsCellMask)
     {
+        srs_buffers_written = true;
+        // Initialize only on the SRS path so a non-SRS-only runOrder() cannot clear a
+        // prior SRS launch snapshot before AGGR3 reads it.
+        srs_skip_snapshot_ready_.store(false, std::memory_order_relaxed);
+        srs_launch_unhealthy_.fill(0);
         memset(order_kernel_config_params_srs, 0, sizeof(orderKernelConfigParamsSrs_t));
         
         ACCESS_ONCE(*((int*)order_barrier_flag->addrh())) = 0;
@@ -510,6 +747,10 @@ int OrderEntity::runOrder(
         first_strm=pdctx->getUlOrderStreamSrsPd();
         
         NVLOGD_FMT(TAG, "Cell mask for SRS channel: {}", srsCellMask);
+        // Ping-pong mode 0 skips unhealthy cells via cell_health. OKTB and mode 1 still
+        // process IQ, so do not force a timeout IND from the launch snapshot there.
+        const bool srs_kernel_skips_unhealthy =
+            (!pdctx->enableOKTb()) && (pdctx->getUlOrderKernelMode() == 0);
         uint32_t fh_buf_slot_idx=pdctx->getConfigOkTbSrsNumSlots();
         NVLOGI_FMT(TAG,"[SRS]fh_buf_slot_idx:{} frameId:{} subframeId:{} slotId:{}",fh_buf_slot_idx,oran_ind.oframe_id_,oran_ind.osfid_,oran_ind.oslotid_);        
 
@@ -540,9 +781,14 @@ int OrderEntity::runOrder(
                 order_kernel_config_params_srs->cell_id[cell_count]=cell_ptr->getPhyId();
                 order_kernel_config_params_srs->ru_type[cell_count]=(int)cell_ptr->getRUType();
                 order_kernel_config_params_srs->cell_health[cell_count]=cell_ptr->isHealthySrs();
+                // Use the same health value sent to the kernel. Only record a skip when the
+                // selected SRS Order implementation actually exits early on unhealthy cells.
+                srs_launch_unhealthy_[static_cast<std::size_t>(cell_idx)] =
+                    static_cast<uint8_t>(srs_kernel_skips_unhealthy &&
+                                        !order_kernel_config_params_srs->cell_health[cell_count]);
 
                 order_kernel_config_params_srs->start_cuphy_d[cell_count]= (uint32_t*)start_cuphy_srs_gdr[cell_idx]->addrd();
-                order_kernel_config_params_srs->order_kernel_exit_cond_d[cell_count]=(uint32_t*)order_kernel_srs_exit_cond_gdr[cell_idx]->addrd();
+                order_kernel_config_params_srs->order_kernel_exit_cond_d[cell_count]=&exitCondD(ExitCondKind::Srs)[cell_idx];
 
                 order_kernel_config_params_srs->last_sem_idx_rx_h[cell_count]=cell_ptr->getLastRxSrsItem();
                 order_kernel_config_params_srs->last_sem_idx_order_h[cell_count]=cell_ptr->getLastOrderedSrsItem();
@@ -563,9 +809,9 @@ int OrderEntity::runOrder(
 
                 order_kernel_config_params_srs->done_shared[cell_count]=(uint8_t*)done_shared_srs[cell_idx]->addr();
 
-                order_kernel_config_params_srs->early_rx_packets[cell_count]=(uint32_t*)early_rx_packets_srs[cell_idx]->addrd();
-                order_kernel_config_params_srs->on_time_rx_packets[cell_count]=(uint32_t*)on_time_rx_packets_srs[cell_idx]->addrd();
-                order_kernel_config_params_srs->late_rx_packets[cell_count]=(uint32_t*)late_rx_packets_srs[cell_idx]->addrd();
+                order_kernel_config_params_srs->early_rx_packets[cell_count]=&srsCountersD()[cell_idx].early;
+                order_kernel_config_params_srs->on_time_rx_packets[cell_count]=&srsCountersD()[cell_idx].on_time;
+                order_kernel_config_params_srs->late_rx_packets[cell_count]=&srsCountersD()[cell_idx].late;
                 order_kernel_config_params_srs->next_slot_early_rx_packets[cell_count]=cell_ptr->getNextSlotEarlyRxPacketsSRS();
                 order_kernel_config_params_srs->next_slot_on_time_rx_packets[cell_count]=cell_ptr->getNextSlotOnTimeRxPacketsSRS();
                 order_kernel_config_params_srs->next_slot_late_rx_packets[cell_count]=cell_ptr->getNextSlotLateRxPacketsSRS();
@@ -593,9 +839,12 @@ int OrderEntity::runOrder(
                 }
                 else
                 {
-                    order_kernel_config_params_srs->rx_packets_count[cell_count]           = (uint32_t*)rx_packets_count_srs[cell_idx]->addrd();
-                    order_kernel_config_params_srs->rx_bytes_count[cell_count]             = (uint32_t*)rx_bytes_count_srs[cell_idx]->addrd();
-                    order_kernel_config_params_srs->rx_packets_dropped_count[cell_count]   = (uint32_t*)rx_packets_dropped_count_srs[cell_idx]->addrd();
+                    // With SRS packet tracing on, the kernel writes one word per symbol through these.
+                    static_assert(std::tuple_size_v<decltype(nv::SrsCellCounters::rx_packets)> >= ORAN_MAX_SYMBOLS &&
+                                  std::tuple_size_v<decltype(nv::SrsCellCounters::rx_bytes)> >= ORAN_MAX_SYMBOLS);
+                    order_kernel_config_params_srs->rx_packets_count[cell_count]           = srsCountersD()[cell_idx].rx_packets.data();
+                    order_kernel_config_params_srs->rx_bytes_count[cell_count]             = srsCountersD()[cell_idx].rx_bytes.data();
+                    order_kernel_config_params_srs->rx_packets_dropped_count[cell_count]   = &srsCountersD()[cell_idx].dropped;
                 }                
 
                 order_kernel_config_params_srs->rx_packets_ts[cell_count]=(uint64_t*)rx_packets_ts_srs[cell_idx]->addrd();
@@ -619,7 +868,8 @@ int OrderEntity::runOrder(
                 order_kernel_config_params_srs->srs_ordered_prbs[cell_count]=(uint32_t*)ordered_prbs_srs[cell_idx]->addrd();
                 order_kernel_config_params_srs->srs_start_sym[cell_count]=srs_start_symbol[cell_idx];
                 order_kernel_config_params_srs->order_kernel_last_timeout_error_time[cell_count]=(uint64_t*)cell_ptr->getOrderkernelSrsLastTimeoutErrorTimeItem();
-                DOCA_GPUNETIO_VOLATILE(((uint32_t*)(order_kernel_srs_exit_cond_gdr[cell_count]->addrh()))[0]) = ORDER_KERNEL_RUNNING;
+                // Arm the word the kernel polls: exit_cond_d[cell_count] above points at [cell_idx].
+                DOCA_GPUNETIO_VOLATILE(exitCondH(ExitCondKind::Srs)[cell_idx]) = ORDER_KERNEL_RUNNING;
                 
                 num_order_cells_srs++;
                 cell_count++;
@@ -658,14 +908,28 @@ int OrderEntity::runOrder(
         if(pdctx->enableOKTb())
         {
             pdctx->setConfigOkTbSrsNumSlots((fh_buf_slot_idx+1));
-        }        
+        }
+
+        // Snapshot is ready for AGGR3. Keep order_launched_srs after the completion
+        // event is queued so waitToStartGPUEvent() cannot race a future record.
+        srs_skip_snapshot_ready_.store(true, std::memory_order_release);
 
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         ///////// Start Order Kernel
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+#if !USE_ORDER_KERNEL_GRAPH
         CUDA_DRIVER_CHECK(cuEventRecord(start_idle_srs, first_strm));
         CUDA_DRIVER_CHECK(cuEventRecord(start_order_srs, first_strm));
+#else
+#if CUDA_VERSION < 13040
+        if(pdctx->getUseGreenContexts() != 0)
+        {
+            CUDA_DRIVER_CHECK(cuEventRecord(start_idle_srs, first_strm));
+            CUDA_DRIVER_CHECK(cuEventRecord(start_order_srs, first_strm));
+        }
+#endif
+#endif
 
         if(pdctx->enableOKTb())
         {
@@ -706,7 +970,9 @@ int OrderEntity::runOrder(
 
                                     /* SRS info */
                                     order_kernel_config_params_srs->srs_prb_x_slot,
-                                    num_order_cells_srs
+                                    num_order_cells_srs,
+                                    USE_ORDER_KERNEL_GRAPH ? order_kernel_graph_exec_srs_ : nullptr,
+                                    USE_ORDER_KERNEL_GRAPH ? order_kernel_graph_node_srs_ : nullptr
                                 ))
             {
                 NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, " Run ORDER {} error", getId());
@@ -832,7 +1098,9 @@ int OrderEntity::runOrder(
                                             0,
                                             0,
                                             /* SRS enable */
-                                            1
+                                            1,
+                                            USE_ORDER_KERNEL_GRAPH ? order_kernel_graph_exec_srs_ : nullptr,
+                                            USE_ORDER_KERNEL_GRAPH ? order_kernel_graph_node_srs_ : nullptr
                                         ))
                     {
                         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, " Run ORDER {} error", getId());
@@ -901,7 +1169,9 @@ int OrderEntity::runOrder(
                                         order_kernel_config_params_srs->srs_prb_stride,
                                         order_kernel_config_params_srs->srs_ordered_prbs,
                                         order_kernel_config_params_srs->srs_start_sym,
-                                        num_order_cells_srs
+                                        num_order_cells_srs,
+                                        USE_ORDER_KERNEL_GRAPH ? order_kernel_graph_exec_srs_ : nullptr,
+                                        USE_ORDER_KERNEL_GRAPH ? order_kernel_graph_node_srs_ : nullptr
                                     ))
                 {
                     NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, " Run ORDER {} error", getId());
@@ -911,13 +1181,31 @@ int OrderEntity::runOrder(
         }
 
 
-        CUDA_DRIVER_CHECK(cuEventRecord(end_order_srs, first_strm));       
+#if !USE_ORDER_KERNEL_GRAPH
+        CUDA_DRIVER_CHECK(cuEventRecord(end_order_srs, first_strm));
+#else
+#if CUDA_VERSION < 13040
+        if(pdctx->getUseGreenContexts() != 0)
+        {
+            CUDA_DRIVER_CHECK(cuEventRecord(end_order_srs, first_strm));
+        }
+#endif
+#endif
         // Notify CPU RX thread (can be replaced by cuEvent?)
         // gkf.kernel_write was resolved under ulMpsCtx
         // first_strm must be created under ulMpsCtx to ensure  context match is safe.
         const auto& gkf = pdctx->getGenericKernelFunctions();
-        launch_kernel_write(gkf.kernel_write, first_strm, (uint32_t*)start_cuphy_srs_cpu_h->addr(), 1);     
-        setOrderLaunchedStatusSrs(true);                       
+#if !USE_ORDER_KERNEL_GRAPH
+        launch_kernel_write(gkf.kernel_write, first_strm, (uint32_t*)start_cuphy_srs_cpu_h->addr(), 1);
+#else
+#if CUDA_VERSION < 13040
+        if(pdctx->getUseGreenContexts() != 0)
+        {
+            launch_kernel_write(gkf.kernel_write, first_strm, (uint32_t*)start_cuphy_srs_cpu_h->addr(), 1);
+        }
+#endif
+#endif
+        setOrderLaunchedStatusSrs(true);
     }
     
     if(nonSrsUlCellMask) //PUSCH/PUCCH/PRACH
@@ -968,7 +1256,7 @@ int OrderEntity::runOrder(
                     prach_prbs_x_slot[cell_count] = prachNumPrb[cell_idx];
 
                     orderKernelConfigParamsCpuInitComms->start_cuphy_d[cell_count]= (uint32_t*)start_cuphy_gdr[cell_idx]->addrd();
-                    orderKernelConfigParamsCpuInitComms->order_kernel_exit_cond_d[cell_count]=(uint32_t*)order_kernel_exit_cond_gdr[cell_idx]->addrd();
+                    orderKernelConfigParamsCpuInitComms->order_kernel_exit_cond_d[cell_count]=&exitCondD(ExitCondKind::Pusch)[cell_idx];
                     orderKernelConfigParamsCpuInitComms->last_sem_idx_order_h[cell_count]=cell_ptr->getLastOrderedItem();
                     rx_order_item = fhproxy->getRxOrderItemsPeer(cell_ptr->getPeerId());
                     if(rx_order_item == nullptr)
@@ -998,9 +1286,9 @@ int OrderEntity::runOrder(
 
                     orderKernelConfigParamsCpuInitComms->done_shared[cell_count]=(uint8_t*)done_shared[cell_idx]->addr();
 
-                    orderKernelConfigParamsCpuInitComms->early_rx_packets[cell_count]=(uint32_t*)early_rx_packets[cell_idx]->addrd();
-                    orderKernelConfigParamsCpuInitComms->on_time_rx_packets[cell_count]=(uint32_t*)on_time_rx_packets[cell_idx]->addrd();
-                    orderKernelConfigParamsCpuInitComms->late_rx_packets[cell_count]=(uint32_t*)late_rx_packets[cell_idx]->addrd();
+                    orderKernelConfigParamsCpuInitComms->early_rx_packets[cell_count]=&puschCountersD()[cell_idx].early;
+                    orderKernelConfigParamsCpuInitComms->on_time_rx_packets[cell_count]=&puschCountersD()[cell_idx].on_time;
+                    orderKernelConfigParamsCpuInitComms->late_rx_packets[cell_count]=&puschCountersD()[cell_idx].late;
                     orderKernelConfigParamsCpuInitComms->next_slot_early_rx_packets[cell_count]=cell_ptr->getNextSlotEarlyRxPackets();
                     orderKernelConfigParamsCpuInitComms->next_slot_on_time_rx_packets[cell_count]=cell_ptr->getNextSlotOnTimeRxPackets();
                     orderKernelConfigParamsCpuInitComms->next_slot_late_rx_packets[cell_count]=cell_ptr->getNextSlotLateRxPackets();
@@ -1025,7 +1313,7 @@ int OrderEntity::runOrder(
                     orderKernelConfigParamsCpuInitComms->pusch_prb_x_symbol[cell_count]=pusch_prbs_x_slot[cell_count];
                     orderKernelConfigParamsCpuInitComms->pusch_prb_x_symbol_x_antenna[cell_count]=pusch_prbs_x_slot[cell_count];
                     orderKernelConfigParamsCpuInitComms->pusch_prb_stride[cell_count]=cell_ptr->getPuschPrbStride();
-                    orderKernelConfigParamsCpuInitComms->pusch_ordered_prbs[cell_count]=(uint32_t*)ordered_prbs_pusch[cell_idx]->addrd();
+                    orderKernelConfigParamsCpuInitComms->pusch_ordered_prbs[cell_count]=&puschCountersD()[cell_idx].ordered_prbs_pusch;
 
                     orderKernelConfigParamsCpuInitComms->prach_eAxC_map[cell_count]=(uint16_t*)eAxC_prach_map_gdr[cell_idx]->addrd();
                     orderKernelConfigParamsCpuInitComms->prach_eAxC_num[cell_count]=eAxC_prach_num[cell_idx];
@@ -1037,13 +1325,14 @@ int OrderEntity::runOrder(
                     orderKernelConfigParamsCpuInitComms->prach_prb_x_symbol[cell_count]=prach_prbs_x_slot[cell_count];
                     orderKernelConfigParamsCpuInitComms->prach_prb_x_symbol_x_antenna[cell_count]=prach_prbs_x_slot[cell_count];
                     orderKernelConfigParamsCpuInitComms->prach_prb_stride[cell_count]=cell_ptr->getPrachPrbStride();
-                    orderKernelConfigParamsCpuInitComms->prach_ordered_prbs[cell_count]=(uint32_t*)ordered_prbs_prach[cell_idx]->addrd();
+                    orderKernelConfigParamsCpuInitComms->prach_ordered_prbs[cell_count]=&puschCountersD()[cell_idx].ordered_prbs_prach;
 
                     for(sym_idx=0;sym_idx<ORAN_PUSCH_SYMBOLS_X_SLOT;sym_idx++){
                         ACCESS_ONCE(*((uint32_t*)pusch_prb_symbol_map_gdr->addrh()+(cell_count*ORAN_PUSCH_SYMBOLS_X_SLOT)+sym_idx))=(uint32_t)pusch_prb_symbol_map[(cell_idx*ORAN_PUSCH_SYMBOLS_X_SLOT)+sym_idx];
                     }    
 
-                    DOCA_GPUNETIO_VOLATILE(((uint32_t*)(order_kernel_exit_cond_gdr[cell_count]->addrh()))[0]) = ORDER_KERNEL_IDLE;
+                    // Arm the word the kernel polls: exit_cond_d[cell_count] above points at [cell_idx].
+                    DOCA_GPUNETIO_VOLATILE(exitCondH(ExitCondKind::Pusch)[cell_idx]) = ORDER_KERNEL_IDLE;
 
                     num_order_cells_nonSrsUl++;
                     cell_count++;        
@@ -1064,12 +1353,29 @@ int OrderEntity::runOrder(
             orderKernelConfigParamsCpuInitComms->sym_ord_done_mask_arr=(uint32_t*)sym_ord_done_mask_arr->addrd();
             orderKernelConfigParamsCpuInitComms->num_order_cells_sym_mask_arr=(uint32_t*)num_order_cells_sym_mask_arr->addrd();
 
+            // CPU Order has no health-based SRS skip. Publish the initialized (all-zero)
+            // snapshot so AGGR3 does not wait for srs_skip_snapshot_ready_ on SINGLE_SECT.
+            if(pdctx->get_ru_type_for_srs_proc() == SINGLE_SECT_MODE)
+            {
+                srs_skip_snapshot_ready_.store(true, std::memory_order_release);
+            }
+
             ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
             ///////// Start Order Kernel
             ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+#if !USE_ORDER_KERNEL_GRAPH
             CUDA_DRIVER_CHECK(cuEventRecord(start_idle, first_strm));
             CUDA_DRIVER_CHECK(cuEventRecord(start_order, first_strm));
+#else
+#if CUDA_VERSION < 13040
+            if(pdctx->getUseGreenContexts() != 0)
+            {
+                CUDA_DRIVER_CHECK(cuEventRecord(start_idle, first_strm));
+                CUDA_DRIVER_CHECK(cuEventRecord(start_order, first_strm));
+            }
+#endif
+#endif
             if(launch_order_kernel_cpu_init_comms_single_subSlot(pdctx->getOrderKernelFunctions().order_kernel_cpu_init_comms_single_subSlot,
                                     first_strm,
                                     orderKernelConfigParamsCpuInitComms->start_cuphy_d, // Unblock cuPHY
@@ -1137,7 +1443,9 @@ int OrderEntity::runOrder(
                                     orderKernelConfigParamsCpuInitComms->prach_prb_x_symbol,
                                     orderKernelConfigParamsCpuInitComms->prach_prb_x_symbol_x_antenna, orderKernelConfigParamsCpuInitComms->prach_prb_stride,
                                     orderKernelConfigParamsCpuInitComms->prach_ordered_prbs,
-                                    num_order_cells_nonSrsUl
+                                    num_order_cells_nonSrsUl,
+                                    USE_ORDER_KERNEL_GRAPH ? order_kernel_graph_exec_ul_ : nullptr,
+                                    USE_ORDER_KERNEL_GRAPH ? order_kernel_graph_node_ul_ : nullptr
                                 ))
             {
                 NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, " Run ORDER {} error", getId());
@@ -1172,6 +1480,10 @@ int OrderEntity::runOrder(
                         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, " No cell for this ORDER {}", getId());
                         return EINVAL;
                     }
+                    if((pcap_capture_cell_bitmask & (1ULL << cell_ptr->getIdx())) != 0)
+                    {
+                        pcap_kernel_mask |= 1ULL << cell_count;
+                    }
                     if(
                         (buf_st_1[cell_idx] == nullptr || puschNumPrb[cell_idx] == 0) &&
                         ( (buf_st_3_o0[cell_idx] == nullptr && buf_st_3_o1[cell_idx] == nullptr && buf_st_3_o2[cell_idx] == nullptr && buf_st_3_o3[cell_idx] == nullptr) || prachNumPrb[cell_idx] == 0)
@@ -1203,7 +1515,7 @@ int OrderEntity::runOrder(
                     order_kernel_config_params->cell_health[cell_count]=cell_ptr->isHealthy();
 
                     order_kernel_config_params->start_cuphy_d[cell_count]= (uint32_t*)start_cuphy_gdr[cell_idx]->addrd();
-                    order_kernel_config_params->order_kernel_exit_cond_d[cell_count]=(uint32_t*)order_kernel_exit_cond_gdr[cell_idx]->addrd();
+                    order_kernel_config_params->order_kernel_exit_cond_d[cell_count]=&exitCondD(ExitCondKind::Pusch)[cell_idx];
 
                     order_kernel_config_params->last_sem_idx_rx_h[cell_count]=cell_ptr->getLastRxItem();
                     order_kernel_config_params->last_sem_idx_order_h[cell_count]=cell_ptr->getLastOrderedItem();
@@ -1225,9 +1537,9 @@ int OrderEntity::runOrder(
 
                     order_kernel_config_params->done_shared[cell_count]=(uint8_t*)done_shared[cell_idx]->addr();
 
-                    order_kernel_config_params->early_rx_packets[cell_count]=(uint32_t*)early_rx_packets[cell_idx]->addrd();
-                    order_kernel_config_params->on_time_rx_packets[cell_count]=(uint32_t*)on_time_rx_packets[cell_idx]->addrd();
-                    order_kernel_config_params->late_rx_packets[cell_count]=(uint32_t*)late_rx_packets[cell_idx]->addrd();
+                    order_kernel_config_params->early_rx_packets[cell_count]=&puschCountersD()[cell_idx].early;
+                    order_kernel_config_params->on_time_rx_packets[cell_count]=&puschCountersD()[cell_idx].on_time;
+                    order_kernel_config_params->late_rx_packets[cell_count]=&puschCountersD()[cell_idx].late;
                     order_kernel_config_params->next_slot_early_rx_packets[cell_count]=cell_ptr->getNextSlotEarlyRxPackets();
                     order_kernel_config_params->next_slot_on_time_rx_packets[cell_count]=cell_ptr->getNextSlotOnTimeRxPackets();
                     order_kernel_config_params->next_slot_late_rx_packets[cell_count]=cell_ptr->getNextSlotLateRxPackets();
@@ -1251,6 +1563,14 @@ int OrderEntity::runOrder(
                         order_kernel_config_params->srs_ordered_prbs[cell_count]=(uint32_t*)ordered_prbs_srs[cell_idx]->addrd();
                         order_kernel_config_params->srs_start_sym[cell_count]=srs_start_symbol[cell_idx];
                         order_kernel_config_params->order_kernel_last_timeout_error_time[cell_count]=(uint64_t*)cell_ptr->getOrderkernelSrsLastTimeoutErrorTimeItem();
+                        // Combined Order (mode 0 and mode 1) exits early for unhealthy cells.
+                        // Publish that skip for the SRS callback (no dedicated SRS Order path).
+                        if((srsNumPrb[cell_idx] > 0) && (!pdctx->enableOKTb()) &&
+                           ((pdctx->getUlOrderKernelMode() == 0) || (pdctx->getUlOrderKernelMode() == 1)))
+                        {
+                            srs_launch_unhealthy_[static_cast<std::size_t>(cell_idx)] =
+                                static_cast<uint8_t>(!order_kernel_config_params->cell_health[cell_count]);
+                        }
                     }
 
                     if(pdctx->enableOKTb())
@@ -1281,7 +1601,7 @@ int OrderEntity::runOrder(
                     {
                         order_kernel_config_params->rx_packets_count[cell_count]=(uint32_t*)rx_packets_count[cell_idx]->addrd();
                         order_kernel_config_params->rx_bytes_count[cell_count]=(uint32_t*)rx_bytes_count[cell_idx]->addrd();
-                        order_kernel_config_params->rx_packets_dropped_count[cell_count]=(uint32_t*)rx_packets_dropped_count[cell_idx]->addrd();
+                        order_kernel_config_params->rx_packets_dropped_count[cell_count]=&puschCountersD()[cell_idx].dropped;
                     }          
 
                     order_kernel_config_params->slot_start[cell_count]=slot_start[cell_idx].count();
@@ -1301,7 +1621,7 @@ int OrderEntity::runOrder(
                     order_kernel_config_params->pusch_prb_x_symbol_x_antenna[cell_count]=pusch_prbs_x_slot[cell_count];
                     order_kernel_config_params->pusch_prb_stride[cell_count]=cell_ptr->getPuschPrbStride();
 
-                    order_kernel_config_params->pusch_ordered_prbs[cell_count]=(uint32_t*)ordered_prbs_pusch[cell_idx]->addrd();
+                    order_kernel_config_params->pusch_ordered_prbs[cell_count]=&puschCountersD()[cell_idx].ordered_prbs_pusch;
 
                     order_kernel_config_params->prach_eAxC_map[cell_count]=(uint16_t*)eAxC_prach_map_gdr[cell_idx]->addrd();
 
@@ -1315,7 +1635,7 @@ int OrderEntity::runOrder(
                     order_kernel_config_params->prach_prb_x_symbol_x_antenna[cell_count]=prachNumPrb[cell_count];
                     order_kernel_config_params->prach_prb_stride[cell_count]=cell_ptr->getPrachPrbStride();
 
-                    order_kernel_config_params->prach_ordered_prbs[cell_count]=(uint32_t*)ordered_prbs_prach[cell_idx]->addrd();
+                    order_kernel_config_params->prach_ordered_prbs[cell_count]=&puschCountersD()[cell_idx].ordered_prbs_prach;
                     order_kernel_config_params->order_kernel_last_timeout_error_time[cell_count]=(uint64_t*)cell_ptr->getOrderkernelLastTimeoutErrorTimeItem();
 
                     for(sym_idx=0;sym_idx<ORAN_PUSCH_SYMBOLS_X_SLOT;sym_idx++){
@@ -1323,7 +1643,8 @@ int OrderEntity::runOrder(
                         if(pdctx->enableOKTb())
                             pdctx->getOkTbConfig(cell_idx)->pusch_prb_symbol_map[fh_buf_slot_idx%MAX_UL_SLOTS_OK_TB][sym_idx]=(uint32_t)pusch_prb_symbol_map[(cell_idx*ORAN_PUSCH_SYMBOLS_X_SLOT)+sym_idx];                            
                     }
-                    DOCA_GPUNETIO_VOLATILE(((uint32_t*)(order_kernel_exit_cond_gdr[cell_count]->addrh()))[0]) = ORDER_KERNEL_RUNNING;
+                    // Arm the word the kernel polls: exit_cond_d[cell_count] above points at [cell_idx].
+                    DOCA_GPUNETIO_VOLATILE(exitCondH(ExitCondKind::Pusch)[cell_idx]) = ORDER_KERNEL_RUNNING;
 
                     num_order_cells_nonSrsUl++;
                     cell_count++;
@@ -1352,12 +1673,28 @@ int OrderEntity::runOrder(
                 pdctx->setConfigOkTbNumSlots((fh_buf_slot_idx+1));
             }
 
+            // SINGLE_SECT combined Order also carries SRS skip state for AGGR3.
+            if(pdctx->get_ru_type_for_srs_proc() == SINGLE_SECT_MODE)
+            {
+                srs_skip_snapshot_ready_.store(true, std::memory_order_release);
+            }
+
             ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
             ///////// Start Order Kernel
             ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+#if !USE_ORDER_KERNEL_GRAPH
             CUDA_DRIVER_CHECK(cuEventRecord(start_idle, first_strm));
             CUDA_DRIVER_CHECK(cuEventRecord(start_order, first_strm));
+#else
+#if CUDA_VERSION < 13040
+            if(pdctx->getUseGreenContexts() != 0)
+            {
+                CUDA_DRIVER_CHECK(cuEventRecord(start_idle, first_strm));
+                CUDA_DRIVER_CHECK(cuEventRecord(start_order, first_strm));
+            }
+#endif
+#endif
 
             if(pdctx->enableOKTb())
             {
@@ -1396,7 +1733,9 @@ int OrderEntity::runOrder(
                                             order_kernel_config_params->prach_prb_x_slot,
                                             prachSectionId_o0, prachSectionId_o1, prachSectionId_o2, prachSectionId_o3,
                                             nullptr,
-                                            num_order_cells_nonSrsUl
+                                            num_order_cells_nonSrsUl,
+                                            USE_ORDER_KERNEL_GRAPH ? order_kernel_graph_exec_ul_ : nullptr,
+                                            USE_ORDER_KERNEL_GRAPH ? order_kernel_graph_node_ul_ : nullptr
                                         ))
                     {
                         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, " Run ORDER {} error", getId());
@@ -1514,28 +1853,51 @@ int OrderEntity::runOrder(
                                             order_kernel_config_params->pcap_buffer,
                                             order_kernel_config_params->pcap_buffer_ts,
                                             order_kernel_config_params->pcap_buffer_index,
-                                            (uint8_t)pdctx->get_ul_pcap_capture_enable(),
-                                            pcap_capture_cell_bitmask,
+                                            // Avoid any PCAP overhead unless at least one cell is armed.
+                                            static_cast<uint8_t>(pdctx->get_ul_pcap_capture_enable() &&
+                                                                pcap_kernel_mask != 0),
+                                            pcap_kernel_mask,
                                             (uint16_t)pdctx->get_ul_pcap_capture_mtu(),
-                                            srs_mode
+                                            srs_mode,
+                                            USE_ORDER_KERNEL_GRAPH ? order_kernel_graph_exec_ul_ : nullptr,
+                                            USE_ORDER_KERNEL_GRAPH ? order_kernel_graph_node_ul_ : nullptr
                                         ))
                     {
                         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, " Run ORDER {} error", getId());
                         return EINVAL;
-                    }            
-            }            
-        }                    
+                    }
+            }
+        }
             
+#if !USE_ORDER_KERNEL_GRAPH
         CUDA_DRIVER_CHECK(cuEventRecord(end_order, first_strm));
+#else
+#if CUDA_VERSION < 13040
+        if(pdctx->getUseGreenContexts() != 0)
+        {
+            CUDA_DRIVER_CHECK(cuEventRecord(end_order, first_strm));
+        }
+#endif
+#endif
         // Notify CPU RX thread (can be replaced by cuEvent?)
         // gkf.kernel_write was resolved under ulMpsCtx
         // first_strm must be created under ulMpsCtx to ensure  context match is safe.
         const auto& gkf = pdctx->getGenericKernelFunctions();
+#if !USE_ORDER_KERNEL_GRAPH
         launch_kernel_write(gkf.kernel_write, first_strm, (uint32_t*)start_cuphy_cpu_h->addr(), 1);
+#else
+#if CUDA_VERSION < 13040
+        if(pdctx->getUseGreenContexts() != 0)
+        {
+            launch_kernel_write(gkf.kernel_write, first_strm, (uint32_t*)start_cuphy_cpu_h->addr(), 1);
+        }
+#endif
+#endif
         setOrderLaunchedStatus(true);
-	if (pdctx->get_ru_type_for_srs_proc() == SINGLE_SECT_MODE) {
+        if(pdctx->get_ru_type_for_srs_proc() == SINGLE_SECT_MODE)
+        {
             setOrderLaunchedStatusSrs(true);
-	}
+        }
     }
 
     return 0;
@@ -1567,20 +1929,419 @@ void  OrderEntity::setOrderLaunchedStatus(bool val)
 
 bool   OrderEntity::getOrderLaunchedStatusSrs() 
 {
-    return order_launched_srs;
+    return order_launched_srs.load(std::memory_order_acquire);
 }
 void  OrderEntity::setOrderLaunchedStatusSrs(bool val)
 {
-    // Record the time the SRS launch flag transitions to true (0 when reset) so
-    // a waitOrderLaunchedSrs timeout can report whether the producer launched
-    // late, never, or before the consumer began waiting. Best-effort diagnostic
-    // only: the relaxed store does not synchronize with the order_launched_srs
-    // flag, so another thread may observe the flag update before this timestamp.
-    // Relaxed is intentional to keep the hot path cheap; the timeout reader (also
-    // relaxed) tolerates a stale/0 value.
+    // Timestamp is best-effort only (relaxed). The launch flag is a release store
+    // published after the Order completion event is queued (for waitToStartGPUEvent).
+    // SRS skip-state visibility uses srs_skip_snapshot_ready_ instead.
     order_launched_srs_tsc_ns.store(val ? static_cast<uint64_t>(Time::nowNs().count()) : 0,
                                     std::memory_order_relaxed);
-    order_launched_srs=val;
+    order_launched_srs.store(val, std::memory_order_release);
+}
+
+bool OrderEntity::getOrderLaunchedStatusUlpia()
+{
+    return order_launched_ulpia;
+}
+
+void OrderEntity::setOrderLaunchedStatusUlpia(bool val)
+{
+    order_launched_ulpia_tsc_ns.store(val ? static_cast<uint64_t>(Time::nowNs().count()) : 0,
+                                     std::memory_order_relaxed);
+    order_launched_ulpia = val;
+}
+
+int OrderEntity::waitOrderLaunchedUlpia(int wait_ns)
+{
+    t_ns start_t = Time::nowNs();
+    t_ns threshold_t = t_ns(wait_ns);
+
+    while(!order_launched_ulpia)
+    {
+        if(Time::nowNs() - start_t > threshold_t)
+        {
+            uint64_t launch_ns     = order_launched_ulpia_tsc_ns.load(std::memory_order_relaxed);
+            const auto wait_start_ns = static_cast<uint64_t>(start_t.count());
+            const auto now_ns        = static_cast<uint64_t>(Time::nowNs().count());
+            // Warning, not error: the ULPI-A order kernel is an additional task
+            // (TaskUL1AggrOrderkernel3) that can be dropped independently of its consumer, so
+            // a cell stopping mid-slot leaves in-flight maps waiting on a launch that will
+            // never come. The caller handles that by ending the slot cleanly. Measured: this
+            // fires only within ~3 ms of a cell stop, never in steady state.
+            NVLOGW_FMT(TAG,
+                "Order kernel Object {} waiting for more than {} ns for ULPI-A Order kernel launch "
+                "(ulpia_order_launch_ts_ns={} (0=never launched this slot), wait_start_ts_ns={}, now_ts_ns={}, waited_ns={})",
+                getId(), wait_ns, launch_ns, wait_start_ns, now_ns, now_ns - wait_start_ns);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+uint32_t OrderEntity::getOrderUlpiaExitCondition(int cell_idx)
+{
+    return DOCA_GPUNETIO_VOLATILE(exitCondH(ExitCondKind::Ulpia)[cell_idx]);
+}
+
+
+void OrderEntity::getOrderUlpiaSlotAlign(int cell_idx, uint32_t& next_slot, uint32_t& dropped)
+{
+    next_slot = DOCA_GPUNETIO_VOLATILE(static_cast<uint32_t*>(next_slot_rx_packets_count_ulpia[cell_idx]->addrh())[0]);
+    dropped   = DOCA_GPUNETIO_VOLATILE(static_cast<uint32_t*>(rx_packets_dropped_count_ulpia[cell_idx]->addrh())[0]);
+}
+
+ulpia_cplane_rx_counts OrderEntity::getOrderUlpiaCplaneRx(int cell_idx)
+{
+    const auto* counts = static_cast<const ulpia_cplane_rx_counts*>(cplane_rx_counts_ulpia[cell_idx]->addrh());
+    return ulpia_cplane_rx_counts{.st9      = DOCA_GPUNETIO_VOLATILE(counts->st9),
+                                  .st10     = DOCA_GPUNETIO_VOLATILE(counts->st10),
+                                  .st9_prbs = DOCA_GPUNETIO_VOLATILE(counts->st9_prbs),
+                                  .st10_ues = DOCA_GPUNETIO_VOLATILE(counts->st10_ues)};
+}
+
+const ulpia_st10_ue_meas* OrderEntity::getOrderUlpiaSt10Meas(int cell_idx)
+{
+    if(!st10_decoded_ulpia[cell_idx])
+    {
+        return nullptr;
+    }
+    return aerial::casts::assume_cast<ulpia_st10_ue_meas>(static_cast<const void*>(st10_meas_ulpia[cell_idx]->addrh()));
+}
+
+float* OrderEntity::getUlpiaNoiseVarGrpD() const
+{
+    return noise_var_grp_written_ulpia ? static_cast<float*>(noise_var_grp_ulpia->addrd()) : nullptr;
+}
+
+const float* OrderEntity::getUlpiaNoiseVarGrpH() const
+{
+    return noise_var_grp_written_ulpia
+               ? aerial::casts::assume_cast<float>(static_cast<const void*>(noise_var_grp_ulpia->addrh()))
+               : nullptr;
+}
+
+void OrderEntity::getOrderUlpiaRxStats(int cell_idx, uint32_t& early, uint32_t& on_time,
+                                       uint32_t& late, uint32_t& total)
+{
+    early   = DOCA_GPUNETIO_VOLATILE(static_cast<uint32_t*>(early_rx_packets_ulpia[cell_idx]->addrh())[0]);
+    on_time = DOCA_GPUNETIO_VOLATILE(static_cast<uint32_t*>(on_time_rx_packets_ulpia[cell_idx]->addrh())[0]);
+    late    = DOCA_GPUNETIO_VOLATILE(static_cast<uint32_t*>(late_rx_packets_ulpia[cell_idx]->addrh())[0]);
+    total   = DOCA_GPUNETIO_VOLATILE(static_cast<uint32_t*>(rx_packets_count_ulpia[cell_idx]->addrh())[0]);
+}
+
+void OrderEntity::getOrderUlpiaRxTsSpan(int cell_idx, uint64_t& earliest, uint64_t& latest)
+{
+    earliest = DOCA_GPUNETIO_VOLATILE(static_cast<uint64_t*>(rx_packets_ts_earliest_ulpia[cell_idx]->addrh())[0]);
+    latest   = DOCA_GPUNETIO_VOLATILE(static_cast<uint64_t*>(rx_packets_ts_latest_ulpia[cell_idx]->addrh())[0]);
+}
+
+int OrderEntity::runOrderUlpia(
+    slot_command_api::oran_slot_ind oran_ind,
+    const uint32_t* ulpiaNumPrb,
+    uint8_t** buf_ulpia,
+    std::array<t_ns, UL_MAX_CELLS_PER_SLOT>& slot_start,
+    std::array<uint64_t, UL_MAX_CELLS_PER_SLOT>& ta4_min_ns_ulpia,
+    std::array<uint64_t, UL_MAX_CELLS_PER_SLOT>& ta4_max_ns_ulpia,
+    const std::array<ulpia_cplane_slot_inputs, UL_MAX_CELLS_PER_SLOT>& cplane_inputs,
+    [[maybe_unused]] uint8_t num_order_cells,
+    uint32_t ulpiaCellMask)
+{
+    if(ulpiaCellMask == 0)
+    {
+        return 0;
+    }
+    if(!ulpia_buffers_enabled_)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "ULPI-A work requested without initialized ULPI-A buffers");
+        return EINVAL;
+    }
+    ulpia_buffers_written = true;
+
+    PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+    const auto& okf = pdctx->getOrderKernelFunctions();
+    const auto& gkf = pdctx->getGenericKernelFunctions();
+
+    memset(order_kernel_config_params_ulpia, 0, sizeof(orderKernelConfigParamsUlpia_t));
+    st10_decoded_ulpia.fill(false);
+    noise_var_grp_written_ulpia = false;
+
+    ACCESS_ONCE(*static_cast<int*>(order_barrier_flag->addrh())) = 0;
+    order_kernel_config_params_ulpia->barrier_flag = static_cast<int*>(order_barrier_flag->addrd());
+
+    // Launch every ULPI-A order kernel on ONE stream, exactly as the non-SRS ping-pong
+    // kernel does (stream_order_pd).
+    //
+    // The kernel hands its semaphore cursors to its successor through host memory: it reads
+    // last_sem_idx_{rx,order}_h at launch and writes them back at exit, and it leaves the next
+    // slot's batches unreleased (the next_slot_* baton) so the successor finds them intact.
+    // That handoff has no synchronisation of its own -- it is correct only if kernel N has
+    // finished and written its cursor back before kernel N+1 reads it. Ping-pong gets that
+    // for free from CUDA stream order on its single stream.
+    //
+    // ULPI-A previously round-robined across a pool of streams so that a kernel which found no
+    // data would not hold up the next launch. That silently removed the only ordering the
+    // handoff relies on. At two UL workers a 2.2 ms blocking CPU wait happened to restore it; at
+    // three, kernel N+1 started while N was still running, read a stale cursor, and the two
+    // drained each other's batches (measured: two ULPI-A slots in flight at once, and affected
+    // kernels timing out short of their PRB gate with every received packet on time).
+    //
+    // The concern the round-robin addressed -- one empty slot holding the stream -- is instead
+    // bounded by the ULPI-A order timeouts, which are set to the Ta4_up window plus a small
+    // delta: a packet arriving after the window closes is late and unusable anyway, so a long
+    // timeout buys nothing and a short one keeps the next kernel from waiting.
+    cudaStream_t first_strm = pdctx->getUlOrderStreamUlpiaPd(0); // single stream
+
+    int cell_count = 0;
+    // slot_cell_list maps compacted kernel index → original cell_idx for OK-TB.
+    // Kept local because unhealthy cells are skipped here but appear in the
+    // reserve()-time cell_order_list, making the two lists differ in length.
+    int slot_cell_list[UL_MAX_CELLS_PER_SLOT] = {};
+    // Mask bits are OrderEntity ordinals, the index reserve() used for cell_id[] and the
+    // per-cell GDR arrays. Walk the whole array: a bit can sit past the ULPI cell count
+    // when earlier ordinals are non-ULPI cells.
+    for(int cell_idx = 0; cell_idx < UL_MAX_CELLS_PER_SLOT; cell_idx++)
+    {
+        if(!(ulpiaCellMask & (1U << cell_idx)))
+        {
+            continue;
+        }
+
+        // Same index space as eAxC_ulpia_map_gdr[] and the other per-cell arrays, which reserve()
+        // fills by cell_id[]; Cell::getIdx() differs once a slot holds a subset of the cells.
+        auto* cell_ptr = pdctx->getCellById(cell_id[cell_idx]);
+        if(cell_ptr == nullptr || !cell_ptr->isHealthyUlpia())
+        {
+            continue;
+        }
+
+        order_kernel_config_params_ulpia->rxq_info_gpu[cell_count]      = cell_ptr->docaGetRxqInfoUlpia()->eth_rxq_gpu;
+        order_kernel_config_params_ulpia->sem_gpu[cell_count]           = cell_ptr->docaGetRxqInfoUlpia()->sem_gpu;
+        order_kernel_config_params_ulpia->sem_gpu_aerial_fh[cell_count] = cell_ptr->docaGetRxqInfoUlpia()->sem_gpu_aerial_fh;
+        order_kernel_config_params_ulpia->sem_order_num[cell_count]     = cell_ptr->docaGetSemNumUlpia();
+
+        order_kernel_config_params_ulpia->cell_id[cell_count]     = cell_ptr->getPhyId();
+        order_kernel_config_params_ulpia->ru_type[cell_count]     = static_cast<int>(cell_ptr->getRUType());
+        order_kernel_config_params_ulpia->cell_health[cell_count] = cell_ptr->isHealthyUlpia();
+
+        order_kernel_config_params_ulpia->comp_meth[cell_count] = static_cast<int>(cell_ptr->getULPIACompMeth());
+        order_kernel_config_params_ulpia->bit_width[cell_count] = static_cast<int>(cell_ptr->getULPIABitWidth());
+        order_kernel_config_params_ulpia->beta[cell_count]      = cell_ptr->getBetaUlPowerScaling();
+
+        order_kernel_config_params_ulpia->start_cuphy_d[cell_count]           = static_cast<uint32_t*>(start_cuphy_ulpia_gdr[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->order_kernel_exit_cond_d[cell_count] = &exitCondD(ExitCondKind::Ulpia)[cell_idx];
+
+        order_kernel_config_params_ulpia->last_sem_idx_rx_h[cell_count]    = cell_ptr->getLastRxUlpiaItem();
+        order_kernel_config_params_ulpia->last_sem_idx_order_h[cell_count] = cell_ptr->getLastOrderedUlpiaItem();
+
+        order_kernel_config_params_ulpia->slot_start[cell_count]           = slot_start[cell_idx].count();
+        order_kernel_config_params_ulpia->ta4_min_ns_ulpia[cell_count]     = ta4_min_ns_ulpia[cell_idx];
+        order_kernel_config_params_ulpia->ta4_max_ns_ulpia[cell_count]     = ta4_max_ns_ulpia[cell_idx];
+        order_kernel_config_params_ulpia->slot_duration[cell_count]        = cell_ptr->getTtiNsFromMu(cell_ptr->getMu());
+        order_kernel_config_params_ulpia->timeout_no_pkt_ns[cell_count]    = pdctx->getUlOrderTimeoutGPUUlpia();
+        order_kernel_config_params_ulpia->timeout_first_pkt_ns[cell_count] = pdctx->getUlOrderTimeoutFirstPktGPUUlpia();
+
+        order_kernel_config_params_ulpia->next_slot_num_prb_ch1[cell_count] = cell_ptr->getNextSlotNumPrbUlpia();
+        order_kernel_config_params_ulpia->ulpia_eAxC_map[cell_count] = static_cast<uint16_t*>(eAxC_ulpia_map_gdr[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->ulpia_eAxC_num[cell_count] = eAxC_ulpia_num[cell_idx];
+        order_kernel_config_params_ulpia->ulpia_buffer[cell_count]   = buf_ulpia[cell_idx];
+        order_kernel_config_params_ulpia->ulpia_prb_x_slot[cell_count]  = static_cast<int>(ulpiaNumPrb[cell_idx]);
+        order_kernel_config_params_ulpia->ulpia_prb_stride[cell_count]  = cell_ptr->getUlpiaPrbStride();
+        // The caller already gives the whole-slot target: each UE group's PRBs x symbols x
+        // layers (PhyPuschAggr::getPuschUlpiaExpectedUplanePrbs()), or countPuschPucchPrbs()
+        // when the cell has no UE group. So it is used directly. Multiplying by the eAxC count
+        // or by ORAN_PUSCH_SYMBOLS_X_SLOT here would double-count and make the gate unsatisfiable.
+        order_kernel_config_params_ulpia->expected_uplane_prbs[cell_count] =
+            ulpiaNumPrb[cell_idx];
+
+        order_kernel_config_params_ulpia->early_rx_packets[cell_count]        = static_cast<uint32_t*>(early_rx_packets_ulpia[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->on_time_rx_packets[cell_count]      = static_cast<uint32_t*>(on_time_rx_packets_ulpia[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->late_rx_packets[cell_count]         = static_cast<uint32_t*>(late_rx_packets_ulpia[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->rx_packets_count[cell_count]        = static_cast<uint32_t*>(rx_packets_count_ulpia[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->rx_bytes_count[cell_count]          = static_cast<uint32_t*>(rx_bytes_count_ulpia[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->rx_packets_dropped_count[cell_count] = static_cast<uint32_t*>(rx_packets_dropped_count_ulpia[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->rx_packets_ts_earliest[cell_count]  = static_cast<uint64_t*>(rx_packets_ts_earliest_ulpia[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->rx_packets_ts_latest[cell_count]    = static_cast<uint64_t*>(rx_packets_ts_latest_ulpia[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->next_slot_early_rx_packets[cell_count]   = static_cast<uint32_t*>(next_slot_early_rx_packets_ulpia[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->next_slot_on_time_rx_packets[cell_count] = static_cast<uint32_t*>(next_slot_on_time_rx_packets_ulpia[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->next_slot_late_rx_packets[cell_count]    = static_cast<uint32_t*>(next_slot_late_rx_packets_ulpia[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->next_slot_rx_packets_count[cell_count]   = static_cast<uint32_t*>(next_slot_rx_packets_count_ulpia[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->next_slot_rx_bytes_count[cell_count]     = static_cast<uint32_t*>(next_slot_rx_bytes_count_ulpia[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->cplane_rx_counts[cell_count]           = static_cast<ulpia_cplane_rx_counts*>(cplane_rx_counts_ulpia[cell_idx]->addrd());
+        order_kernel_config_params_ulpia->next_slot_cplane_rx_counts[cell_count] = cell_ptr->getNextSlotCplaneRxUlpia();
+        const ulpia_cplane_slot_inputs& in = cplane_inputs[cell_idx];
+        order_kernel_config_params_ulpia->reeinv_ulpia[cell_count]         = in.reeinv;
+        order_kernel_config_params_ulpia->reeinv_n_layers[cell_count]    = in.n_layers;
+        order_kernel_config_params_ulpia->reeinv_n_dmrs_syms[cell_count] = in.n_dmrs_syms;
+        order_kernel_config_params_ulpia->expected_st9_prbs[cell_count]  = (in.reeinv != nullptr) ? in.expected_prbs : 0U;
+        order_kernel_config_params_ulpia->st9_sinr_scale[cell_count]     = in.sinr_scale;
+        order_kernel_config_params_ulpia->st9_carrier_num_prb[cell_count] = in.carrier_num_prb;
+        // The cell's UE groups for the post-EQ noise. Only a cell that decodes ST9 gets values.
+        const uint32_t n_noise_ranges = (in.reeinv != nullptr) ? std::min(in.n_noise_ranges, ULPIA_NOISE_MAX_RANGES) : 0U;
+        order_kernel_config_params_ulpia->noise_n_ranges[cell_count] = n_noise_ranges;
+        std::copy_n(in.noise_ranges, n_noise_ranges, order_kernel_config_params_ulpia->noise_ranges[cell_count]);
+        if(in.st10_decode)
+        {
+            // Only a healthy cell's kernel clears and writes the records; the health value is the
+            // one the kernel gets.
+            st10_decoded_ulpia[cell_idx] = order_kernel_config_params_ulpia->cell_health[cell_count];
+            order_kernel_config_params_ulpia->st10_meas[cell_count]         = static_cast<ulpia_st10_ue_meas*>(st10_meas_ulpia[cell_idx]->addrd());
+            order_kernel_config_params_ulpia->expected_st10_ues[cell_count] = in.expected_st10_ues;
+            order_kernel_config_params_ulpia->ueid_layer_bits[cell_count]   = in.ueid_layer_bits;
+        }
+        order_kernel_config_params_ulpia->order_kernel_last_timeout_error_time[cell_count] =
+            cell_ptr->getOrderkernelUlpiaLastTimeoutErrorTimeItem();
+
+        DOCA_GPUNETIO_VOLATILE(exitCondH(ExitCondKind::Ulpia)[cell_idx]) = ORDER_KERNEL_RUNNING;
+
+        slot_cell_list[cell_count] = cell_idx;
+        cell_count++;
+    }
+
+    if(cell_count == 0) {
+        return 0;
+    }
+
+    // Single-value fields shared across all cells
+    order_kernel_config_params_ulpia->max_rx_pkts             = pdctx->getUlOrderMaxRxPkts();
+    order_kernel_config_params_ulpia->timeout_log_interval_ns = pdctx->getUlOrderTimeoutLogInterval();
+    order_kernel_config_params_ulpia->timeout_log_enable      = pdctx->getUlOrderTimeoutGPULogEnable();
+    order_kernel_config_params_ulpia->frameId                 = oran_ind.oframe_id_;
+    order_kernel_config_params_ulpia->subframeId              = oran_ind.osfid_;
+    order_kernel_config_params_ulpia->slotId                  = oran_ind.oslotid_;
+    order_kernel_config_params_ulpia->rx_pkt_buf_bytes        =
+        pdctx->enableOKTb() ? pdctx->getConfigOkTbMaxPacketSize() : ULPIA_RX_PKT_BUF_BYTES;
+
+    if(pdctx->enableOKTb())
+    {
+        uint32_t fh_buf_slot_idx = pdctx->getConfigOkTbNumSlots();
+        order_kernel_config_params_ulpia->max_pkt_size = pdctx->getConfigOkTbMaxPacketSize();
+        for(int i = 0; i < cell_count; i++)
+        {
+            int cell_idx = slot_cell_list[i];  // slot-local compacted list, not reserve()-time list
+            const uint32_t slot_mod = fh_buf_slot_idx % MAX_UL_SLOTS_OK_TB;
+            const uint32_t pkt_stride = MAX_PKTS_PER_SLOT_OK_TB * pdctx->getConfigOkTbMaxPacketSize();
+
+            order_kernel_config_params_ulpia->fh_buf_ok_tb_slot[i] =
+                pdctx->getFhBufOkTbUlpia(cell_idx) + slot_mod * pkt_stride;
+            order_kernel_config_params_ulpia->fh_buf_ok_tb_next_slot[i] =
+                pdctx->getFhBufOkTbUlpia(cell_idx) + ((fh_buf_slot_idx + 1) % MAX_UL_SLOTS_OK_TB) * pkt_stride;
+
+            // Reset packet count for capture; replay reads from previous slot's count
+            pdctx->getOkTbConfigUlpia(cell_idx)->num_rx_packets[slot_mod] = 0;
+            pdctx->getOkTbConfigUlpia(cell_idx)->num_ulpia_prbs[slot_mod] = ulpiaNumPrb[cell_idx];
+            pdctx->getOkTbConfigUlpia(cell_idx)->frameId[slot_mod]    = oran_ind.oframe_id_;
+            pdctx->getOkTbConfigUlpia(cell_idx)->subframeId[slot_mod] = oran_ind.osfid_;
+            pdctx->getOkTbConfigUlpia(cell_idx)->slotId[slot_mod]     = oran_ind.oslotid_;
+
+            // rx_packets_count → CPU-visible (for capture count); rx_pkt_num_slot → previous slot's count (for replay)
+            order_kernel_config_params_ulpia->rx_packets_count[i] =
+                &pdctx->getOkTbConfigUlpia(cell_idx)->num_rx_packets[slot_mod];
+            order_kernel_config_params_ulpia->rx_pkt_num_slot[i] =
+                &pdctx->getOkTbConfigUlpia(cell_idx)->num_rx_packets[(fh_buf_slot_idx > 0 ? (fh_buf_slot_idx - 1) % MAX_UL_SLOTS_OK_TB : MAX_UL_SLOTS_OK_TB - 1)];
+        }
+    }
+
+    // Both resets below run as one fill kernel on the kernel's stream, ahead of the order kernel.
+    // A driver memset is not used here: libcuda can allocate host memory inside cuMemsetD32Async.
+    static_assert(std::extent_v<decltype(orderKernelConfigParamsUlpia_t::reeinv_ulpia)> + 1 <= MAX_FILL_REGIONS,
+                  "one fill region per ULPI-A cell, plus the noise");
+    aerial::static_vector<FillRegion, MAX_FILL_REGIONS> fill_regions;
+
+    // ST9 overwrites 1/Ree only where reports arrive, and the tensor comes from a reused pool. So
+    // first restore the seed on the region that cuPHY reads this slot:
+    // a layer or PRB without a report then keeps the seed, not an older slot's value.
+    for(int i = 0; i < cell_count; i++)
+    {
+        float* const reeinv = order_kernel_config_params_ulpia->reeinv_ulpia[i];
+        if(reeinv != nullptr)
+        {
+            fill_regions.push_back({
+                .addr    = reeinv,
+                .n_words = static_cast<std::size_t>(ULPIA_REEINV_SC_PER_PRB) * ULPIA_REEINV_NUM_PRB *
+                           order_kernel_config_params_ulpia->reeinv_n_layers[i] *
+                           order_kernel_config_params_ulpia->reeinv_n_dmrs_syms[i],
+                .value   = ULPIA_REEINV_SEED_BITS});
+        }
+    }
+
+    // Every UE group's noise starts at 0 (no value): only the groups of a cell that completes its slot
+    // write one, so the groups of other cells must not keep an older slot's value.
+    fill_regions.push_back({.addr    = noise_var_grp_ulpia->addrd(),
+                            .n_words = slot_command_api::MAX_PUSCH_UE_GROUPS,
+                            .value   = 0U});
+    launch_kernel_fill_regions(gkf.kernel_fill_regions, first_strm, fill_regions);
+    order_kernel_config_params_ulpia->noise_var_grp = static_cast<float*>(noise_var_grp_ulpia->addrd());
+    // Set before any launch: the PUSCH task reads it after the launch flag, and AGGR3 after the
+    // kernel completes, so it must be visible before either can happen.
+    noise_var_grp_written_ulpia = true;
+
+    CUDA_DRIVER_CHECK(cuEventRecord(start_order_ulpia, first_strm));
+
+    if(pdctx->enableOKTb())
+    {
+        // Phase 1: capture ULPI packets from the ULPI RXQ into the TB buffer
+        if(launch_receive_kernel_for_test_bench(
+                pdctx->getOrderKernelFunctions().receive_kernel_for_test_bench,
+                first_strm,
+                order_kernel_config_params_ulpia->rxq_info_gpu,
+                order_kernel_config_params_ulpia->sem_gpu,
+                order_kernel_config_params_ulpia->sem_order_num,
+                order_kernel_config_params_ulpia->cell_id,
+                order_kernel_config_params_ulpia->order_kernel_exit_cond_d,
+                order_kernel_config_params_ulpia->last_sem_idx_rx_h,
+                order_kernel_config_params_ulpia->bit_width,
+                pdctx->getUlOrderTimeoutGPUUlpia(),
+                pdctx->getUlOrderTimeoutFirstPktGPUUlpia(),
+                pdctx->getUlOrderMaxRxPkts(),
+                pdctx->getConfigOkTbMaxPacketSize(),
+                oran_ind.oframe_id_, oran_ind.osfid_, oran_ind.oslotid_,
+                order_kernel_config_params_ulpia->rx_packets_count,
+                order_kernel_config_params_ulpia->next_slot_rx_packets_count,
+                order_kernel_config_params_ulpia->next_slot_num_prb_ch1,
+                nullptr,                                          // no ch2 for ULPI
+                order_kernel_config_params_ulpia->fh_buf_ok_tb_slot,
+                order_kernel_config_params_ulpia->fh_buf_ok_tb_next_slot,
+                order_kernel_config_params_ulpia->ulpia_prb_x_slot,
+                nullptr,                                          // no PRACH
+                0, 0, 0, 0,                                       // no PRACH section IDs
+                nullptr,                                          // srs_prb_x_slot=nullptr → PUSCH mode
+                cell_count))
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Run ULPI-A ORDER {} TB error", getId());
+            return EINVAL;
+        }
+
+        // Phase 2: replay captured packets through the ULPI order kernel (TB variant reads from fh_buf_ok_tb_slot)
+        CUfunction replay_func = okf.tb_ulpia;
+        if(replay_func)
+        {
+            if(launch_order_kernel_doca_ulpia(replay_func, first_strm,
+                                              order_kernel_config_params_ulpia, cell_count))
+            {
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Run ULPI-A ORDER {} TB replay error", getId());
+                return EINVAL;
+            }
+        }
+    }
+    else
+    {
+        if(launch_order_kernel_doca_ulpia(
+               okf.ulpia,
+               first_strm,
+               order_kernel_config_params_ulpia,
+               cell_count))
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Run ULPI-A ORDER {} launch error", getId());
+            return EINVAL;
+        }
+    }
+
+    CUDA_DRIVER_CHECK(cuEventRecord(end_order_ulpia, first_strm));
+    launch_kernel_write(gkf.kernel_write, first_strm, aerial::casts::assume_cast<uint32_t>(start_cuphy_ulpia_cpu_h->addr()), 1);
+    setOrderLaunchedStatusUlpia(true);
+    return 0;
 }
 
 int OrderEntity::checkOrderCPU(bool isSrs)
@@ -1598,6 +2359,11 @@ int OrderEntity::checkOrderCPU(bool isSrs)
     return 0;
 }
 
+
+int OrderEntity::checkOrderUlpiaCPU()
+{
+    return (ACCESS_ONCE(*aerial::casts::assume_cast<uint32_t>(start_cuphy_ulpia_cpu_h->addr())) == 1) ? 1 : 0;
+}
 
 int OrderEntity::waitOrder(int wait_ns)
 {
@@ -1645,7 +2411,7 @@ int OrderEntity::waitOrderLaunchedSrs(int wait_ns)
     t_ns          threshold_t, start_t = Time::nowNs();
     threshold_t = t_ns(wait_ns);
 
-    while(!order_launched_srs)
+    while(!order_launched_srs.load(std::memory_order_acquire))
     {
         if(Time::nowNs() - start_t > threshold_t)
         {
@@ -1662,9 +2428,21 @@ int OrderEntity::waitOrderLaunchedSrs(int wait_ns)
     return 0;
 }
 
+
 void OrderEntity::setOrderCPU()
 {
     ACCESS_ONCE(*((uint32_t*)start_cuphy_cpu_h->addr())) = 1;
+}
+
+void OrderEntity::logPendingCudaRuntimeError()
+{
+    // Same check and line as GetCudaEventElapsedTime(). cudaGetLastError() clears the
+    // runtime sticky error, so a later timing query does not log it a second time.
+    const cudaError_t ret = cudaGetLastError();
+    if(ret != cudaSuccess)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUDA_API_EVENT, "{}: Async CUDA error: return status {}", __func__, cudaGetErrorString(ret));
+    }
 }
 
 float OrderEntity::getGPUIdleTime() {
@@ -1693,23 +2471,15 @@ float OrderEntity::getGPUOrderTimeSrs() {
     return 0.0f;
 }
 
-uint32_t OrderEntity::getEarlyRxPackets(int cell_idx) {
-    return *((uint32_t*)early_rx_packets[cell_idx]->addrh());
+float OrderEntity::getGPUOrderTimeUlpia() {
+    return 1000.0F * GetCudaEventElapsedTime(start_order_ulpia, end_order_ulpia, __func__, getId());
 }
-uint32_t OrderEntity::getOnTimeRxPackets(int cell_idx) {
-    return *((uint32_t*)on_time_rx_packets[cell_idx]->addrh());
-}
-uint32_t OrderEntity::getLateRxPackets(int cell_idx) {
-    return *((uint32_t*)late_rx_packets[cell_idx]->addrh());
-}
+
 uint32_t  OrderEntity::getRxPacketCount(int cell_idx,int sym_idx){
     return *((uint32_t*)rx_packets_count[cell_idx]->addrh()+sym_idx);
 }
 uint32_t  OrderEntity::getRxByteCount(int cell_idx,int sym_idx){
     return *((uint32_t*)rx_bytes_count[cell_idx]->addrh()+sym_idx);
-}
-uint32_t OrderEntity::getRxPacketsDroppedCount(int cell_idx){
-    return *((uint32_t*)rx_packets_dropped_count[cell_idx]->addrh());
 }
 uint64_t  OrderEntity::getRxPacketTs(int cell_idx,int sym_idx,int pkt_idx){
     return *((uint64_t*)rx_packets_ts[cell_idx]->addrh()+ORDER_KERNEL_MAX_PKTS_PER_OFDM_SYM*sym_idx+pkt_idx);
@@ -1722,30 +2492,42 @@ uint64_t  OrderEntity::getRxPacketTsLatest(int cell_idx,int sym_idx){
 }
 
 uint32_t OrderEntity::getOrderExitCondition(int cell_idx){
-    return *((uint32_t*)order_kernel_exit_cond_gdr[cell_idx]->addrh());
+    return ACCESS_ONCE(exitCondH(ExitCondKind::Pusch)[cell_idx]);
 }
 
 uint32_t OrderEntity::getOrderSrsExitCondition(int cell_idx){
-    return *((uint32_t*)order_kernel_srs_exit_cond_gdr[cell_idx]->addrh());
+    return ACCESS_ONCE(exitCondH(ExitCondKind::Srs)[cell_idx]);
 }
 
-uint32_t OrderEntity::getEarlyRxPacketsSRS(int cell_idx) {
-    return *((uint32_t*)early_rx_packets_srs[cell_idx]->addrh());
+bool OrderEntity::srsLaunchedUnhealthy(const int order_ordinal) const
+{
+    if(order_ordinal < 0 || order_ordinal >= static_cast<int>(UL_MAX_CELLS_PER_SLOT))
+    {
+        return false;
+    }
+    // Snapshot is release-published before Order launch; AGGR3 reads it after Order
+    // completion. A single acquire is enough — do not wait/yield on this hot path.
+    if(!srs_skip_snapshot_ready_.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+    return srs_launch_unhealthy_[static_cast<std::size_t>(order_ordinal)] != 0;
 }
-uint32_t OrderEntity::getOnTimeRxPacketsSRS(int cell_idx) {
-    return *((uint32_t*)on_time_rx_packets_srs[cell_idx]->addrh());
-}
-uint32_t OrderEntity::getLateRxPacketsSRS(int cell_idx) {
-    return *((uint32_t*)late_rx_packets_srs[cell_idx]->addrh());
-}
-uint32_t  OrderEntity::getRxPacketCountSRS(int cell_idx){
-    return *((uint32_t*)rx_packets_count_srs[cell_idx]->addrh());
-}
-uint32_t  OrderEntity::getRxByteCountSRS(int cell_idx){
-    return *((uint32_t*)rx_bytes_count_srs[cell_idx]->addrh());
-}
-uint32_t OrderEntity::getRxPacketsDroppedCountSRS(int cell_idx){
-    return *((uint32_t*)rx_packets_dropped_count_srs[cell_idx]->addrh());
+
+OrderEntity::ExitConds OrderEntity::readExitConditions(const ExitCondKind kind, const int first_cell_ordinal,
+                                                       const int num_cells) const
+{
+    ExitConds out{};
+    const int first = std::clamp(first_cell_ordinal, 0, static_cast<int>(UL_MAX_CELLS_PER_SLOT));
+    const int last  = std::clamp(first_cell_ordinal + num_cells, first, static_cast<int>(UL_MAX_CELLS_PER_SLOT));
+    if(last == first)
+    {
+        return out;
+    }
+    const std::size_t word   = sizeof(uint32_t);
+    const std::size_t offset = (static_cast<std::size_t>(kind) * UL_MAX_CELLS_PER_SLOT + static_cast<std::size_t>(first)) * word;
+    exit_cond_gdr->copyFromMapping(&out[static_cast<std::size_t>(first)], offset, static_cast<std::size_t>(last - first) * word);
+    return out;
 }
 
 uint32_t  OrderEntity::getRxPacketCountPerSymSRS(int cell_idx,int sym_idx){
@@ -1763,5 +2545,5 @@ uint64_t  OrderEntity::getRxPacketTsLatestSRS(int cell_idx,int sym_idx){
 
 void OrderEntity::enableOrder(int cell_idx,int start_type)
 {
-    ACCESS_ONCE(*((uint32_t*)order_kernel_exit_cond_gdr[cell_idx]->addrh()))      = start_type;
+    ACCESS_ONCE(exitCondH(ExitCondKind::Pusch)[cell_idx])      = start_type;
 }

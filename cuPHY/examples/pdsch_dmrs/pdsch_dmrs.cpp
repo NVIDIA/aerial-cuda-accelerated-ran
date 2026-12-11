@@ -50,7 +50,7 @@ void usage() {
 int main(int argc, char* argv[]) {
 
     using tensor_pinned_C_32F = typed_tensor<CUPHY_C_32F, pinned_alloc>;
-    using tensor_pinned_C_64F = typed_tensor<CUPHY_C_64F, pinned_alloc>;
+    using tensor_pinned_C_16F = typed_tensor<CUPHY_C_16F, pinned_alloc>;
     cuphyNvlogFmtHelper nvlog_fmt("pdsch_dmrs.log");
 
     const int ELEMENT_SIZE = sizeof(uint32_t) * 8; // 32 bits
@@ -74,7 +74,7 @@ int main(int argc, char* argv[]) {
     }
 
     //Reference comparison after resource element mapping of DMRS. Will only check the DMRS QAMs.
-    tensor_pinned_C_64F re_mapped_ref_data = typed_tensor_from_dataset<CUPHY_C_64F, pinned_alloc>((*input_file).open_dataset("Xtf"));
+    tensor_pinned_C_16F re_mapped_ref_data = typed_tensor_from_dataset<CUPHY_C_16F, pinned_alloc>((*input_file).open_dataset("Xtf"));
     int num_REs = re_mapped_ref_data.layout().dimensions()[0];
     int num_output_layers = re_mapped_ref_data.layout().dimensions()[2];
 
@@ -169,6 +169,36 @@ int main(int argc, char* argv[]) {
     for (int TB_id = 0; TB_id < num_TBs; TB_id++) {
         int start_Rb = h_dmrs_params[TB_id].start_Rb;
         int num_Rbs = h_dmrs_params[TB_id].num_Rbs;
+        // RA type 0: rbBitmap and Xtf are BWP-local. startPrb is not a contiguous span
+        // and can sit outside the Xtf grid (TVnr_3341 group 3, startPrb 256).
+        const bool ra_type_0 = h_dmrs_params[TB_id].resourceAlloc == 0;
+        constexpr int RB_BITS_PER_WORD = 32;
+        constexpr int RB_BIT_INDEX_MASK = RB_BITS_PER_WORD - 1;
+        int freq_begin = start_Rb * CUPHY_N_TONES_PER_PRB;
+        int freq_end   = CUPHY_N_TONES_PER_PRB * (start_Rb + num_Rbs);
+        if(ra_type_0)
+        {
+            int first_rb = -1;
+            int last_rb  = -1;
+            for (int rb = 0; rb < num_BWP_PRBs; ++rb)
+            {
+                const uint32_t word = h_dmrs_params[TB_id].rbBitmap[rb / RB_BITS_PER_WORD];
+                if (((word >> (rb & RB_BIT_INDEX_MASK)) & 1U) != 0U)
+                {
+                    if(first_rb < 0)
+                    {
+                        first_rb = rb;
+                    }
+                    last_rb = rb;
+                }
+            }
+            if(first_rb < 0)
+            {
+                continue;
+            }
+            freq_begin = first_rb * CUPHY_N_TONES_PER_PRB;
+            freq_end   = (last_rb + 1) * CUPHY_N_TONES_PER_PRB;
+        }
 
         std::vector<int> dmrs_positions(h_dmrs_params[TB_id].num_dmrs_symbols); // Holds DMRS positions 0-based indexing
         uint16_t bitmask = h_dmrs_params[TB_id].dmrs_sym_loc;
@@ -180,7 +210,20 @@ int main(int argc, char* argv[]) {
         int numLayers = h_dmrs_params[TB_id].enablePrcdBf ? h_dmrs_params[TB_id].Np : h_dmrs_params[TB_id].num_layers;
 
         //FIXME Only checks allocated PRBs have valid values. Could also ensure it doesn't overwrite anything else.
-        for (int freq_idx = start_Rb * CUPHY_N_TONES_PER_PRB; freq_idx < CUPHY_N_TONES_PER_PRB * (start_Rb + num_Rbs); freq_idx++) {
+        for (int freq_idx = freq_begin; freq_idx < freq_end; freq_idx++) {
+            if(ra_type_0)
+            {
+                const int rb_in_bwp = freq_idx / CUPHY_N_TONES_PER_PRB;
+                if ((rb_in_bwp < 0) || (rb_in_bwp >= num_BWP_PRBs))
+                {
+                    continue;
+                }
+                const uint32_t word = h_dmrs_params[TB_id].rbBitmap[rb_in_bwp / RB_BITS_PER_WORD];
+                if (((word >> (rb_in_bwp & RB_BIT_INDEX_MASK)) & 1U) == 0U)
+                {
+                    continue;
+                }
+            }
             for (int dmrs_symbol = 0; dmrs_symbol < h_dmrs_params[TB_id].num_dmrs_symbols; dmrs_symbol++)  {
                 int symbol_id = dmrs_positions[dmrs_symbol];
                 for (int tmp_layer = 0; tmp_layer < numLayers; tmp_layer++) {

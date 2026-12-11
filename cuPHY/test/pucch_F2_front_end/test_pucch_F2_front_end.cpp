@@ -16,6 +16,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <gsl-lite/gsl-lite.hpp>
 #include <vector>
 #include <string>
 #include <cstdlib>
@@ -156,6 +157,7 @@ static RunResult runScenario(const std::vector<cuphyPucchUciPrm_t>& ucis, int nR
 
     const int nCells = 1;
     const int nUcis  = static_cast<int>(ucis.size());
+    const uint16_t nMaxUcis = static_cast<uint16_t>(nUcis);
 
     hw.createTensor3D_C16F(nScTotal, SYM_PER_SLOT, nRxAnt);
     hw.allocOutputs(nUcis);
@@ -178,14 +180,14 @@ static RunResult runScenario(const std::vector<cuphyPucchUciPrm_t>& ucis, int nR
 
     // Receiver + descriptor
     RunResult     out; // prepare result holder
-    cuphyStatus_t stCreate = cuphyCreatePucchF2Rx(&hw.rxHndl, hw.stream);
+    cuphyStatus_t stCreate = cuphyCreatePucchF2Rx(&hw.rxHndl, nMaxUcis, hw.stream);
     if(stCreate != CUPHY_STATUS_SUCCESS)
     {
         ADD_FAILURE() << "cuphyCreatePucchF2Rx failed";
         return out;
     }
     size_t        dynDescrSize = 0, dynDescrAlign = 0;
-    cuphyStatus_t stInfo = cuphyPucchF2RxGetDescrInfo(&dynDescrSize, &dynDescrAlign);
+    cuphyStatus_t stInfo = cuphyPucchF2RxGetDescrInfo(nMaxUcis, &dynDescrSize, &dynDescrAlign);
     if(stInfo != CUPHY_STATUS_SUCCESS)
     {
         ADD_FAILURE() << "cuphyPucchF2RxGetDescrInfo failed";
@@ -255,13 +257,17 @@ static RunResult runScenario(const std::vector<cuphyPucchUciPrm_t>& ucis, int nR
     return out;
 }
 
-static uint16_t setupAndGetNumUcisAfterClamp(const std::vector<cuphyPucchUciPrm_t>& ucis, int nRxAnt, int nScTotal)
+static uint16_t setupAndGetNumUcisAfterClamp(const std::vector<cuphyPucchUciPrm_t>& ucis,
+                                             const int                              nRxAnt,
+                                             const int                              nScTotal,
+                                             const uint16_t                         capacity)
 {
     PucchF2Synthetic hw;
     hw.initStream();
 
     const int nCells = 1;
     const int nUcis  = static_cast<int>(ucis.size());
+    const uint16_t nMaxUcis = capacity;
 
     hw.createTensor3D_C16F(nScTotal, SYM_PER_SLOT, nRxAnt);
     hw.allocOutputs(nUcis);
@@ -287,11 +293,11 @@ static uint16_t setupAndGetNumUcisAfterClamp(const std::vector<cuphyPucchUciPrm_
     pCell[0].pucchHoppingId = 0;
     pCell[0].slotNum        = 0;
 
-    cuphyStatus_t stCreate = cuphyCreatePucchF2Rx(&hw.rxHndl, hw.stream);
+    cuphyStatus_t stCreate = cuphyCreatePucchF2Rx(&hw.rxHndl, nMaxUcis, hw.stream);
     EXPECT_EQ(stCreate, CUPHY_STATUS_SUCCESS);
 
     size_t dynDescrSize = 0, dynDescrAlign = 0;
-    cuphyStatus_t stInfo = cuphyPucchF2RxGetDescrInfo(&dynDescrSize, &dynDescrAlign);
+    cuphyStatus_t stInfo = cuphyPucchF2RxGetDescrInfo(nMaxUcis, &dynDescrSize, &dynDescrAlign);
     EXPECT_EQ(stInfo, CUPHY_STATUS_SUCCESS);
 
     dynDescrSize += nCells * sizeof(cuphyPucchCellPrm_t);
@@ -354,6 +360,7 @@ static size_t setupAndGetSharedMemBytes(const std::vector<cuphyPucchUciPrm_t>& u
 
     const int nCells = 1;
     const int nUcis  = static_cast<int>(ucis.size());
+    const uint16_t nMaxUcis = static_cast<uint16_t>(nUcis);
 
     hw.createTensor3D_C16F(nScTotal, SYM_PER_SLOT, nRxAnt);
     hw.allocOutputs(nUcis);
@@ -379,11 +386,11 @@ static size_t setupAndGetSharedMemBytes(const std::vector<cuphyPucchUciPrm_t>& u
     pCell[0].pucchHoppingId = 0;
     pCell[0].slotNum        = 0;
 
-    cuphyStatus_t stCreate = cuphyCreatePucchF2Rx(&hw.rxHndl, hw.stream);
+    cuphyStatus_t stCreate = cuphyCreatePucchF2Rx(&hw.rxHndl, nMaxUcis, hw.stream);
     EXPECT_EQ(stCreate, CUPHY_STATUS_SUCCESS);
 
     size_t dynDescrSize = 0, dynDescrAlign = 0;
-    cuphyStatus_t stInfo = cuphyPucchF2RxGetDescrInfo(&dynDescrSize, &dynDescrAlign);
+    cuphyStatus_t stInfo = cuphyPucchF2RxGetDescrInfo(nMaxUcis, &dynDescrSize, &dynDescrAlign);
     EXPECT_EQ(stInfo, CUPHY_STATUS_SUCCESS);
 
     dynDescrSize += nCells * sizeof(cuphyPucchCellPrm_t);
@@ -452,6 +459,7 @@ static size_t setupAndGetSharedMemBytesMultiCell(const std::vector<cuphyPucchUci
 
     const int nCells = static_cast<int>(cellRxAnts.size());
     const int nUcis  = static_cast<int>(ucis.size());
+    const uint16_t nMaxUcis = static_cast<uint16_t>(nUcis);
 
     // Create a single slot buffer; all cells share it for this setup-only test.
     hw.createTensor3D_C16F(nScTotal, SYM_PER_SLOT, /*nRxAnt=*/1);
@@ -489,11 +497,11 @@ static size_t setupAndGetSharedMemBytesMultiCell(const std::vector<cuphyPucchUci
         dataRx[static_cast<size_t>(i)] = hw.tPrmDataRx;
     }
 
-    cuphyStatus_t stCreate = cuphyCreatePucchF2Rx(&hw.rxHndl, hw.stream);
+    cuphyStatus_t stCreate = cuphyCreatePucchF2Rx(&hw.rxHndl, nMaxUcis, hw.stream);
     EXPECT_EQ(stCreate, CUPHY_STATUS_SUCCESS);
 
     size_t dynDescrSize = 0, dynDescrAlign = 0;
-    cuphyStatus_t stInfo = cuphyPucchF2RxGetDescrInfo(&dynDescrSize, &dynDescrAlign);
+    cuphyStatus_t stInfo = cuphyPucchF2RxGetDescrInfo(nMaxUcis, &dynDescrSize, &dynDescrAlign);
     EXPECT_EQ(stInfo, CUPHY_STATUS_SUCCESS);
 
     dynDescrSize += static_cast<size_t>(nCells) * sizeof(cuphyPucchCellPrm_t);
@@ -554,6 +562,7 @@ static bool setupAndVerifyDescrAsyncCopy(const cuphyPucchUciPrm_t& prm, int nRxA
 
     const int nCells = 1;
     const int nUcis  = 1;
+    const uint16_t nMaxUcis = static_cast<uint16_t>(nUcis);
 
     hw.createTensor3D_C16F(nScTotal, SYM_PER_SLOT, nRxAnt);
     hw.allocOutputs(nUcis);
@@ -571,7 +580,7 @@ static bool setupAndVerifyDescrAsyncCopy(const cuphyPucchUciPrm_t& prm, int nRxA
     pCell[0].pucchHoppingId = 0;
     pCell[0].slotNum        = 0;
 
-    const cuphyStatus_t stCreate = cuphyCreatePucchF2Rx(&hw.rxHndl, hw.stream);
+    const cuphyStatus_t stCreate = cuphyCreatePucchF2Rx(&hw.rxHndl, nMaxUcis, hw.stream);
     if(stCreate != CUPHY_STATUS_SUCCESS)
     {
         ADD_FAILURE() << "cuphyCreatePucchF2Rx failed";
@@ -583,7 +592,7 @@ static bool setupAndVerifyDescrAsyncCopy(const cuphyPucchUciPrm_t& prm, int nRxA
     }
 
     size_t dynDescrSize = 0, dynDescrAlign = 0;
-    const cuphyStatus_t stInfo = cuphyPucchF2RxGetDescrInfo(&dynDescrSize, &dynDescrAlign);
+    const cuphyStatus_t stInfo = cuphyPucchF2RxGetDescrInfo(nMaxUcis, &dynDescrSize, &dynDescrAlign);
     if(stInfo != CUPHY_STATUS_SUCCESS)
     {
         ADD_FAILURE() << "cuphyPucchF2RxGetDescrInfo failed";
@@ -647,13 +656,14 @@ static bool setupAndVerifyDescrAsyncCopy(const cuphyPucchUciPrm_t& prm, int nRxA
     CUDA_CHECK(cudaStreamSynchronize(hw.stream));
 
     const auto* hostDesc = reinterpret_cast<const pucchF2RxDynDescr_t*>(hw.dynDescrCpu);
-    pucchF2RxDynDescr_t gpuDesc{};
-    CUDA_CHECK(cudaMemcpy(&gpuDesc, hw.dynDescrGpu, sizeof(gpuDesc), cudaMemcpyDeviceToHost));
+    std::vector<uint8_t> gpuBytes(dynDescrSize);
+    CUDA_CHECK(cudaMemcpy(gpuBytes.data(), hw.dynDescrGpu, gpuBytes.size(), cudaMemcpyDeviceToHost));
+    const auto* gpuDesc = reinterpret_cast<const pucchF2RxDynDescr_t*>(gpuBytes.data());
 
-    const bool ok = (hostDesc != nullptr) && (gpuDesc.numUcis == hostDesc->numUcis) &&
-                    (gpuDesc.enableUlRxBf == hostDesc->enableUlRxBf) &&
-                    (gpuDesc.uciPrms[0].prbSize == hostDesc->uciPrms[0].prbSize) &&
-                    (gpuDesc.uciPrms[0].nSym == hostDesc->uciPrms[0].nSym);
+    const bool ok = (hostDesc != nullptr) && (gpuDesc->numUcis == hostDesc->numUcis) &&
+                    (gpuDesc->enableUlRxBf == hostDesc->enableUlRxBf) &&
+                    (gpuDesc->uciEntries[0].params.prbSize == hostDesc->uciEntries[0].params.prbSize) &&
+                    (gpuDesc->uciEntries[0].params.nSym == hostDesc->uciEntries[0].params.nSym);
 
     // Cleanup
     cuphyDestroyPucchF2Rx(hw.rxHndl);
@@ -674,6 +684,7 @@ static RunResult runScenarioWithUlRxBf(const std::vector<cuphyPucchUciPrm_t>& uc
 
     const int nCells = 1;
     const int nUcis  = static_cast<int>(ucis.size());
+    const uint16_t nMaxUcis = static_cast<uint16_t>(nUcis);
 
     hw.createTensor3D_C16F(nScTotal, SYM_PER_SLOT, nRxAnt);
     hw.allocOutputs(nUcis);
@@ -696,14 +707,14 @@ static RunResult runScenarioWithUlRxBf(const std::vector<cuphyPucchUciPrm_t>& uc
 
     // Receiver + descriptor
     RunResult     out; // prepare result holder
-    cuphyStatus_t stCreate = cuphyCreatePucchF2Rx(&hw.rxHndl, hw.stream);
+    cuphyStatus_t stCreate = cuphyCreatePucchF2Rx(&hw.rxHndl, nMaxUcis, hw.stream);
     if(stCreate != CUPHY_STATUS_SUCCESS)
     {
         ADD_FAILURE() << "cuphyCreatePucchF2Rx failed";
         return out;
     }
     size_t        dynDescrSize = 0, dynDescrAlign = 0;
-    cuphyStatus_t stInfo = cuphyPucchF2RxGetDescrInfo(&dynDescrSize, &dynDescrAlign);
+    cuphyStatus_t stInfo = cuphyPucchF2RxGetDescrInfo(nMaxUcis, &dynDescrSize, &dynDescrAlign);
     if(stInfo != CUPHY_STATUS_SUCCESS)
     {
         ADD_FAILURE() << "cuphyPucchF2RxGetDescrInfo failed";
@@ -876,15 +887,54 @@ TEST(PucchF2FrontEnd, Setup_Clamps_NumUcis_Above_Max)
         /*dmrsScramblingId*/ 2,
         /*dtxThreshold*/ -100.0f);
 
-    const uint16_t requestedUcis = static_cast<uint16_t>(CUPHY_PUCCH_F2_MAX_UCI + 1);
+    // Explicit scenario capacity for this overflow test (no per-cell heuristic).
+    const uint16_t kMaxUcis = 24u;
+    const uint16_t requestedUcis = static_cast<uint16_t>(kMaxUcis + 1);
     std::vector<cuphyPucchUciPrm_t> prms(requestedUcis, base);
     for(size_t i = 0; i < prms.size(); ++i)
     {
         prms[i].uciOutputIdx = static_cast<uint16_t>(i);
     }
 
-    const uint16_t numUcisAfterClamp = setupAndGetNumUcisAfterClamp(prms, nRxAnt, nScTotal);
-    EXPECT_EQ(numUcisAfterClamp, static_cast<uint16_t>(CUPHY_PUCCH_F2_MAX_UCI));
+    const uint16_t numUcisAfterClamp = setupAndGetNumUcisAfterClamp(prms, nRxAnt, nScTotal, kMaxUcis);
+    EXPECT_EQ(numUcisAfterClamp, kMaxUcis);
+}
+
+// Demonstrates the aggregate-pool decoupling from the former per-cell
+// heuristic: a SINGLE cell provisions and accepts more UCIs than the old
+// per-cell (24) formula ever allowed. The pool is sized by the explicit
+// scenario capacity, not the cell count.
+TEST(PucchF2FrontEnd, AggregatePool_OneCell_Exceeds_Former_PerCell_Heuristic)
+{
+    const int          nRxAnt = 1, nScTotal = 12 * 8;
+    cuphyPucchUciPrm_t base   = makeUciPrm(
+        /*rnti*/ 0x7777,
+        /*startPrb*/ 0,
+        /*prbSize*/ 1,
+        /*startSym*/ 0,
+        /*nSym*/ 1,
+        /*freqHopFlag*/ 0,
+        /*secondHopPrb*/ 0,
+        /*dataScramblingId*/ 1,
+        /*dmrsScramblingId*/ 2,
+        /*dtxThreshold*/ -100.0f);
+
+    // 25 > former per-cell heuristic (24) for one cell.
+    const uint16_t requestedUcis = 25u;
+    std::vector<cuphyPucchUciPrm_t> prms(requestedUcis, base);
+    for(size_t i = 0; i < prms.size(); ++i)
+    {
+        prms[i].uciOutputIdx = static_cast<uint16_t>(i);
+    }
+
+    // Capacity 25 (>= requested): all 25 accepted -- impossible under the old
+    // nCells*24 heuristic for nCells=1.
+    const uint16_t numAccepted = setupAndGetNumUcisAfterClamp(prms, nRxAnt, nScTotal, /*capacity=*/25u);
+    EXPECT_EQ(numAccepted, 25u);
+
+    // Capacity 24 (< requested): the 25th is rejected (clamped to 24).
+    const uint16_t numClamped = setupAndGetNumUcisAfterClamp(prms, nRxAnt, nScTotal, /*capacity=*/24u);
+    EXPECT_EQ(numClamped, 24u);
 }
 
 TEST(PucchF2FrontEnd, Setup_Uses_UplinkStreams_When_UlRxBf_Enabled)
@@ -1125,37 +1175,75 @@ static std::vector<__half> runAndFetchLLRs(const cuphyPucchUciPrm_t& prm, int nR
     PucchF2Synthetic hw;
     hw.initStream();
     const int nCells = 1, nUcis = 1;
+    const uint16_t nMaxUcis = static_cast<uint16_t>(nUcis);
     hw.createTensor3D_C16F(nScTotal, SYM_PER_SLOT, nRxAnt);
     hw.allocOutputs(nUcis);
     hw.Eseg1Host[0]            = static_cast<uint16_t>(prm.nSym * prm.prbSize * 16);
     hw.descramLLRaddrsVec[0]   = DevAlloc::malloc_array<__half>(hw.Eseg1Host[0]);
     cuphyPucchCellPrm_t* pCell = nullptr;
+    auto cleanup_guard = gsl_lite::finally([&] {
+        if(hw.rxHndl)
+        {
+            cuphyDestroyPucchF2Rx(hw.rxHndl);
+            hw.rxHndl = nullptr;
+        }
+        if(hw.dynDescrCpu)
+        {
+            std::free(hw.dynDescrCpu);
+            hw.dynDescrCpu = nullptr;
+        }
+        if(hw.dynDescrGpu)
+        {
+            cudaFree(hw.dynDescrGpu);
+            hw.dynDescrGpu = nullptr;
+        }
+        if(pCell)
+        {
+            cudaFree(pCell);
+            pCell = nullptr;
+        }
+        hw.freeOutputs();
+        hw.destroyTensor();
+        hw.destroyStream();
+    });
     CUDA_CHECK(cudaMallocManaged(&pCell, sizeof(cuphyPucchCellPrm_t)));
     std::memset(pCell, 0, sizeof(cuphyPucchCellPrm_t));
     pCell->nRxAnt         = nRxAnt;
     pCell->pucchHoppingId = 0;
     pCell->slotNum        = 0;
-    cuphyCreatePucchF2Rx(&hw.rxHndl, hw.stream);
-    size_t dynSz = 0, dynAl = 0;
-    cuphyPucchF2RxGetDescrInfo(&dynSz, &dynAl);
-    dynSz += nCells * sizeof(cuphyPucchCellPrm_t);
-    hw.dynDescrCpu = std::malloc(dynSz);
-    CUDA_CHECK(cudaMalloc(&hw.dynDescrGpu, dynSz));
-    cuphySetupPucchF2Rx(hw.rxHndl, &hw.tPrmDataRx, hw.descramLLRaddrsVec.data(), hw.d_pDTXflags, hw.d_pSinr, hw.d_pRssi, hw.d_pRsrp, hw.d_pInterf, hw.d_pNoiseVar, hw.d_pTaEst, nCells, nUcis, 0, const_cast<cuphyPucchUciPrm_t*>(&prm), pCell, false, hw.dynDescrCpu, hw.dynDescrGpu, &hw.launchCfg, hw.stream);
-    CUDA_CHECK(cudaMemcpyAsync(hw.dynDescrGpu, hw.dynDescrCpu, dynSz, cudaMemcpyHostToDevice, hw.stream));
+    if(cuphyCreatePucchF2Rx(&hw.rxHndl, nMaxUcis, hw.stream) != CUPHY_STATUS_SUCCESS)
+    {
+        ADD_FAILURE() << "cuphyCreatePucchF2Rx failed";
+        return {};
+    }
+    size_t dyn_size_bytes = 0;
+    size_t dyn_align_bytes = 0;
+    if(cuphyPucchF2RxGetDescrInfo(nMaxUcis, &dyn_size_bytes, &dyn_align_bytes) != CUPHY_STATUS_SUCCESS)
+    {
+        ADD_FAILURE() << "cuphyPucchF2RxGetDescrInfo failed";
+        return {};
+    }
+    dyn_size_bytes += nCells * sizeof(cuphyPucchCellPrm_t);
+    hw.dynDescrCpu = std::malloc(dyn_size_bytes);
+    if(hw.dynDescrCpu == nullptr)
+    {
+        ADD_FAILURE() << "Failed to allocate PUCCH F2 CPU descriptor";
+        return {};
+    }
+    CUDA_CHECK(cudaMalloc(&hw.dynDescrGpu, dyn_size_bytes));
+    auto mutable_prm = prm;
+    if(cuphySetupPucchF2Rx(hw.rxHndl, &hw.tPrmDataRx, hw.descramLLRaddrsVec.data(), hw.d_pDTXflags, hw.d_pSinr, hw.d_pRssi, hw.d_pRsrp, hw.d_pInterf, hw.d_pNoiseVar, hw.d_pTaEst, nCells, nUcis, 0, &mutable_prm, pCell, false, hw.dynDescrCpu, hw.dynDescrGpu, &hw.launchCfg, hw.stream) != CUPHY_STATUS_SUCCESS)
+    {
+        ADD_FAILURE() << "cuphySetupPucchF2Rx failed";
+        return {};
+    }
+    CUDA_CHECK(cudaMemcpyAsync(hw.dynDescrGpu, hw.dynDescrCpu, dyn_size_bytes, cudaMemcpyHostToDevice, hw.stream));
     CUDA_CHECK(cudaStreamSynchronize(hw.stream));
     const CUDA_KERNEL_NODE_PARAMS& p = hw.launchCfg.kernelNodeParamsDriver;
     cuLaunchKernel(p.func, p.gridDimX, p.gridDimY, p.gridDimZ, p.blockDimX, p.blockDimY, p.blockDimZ, p.sharedMemBytes, static_cast<CUstream>(hw.stream), p.kernelParams, p.extra);
     CUDA_CHECK(cudaStreamSynchronize(hw.stream));
     std::vector<__half> llrs(hw.Eseg1Host[0]);
     CUDA_CHECK(cudaMemcpy(llrs.data(), hw.descramLLRaddrsVec[0], hw.Eseg1Host[0] * sizeof(__half), cudaMemcpyDeviceToHost));
-    cuphyDestroyPucchF2Rx(hw.rxHndl);
-    if(hw.dynDescrCpu) std::free(hw.dynDescrCpu);
-    if(hw.dynDescrGpu) cudaFree(hw.dynDescrGpu);
-    if(pCell) cudaFree(pCell);
-    hw.freeOutputs();
-    hw.destroyTensor();
-    hw.destroyStream();
     return llrs;
 }
 } // namespace

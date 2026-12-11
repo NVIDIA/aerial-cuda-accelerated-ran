@@ -20,16 +20,16 @@
 #include "cuphy_internal.h"
 #include "cuphy.hpp"
 #include "bfw_tx.hpp"
+#include "bfc/bfw_module.hpp"
 #include <span>
 #include <algorithm>
 #include <unordered_set>
 
-BfwTx::BfwTx(cuphyBfwStatPrms_t const* pStatPrm, cudaStream_t cuStrm)
+BfwTx::BfwTx(cuphyBfwStatPrms_t const* pStatPrm,
+             cudaStream_t cuStrm)
 :   m_bundleSize((2 * pStatPrm->compressBitwidth * pStatPrm->nMaxGnbAnt + 7)/8 + 1 + 2),
     m_bundleSizeRun(0),
     m_LinearAlloc(getBufferSize(pStatPrm), &m_memoryFootprint),
-    m_kernelStatDescr("BfwTxStatDescr"),
-    m_kernelDynDescr("BfwTxDynDescr"),
     m_compressBitwidth(pStatPrm->compressBitwidth),
     m_nMaxGnbAnt(pStatPrm->nMaxGnbAnt),
     m_cuStrm(cuStrm),
@@ -42,12 +42,18 @@ BfwTx::BfwTx(cuphyBfwStatPrms_t const* pStatPrm, cudaStream_t cuStrm)
     // update static parameter field that points to the cuphyMemoryFootprintTracker object for this channel
     pStatPrm->pOutInfo->pMemoryFootprint = &m_memoryFootprint;
 
-    // Initialize launch configs.  They will be updated during setup phase
-    memset(&m_bfwCoefCompLaunchCfgs, 0, sizeof(cuphyBfwCoefCompLaunchCfgs_t));
-    m_prevBfwCoefCompNodesCfgs = 0;
-    allocateDescrs(pStatPrm); 
-    createComponents(pStatPrm);
-    createGraphExec();
+    const bool enableLegacyBatchedMemcpy =
+        (BFW_TX_USE_BATCHED_MEMCPY == 1) && (pStatPrm->enableBatchedMemcpy == 1);
+    m_bfwModule = createBfwModule(*pStatPrm,
+                                  &m_memoryFootprint,
+                                  reinterpret_cast<CUstream>(cuStrm),
+                                  enableLegacyBatchedMemcpy);
+    if(m_bfwModule == nullptr)
+    {
+        throw std::runtime_error("BFW module creation failed");
+    }
+    // All per-slot output-pointer storage is reserved at creation time.
+    m_bfwComppVec.reserve(pStatPrm->nMaxUeGrps);
 
     m_debugOutputFlag = false;
     if(nullptr != pStatPrm->pStatDbg)
@@ -66,6 +72,11 @@ BfwTx::BfwTx(cuphyBfwStatPrms_t const* pStatPrm, cudaStream_t cuStrm)
     }
 }
 
+uint32_t BfwTx::activeMlEntries() const noexcept
+{
+    return m_bfwModule->activeEntries();
+}
+
 size_t BfwTx::getBufferSize(cuphyBfwStatPrms_t const* pStatPrms)
 {
     size_t nBytesBuffer = 0;
@@ -76,187 +87,12 @@ size_t BfwTx::getBufferSize(cuphyBfwStatPrms_t const* pStatPrms)
     return nBytesBuffer;
 }
 
-void BfwTx::allocateDescrs(cuphyBfwStatPrms_t const* pStatPrm)
-{
-    // zero-initialize
-    std::array<size_t, N_BFW_TX_DESCR_TYPES> statDescrSizeBytes{};
-    std::array<size_t, N_BFW_TX_DESCR_TYPES> statDescrAlignBytes{};
-    std::array<size_t, N_BFW_TX_DESCR_TYPES> dynDescrSizeBytes{};
-    std::array<size_t, N_BFW_TX_DESCR_TYPES> dynDescrAlignBytes{};
-
-    size_t* pStatDescrSizeBytes  = statDescrSizeBytes.data();
-    size_t* pStatDescrAlignBytes = statDescrAlignBytes.data();
-    size_t* pDynDescrSizeBytes   = dynDescrSizeBytes.data();
-    size_t* pDynDescrAlignBytes  = dynDescrAlignBytes.data();
-
-    cuphyStatus_t status = cuphyGetDescrInfoBfwCoefComp(pStatPrm->nMaxUeGrps, 
-                                                        pStatPrm->nMaxTotalLayers,
-                                                        &pStatDescrSizeBytes[BFW_COEF_COMP],
-                                                        &pStatDescrAlignBytes[BFW_COEF_COMP],
-                                                        &pDynDescrSizeBytes[BFW_COEF_COMP],
-                                                        &pDynDescrAlignBytes[BFW_COEF_COMP],                                                        
-                                                        &pDynDescrSizeBytes[BFW_COEF_COMP_HET_CFG_UE_GRP_MAP],
-                                                        &pDynDescrAlignBytes[BFW_COEF_COMP_HET_CFG_UE_GRP_MAP],
-                                                        &pDynDescrSizeBytes[BFW_COEF_COMP_UE_GRP_PRMS],
-                                                        &pDynDescrAlignBytes[BFW_COEF_COMP_UE_GRP_PRMS],
-                                                        &pDynDescrSizeBytes[BFW_COEF_COMP_LAYER_PRMS],
-                                                        &pDynDescrAlignBytes[BFW_COEF_COMP_LAYER_PRMS]);
-    if(CUPHY_STATUS_SUCCESS != status)
-    {
-        throw cuphy::cuphy_fn_exception(status, "cuphyGetDescrInfoBfwCoefComp()");
-    }
-
-    // Allocate descriptor
-    m_kernelStatDescr.alloc(statDescrSizeBytes, statDescrAlignBytes, &m_memoryFootprint);
-    m_kernelDynDescr.alloc(dynDescrSizeBytes, dynDescrAlignBytes, &m_memoryFootprint);
-
-    m_bfwComppVec.reserve(pStatPrm->nMaxUeGrps);
-}
-
-void BfwTx::createComponents(cuphyBfwStatPrms_t const* pStatPrm)
-{
-#ifdef ENABLE_DEBUG
-    NVLOGD_FMT(NVLOG_BFW, "Begin {}", __FUNCTION__);
-#endif
-
-    auto statCpuDescrStartAddrs = m_kernelStatDescr.getCpuStartAddrs();
-    auto statGpuDescrStartAddrs = m_kernelStatDescr.getGpuStartAddrs();
-    auto dynCpuDescrStartAddrs  = m_kernelDynDescr.getCpuStartAddrs();
-    auto dynGpuDescrStartAddrs  = m_kernelDynDescr.getGpuStartAddrs();
-
-    bool enableCpuToGpuDescrAsyncCpy = true;
-    cuphyStatus_t status = cuphyCreateBfwCoefComp(&m_bfwCoefCompHndl,
-                                                  enableCpuToGpuDescrAsyncCpy ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0),
-                                                  pStatPrm->compressBitwidth,
-                                                  pStatPrm->nMaxUeGrps, 
-                                                  pStatPrm->nMaxTotalLayers, 
-                                                  pStatPrm->beta,
-                                                  pStatPrm->lambda,
-                                                  pStatPrm->bfwPowerNormAlg_selector,
-                                                  (BFW_TX_USE_BATCHED_MEMCPY == 1) && (pStatPrm->enableBatchedMemcpy == 1),
-                                                  reinterpret_cast<void*>(statCpuDescrStartAddrs[BFW_COEF_COMP]),
-                                                  reinterpret_cast<void*>(statGpuDescrStartAddrs[BFW_COEF_COMP]),
-                                                  reinterpret_cast<void*>(dynCpuDescrStartAddrs[BFW_COEF_COMP]),
-                                                  reinterpret_cast<void*>(dynGpuDescrStartAddrs[BFW_COEF_COMP]),
-                                                  reinterpret_cast<void*>(dynCpuDescrStartAddrs[BFW_COEF_COMP_HET_CFG_UE_GRP_MAP]),
-                                                  reinterpret_cast<void*>(dynGpuDescrStartAddrs[BFW_COEF_COMP_HET_CFG_UE_GRP_MAP]),
-                                                  reinterpret_cast<void*>(dynCpuDescrStartAddrs[BFW_COEF_COMP_UE_GRP_PRMS]),
-                                                  reinterpret_cast<void*>(dynGpuDescrStartAddrs[BFW_COEF_COMP_UE_GRP_PRMS]),
-                                                  reinterpret_cast<void*>(dynCpuDescrStartAddrs[BFW_COEF_COMP_LAYER_PRMS]),
-                                                  reinterpret_cast<void*>(dynGpuDescrStartAddrs[BFW_COEF_COMP_LAYER_PRMS]),
-                                                  m_cuStrm);
-    if(CUPHY_STATUS_SUCCESS != status)
-    {
-        throw cuphy::cuphy_fn_exception(status, "cuphyCreateBfwCoefComp()");
-    }
-#ifdef ENABLE_DEBUG
-    NVLOGD_FMT(NVLOG_BFW, "Done {}", __FUNCTION__);
-#endif
-}
-
-void BfwTx::createGraphExec()
-{
-    //--------------------------------------------------------------------------
-    // Create graph
-    CUDA_CHECK_EXCEPTION(cudaGraphCreate(&m_graph, 0));
-
-    std::vector<CUgraphNode> bfwCoefCompNodeDeps{};
-
-    // Set empty node as root node
-    void* arg;
-    cuphyBfwCoefCompLaunchCfg_t tmp_cfg;
-    constexpr int nArgs = sizeof(tmp_cfg.kernelArgs)/sizeof(tmp_cfg.kernelArgs[0]);
-    std::fill_n(&tmp_cfg.kernelArgs[0], nArgs, &arg);
-    CUPHY_CHECK(cuphySetGenericEmptyKernelNodeParams(&m_emptyNodePrms, nArgs, &tmp_cfg.kernelArgs[0]));
-
-    // Do NOT change this to an empty node (e.g., via cuGraphAddEmtpyNode)
-    // We could, optionally, choose to disable that empty kernel node once graph has been instantiated below
-    CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_emptyRootNode, m_graph, bfwCoefCompNodeDeps.data(), bfwCoefCompNodeDeps.size(), &m_emptyNodePrms));
-
-    bfwCoefCompNodeDeps.emplace_back(m_emptyRootNode);
-
-    for(int32_t hetCfgIdx = 0; hetCfgIdx < CUPHY_BFW_COEF_COMP_N_MAX_HET_CFGS; ++hetCfgIdx)
-    {
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_bfwCoefCompNodes[hetCfgIdx], m_graph, bfwCoefCompNodeDeps.data(), bfwCoefCompNodeDeps.size(), &(m_emptyNodePrms)));
-#if CUDA_VERSION >= 13020
-        CU_CHECK_EXCEPTION(cuGraphKernelNodeSetAttribute(m_bfwCoefCompNodes[hetCfgIdx], CU_LAUNCH_ATTRIBUTE_SHARED_MEMORY_MODE, &m_kernelNodeAttrValue));
-#endif
-    }
-
-    //--------------------------------------------------------------------------
-    // Instantiate graph executable
-    CUDA_CHECK_EXCEPTION(cudaGraphInstantiate(&m_graphExec, m_graph, nullptr, nullptr, 0));
-
-    //--------------------------------------------------------------------------
-    // Set nodes in disabled state
-    m_prevBfwCoefCompNodesCfgs = 0; // update number of previously enabled nodes
-    for(int32_t hetCfgIdx = 0; hetCfgIdx < CUPHY_BFW_COEF_COMP_N_MAX_HET_CFGS; ++hetCfgIdx)
-    {
-#if CUDART_VERSION >= 11060
-        CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_graphExec, m_bfwCoefCompNodes[hetCfgIdx], 0));
-#else
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_graphExec, m_bfwCoefCompNodes[hetCfgIdx], &(m_emptyNodePrms)));
-#endif
-    }
-
-    // Optional: disable empty kernel root node
-    //CU_CHECK(cuGraphNodeSetEnabled(m_graphExec, m_emptyRootNode, 0));
-}
-
-void BfwTx::destroyComponents()
-{
-#ifdef ENABLE_DEBUG
-    NVLOGD_FMT(NVLOG_BFW, "Begin {}", __FUNCTION__);
-#endif
-    cuphyStatus_t status = cuphyDestroyBfwCoefComp(m_bfwCoefCompHndl);
-    if(CUPHY_STATUS_SUCCESS != status)
-    {
-        NVLOGE_FMT(NVLOG_BFW, AERIAL_CUPHY_EVENT, "cuphyDestroyBfwCoefComp() error {}", status);
-    }
-#ifdef ENABLE_DEBUG
-    NVLOGD_FMT(NVLOG_BFW, "Done {}", __FUNCTION__);
-#endif
-}
-
 const void* BfwTx::getMemoryTracker()
 {
-   return &m_memoryFootprint;
+    return &m_memoryFootprint;
 }
 
-BfwTx::~BfwTx()
-{
-    CUDA_CHECK_NO_THROW(cudaGraphDestroy(m_graph));
-    CUDA_CHECK_NO_THROW(cudaGraphExecDestroy(m_graphExec));
-    destroyComponents();
-}
-
-void BfwTx::updateGraphExec()
-{
-    for(int32_t hetCfgIdx = 0; hetCfgIdx < m_bfwCoefCompLaunchCfgs.nCfgs; ++hetCfgIdx)
-    {
-#if CUDART_VERSION >= 11060
-        if (hetCfgIdx >= m_prevBfwCoefCompNodesCfgs)
-        {
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_graphExec, m_bfwCoefCompNodes[hetCfgIdx], 1)); // only call for previously disabled nodes
-        }
-#endif
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_graphExec, m_bfwCoefCompNodes[hetCfgIdx], &(m_bfwCoefCompLaunchCfgs.cfgs[hetCfgIdx].kernelNodeParamsDriver)));
-    }
-
-    for(int32_t hetCfgIdx = m_bfwCoefCompLaunchCfgs.nCfgs; hetCfgIdx < CUPHY_BFW_COEF_COMP_N_MAX_HET_CFGS; ++hetCfgIdx)
-    {
-#if CUDART_VERSION >= 11060
-        if(hetCfgIdx < m_prevBfwCoefCompNodesCfgs)
-        {
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_graphExec, m_bfwCoefCompNodes[hetCfgIdx], 0)); // only call for previously enabled nodes
-        }
-#else
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_graphExec, m_bfwCoefCompNodes[hetCfgIdx], &(m_emptyNodePrms)));
-#endif
-    }
-    m_prevBfwCoefCompNodesCfgs = m_bfwCoefCompLaunchCfgs.nCfgs;
-}
-
+BfwTx::~BfwTx() = default;
 
 cuphyStatus_t BfwTx::setup(cuphyBfwDynPrms_t* pDynPrms)
 {
@@ -276,8 +112,6 @@ cuphyStatus_t BfwTx::setup(cuphyBfwDynPrms_t* pDynPrms)
 
     cuphyBfwDynPrm_t const& dynPrm = *(pDynPrms->pDynPrm);
     m_cuStrm = pDynPrms->cuStream;
-    
-    bool enableCpuToGpuDescrAsyncCpy = false; // true;
 
     m_LinearAlloc.reset();
 
@@ -302,36 +136,29 @@ cuphyStatus_t BfwTx::setup(cuphyBfwDynPrms_t* pDynPrms)
     }
 
 
-    // call component setup
-    cuphyStatus_t coefCompSetupStatus = cuphySetupBfwCoefComp(m_bfwCoefCompHndl,
-                                                              dynPrm.nUeGrps,
-                                                              dynPrm.pUeGrpPrms,
-                                                              enableCpuToGpuDescrAsyncCpy ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0),
-                                                              pDynPrms->pDataIn->pChEstInfo,
-                                                              bfw_coef_out_buffers,
-                                                              &m_bfwCoefCompLaunchCfgs,
-                                                              m_cuStrm);
-
-    m_enableGraph = (pDynPrms->procModeBmsk & BFW_PROC_MODE_WITH_GRAPH) ? true : false;
-    if(m_enableGraph)
+    const BfwModuleSetup moduleSetup{
+        .group_count = dynPrm.nUeGrps,
+        .groups = dynPrm.pUeGrpPrms,
+        .channel_estimates = pDynPrms->pDataIn->pChEstInfo,
+        .channel_estimate_count = pDynPrms->pDataIn->nChEstInfo,
+        .output_buffers = bfw_coef_out_buffers,
+        .proc_mode_bmsk = pDynPrms->procModeBmsk,
+        .stream = reinterpret_cast<CUstream>(m_cuStrm)};
+    const cuphyStatus_t moduleStatus = m_bfwModule->setup(moduleSetup);
+    if(moduleStatus != CUPHY_STATUS_SUCCESS)
     {
-        updateGraphExec();
-    }
-
-    // Copy descriptor
-    if(CUPHY_STATUS_SUCCESS != coefCompSetupStatus)
-    {
-        NVLOGE_FMT(NVLOG_BFW, AERIAL_CUPHY_EVENT, "cuphySetupBfwCoefComp() error {}", coefCompSetupStatus);
-        pDynPrms->pStatusOut->status = cuphyBfwStatusType_t::CUPHY_BFW_STATUS_COEF_COMP_SETUP_ERROR;
-        pDynPrms->pStatusOut->ueIdx = MAX_UINT16;
-        pDynPrms->pStatusOut->cellPrmStatIdx = MAX_UINT16; 
+        NVLOGE_FMT(NVLOG_BFW, AERIAL_CUPHY_EVENT, "{} BFW setup failed: {}",
+                   m_bfwModule->name(), m_bfwModule->lastError());
+        if(pDynPrms->pStatusOut != nullptr)
+        {
+            pDynPrms->pStatusOut->status =
+                cuphyBfwStatusType_t::CUPHY_BFW_STATUS_COEF_COMP_SETUP_ERROR;
+            pDynPrms->pStatusOut->ueIdx = MAX_UINT16;
+            pDynPrms->pStatusOut->cellPrmStatIdx = MAX_UINT16;
+        }
         POP_RANGE
-        return CUPHY_STATUS_INTERNAL_ERROR;
+        return moduleStatus;
     }
-    if(!enableCpuToGpuDescrAsyncCpy)
-    {
-        m_kernelDynDescr.asyncCpuToGpuCpy(m_cuStrm);
-    }    
     POP_RANGE
     return CUPHY_STATUS_SUCCESS;
 }
@@ -341,21 +168,15 @@ cuphyStatus_t BfwTx::run(uint64_t /*procModeBmsk*/)
     PUSH_RANGE("cuphyRunBfwTx", 1);
     cuphyStatus_t status = CUPHY_STATUS_SUCCESS;
 
-    if(m_enableGraph)
+    const cuphyStatus_t moduleStatus =
+        m_bfwModule->enqueue(reinterpret_cast<CUstream>(m_cuStrm));
+    if(moduleStatus != CUPHY_STATUS_SUCCESS)
     {
-        MemtraceDisableScope md; //FixMe do we need to disable here?
-        CUDA_CHECK_EXCEPTION(cudaGraphLaunch(m_graphExec, m_cuStrm));
+        NVLOGE_FMT(NVLOG_BFW, AERIAL_CUPHY_EVENT, "{} BFW execution failed: {}",
+                   m_bfwModule->name(), m_bfwModule->lastError());
+        POP_RANGE
+        return moduleStatus;
     }
-    else
-    {
-        std::span<cuphyBfwCoefCompLaunchCfg_t> launchCfgs{m_bfwCoefCompLaunchCfgs.cfgs, m_bfwCoefCompLaunchCfgs.nCfgs};
-        for(const auto& cfg : launchCfgs)
-        {
-            CU_CHECK_EXCEPTION(launch_kernel_ex(cfg.kernelNodeParamsDriver, m_cuStrm, true));
-        }
-    }
-
-
     if(m_hostOutputBuffer)
     {
         if(m_useKernelCopy)
@@ -504,8 +325,10 @@ void BfwTx::writeDbgBufSynch(cudaStream_t cuStream)
             nBfLayers[ueGrpIdx] = pUeGrpPrms[ueGrpIdx].nBfLayers;
             coefBufIdx[ueGrpIdx] = pUeGrpPrms[ueGrpIdx].coefBufIdx;
 
-            cpuCuPhyBufInt_t ueGrpChEstInfoBufIdxs = std::move(cuphy::buffer<int, cuphy::pinned_alloc>(maxNumLayersPerUeGrp));
-            cpuCuPhyBufInt_t ueGrpChEstUeLayerIdxs = std::move(cuphy::buffer<int, cuphy::pinned_alloc>(maxNumLayersPerUeGrp));
+            // Preserve the legacy 16 columns while retaining every native layer.
+            const auto scratchLayers = std::max<uint16_t>(maxNumLayersPerUeGrp, pUeGrpPrms[ueGrpIdx].nBfLayers);
+            cpuCuPhyBufInt_t ueGrpChEstInfoBufIdxs = std::move(cuphy::buffer<int, cuphy::pinned_alloc>(scratchLayers));
+            cpuCuPhyBufInt_t ueGrpChEstUeLayerIdxs = std::move(cuphy::buffer<int, cuphy::pinned_alloc>(scratchLayers));
 
             for(int layerIdx = 0; layerIdx < maxNumLayersPerUeGrp; ++layerIdx)
             {
@@ -517,6 +340,13 @@ void BfwTx::writeDbgBufSynch(cudaStream_t cuStream)
                 ueGrpChEstInfoBufIdxs[layerIdx] = pUeGrpPrms[ueGrpIdx].pBfLayerPrm[layerIdx].chEstInfoBufIdx;
                 ueGrpChEstUeLayerIdxs[layerIdx] = pUeGrpPrms[ueGrpIdx].pBfLayerPrm[layerIdx].ueLayerIndex;
             }
+            // Keep the complete native mapping alongside the legacy 16-column schema.
+            const auto bufferName = fmt::format("ueGrpChEstInfoBufIdx{}", ueGrpIdx);
+            const auto layerName = fmt::format("ueGrpChEstUeLayerIdx{}", ueGrpIdx);
+            cuphy::write_HDF5_dataset(m_outHdf5File, bufferName.c_str(), CUPHY_R_32I,
+                                     pUeGrpPrms[ueGrpIdx].nBfLayers, ueGrpChEstInfoBufIdxs.addr());
+            cuphy::write_HDF5_dataset(m_outHdf5File, layerName.c_str(), CUPHY_R_32I,
+                                     pUeGrpPrms[ueGrpIdx].nBfLayers, ueGrpChEstUeLayerIdxs.addr());
             chEstInfoBufIdx0[ueGrpIdx] = ueGrpChEstInfoBufIdxs[0];
             chEstInfoBufIdx1[ueGrpIdx] = ueGrpChEstInfoBufIdxs[1];
             chEstInfoBufIdx2[ueGrpIdx] = ueGrpChEstInfoBufIdxs[2];
@@ -657,9 +487,11 @@ void BfwTx::writeDbgBufSynch(cudaStream_t cuStream)
 ////////////////////////////////////////////////////////////////////////
 // Pipeline API functions
 
-cuphyStatus_t CUPHYWINAPI cuphyCreateBfwTx(cuphyBfwTxHndl_t*         pBfwTxHndl, 
-                                           cuphyBfwStatPrms_t const* pStatPrms, 
-                                           cudaStream_t              cuStream)
+namespace {
+
+cuphyStatus_t createBfwTxImpl(cuphyBfwTxHndl_t* pBfwTxHndl,
+                              cuphyBfwStatPrms_t const* pStatPrms,
+                              cudaStream_t cuStream)
 {
     if(!pBfwTxHndl || !pStatPrms || !cuStream)
     {
@@ -671,8 +503,18 @@ cuphyStatus_t CUPHYWINAPI cuphyCreateBfwTx(cuphyBfwTxHndl_t*         pBfwTxHndl,
         if (pStatPrms->pStatDbg->enableApiLogging) { 
             BfwTx::printStaticApiPrms(pStatPrms);
         }
-        *pBfwTxHndl = static_cast<cuphyBfwTxHndl_t>(new BfwTx(pStatPrms, cuStream));
+        *pBfwTxHndl = static_cast<cuphyBfwTxHndl_t>(
+            new BfwTx(pStatPrms, cuStream));
     });
+}
+
+} // namespace
+
+cuphyStatus_t CUPHYWINAPI cuphyCreateBfwTx(cuphyBfwTxHndl_t* pBfwTxHndl,
+                                           cuphyBfwStatPrms_t const* pStatPrms,
+                                           cudaStream_t cuStream)
+{
+    return createBfwTxImpl(pBfwTxHndl, pStatPrms, cuStream);
 }
 
 cuphyStatus_t CUPHYWINAPI cuphySetupBfwTx(cuphyBfwTxHndl_t   bfwTxHndl, 

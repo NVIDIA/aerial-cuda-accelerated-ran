@@ -16,14 +16,13 @@
 # limitations under the License.
 
 import argparse
-from aerial_postproc.logplot import plot_all_tasks_cpu_timeline, ti_boxplot, timeline_plot_generic, prepare_cpu_timeline_row_frames
+from aerial_postproc.logplot import plot_all_tasks_cpu_timeline, ti_boxplot, timeline_plot_generic, prepare_cpu_timeline_row_frames, add_html_titles
 from bokeh.plotting import show
 from bokeh.io import output_file
-from bokeh.models.widgets import Panel, Tabs
+from bokeh.models import TabPanel, Tabs
 from bokeh.models import CrosshairTool
 from bokeh.layouts import layout
 import pandas as pd
-import argparse
 import numpy as np
 import os
 import time
@@ -117,7 +116,12 @@ def main(args):
                 plot1 = fig1.children[0]  # Get the actual plot from the column layout
                 plot1.yaxis.axis_label_standoff = 50  # Fixed standoff distance
                 plot1.min_border_left = 100  # Fixed left border width
-                plot1.sizing_mode = "stretch_width"
+                # Not stretch_width: Bokeh 3.x fails to attach glyphs/legend
+                # for a standalone-saved (non-server) HTML figure that mixes
+                # an explicit width with sizing_mode="stretch_width", leaving
+                # the plot silently blank. Bokeh 2.x rendered this combination
+                # fine; a fixed width matching the explicit width= is safe.
+                plot1.sizing_mode = "fixed"
             else:
                 crosshair_tool = None
 
@@ -168,6 +172,12 @@ def main(args):
             order_df['Kernel Type'] = 'ORDER'+ " " + (order_df['slot']%10).astype(str)
             add_datetimes(order_df)
 
+            ulpia_order_df = pd.merge(data1[(data1.task=='UL Task UL AGGR 3') & (data1.subtask=='Start Task')][['t0_timestamp','start_deadline','slot','duration']],
+                                      data1[(data1.task=='UL Task UL AGGR 3') & (data1.subtask=='Wait ULPI-A Order')][['t0_timestamp','start_deadline']],
+                                      validate='one_to_one',on='t0_timestamp').rename(columns={'start_deadline_x':'start_deadline','start_deadline_y':'end_deadline'})
+            ulpia_order_df['Kernel Type'] = 'ULPI-A ORDER PUSCH'+ " " + (ulpia_order_df['slot']%10).astype(str)
+            add_datetimes(ulpia_order_df)
+
             srs_order_df = pd.merge(data1[(data1.task=='UL Task UL AGGR 3') & (data1.subtask=='Start Task')][['t0_timestamp','start_deadline','slot','duration']],
                                     data1[(data1.task=='UL Task UL AGGR 3') & (data1.subtask=='Wait SRS Order')][['t0_timestamp','start_deadline']],
                                     validate='one_to_one',on='t0_timestamp').rename(columns={'start_deadline_x':'start_deadline','start_deadline_y':'end_deadline'})
@@ -175,7 +185,7 @@ def main(args):
             add_datetimes(srs_order_df)
             
             print("Generating GPU timeline view...")
-            data3 = pd.concat([compression_df,pusch_df,pucch_df,prach_df,order_df,srs_order_df])
+            data3 = pd.concat([compression_df,pusch_df,pucch_df,prach_df,order_df,ulpia_order_df,srs_order_df])
 
             if emit_bokeh:
                 fig2 = timeline_plot_generic(data3,'Kernel Type',title="GPU Timeline View",height=600,width=1600,x_range=fig1.children[0].x_range,
@@ -185,7 +195,7 @@ def main(args):
                 # Set matching y-axis properties for fig2
                 fig2.yaxis.axis_label_standoff = 50  # Same standoff as fig1
                 fig2.min_border_left = 100  # Same left border width as fig1
-                fig2.sizing_mode = "stretch_width"
+                fig2.sizing_mode = "fixed"  # see fig1 sizing_mode comment above
 
                 fig_list.append(fig1)
                 fig_list.append(fig2)
@@ -193,7 +203,7 @@ def main(args):
                 # Add this run's figures to a tab. Only emit a tab when there's
                 # data to display
                 print("Adding panel...")
-                panel_list.append(Panel(child=layout(fig_list), title=tab_name))
+                panel_list.append(TabPanel(child=layout(fig_list), title=tab_name))
 
             if emit_perfetto:
                 run_idx = ii - 1
@@ -208,6 +218,7 @@ def main(args):
         # Add all of these panels to the Tabs object
         print("Creating tabs...")
         tabs = Tabs(tabs=panel_list)
+        tabs = add_html_titles(tabs)
         print("Writing output to %s..."%args.out_filename)
         output_file(filename=args.out_filename, title=os.path.split(__file__)[1])
         show(tabs)

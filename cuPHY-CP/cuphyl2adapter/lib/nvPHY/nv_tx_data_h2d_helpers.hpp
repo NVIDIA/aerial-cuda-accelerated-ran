@@ -18,8 +18,8 @@
 #if !defined(NV_TX_DATA_H2D_HELPERS_HPP_INCLUDED_)
 #define NV_TX_DATA_H2D_HELPERS_HPP_INCLUDED_
 
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
 #include "nv_ipc_utils.h"  // sfn_slot_t
 
 namespace nv::tx_data_h2d

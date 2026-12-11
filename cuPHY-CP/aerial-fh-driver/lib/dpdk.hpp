@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -45,12 +45,29 @@
 
 using MempoolUnique = std::unique_ptr<struct rte_mempool, decltype(&rte_mempool_free)>;
 
-class RxFlowRule {
+// Polymorphic base so the same rx_flow_rules_ container can own either a
+// legacy rte_flow-based rule or a DOCA-Flow-based rule.
+class IRxFlowRule {
 public:
+    /**
+     * Destroy the flow-rule wrapper.
+     */
+    virtual ~IRxFlowRule() = default;
+};
+
+class RxFlowRule : public IRxFlowRule {
+public:
+    /**
+     * Construct an rte_flow-backed RX rule owner.
+     * `@param`[in] port_id DPDK port identifier that owns the rule.
+     * `@param`[in] flow rte_flow handle to destroy on teardown.
+     */
     RxFlowRule(uint16_t port_id, rte_flow* flow) :
         port_id_{port_id}, flow_{flow} {}
-
-    ~RxFlowRule()
+    /**
+     * Destroy the wrapped rte_flow rule.
+     */
+    ~RxFlowRule() override
     {
         rte_flow_error err;
         auto           ret = rte_flow_destroy(port_id_, flow_, &err);
@@ -65,7 +82,7 @@ protected:
     rte_flow* flow_;
 };
 
-using RxFlowRulesUnique = std::vector<std::unique_ptr<RxFlowRule>>;
+using RxFlowRulesUnique = std::vector<std::unique_ptr<IRxFlowRule>>;
 
 inline size_t sum_up_tx_bytes(rte_mbuf** mbufs, size_t mbuf_count)
 {

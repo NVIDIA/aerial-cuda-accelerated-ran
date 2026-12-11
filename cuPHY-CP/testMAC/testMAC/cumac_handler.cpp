@@ -696,7 +696,7 @@ int cumac_handler::schedule_cell_update(uint64_t slot_counter)
                 get_cubb_root_path(top_dir);
 
                 char sys_cmd[2048];
-                int offset = snprintf(sys_cmd, 1024, "cd %s/build/cuPHY-CP/cuphyoam && ", top_dir);
+                int offset = snprintf(sys_cmd, 1024, "cd '%s' && ", CUPHYOAM_PYTHON_DIR);
                 offset += snprintf(sys_cmd + offset, 1024, "python3 %s/cuPHY-CP/cuphyoam/examples/aerial_cell_param_net_update.py", top_dir);
                 offset += snprintf(sys_cmd + offset, 1024, " %d %s %4X", param.cell_id + 1, param.mac.c_str(), (param.pcp << 13) + param.vlan);
 
@@ -1911,6 +1911,18 @@ int cumac_handler::schedule_cumac_request(int cell_id, sfn_slot_t ss, cumac_grou
 
     if (msg_desc.msg_buf != nullptr && (ts_offset >= target_ts_offset || ts_offset > 0))
     {
+        // Ticks can be skipped, leaving a message built for slot N-4 in this ring entry
+        sfn_slot_t ss_msg = nv_ipc_get_sfn_slot(&msg_desc);
+        if (ss_msg.u32 != ss.u32)
+        {
+            NVLOGW_FMT(TAG, "SFN {}.{} dropping stale CUMAC: SFN {}.{} cell_id={} msg_id=0x{:02X}",
+                    ss.u16.sfn, ss.u16.slot, ss_msg.u16.sfn, ss_msg.u16.slot, cell_id, msg_desc.msg_id);
+            transport().tx_release(msg_desc);
+            msg_desc.reset();
+            cumac_sched.cumac_build_num --;
+            return 0;
+        }
+
         NVLOGI_FMT(TAG, "SFN {}.{} SEND: cell_id={} msg_id=0x{:02X} {}", ss.u16.sfn,  ss.u16.slot, cell_id, msg_desc.msg_id, get_cumac_msg_name(msg_desc.msg_id));
 
         transport().tx_send(msg_desc);
@@ -1974,8 +1986,6 @@ int cumac_handler::schedule_cumac_reqs(sfn_slot_t ss, int ts_offset, int specifi
         cumac_sched_t &cumac_sched = cumac_cell_data[cell_id].cumac_scheds[ss.u16.slot & 0x3];
         if (ts_offset < 0 || (ts_offset == 0 && cumac_build_in_advance == 0))
         {
-            // Reset the cumac_scheds buffer
-            // cumac_cell_data[cell_id].cumac_scheds[ss.u16.slot & 0x3].reset();
             for (nv::phy_mac_msg_desc& msg_desc:  cumac_sched.cumac_msg_cache)
             {
                 if (msg_desc.msg_buf != nullptr) {
@@ -1986,6 +1996,9 @@ int cumac_handler::schedule_cumac_reqs(sfn_slot_t ss, int ts_offset, int specifi
                     msg_desc.reset();
                 }
             }
+            // build/sent counters gate TTI_END; a stale build left in this
+            // ring entry would otherwise suppress TTI_END for every later slot.
+            cumac_sched.reset();
         }
 
         if (cumac_cell_data[cell_id].schedule_enable == false)

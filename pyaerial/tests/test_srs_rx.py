@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -68,6 +68,8 @@ def test_srs_rx(cuda_stream, test_case_number):
     rx_data = rx_data.transpose(2, 1, 0)
 
     chest_algo_idx = h5['srsCellParams']['chEstAlgoIdx'][0]
+    chest_normalization_algo = h5['srsCellParams']['chEstToL2NormalizationAlgo'][0]
+    chest_constant_scaler = h5['srsCellParams']['chEstToL2ConstantScaler'][0]
     num_rx_ant = h5['srsCellParams']['nRxAntSrs'][0]
     num_srs_ues = h5['srsCellParams']['nSrsUes'][0]
 
@@ -140,6 +142,8 @@ def test_srs_rx(cuda_stream, test_case_number):
 
     srs_rx = SrsRx(num_rx_ant=[num_rx_ant],
                    chest_algo_idx=chest_algo_idx,
+                   chest_normalization_algo=chest_normalization_algo,
+                   chest_constant_scaler=chest_constant_scaler,
                    enable_delay_offset_correction=1,
                    chest_params=chest_params,
                    cuda_stream=cuda_stream)

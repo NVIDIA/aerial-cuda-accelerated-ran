@@ -328,7 +328,10 @@ int main(int argc,char* argv[]) {
     ctx_cfg.ul_order_kernel_mode = parser_cfg.get_cuphydriver_ul_order_kernel_mode();
     ctx_cfg.ul_order_timeout_cpu_ns = parser_cfg.get_cuphydriver_timeout_cpu();
     ctx_cfg.ul_order_timeout_gpu_ns = parser_cfg.get_cuphydriver_timeout_gpu();
-    ctx_cfg.ul_order_timeout_gpu_srs_ns = parser_cfg.get_cuphydriver_timeout_gpu_srs();
+    ctx_cfg.ul_order_timeout_gpu_srs_ns   = parser_cfg.get_cuphydriver_timeout_gpu_srs();
+    ctx_cfg.ul_order_timeout_gpu_ulpia_ns = parser_cfg.get_cuphydriver_ul_order_timeout_gpu_ulpia_ns();
+    ctx_cfg.ul_order_timeout_first_pkt_gpu_ulpia_ns =
+        parser_cfg.get_cuphydriver_ul_order_timeout_first_pkt_gpu_ulpia_ns();
     ctx_cfg.ul_srs_aggr3_task_launch_offset_ns = parser_cfg.get_cuphydriver_ul_srs_aggr3_task_launch_offset_ns();
     ctx_cfg.ul_srs_task1_order_launch_offset_ns = parser_cfg.get_cuphydriver_ul_srs_task1_order_launch_offset_ns();
     ctx_cfg.ul_order_timeout_log_interval_ns = parser_cfg.get_cuphydriver_timeout_log_interval();
@@ -346,8 +349,6 @@ int main(int argc,char* argv[]) {
 #else
     ctx_cfg.fapi_to_cplane_direct = false;
 #endif
-    ctx_cfg.cplane_processing_dl_batch_size = parser_cfg.get_cplane_processing_dl_batch_size();
-    ctx_cfg.cplane_processing_ul_batch_size = parser_cfg.get_cplane_processing_ul_batch_size();
     ctx_cfg.cell_mplane_list = parser_cfg.get_mplane_configs();
     ctx_cfg.ul_cores = parser_cfg.get_cuphydriver_workers_ul();
     ctx_cfg.dl_cores = parser_cfg.get_cuphydriver_workers_dl();
@@ -392,6 +393,7 @@ int main(int argc,char* argv[]) {
     ctx_cfg.cell_group_num = parser_cfg.get_cuphydriver_cell_group_num();
     ctx_cfg.pusch_workCancelMode = parser_cfg.get_cuphydriver_pusch_workCancelMode();
     ctx_cfg.enable_pusch_tdi = parser_cfg.get_cuphydriver_pusch_tdi();
+    ctx_cfg.enable_pusch_pack_tb_d2h_to_fapi = parser_cfg.get_cuphydriver_pusch_pack_tb_d2h_to_fapi();
     ctx_cfg.enable_pusch_cfo = parser_cfg.get_cuphydriver_pusch_cfo();
     ctx_cfg.enable_pusch_dftsofdm = parser_cfg.get_cuphydriver_pusch_dftsofdm();
     ctx_cfg.enable_pusch_tbsizecheck = parser_cfg.get_cuphydriver_pusch_tbsizecheck();
@@ -403,7 +405,10 @@ int main(int argc,char* argv[]) {
     ctx_cfg.select_pusch_chestalgo = parser_cfg.get_cuphydriver_pusch_select_chestalgo();
     ctx_cfg.enable_pusch_perprgchest = parser_cfg.get_cuphydriver_pusch_enable_perprgchest();
     ctx_cfg.mPuxchPolarDcdrListSz = parser_cfg.get_cuphydriver_puxchPolarDcdrListSz();
+    ctx_cfg.pucch_cap          = parser_cfg.get_pucch_capacity();
     ctx_cfg.mPuschrxChestFactorySettingsFilename = parser_cfg.get_cuphydriver_puschrx_chest_factory_settings_filename();
+    ctx_cfg.m_ml_bfw_enable = parser_cfg.get_cuphydriver_ml_bfw_enable();
+    ctx_cfg.m_ml_bfw_config_filename = parser_cfg.get_cuphydriver_ml_bfw_config_filename();
     ctx_cfg.enable_pusch_rssi = parser_cfg.get_cuphydriver_pusch_rssi();
     ctx_cfg.enable_pusch_sinr = parser_cfg.get_cuphydriver_pusch_sinr();
     ctx_cfg.enable_weighted_average_cfo = parser_cfg.get_cuphydriver_pusch_weighted_average_cfo();
@@ -421,7 +426,7 @@ int main(int argc,char* argv[]) {
     ctx_cfg.enable_ok_tb = parser_cfg.get_cuphydriver_enable_ok_tb();
     ctx_cfg.num_ok_tb_slot = parser_cfg.get_cuphydriver_num_ok_tb_slot();
     ctx_cfg.ul_rx_pkt_tracing_level = parser_cfg.get_cuphydriver_ul_rx_pkt_tracing_level();
-    ctx_cfg.ul_rx_pkt_tracing_level_srs = parser_cfg.get_cuphydriver_ul_rx_pkt_tracing_level_srs();
+    ctx_cfg.ul_rx_pkt_tracing_level_srs   = parser_cfg.get_cuphydriver_ul_rx_pkt_tracing_level_srs();
     ctx_cfg.ul_warmup_frame_count = parser_cfg.get_cuphydriver_ul_warmup_frame_count();
     ctx_cfg.pmu_metrics = parser_cfg.get_cuphydriver_pmu_metrics();
 
@@ -430,11 +435,14 @@ int main(int argc,char* argv[]) {
     ctx_cfg.h2d_cpy_th_cfg.enable_h2d_copy_thread = h2d_cfg.enable_h2d_copy_thread;
     ctx_cfg.h2d_cpy_th_cfg.h2d_copy_thread_cpu_affinity = h2d_cfg.h2d_copy_thread_cpu_affinity;
     ctx_cfg.h2d_cpy_th_cfg.h2d_copy_thread_sched_priority = h2d_cfg.h2d_copy_thread_sched_priority;
+    ctx_cfg.pdsch_tb_source = parser_cfg.get_cuphydriver_pdsch_tb_source();
 
     ctx_cfg.split_ul_cuda_streams = parser_cfg.get_cuphydriver_split_ul_cuda_streams();
+    ctx_cfg.pusch_stream1_priority = parser_cfg.get_cuphydriver_pusch_stream1_priority();
     ctx_cfg.serialize_pucch_pusch = parser_cfg.get_cuphydriver_serialize_pucch_pusch();
     ctx_cfg.mMIMO_enable = parser_cfg.get_cuphydriver_mMIMO_enable();
     ctx_cfg.aggr_obj_non_avail_th = parser_cfg.get_cuphydriver_aggr_obj_non_avail_th();
+    pExitHandler.set_l1_recovery_enabled(parser_cfg.get_cuphydriver_enable_l1_recovery() != 0);
     ctx_cfg.dl_wait_th_list = parser_cfg.get_cuphydriver_dl_wait_th();
     ctx_cfg.sendCPlane_timing_error_th_ns = parser_cfg.get_cuphydriver_sendCPlane_timing_error_th_ns();
     ctx_cfg.sendCPlane_ulbfw_backoff_th_ns = parser_cfg.get_cuphydriver_sendCPlane_ulbfw_backoff_th_ns();
@@ -480,6 +488,11 @@ int main(int argc,char* argv[]) {
     ctx_cfg.ulc_alloc_cplane_bfw_txq = parser_cfg.get_ulc_alloc_cplane_bfw_txq();
     ctx_cfg.enable_tx_notification = parser_cfg.get_enable_tx_notification();
     ctx_cfg.notify_ul_harq_buffer_release = parser_cfg.get_notify_ul_harq_buffer_release();
+    ctx_cfg.pusch_tb_d2h_pace_chunk_bytes = parser_cfg.get_pusch_tb_d2h_pace_chunk_kb() * 1024U;
+    ctx_cfg.pusch_tb_d2h_pace_gap_ns = parser_cfg.get_pusch_tb_d2h_pace_gap_us() * 1000U;
+    ctx_cfg.pdsch_tb_h2d_pace_chunk_bytes = parser_cfg.get_pdsch_tb_h2d_pace_chunk_kb() * 1024U;
+    ctx_cfg.pdsch_tb_h2d_pace_gap_ns = parser_cfg.get_pdsch_tb_h2d_pace_gap_us() * 1000U;
+    ctx_cfg.pdsch_tb_h2d_pace_slot_mask = parser_cfg.get_pdsch_tb_h2d_pace_slot_mask();
     // Add NIC configurations
     ctx_cfg.nic_configs.reserve(parser_cfg.get_cuphydriver_nics().size());
     auto nics = parser_cfg.get_cuphydriver_nics();
@@ -500,6 +513,13 @@ int main(int argc,char* argv[]) {
         if (ctx_cfg.enable_srs)
         {
             rxq_count += ctx_cfg.cell_group_num; // 1 SRS U-Plane RXQ per cell
+        }
+        for (const auto& mplane : ctx_cfg.cell_mplane_list)
+        {
+            if (mplane.ulpi_flags != ULPI_FLAGS_DISABLED)
+            {
+                rxq_count++; // 1 dedicated ULPI-A U-Plane RXQ per ULPI-enabled cell
+            }
         }
 
         nic_cfg nic_config{
@@ -535,24 +555,29 @@ int main(int argc,char* argv[]) {
 
     NVLOGC_FMT(TAG, "====> PhyDriver initialized!");
 
-    // Lock the entire process address space into RAM now that L1 init is done.
-    // MCL_CURRENT pre-faults and pins every page mapped during init; MCL_FUTURE
-    // pins any page mapped afterwards. This eliminates demand-paging page faults
-    // on the UL/DL worker threads during steady state. Requires CAP_IPC_LOCK
-    // (the controller runs as root in the privileged container, so the limit is
-    // bypassed); on an unprivileged run it may fail on RLIMIT_MEMLOCK, which we
-    // log as a warning and continue rather than aborting the controller.
+    // Lock the process address space into RAM now that L1 init is done, so the
+    // UL/DL worker threads do not take page faults during steady state. Pages
+    // are locked as they are faulted in and stay resident thereafter. Requires
+    // CAP_IPC_LOCK (the controller runs as root in the privileged container, so
+    // the limit is bypassed); on an unprivileged run it may fail on
+    // RLIMIT_MEMLOCK, which we log as a warning and continue rather than
+    // aborting the controller.
+    //
+    // MCL_ONFAULT must stay: without it MCL_CURRENT/MCL_FUTURE pre-fault every
+    // mapped page, making the entire pool address space resident regardless of
+    // what the datapath actually touches. At high cell counts that exceeds host
+    // RAM and the kernel OOM-kills the controller inside mlockall itself.
     TI_GENERIC_ADD("mlockall");
-    if(mlockall(MCL_CURRENT | MCL_FUTURE) != 0)
+    if(mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) != 0)
     {
         int mlock_errno = errno;
-        NVLOGW_FMT(TAG, "mlockall(MCL_CURRENT | MCL_FUTURE) failed: {} ({}); "
+        NVLOGW_FMT(TAG, "mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) failed: {} ({}); "
                         "page faults may occur on worker threads",
                    mlock_errno, strerror(mlock_errno));
     }
     else
     {
-        NVLOGC_FMT(TAG, "====> Process memory locked (mlockall MCL_CURRENT | MCL_FUTURE)");
+        NVLOGC_FMT(TAG, "====> Process memory locked (mlockall MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)");
     }
 
     {
@@ -700,4 +725,3 @@ static void l1_setFmtLogThreadId(pthread_t id)
 {
     gBg_thread_id=id;
 }
-

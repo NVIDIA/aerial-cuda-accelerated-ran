@@ -273,9 +273,7 @@ namespace nv
         }
         nvlog_fmtlog_thread_init("timer_thread");
         NVLOGC_FMT(TAG, "Thread {} initialized fmtlog", __FUNCTION__);
-        // enable dynamic memory allocation tracing in real-time code path
-        // Use LD_PRELOAD=<special .so> when running cuphycontroller, otherwise this does nothing.
-        memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
+        memtrace_arm_hotpath_thread();
 
         struct timespec ts_expected, ts_remain;
         if(module_->get_enable_se_sync_cmd()){
@@ -349,10 +347,6 @@ namespace nv
 
     void tti_gen::slot_indication_thread_poll_method()
     {
-        // enable dynamic memory allocation tracing in real-time code path
-        // Use LD_PRELOAD=<special .so> when running cuphycontroller, otherwise this does nothing.
-        memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
-
         nvlog_fmtlog_thread_init("timer_thread");
         NVLOGC_FMT(TAG, "Thread {} initialized fmtlog", __FUNCTION__);
 
@@ -376,6 +370,8 @@ namespace nv
 #endif
 
         assign_thread_cpu_core(timer_thread_cfg->cpu_affinity);
+        // Arm after fmtlog init + affinity so one-shot thread setup is not tripwired.
+        memtrace_arm_hotpath_thread();
 
         bool     first = true;
         uint64_t last_actual =0;
@@ -567,10 +563,6 @@ namespace nv
 
     void tti_gen::slot_indication_thread_timer_fd_method()
     {
-        // enable dynamic memory allocation tracing in real-time code path
-        // Use LD_PRELOAD=<special .so> when running cuphycontroller, otherwise this does nothing.
-        memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
-
         nvlog_fmtlog_thread_init("timer_thread");
         NVLOGC_FMT(TAG, "Thread {} initialized fmtlog", __FUNCTION__);
 
@@ -602,6 +594,9 @@ namespace nv
 
         timer_fd_p  = std::move(fd_p);
         timer_mcb_p = std::move(mcb_p);
+        // Arm after one-shot timer-fd / epoll setup so only the steady-state
+        // event loop is tripwired under --memtrace.
+        memtrace_arm_hotpath_thread();
         try
         {
             epoll_ctx.start_event_loop();

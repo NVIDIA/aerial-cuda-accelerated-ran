@@ -18,6 +18,7 @@
 #ifndef CELL_CLASS_H
 #define CELL_CLASS_H
 
+#include <atomic>
 #include <memory>
 #include <vector>
 #include <array>
@@ -33,6 +34,8 @@
 #include "metrics.hpp"
 #include "dlbuffer.hpp"
 #include "ulbuffer.hpp"
+
+struct ulpia_cplane_rx_counts;  // order_kernel_ulpia_params.hpp
 
 /// Cell operational states - tracks whether a cell is processing traffic
 enum cell_status
@@ -111,6 +114,8 @@ public:
     uint32_t               getTa4MaxNs() const;               ///< Ta4 max: Latest UL U-plane data can arrive (PUSCH/PUCCH)
     uint32_t               getTa4MinNsSrs() const;            ///< Ta4 min SRS: Earliest SRS U-plane data can arrive
     uint32_t               getTa4MaxNsSrs() const;            ///< Ta4 max SRS: Latest SRS U-plane data can arrive
+    [[nodiscard]] uint8_t  get_ulpi_flags() const noexcept { return ulpi_flags_; }  ///< 0 = legacy PUSCH; 1 = ULPI-A
+    [[nodiscard]] const std::optional<ulpi_profile_config>& get_ulpi_profile() const noexcept { return ulpi_profile_; }  ///< Resolved profile when ULPI-A is enabled; empty otherwise
     uint32_t               getT1aMinCpDlNs() const;           ///< T1a min CP DL: Min timing advance for DL C-plane packets for transmission
     uint32_t               getT1aMaxCpDlNs() const;           ///< T1a max CP DL: Max timing advance for DL C-plane packets for transmission
     uint32_t               getUlUplaneTxOffsetNs() const;     ///< UE mode only - adjusts the timing for when the emulated UE should transmit its uplink data to match the expected arrival time at the base station.
@@ -192,6 +197,24 @@ public:
     //// Ethernet and VLAN settings for fronthaul communication
     ////////////////////////////////////////////////////////////////////////////////////////////////////////
     std::array<uint8_t, 6> getSrcEthAddr() const;                 ///< Get source MAC address for this cell
+    /**
+     * Effective source MAC of the peer on the given NIC (create-time SA).
+     *
+     * Under fapi_to_cplane_direct this is the invariant C-plane/U-plane source:
+     * nonzero peer SA as registered, or the NIC physical MAC when the peer
+     * was bound with a zero SA.
+     *
+     * @param[in] nic NIC bus address key in nic2peer_map.
+     * @return Peer source MAC, or std::nullopt if the peer/NIC is missing.
+     */
+    [[nodiscard]] std::optional<std::array<uint8_t, 6>>
+    getEffectivePeerSrcMac(const std::string& nic) const;
+    /**
+     * Effective source MAC of the peer on the cell's current NIC.
+     *
+     * @return Peer source MAC, or std::nullopt if the peer/NIC is missing.
+     */
+    [[nodiscard]] std::optional<std::array<uint8_t, 6>> getEffectivePeerSrcMac() const;
     std::array<uint8_t, 6> getDstEthAddr() const;                 ///< Get destination MAC address (O-RU)
     uint16_t               getVlanTci() const;                    ///< Get VLAN TCI (Tag Control Information)
     uint8_t                getUplaneTxqCount() const;             ///< Get number of U-plane transmit queues
@@ -279,15 +302,30 @@ public:
     int                    updateCellConfig(enum UserDataCompressionMethod dl_comp_meth, uint8_t dl_bit_width);
     /**
      * Update cell configuration for network addressing
-     * 
+     *
+     * Persists the new values on the cell after the FH peer update succeeds.
+     * The caller must arm a C-plane replace so an installed generator picks them up.
+     *
      * @param[in] dst_eth_addr  Destination MAC address as string
      * @param[in] vlan_tci      VLAN tag control information
      * @return 0 on success, negative error code on failure
      */
     int                    updateCellConfig(std::string dst_eth_addr, uint16_t vlan_tci);
     /**
+     * Update Cell::src_eth_addr for FAPI-to-C-plane direct.
+     *
+     * Peers/flows are prebuilt with per-NIC SA under fapi_to_cplane_direct, so
+     * this does not mutate Peer/Flow state. Callers must sync to
+     * getEffectivePeerSrcMac() and arm a C-plane replace so the generator
+     * matches the selected peer.
+     *
+     * @param[in] src_eth_addr  Source MAC address as string
+     * @return 0 on success, negative error code on failure
+     */
+    int                    updateSrcMacConfig(std::string src_eth_addr);
+    /**
      * Update fronthaul length configuration
-     * 
+     *
      * @param[in] fh_len_range  Fronthaul packet length range
      * @return 0 on success, negative error code on failure
      */
@@ -308,6 +346,29 @@ public:
      * @return 0 on success, negative error code on failure
      */
     int                    setPhyStatic(struct cell_phy_info& c_phy);
+
+    /**
+     * Immutable eAxC lists published after construction or an OAM update.
+     */
+    struct EaxcSnapshot final {
+        std::vector<uint16_t> pdsch;  //!< PDSCH eAxC IDs
+        std::vector<uint16_t> pusch;  //!< PUSCH eAxC IDs
+        std::vector<uint16_t> pucch;  //!< PUCCH eAxC IDs
+        std::vector<uint16_t> prach;  //!< PRACH eAxC IDs
+        std::vector<uint16_t> srs;    //!< SRS eAxC IDs
+    };
+
+    /**
+     * Load the latest published eAxC lists.
+     *
+     * The acquire load pairs with the release store in publish_eaxc_snapshot().
+     * The returned pointer stays valid until the cell is destroyed.
+     *
+     * @return Pointer to the published snapshot. Null only before the constructor publishes.
+     */
+    [[nodiscard]] const EaxcSnapshot* eaxc_snapshot() const noexcept {
+        return eaxc_snapshot_.load(std::memory_order_acquire);
+    }
     /**
      * Initialize PHY objects and allocate resources
      * 
@@ -324,6 +385,8 @@ public:
     ULInputBuffer *        getNextUlBufferST1();                  ///< Get next UL buffer for stage 1 processing
     ULInputBuffer *        getNextUlBufferST2();                  ///< Get next UL buffer for stage 2 processing
     ULInputBuffer *        getNextUlBufferST3();                  ///< Get next UL buffer for stage 3 processing
+    [[nodiscard]] ULInputBuffer *        getNextUlBufferTxUlpia();                ///< Get next UL buffer for ULPI-A PUSCH equalized IQ (pTX_ULPIA)
+    [[nodiscard]] ULInputBuffer *        getNextUlBufferReeInv();               ///< Get next UL buffer for ULPI-A PUSCH ReeInv
     ULInputBuffer *        getUlBufferPcap();                     ///< Get UL buffer for packet capture
     ULInputBuffer *        getUlBufferPcapTs();                   ///< Get UL buffer for packet capture with timestamps
 
@@ -335,6 +398,14 @@ public:
     std::optional<int32_t>    getPrachFreqOffset(uint8_t fd_idx) const;  ///< Get ORAN freqOffset for given FD occasion index; returns std::nullopt on invalid fd_idx
     uint8_t                   getPrachSeqLength() const;                 ///< Get PRACH sequence length (0=long, 1=short)
     uint32_t                  getDlFreqAbsAKhz() const;                  ///< Get DL Point A absolute frequency in kHz
+    /**
+     * Get UL Point A absolute frequency in kHz.
+     *
+     * @return UL Point A absolute frequency in kHz
+     */
+    uint32_t                  getUlFreqAbsAKhz() const;
+    /// TDD symbol rows captured from the initial CONFIG.request.
+    [[nodiscard]] const cell_tdd_symbol_pattern& getTddSymbolPattern() const;
     [[nodiscard]] const std::vector<cell_phy_info::pmi_entry>& getPmiEntries() const;  ///< Get PMI-to-port-count entries
     /**
      * @brief Return static BFW DBT PDU payloads captured from CONFIG.request.
@@ -376,6 +447,7 @@ public:
     const std::vector<uint16_t>& geteAxCIdsPucch() const;         ///< Get eAxC IDs for PUCCH (UL control channel)
     const std::vector<uint16_t>& geteAxCIdsPrach() const;         ///< Get eAxC IDs for PRACH (random access)
     const std::vector<uint16_t>& geteAxCIdsSrs() const;           ///< Get eAxC IDs for SRS (sounding reference signals)
+    [[nodiscard]] const std::vector<uint16_t>& geteAxCIdsUlpia() const;         ///< Get eAxC IDs for ULPI-A equalized PUSCH
     std::vector<uint16_t>&       geteAxCIdsUl();                  ///< Get aggregated UL eAxC IDs (PUSCH+PUCCH+PRACH)
     size_t                       geteAxCNumPdsch() const;         ///< Get count of PDSCH eAxC IDs
     size_t                       geteAxCNumPusch() const;         ///< Get count of PUSCH eAxC IDs
@@ -472,15 +544,22 @@ public:
      */
     int                    setGpuItems();
     /**
-     * Get PDSCH transport block buffer for a specific slot
-     * 
+     * Get PDSCH transport block buffer for a specific slot.
+     *
      * @param[in] slot  Slot number
-     * @return Pointer to transport block buffer for the slot
+     * @return Device pointer when @c PdschTbSource::DriverH2D (allocated in
+     *         the Cell ctor); @c std::nullopt when @c L2StagedGpuData (TB lives in NVIPC
+     *         @c GPU_DATA — do not H2D into this workspace).
      */
-    void *                 get_pdsch_tb_buffer(uint8_t slot)
+    [[nodiscard]] std::optional<CUdeviceptr> get_pdsch_tb_buffer(uint8_t slot) const
     {
-        return pdsch_tb_buffer[slot % PDSCH_MAX_GPU_BUFFS];
-    };
+        const CUdeviceptr p = pdsch_tb_buffer[slot % PDSCH_MAX_GPU_BUFFS];
+        if (p == 0)
+        {
+            return std::nullopt;
+        }
+        return p;
+    }
 
     int                     getSrsDynPrmIndex();                  ///< Get SRS dynamic parameter index
     /**
@@ -498,6 +577,44 @@ public:
     uint16_t docaGetSemNum();                                     ///< Get number of semaphores for UL
     struct doca_rx_items * docaGetRxqInfoSrs();                   ///< Get DOCA RX queue info for SRS
     uint16_t docaGetSemNumSrs();                                  ///< Get number of semaphores for SRS
+    [[nodiscard]] struct doca_rx_items * docaGetRxqInfoUlpia();                 ///< Get DOCA RX queue info for ULPI-A
+    [[nodiscard]] uint16_t docaGetSemNumUlpia();                                ///< Get number of semaphores for ULPI-A
+    [[nodiscard]] uint32_t * getNextSlotNumPrbUlpia() const;                    ///< Get next-slot ULPI PRB counter (for OK-TB)
+    [[nodiscard]] ulpia_cplane_rx_counts * getNextSlotCplaneRxUlpia() const;    ///< Get the ST9/ST10 counts of a later slot that a ULPI-A order kernel received
+    /// True when the O-RU sends Section Type 9 or 10 on the ULPI-A eAxCs, so the O-DU steers them into the ULPI-A RX queue.
+    [[nodiscard]] bool isUlpiaCplaneRxEnabled() const { return ulpi_profile_ && ulpi_profile_->oru_sends_uplink_cplane(); }
+    /// True when the O-RU sends Section Type 9, so the ULPI-A order kernel writes 1/Ree from it.
+    [[nodiscard]] bool isUlpiaSt9DecodeEnabled() const { return ulpi_profile_ && ulpi_profile_->sinr_reporting_enabled; }
+    /// 10^(ref/10), with ref the profile's sinr-reference-level in dB: one sinrValue LSB in linear SINR.
+    [[nodiscard]] float getUlpiaSt9SinrScale() const;
+    /// The cell's uplink PRBs (nPrbUlBwp), or ORAN_MAX_PRB before the cell is configured.
+    [[nodiscard]] uint16_t getUlpiaCarrierNumPrb() const;
+    /// True when the O-RU sends Section Type 10, so the ULPI-A order kernel stores its values per UE.
+    [[nodiscard]] bool isUlpiaSt10DecodeEnabled() const { return ulpi_profile_ && !ulpi_profile_->rrm_meas_enabled.empty(); }
+    /// L, the ueId layer bits, with 0 in the profile resolved to the default.
+    [[nodiscard]] uint8_t getUlpiaUeIdLayerBits() const;
+    /// The cell's ul_gain_calibration (dB), from its M-plane configuration at creation. An OAM update
+    /// of the value reaches the L2 adapter but not this copy.
+    [[nodiscard]] float getUlGainCalibration() const { return ul_gain_calibration_; }
+    [[nodiscard]] uint32_t * getLastRxUlpiaItem();                              ///< Get last RX semaphore index (ULPI-A)
+    [[nodiscard]] uint32_t * getLastOrderedUlpiaItem();                         ///< Get last ordered semaphore index (ULPI-A)
+    [[nodiscard]] bool     isUlpiaEnabled() const;                              ///< True when cell has ULPI-A PUSCH configured (ulpi_flags == ULPI_FLAGS_ENABLED)
+    [[nodiscard]] bool     isHealthyUlpia();                                    ///< Cell health for ULPI-A path
+    [[nodiscard]] uint16_t getULPIACompMeth() const;                            ///< ULPI-A IQ compression method (from profile)
+    [[nodiscard]] uint8_t  getULPIABitWidth() const;                            ///< ULPI-A IQ bit width (from profile)
+    [[nodiscard]] uint64_t getTa4MinNsUlpia() const { return ulpi_profile_ ? ulpi_profile_->ta4_min_ns_ulpia : 0; }
+    [[nodiscard]] uint64_t getTa4MaxNsUlpia() const { return ulpi_profile_ ? ulpi_profile_->ta4_max_ns_ulpia : 0; }
+    [[nodiscard]] uint64_t getUlOrderKernelLaunchUlpiaNs() const { return ulpi_profile_ ? ulpi_profile_->ul_order_kernel_launch_ulpia_ns : 1000000U; }
+    /// PRBs per symbol along the ULPI-A buffer's frequency axis, as seen by the order kernel
+    /// when it writes.
+    ///
+    /// ORAN_MAX_PRB, matching all three other places the same axis appears: the allocation in
+    /// Cell's ctor, the pTX_ULPIA / pTReeInv_ULPIA descriptors in PhyPuschAggr::setup(), and the
+    /// dimensions cuPHY's standalone harness reads straight out of X_ULPIA_input / Ree_inv_ULPIA_input.
+    /// Not the legacy antenna stride getPuschPrbStride(), which is one PRB short and would put
+    /// the last PRB of each symbol into the next symbol's slot.
+    [[nodiscard]] uint32_t getUlpiaPrbStride() const { return ORAN_MAX_PRB; }
+    [[nodiscard]] uint64_t * getOrderkernelUlpiaLastTimeoutErrorTimeItem();     ///< GDR: last ULPI-A order kernel timeout error time
     
     /**
      * Calculate TTI (Transmission Time Interval) duration in nanoseconds from numerology
@@ -552,7 +669,7 @@ private:
     std::string        nic_name;                                  ///< Network interface card name (e.g., "eth0")
     uint32_t           nic_index;                                 ///< NIC interface index
     uint8_t            dlc_core_index;                            ///< DL C-plane core index for fixed packing scheme
-    
+
     ////////////////////////////////////////////////////////////////////////////////////////////////////////
     //// PHY Layer Configuration
     ////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -565,6 +682,8 @@ private:
     std::array<int32_t, 8> prach_freq_offsets_{};                 ///< ORAN C-plane freqOffset per FD occasion
     uint8_t            prach_seq_length_{};                       ///< PRACH sequence length (0=long, 1=short)
     uint32_t           dl_freq_abs_a_khz_{};                      ///< DL Point A frequency in kHz
+    uint32_t           ul_freq_abs_a_khz_{};                      //!< UL Point A frequency in kHz
+    cell_tdd_symbol_pattern tdd_pattern_{}; ///< TDD rows from the initial CONFIG.request
     std::vector<cell_phy_info::pmi_entry> pmi_entries_;            ///< PMI index to antenna port count mapping
     std::vector<std::vector<uint8_t>> bfw_dbt_pdu_payloads_;       ///< Static BFW DBT PDU payloads (mMIMO only)
     CellMetrics        metrics;                                   ///< Performance metrics for this cell
@@ -604,6 +723,10 @@ private:
     ////////////////////////////////////////////////////////////////////////////////////////////////////////
     eAxC_list eAxC_ids;                                           ///< All eAxC IDs organized by channel type
     std::vector<uint16_t> eAxC_list_ul;                           ///< Unique list of eAxC IDs aggregated over PUSCH/PUCCH/PRACH channels
+    std::atomic<const EaxcSnapshot*> eaxc_snapshot_{nullptr};
+    /// Previous snapshots stay here until the cell is destroyed. A build may still be reading one.
+    std::vector<std::unique_ptr<const EaxcSnapshot>> eaxc_snapshots_{};
+    void publish_eaxc_snapshot();
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////
     //// CUDA Streams for Asynchronous Processing
@@ -635,6 +758,9 @@ private:
     uint8_t pusch_ldpc_algo_index;                                ///< LDPC algorithm index
     uint8_t pusch_ldpc_flags;                                     ///< LDPC configuration flags
     uint8_t pusch_ldpc_use_half;                                  ///< Use FP16 for LDPC decoding
+    uint8_t ulpi_flags_{ULPI_FLAGS_DISABLED};                     ///< 0 = legacy PUSCH; 1 = ULPI-A (GT-13274)
+    std::optional<ulpi_profile_config> ulpi_profile_{};           ///< Set only when ulpi_flags_ is 1
+    float ul_gain_calibration_{};                                 ///< M-plane ul_gain_calibration (dB); ULPI-A converts ST10 powers with it
 
     uint16_t section_3_time_offset;                               ///< ORAN section type 3 time offset
     uint16_t dl_grid_size;                                        ///< DL resource grid size
@@ -687,12 +813,18 @@ private:
     std::vector<std::unique_ptr<ULInputBuffer>> ulbuf_st1_list;  ///< UL buffers for PUSCH/PUCCH
     std::vector<std::unique_ptr<ULInputBuffer>> ulbuf_st2_list;  ///< UL buffers for SRS
     std::vector<std::unique_ptr<ULInputBuffer>> ulbuf_st3_list;  ///< UL buffers for PRACH
+    std::vector<std::unique_ptr<ULInputBuffer>> ulbuf_tx_ulpia_list; ///< UL buffers for ULPI-A PUSCH equalized IQ
+    std::vector<std::unique_ptr<ULInputBuffer>> ulbuf_reeinv_list; ///< UL buffers for ULPI-A PUSCH ReeInv
     Mutex mlock_ulbuf_st1;                                        ///< Mutex for st1 buffer access
     Mutex mlock_ulbuf_st2;                                        ///< Mutex for st2 buffer access
     Mutex mlock_ulbuf_st3;                                        ///< Mutex for st3 buffer access
+    Mutex mlock_ulbuf_tx_ulpia;                                     ///< Mutex for ULPI-A equalized IQ buffer access
+    Mutex mlock_ulbuf_reeinv;                                     ///< Mutex for ULPI-A ReeInv buffer access
     int   ulbuf_st1_index;                                        ///< Current st1 buffer index
     int   ulbuf_st2_index;                                        ///< Current st2 buffer index
     int   ulbuf_st3_index;                                        ///< Current st3 buffer index
+    int   ulbuf_tx_ulpia_index;                                     ///< Current ULPI-A equalized IQ buffer index
+    int   ulbuf_reeinv_index;                                     ///< Current ULPI-A ReeInv buffer index
     bool  pending_ul_buf_resize_{};                               //!< UL buffer resize deferred from OAM eAxC update until start()
     size_t ul_buf_st1_ant_cap_{};                                 //!< Antenna capacity allocated for ST1 (PUSCH/PUCCH) buffers
     size_t ul_buf_st2_ant_cap_{};                                 //!< Antenna capacity allocated for ST2 (SRS) buffers
@@ -712,7 +844,8 @@ private:
     //// Map NICs to DOCA receive queue information for packet processing
     ////////////////////////////////////////////////////////////////////////
     std::unordered_map<std::string, struct doca_rx_items> nic2doca_rxq_info_map;     ///< NIC to DOCA RX queue map (UL)
-    std::unordered_map<std::string, struct doca_rx_items> nic2doca_rxq_info_srs_map; ///< NIC to DOCA RX queue map (SRS)
+    std::unordered_map<std::string, struct doca_rx_items> nic2doca_rxq_info_srs_map;   ///< NIC to DOCA RX queue map (SRS)
+    std::unordered_map<std::string, struct doca_rx_items> nic2doca_rxq_info_ulpia_map; ///< NIC to DOCA RX queue map (ULPI-A)
 
     ////////////////////////////////////////////////////////////////////////
     //// Semaphore Indices for Packet Ordering
@@ -721,8 +854,13 @@ private:
     std::unique_ptr<dev_buf>              last_sem_idx_rx_h;       ///< Last RX semaphore index (UL)
     std::unique_ptr<dev_buf>              last_sem_idx_order_h;    ///< Last ordered semaphore index (UL)
 
-    std::unique_ptr<dev_buf>              last_sem_idx_srs_rx_h;   ///< Last RX semaphore index (SRS)
+    std::unique_ptr<dev_buf>              last_sem_idx_srs_rx_h;    ///< Last RX semaphore index (SRS)
     std::unique_ptr<dev_buf>              last_sem_idx_srs_order_h; ///< Last ordered semaphore index (SRS)
+    std::unique_ptr<dev_buf>              next_slot_num_prb_ulpia;  ///< Next-slot ULPI-A PRB carry-forward (for OK-TB)
+    std::unique_ptr<dev_buf>              next_slot_cplane_rx_ulpia; ///< ulpia_cplane_rx_counts: ST9/ST10 of a later slot, carried to the next ULPI-A order kernel
+    std::unique_ptr<dev_buf>              last_sem_idx_ulpia_rx_h;  ///< Last RX semaphore index (ULPI-A)
+    std::unique_ptr<dev_buf>              last_sem_idx_ulpia_order_h; ///< Last ordered semaphore index (ULPI-A)
+    std::unique_ptr<dev_buf>              order_kernel_ulpia_last_timeout_error_time_h; ///< Last ULPI-A order kernel timeout error time
     
     std::unique_ptr<dev_buf>               order_kernel_last_timeout_error_time;     ///< Timestamp of last UL order kernel timeout
     std::unique_ptr<dev_buf>               order_kernel_srs_last_timeout_error_time; ///< Timestamp of last SRS order kernel timeout
@@ -761,8 +899,8 @@ private:
     ////////////////////////////////////////////////////////////////////////
     //// PDSCH Transport Block Buffers
     ////////////////////////////////////////////////////////////////////////
-    void *                                 pdsch_tb_buffer[PDSCH_MAX_GPU_BUFFS]; ///< PDSCH transport block buffers on GPU. 
-                                                                                 ///<It is sized to hold PDSCH TB data for all UEs in a cell.
+    std::array<CUdeviceptr, PDSCH_MAX_GPU_BUFFS> pdsch_tb_buffer{}; ///< PDSCH transport block buffers on GPU.
+                                                                    ///< Sized to hold PDSCH TB data for all UEs in a cell.
     // cudaEvent_t pdsch_tb_cpy_complete; // (commented out — CUDA event for H2D copy completion; created via cuEventCreate)
 
     ////////////////////////////////////////////////////////////////////////

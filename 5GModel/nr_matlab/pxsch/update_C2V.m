@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -33,18 +33,13 @@ NeighborShift = TannerPar.NeighborShift{c};     % lists expansion cyclic shifts 
 %%
 %START
 
-for i = 1 : nNeighbors
-    
-    
-    c2v_abs = cC2V(:,1); 
-    idx = (cC2V(:,4) == i);
-    c2v_abs(idx) = cC2V(idx,2);
-    
-    c2v_sgn = cC2V(:,3) .* V2C(:,i,2);
-    
-    C2V(:,c,i) = circshift(c2v_abs .* c2v_sgn,NeighborShift(i));
-    
-end
+c2vAbs = repmat(cC2V(:,1),1,nNeighbors);
+useSecondMinimum = cC2V(:,4) == (1:nNeighbors);
+secondMinimum = repmat(cC2V(:,2),1,nNeighbors);
+c2vAbs(useSecondMinimum) = secondMinimum(useSecondMinimum);
+c2vSign = cC2V(:,3) .* V2C(:,1:nNeighbors,2);
+messages = c2vAbs .* c2vSign;
+C2V(:,c,1:nNeighbors) = reshape(messages(TannerPar.ReverseLinearIndices{c}),size(messages,1),1,nNeighbors);
 
 
     

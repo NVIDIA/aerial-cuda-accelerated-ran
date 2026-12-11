@@ -54,9 +54,9 @@ ul_worker_threads: [2,3,4]
 dl_worker_threads: [6,7,8,9,10,11,12,13]
 l2a_timer_thread: 16
 l2a_message_processing_thread: 16
-l2a_nonslot_lp_thread: 0 #Note: low-priority non-slot worker, co-located on low-priority core
 dl_debug_thread: 17 #Note: set to -1 to disable
 l2a_pcap_capture_thread: 18
+ul_pcap_capture_thread: 18 #Note: UL pcap capture and pcap logger threads; shares the l2a pcap core so it stays off the ru_emulator cores
 
 ##Test Bench Only (testmac)
 tbonly_tm_all_low_priority_threads: 0
@@ -67,8 +67,10 @@ tbonly_worker_threads: [22, 23, 24, 25, 26, 27]
 
 ##Test Bench Only (ru_emulator)
 #Note: with loopback config, ru_emulator logical cores are on the same machine as the cuphycontroller/testmac, and they start after the DU cores.
-tbonly_re_ul_threads: [28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48]
-tbonly_re_ul_srs_threads: [49, 50, 51]
+# 19 non-SRS cores. mMIMO requires cores/cells >= 3, so this covers up to 6 cells.
+tbonly_re_ul_threads: [28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46]
+# 5 SRS cores, taken from the UL list so the logical-id set stays at 61.
+tbonly_re_ul_srs_threads: [47, 48, 49, 50, 51]
 tbonly_re_dl_threads: [52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
 tbonly_re_all_low_priority_threads: 0
 tbonly_re_dpdk_thread: 0

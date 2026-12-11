@@ -347,9 +347,8 @@ int worker_default(phydriverwrk_handle whandler, void* arg)
     // force CUDA API dynamic memory allocation prior to entering real-time code path
     gpu_device->setDevice();
 
-    // enable dynamic memory allocation tracing in real-time code path
-    // Use LD_PRELOAD=<special .so> when running cuphycontroller, otherwise this does nothing.
-    memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
+    // Arm memtrace for the worker steady-state loop (no-op without AERIAL_MEMTRACE=1).
+    memtrace_arm_hotpath_thread();
 
     t_ns utilization_start_t = Time::nowNs();
     t_ns t_with_work = 0s;
@@ -438,8 +437,6 @@ int get_worker_task_id(Task* t,worker_default_type w_type)
         //NVLOGC_FMT(TAG,"UL Task name {}",task_name.c_str());
         if(task_name=="TaskUL1AggrPucchPusch")
             task_id=0;
-        else if(task_name=="TaskUL3AggrEarlyUciInd")
-            task_id=1;
         else if(task_name=="TaskUL1AggrPrach")
             task_id=2;
         else if(task_name=="TaskUL1AggrSrs")
@@ -450,6 +447,10 @@ int get_worker_task_id(Task* t,worker_default_type w_type)
             task_id=5;
         else if(task_name=="TaskULAggrUlBfw")
             task_id=6;
+        else if(task_name=="TaskUL1AggrUlpia")
+        {
+            task_id=8;
+        }
         else
             task_id=7; //C-plane
     }

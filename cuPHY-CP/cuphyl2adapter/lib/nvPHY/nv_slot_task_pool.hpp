@@ -37,23 +37,18 @@
 #include "nv_cplane_batch_tasks.hpp"  // CplaneBatchTaskArg, CplaneBatchAccum
 #include "nv_dl_aggr_tasks.hpp"       // DlcTaskArg, DlAggrTaskArg
 #include "nv_ul_aggr_tasks.hpp"       // UlcTaskArg, UlAggrTaskArg
+#include "nv_slot_ring_depth.hpp"     // SLOT_STORAGE_DEPTH
 #include "nv_ipc_utils.h"             // SFN_SLOT_INVALID
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 
 namespace nv {
-
-// ---------------------------------------------------------------------------
-// Ring-buffer depth
-// ---------------------------------------------------------------------------
-
-/// Number of simultaneously live slots tracked in the ring buffer.
-inline constexpr std::size_t SLOT_STORAGE_DEPTH = 3;
-static_assert(SLOT_STORAGE_DEPTH > 0, "SLOT_STORAGE_DEPTH must be positive");
 
 // ---------------------------------------------------------------------------
 // SlotTaskPool
@@ -65,6 +60,11 @@ static_assert(SLOT_STORAGE_DEPTH > 0, "SLOT_STORAGE_DEPTH must be positive");
  * Groups the ring-indexed in-flight counters, task argument pools, and per-cell
  * DLC/ULC guards. PHY_module holds exactly one instance as @c task_pool_.
  *
+ * Shared between the PHY_module message-processing thread (arm, accumulate,
+ * fire, EOM sentinel drop) and DL/UL worker threads (task completion
+ * decrements). Counters are @c std::atomic; see each member's lifecycle note
+ * for the acquire/release pairing.
+ *
  * A single @c tasks_in_flight sentinel counter covers all tasks for a slot
  * (DLC + ULC + DL channel aggr + UL channel aggr) so that exactly one
  * @c l1_enqueue_phy_work() call fires when all tasks complete, correctly
@@ -73,6 +73,9 @@ static_assert(SLOT_STORAGE_DEPTH > 0, "SLOT_STORAGE_DEPTH must be positive");
  * Note: worker IDs for cache-warm core co-location (pdsch_worker_id_,
  * pusch_worker_id_) are kept as members of PHY_module directly to avoid a
  * cuphydriver_api.hpp dependency in this lightweight header.
+ *
+ * @thread_safety Message-processing thread arms/accumulates/fires; worker
+ *                threads decrement in-flight counters. Not otherwise thread-safe.
  */
 struct SlotTaskPool final
 {
@@ -84,17 +87,20 @@ struct SlotTaskPool final
 
     /// Ring-indexed counter tracking all in-flight tasks (DLC batches + ULC batches +
     /// DL/UL channel aggr) for a slot. Index = slot_index % SLOT_STORAGE_DEPTH.
+    /// Lifecycle transitions use release stores or acq_rel read-modify-write
+    /// operations. Readers use acquire loads, so a load that observes one of
+    /// those writes synchronizes with it before acting on the counter value.
     ///
     /// Lifecycle per slot:
     ///   1. Armed with SLOT_TASK_SENTINEL by reset_for_slot() at slot start.
-    ///   2. Incremented by +1 per DLC batch fired (each batch covers
-    ///      1..cplane_processing_dl_batch_size cells at EOM, or all accumulated
-    ///      DL cells when the configured size is invalid).
-    ///   3. Incremented by +1 per ULC batch fired (same rule with
-    ///      cplane_processing_ul_batch_size).
-    ///   4. At EOM: fire_cplane_batch flushes incomplete batches (< batch_size cells);
-    ///      then fetch_add(n_dl_ch_tasks + n_ul_ch_tasks) and fetch_sub(SLOT_TASK_SENTINEL)
-    ///      atomically replaces the sentinel with the real total task count.
+    ///   2. Incremented by +1 per DLC batch fired (each batch covers an even
+    ///      split of accumulated DL cells across the DL C-plane worker pool).
+    ///   3. Incremented by +1 per ULC batch fired (same rule on the UL pool).
+    ///   4. At EOM: plan_and_fire_eom_batches even-splits pending cells into
+    ///      min(N, W) batches and fire_cplane_batch pushes each one; then
+    ///      fetch_add(n_dl_ch_tasks + n_ul_ch_tasks) and
+    ///      fetch_sub(SLOT_TASK_SENTINEL) atomically replaces the sentinel with
+    ///      the real total task count.
     ///   5. Each task completion decrements by 1; reaching zero triggers
     ///      publish_slot_command() (channel-done) and finalize_slot_cleanup() (all-done).
     std::array<std::atomic<int32_t>, SLOT_STORAGE_DEPTH> tasks_in_flight{};
@@ -107,19 +113,25 @@ struct SlotTaskPool final
     /// C-plane batch completion must never touch it (would re-fire publish).
     std::array<std::atomic<int32_t>, SLOT_STORAGE_DEPTH> channel_tasks_in_flight{};
 
-    /// True iff this ring slot holds a pure sentinel -- armed by reset_for_slot() (step 1)
+    /// Per-ring lock over the binding and TX_DATA lane of slot_message_storage_[i].
+    /// Taken by the msg thread to bind/store, by whichever thread releases a slot's
+    /// stored messages, and by the timer thread to retire TX_DATA at the SLOT.ind tick.
+    std::array<std::mutex, SLOT_STORAGE_DEPTH> ring_entry_mutex{};
+
+    /// @brief True iff this ring slot holds a pure sentinel -- armed by reset_for_slot() (step 1)
     /// but its EOM has not fired. Step 4's fetch_sub(SLOT_TASK_SENTINEL) is the only writer
     /// that displaces the sentinel, so == SLOT_TASK_SENTINEL uniquely means "armed, nothing
     /// fired" (vs > sentinel = batches in flight pre-EOM, or < sentinel = fired/draining).
     /// Centralizes the magic-value comparison so call sites do not repeat it.
     /// @param[in] ring_idx Ring slot index (slot_index % SLOT_STORAGE_DEPTH).
     /// @return true if the ring slot is armed and its EOM has not fired.
+    /// @thread_safety Safe for concurrent callers; loads @c tasks_in_flight with acquire.
     [[nodiscard]] bool is_armed_unfired(uint32_t ring_idx) const noexcept
     {
         return tasks_in_flight[ring_idx].load(std::memory_order_acquire) == SLOT_TASK_SENTINEL;
     }
 
-    /// Same predicate for an already-loaded counter value (call sites that loaded it for
+    /// @brief Same predicate for an already-loaded counter value (call sites that loaded it for
     /// other checks or logging), so the SLOT_TASK_SENTINEL comparison stays in one place.
     /// @param[in] in_flight A previously loaded tasks_in_flight value.
     /// @return true if @p in_flight is the pure sentinel.
@@ -128,9 +140,34 @@ struct SlotTaskPool final
         return in_flight == SLOT_TASK_SENTINEL;
     }
 
+    /// @brief True when no L2A task of the slot occupying @p ring_idx can still run:
+    /// the counter is drained (0) or holds only the pure sentinel (armed, nothing enqueued).
+    /// @param[in] ring_idx Ring slot index (slot_index % SLOT_STORAGE_DEPTH).
+    /// @return true if the ring slot has no task in flight.
+    /// @thread_safety Safe for concurrent callers; loads @c tasks_in_flight with acquire,
+    ///                pairing with the acq_rel decrement of the last completing task.
+    [[nodiscard]] bool tasks_drained(uint32_t ring_idx) const noexcept
+    {
+        const int32_t in_flight = tasks_in_flight[ring_idx].load(std::memory_order_acquire);
+        return in_flight == 0 || is_sentinel(in_flight);
+    }
+
+    /// @brief Store the coupled active-cell snapshot for one ring slot.
+    /// The count is derived here so bitmap and count cannot become inconsistent.
+    /// @param[in] ring_idx Ring slot index (slot_index % SLOT_STORAGE_DEPTH).
+    /// @param[in] active_cell_bitmap Committed active-cell mask for the slot.
+    /// @thread_safety Message-processing thread only.
+    void snapshot_active_cells(uint32_t ring_idx, uint64_t active_cell_bitmap) noexcept
+    {
+        active_cell_bitmap_snapshot[ring_idx] = active_cell_bitmap;
+        active_cell_count_snapshot[ring_idx] =
+            static_cast<uint8_t>(std::popcount(active_cell_bitmap));
+    }
+
     /// DLC task arguments indexed by ring slot: [ring_idx * MAX_CELLS_PER_SLOT + cell_id].
-    /// Using ring-local storage eliminates cross-slot aliasing — slot N and slot N+3
-    /// (same ring_idx) write to different rows, so no per-cell in-flight guard is needed.
+    /// Ring-local storage gives concurrently live slots different rows, so no per-cell
+    /// guard is needed. Slot N and slot N+SLOT_STORAGE_DEPTH share a row; that reuse is
+    /// safe only because the ring reuse guards ensure N has finished first.
     std::array<DlcTaskArg, SLOT_STORAGE_DEPTH * MAX_CELLS_PER_SLOT> dlc_task_args{};
 
     /// Bitmap of cells accumulated into a DLC batch for this ring slot.
@@ -275,6 +312,17 @@ struct SlotTaskPool final
         init.fill(SFN_SLOT_INVALID);
         return init;
     }();
+
+    /// Slot with a payload dropped as late at ingress (ERROR.indication sent).
+    /// Exempts that slot from the EOM stale fatal budget; other payload drops
+    /// (payload_dropped_slot) do not. Same lifetime as payload_dropped_slot:
+    /// survives reset_for_slot(), cleared slot-conditionally on both EOM finalize paths.
+    std::array<uint32_t, SLOT_STORAGE_DEPTH> late_payload_dropped_slot = []
+    {
+        std::array<uint32_t, SLOT_STORAGE_DEPTH> init{};
+        init.fill(SFN_SLOT_INVALID);
+        return init;
+    }();
 };
 
 // ---------------------------------------------------------------------------
@@ -282,22 +330,21 @@ struct SlotTaskPool final
 // ---------------------------------------------------------------------------
 
 /**
- * @brief Convert a packed slot_u32 value into a linear (monotonic) slot index.
+ * @brief Convert a packed slot_u32 value into a linear within-hyperframe slot index.
  *
- * The packed representation stores the SFN in the upper 16 bits and the
- * within-frame slot number in the lower 16 bits:
- * @code
- *   slot_u32 = (sfn << 16) | slot_in_frame
- * @endcode
- * The linear index is then: @c sfn * slot_per_frame + slot_in_frame.
+ * @c slot_u32 is the @c u32 member of @c sfn_slot_t, whose @c u16 struct declares
+ * @c sfn first: on little-endian that puts the SFN in the low half and the slot in
+ * the high half, i.e. @c (slot_in_frame<<16)|sfn. Index is
+ * @c sfn * slot_per_frame + slot_in_frame, matching PHY_module::get_slot_interval().
+ * It restarts at the SFN 1023 -> 0 wrap.
  *
  * @note When @p slot_u32 equals @c SFN_SLOT_INVALID the function returns 0
  *       rather than producing an undefined result, so callers can safely pass
  *       an uninitialised slot handle without a prior validity check.
  *
- * @param slot_u32       Packed SFN/slot value as returned by nv_ipc_get_sfn_slot().
- * @param slot_per_frame Number of slots per radio frame (numerology-dependent,
- *                       e.g. 20 for µ=1).
+ * @param[in] slot_u32       Packed SFN/slot value as returned by nv_ipc_get_sfn_slot().
+ * @param[in] slot_per_frame Number of slots per radio frame (numerology-dependent,
+ *                           e.g. 20 for µ=1).
  * @return Linear slot index (@c sfn * @p slot_per_frame + @c slot_in_frame),
  *         or 0 if @p slot_u32 is @c SFN_SLOT_INVALID.
  */
@@ -306,7 +353,7 @@ struct SlotTaskPool final
 {
     return (slot_u32 == SFN_SLOT_INVALID)
         ? 0U
-        : ((slot_u32 >> 16U) & 0xFFFFU) * slot_per_frame + (slot_u32 & 0xFFFFU);
+        : (slot_u32 & 0xFFFFU) * slot_per_frame + ((slot_u32 >> 16U) & 0xFFFFU);
 }
 
 }  // namespace nv

@@ -96,7 +96,7 @@ int main(int argc, char* argv[])
         // Allocate GPU memory
 
         size_t max_PolUciSegPrms_mem = sizeof(cuphyPolarUciSegPrm_t) * CUPHY_MAX_N_POL_UCI_SEGS;
-        size_t max_N                 = 1024;
+        size_t max_N                 = CUPHY_POLAR_DECODER_MAX_BITS;
         size_t max_cwTreeTypes_mem   = cuphy::polar::PolarCwTreeLayout::sizeBytes(max_N) * CUPHY_MAX_N_POL_UCI_SEGS;
         size_t max_mem               = max_PolUciSegPrms_mem + max_cwTreeTypes_mem;
 

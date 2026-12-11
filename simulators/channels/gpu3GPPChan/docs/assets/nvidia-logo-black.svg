@@ -1,0 +1,42 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<!-- Generator: Adobe Illustrator 19.2.1, SVG Export Plug-In . SVG Version: 6.00 Build 0)  -->
+<svg version="1.1" id="NVIDIA_Logo_V" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" x="0px"
+	 y="0px" viewBox="0 0 974.7 179.7" style="enable-background:new 0 0 974.7 179.7;" xml:space="preserve">
+<style type="text/css">
+	.st0{fill:#76B900;}
+</style>
+<title>NVIDIA-Logo</title>
+<path id="Reg" d="M962.1,144.1v-2.7h1.7c0.9,0,2.2,0.1,2.2,1.2s-0.7,1.5-1.8,1.5H962.1 M962.1,146h1.2l2.7,4.7h2.9l-3-4.9
+	c1.5,0.1,2.7-1,2.8-2.5c0-0.1,0-0.3,0-0.4c0-2.6-1.8-3.4-4.8-3.4h-4.3v11.2h2.5L962.1,146 M974.7,145.1c0-6.6-5.1-10.4-10.8-10.4
+	s-10.8,3.8-10.8,10.4s5.1,10.4,10.8,10.4S974.7,151.7,974.7,145.1 M971.5,145.1c0.2,4.2-3.1,7.8-7.3,8c-0.1,0-0.2,0-0.3,0l0,0
+	c-4.4,0.2-8.1-3.3-8.3-7.7c-0.2-4.4,3.3-8.1,7.7-8.3c4.4-0.2,8.1,3.3,8.3,7.7C971.5,144.9,971.5,145,971.5,145.1z"/>
+<path id="NVIDIA" d="M578.2,34v118h33.3V34H578.2z M316.2,33.8v118.1h33.6V60.2l26.2,0.1c8.6,0,14.6,2.1,18.7,6.5
+	c5.3,5.6,7.4,14.7,7.4,31.2v53.9h32.6V86.7c0-46.6-29.7-52.9-58.7-52.9H316.2z M631.9,34v118h54c28.8,0,38.2-4.8,48.3-15.5
+	c7.2-7.5,11.8-24.1,11.8-42.2c0-16.6-3.9-31.4-10.8-40.6C723,37.2,705.2,34,678.6,34L631.9,34z M664.9,59.6h14.3
+	c20.8,0,34.2,9.3,34.2,33.5s-13.4,33.6-34.2,33.6h-14.3L664.9,59.6z M530.2,34l-27.8,93.5L475.8,34h-36l38,118h48l38.4-118H530.2z
+	 M761.6,152h33.3V34h-33.3L761.6,152z M855,34l-46.5,117.9h32.8l7.4-20.9h55l7,20.8h35.7L899.5,34H855z M876.6,55.5l20.2,55.2h-41
+	L876.6,55.5z"/>
+<path id="Eye_Mark" class="st0" d="M101.3,53.6V37.4c1.6-0.1,3.2-0.2,4.8-0.2c44.4-1.4,73.5,38.2,73.5,38.2S148.2,119,114.5,119
+	c-4.5,0-8.9-0.7-13.1-2.1V67.7c17.3,2.1,20.8,9.7,31.1,27l23.1-19.4c0,0-16.9-22.1-45.3-22.1C107.3,53.1,104.3,53.3,101.3,53.6
+	 M101.3,0v24.2c1.6-0.1,3.2-0.2,4.8-0.3c61.7-2.1,102,50.6,102,50.6s-46.2,56.2-94.3,56.2c-4.2,0-8.3-0.4-12.4-1.1v15
+	c3.4,0.4,6.9,0.7,10.3,0.7c44.8,0,77.2-22.9,108.6-49.9c5.2,4.2,26.5,14.3,30.9,18.7c-29.8,25-99.3,45.1-138.7,45.1
+	c-3.8,0-7.4-0.2-11-0.6v21.1h170.2V0L101.3,0z M101.3,116.9v12.8c-41.4-7.4-52.9-50.5-52.9-50.5s19.9-22,52.9-25.6v14h-0.1
+	c-17.3-2.1-30.9,14.1-30.9,14.1S78,109,101.3,116.9 M27.8,77.4c0,0,24.5-36.2,73.6-40V24.2C47,28.6,0,74.6,0,74.6s26.6,77,101.3,84
+	v-14C46.5,137.8,27.8,77.4,27.8,77.4z"/>
+</svg>

@@ -96,12 +96,12 @@ struct NvUlTtiPduCounts
     }
 
     // Named per-channel accessors over the by-index counters.
-    [[nodiscard]] uint16_t prach() const noexcept { return by_type[UL_TTI_NPDUS_IDX_PRACH]; }
-    [[nodiscard]] uint16_t pusch() const noexcept { return by_type[UL_TTI_NPDUS_IDX_PUSCH]; }
-    [[nodiscard]] uint16_t srs()   const noexcept { return by_type[UL_TTI_NPDUS_IDX_SRS]; }
+    [[nodiscard]] constexpr uint16_t prach() const noexcept { return by_type[UL_TTI_NPDUS_IDX_PRACH]; }
+    [[nodiscard]] constexpr uint16_t pusch() const noexcept { return by_type[UL_TTI_NPDUS_IDX_PUSCH]; }
+    [[nodiscard]] constexpr uint16_t srs()   const noexcept { return by_type[UL_TTI_NPDUS_IDX_SRS]; }
 
     /// Combined F0/1 + F2/3/4 PUCCH count (matches legacy dispatch gating).
-    [[nodiscard]] uint16_t pucch() const noexcept
+    [[nodiscard]] constexpr uint16_t pucch() const noexcept
     {
         return static_cast<uint16_t>(by_type[UL_TTI_NPDUS_IDX_PUCCH_F01] +
                                      by_type[UL_TTI_NPDUS_IDX_PUCCH_F234]);

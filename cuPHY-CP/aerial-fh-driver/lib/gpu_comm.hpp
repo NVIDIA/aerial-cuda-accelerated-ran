@@ -29,6 +29,8 @@
         ((((uint32_t)(v) & (UINT32_C(0x000000ff))) << 24) | (((uint32_t)(v) & (UINT32_C(0x0000ff00))) << 8) | \
          (((uint32_t)(v) & (UINT32_C(0x00ff0000))) >> 8) | (((uint32_t)(v) & (UINT32_C(0xff000000))) >> 24))
 
+#define GPU_COMM_USE_GRAPH 1 // 0 for legacy streams path; 1 for CUDA graphs path in GpuComm::send() (default)
+
 namespace aerial_fh
 {
     /* CQE status. */
@@ -71,6 +73,16 @@ struct CleanupCellParams {
 
 struct CleanupParams {
     CleanupCellParams cell_params[API_MAX_NUM_CELLS];
+};
+
+// Distinct Pre-Prepare failure codes written to host_pinned_error_flag.
+// Stored as uint32_t in pinned memory (GPU write, host read). Ok is 0;
+// TooManyPackets stays 1 to match the original flag.
+enum class GpuCommError : uint32_t {
+    Ok = 0,
+    TooManyPackets = 1,     //!< tot_pkts > MAX_PACKETS_PER_SYM
+    TooManyMessages = 2,    //!< num_messages > TMP_MAX_MESSAGES_PER_SYMBOL
+    InvalidFlowIndex = 3,   //!< flow_index_info >= MAX_DL_EAXCIDS
 };
 
 struct PrepareParams {
@@ -156,6 +168,112 @@ public:
     void setDlSlotTriggerTs(uint32_t slotIdx,uint64_t trigger_ts);
     uint64_t getDlSlotTriggerTs(uint32_t slotIdx);
     Nic*     getNic() const;
+
+#if GPU_COMM_USE_GRAPH
+    /**
+     * @brief Build the gpu-comm CUDA send-prepare graph.
+     *
+     * Construct a linear CUDA graph containing the memset, pre-prepare, and prepare
+     * kernel nodes and their associated event-record nodes.
+     *
+     * Must be called once after the NIC and its streams/contexts are initialized,
+     * outside the per-slot critical path.
+     * @note Not thread-safe; intended to be called from the constructor only.
+     */
+    void build_send_prepare_graph();
+
+    /**
+     * @brief Build the gpu-comm CUDA send-trigger graph.
+     *
+     * Construct a linear CUDA graph containing a compression-stop event-wait node,
+     * the trigger kernel node, and a trigger-end event-record node. When
+     * `enable_gpu_comm_via_cpu` is set, no nodes are created and the graph is left
+     * uninstantiated; @ref send_trigger_graph_update_and_launch becomes a no-op.
+     *
+     * Must be called once after the NIC and its streams/contexts are initialized,
+     * outside the per-slot critical path.
+     * @note Not thread-safe; intended to be called from the constructor only.
+     */
+    void build_send_trigger_graph();
+
+    /**
+     * @brief Update per-slot gpu-comm send-prepare graph node parameters and launch it.
+     *
+     * Update the memset, pre-prepare, and prepare kernel nodes and their event-record
+     * nodes for the current slot, then launch the graph on the internal stream.
+     *
+     * @param[in] num_cells       Number of cells for this slot.
+     * @param[in] max_buffer_size Maximum DL output buffer size in bytes (for memset grid).
+     * @param[in] cleanup         Memset kernel parameters.
+     * @param[in] prepare         Pre-prepare and prepare kernel parameters.
+     * @param[in] prb_info        Per-PRB info including event handles and tracing flags.
+     *
+     * @return 0 on success; -1 if graph launch fails (TBD if that should be expanded to other APIs too)
+     *
+     * @note Not thread-safe; caller must ensure send() is not invoked concurrently
+     *       on the same GpuComm instance.
+     */
+    [[nodiscard]] int send_prepare_graph_update_and_launch(int num_cells, size_t max_buffer_size,
+                                                           CleanupParams& cleanup,
+                                                           PrepareParams& prepare,
+                                                           const PreparePRBInfo& prb_info);
+
+    /**
+     * @brief Update per-slot gpu-comm send-trigger graph node parameters and launch it.
+     *
+     * Update the compression-stop event-wait, trigger kernel, and trigger-end
+     * event-record nodes for the current slot, then launch the graph on the internal
+     * stream. No-op (returns 0 immediately) when the trigger graph was never
+     * instantiated, i.e. when `enable_gpu_comm_via_cpu` is set.
+     *
+     * @param[in] trigger  Trigger kernel parameters.
+     * @param[in] prb_info Per-PRB info including event handles and tracing flags.
+     *
+     * @return 0 on success (including the no-op case); -1 if graph launch fails
+     *
+     * @note Not thread-safe; caller must ensure send() is not invoked concurrently
+     *       on the same GpuComm instance.
+     */
+    [[nodiscard]] int send_trigger_graph_update_and_launch(TriggerParams& trigger,
+                                                           const PreparePRBInfo& prb_info);
+
+private:
+    /// Graph, exec, and node handles for the send-prepare CUDA graph (memset ->
+    /// pre-prepare -> prepare, with interleaved event-record nodes). Owned as a unit
+    /// so build_send_prepare_graph()/send_prepare_graph_update_and_launch() are the
+    /// only places that need to know which node belongs to this graph.
+    struct SendPrepareGraph {
+        CUgraph      graph{nullptr};
+        CUgraphExec  graph_exec{nullptr};
+        CUgraphNode  comm_start_evt_node{nullptr};
+        CUgraphNode  memset_kernel_node{nullptr};
+        CUgraphNode  comm_copy_evt_node{nullptr};
+        CUgraphNode  pre_prepare_kernel_node{nullptr};
+        CUgraphNode  preprep_stop_evt_node{nullptr};
+        CUgraphNode  prepare_kernel_node{nullptr};
+        CUgraphNode  comm_stop_evt_node{nullptr};
+        CUfunction   pre_prepare_func{nullptr};
+        CUfunction   prepare_func{nullptr};
+    };
+
+    /// Graph, exec, and node handles for the send-trigger CUDA graph (compression-stop
+    /// wait -> trigger -> trigger-end event record). Left default-constructed
+    /// (`exec == nullptr`) when `enable_gpu_comm_via_cpu` is set; see
+    /// send_trigger_graph_update_and_launch().
+    struct SendTriggerGraph {
+        CUgraph      graph{nullptr};
+        CUgraphExec  graph_exec{nullptr};
+        CUgraphNode  compression_stop_wait_node{nullptr};
+        CUgraphNode  trigger_kernel_node{nullptr};
+        CUgraphNode  trigger_end_evt_node{nullptr};
+        CUfunction   trigger_func{nullptr};
+        // Pre-signaled placeholder in the DL CUDA context; see build_send_trigger_graph().
+        CUevent      compr_placeholder_evt{nullptr};
+    };
+#endif
+    bool             m_use_green_ctx_{false};
+    bool             m_is_minimal_phydriver_{false};
+
 protected:
     Nic*                nic_;
     cudaStream_t        cstream_;
@@ -168,6 +286,15 @@ protected:
     uint32_t*           host_pinned_error_flag;
     std::array<PacketStartDebugInfo*, API_MAX_NUM_CELLS> pkt_start_debug;
     std::array<uint64_t,MAX_DL_SLOTS_TRIGGER_TIME> dl_slot_trigger_ts;
+#if GPU_COMM_USE_GRAPH
+    SendPrepareGraph send_prepare_;
+    SendTriggerGraph send_trigger_;
+    // Shared placeholder event (both graphs) and cached context; not owned by either
+    // graph specifically, so kept alongside them rather than inside one struct.
+    CUevent      graph_placeholder_evt_{nullptr};
+    // Cached at graph build time; avoids a cuCtxGetCurrent call per slot.
+    CUcontext    gpucomm_ctx_{nullptr};
+#endif
 };
 
 } // namespace aerial_fh

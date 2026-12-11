@@ -77,10 +77,51 @@ __device__ __constant__ float rev_qam_256[16] = {
     -1.150447483
 };
 
+/* Indexed as {bit 8, bit 6, bit 4, bit 2, bit 0}. */
+__device__ __constant__ float rev_qam_1024[32] = {
+    0.421211769587,
+    -0.421211769587,
+    0.804131560121,
+    -0.804131560121,
+    0.191459895267,
+    -0.191459895267,
+    1.033883434441,
+    -1.033883434441,
+    0.497795727694,
+    -0.497795727694,
+    0.727547602014,
+    -0.727547602014,
+    0.114875937160,
+    -0.114875937160,
+    1.110467392548,
+    -1.110467392548,
+    0.344627811480,
+    -0.344627811480,
+    0.880715518228,
+    -0.880715518228,
+    0.268043853374,
+    -0.268043853374,
+    0.957299476334,
+    -0.957299476334,
+    0.574379685801,
+    -0.574379685801,
+    0.650963643907,
+    -0.650963643907,
+    0.038291979053,
+    -0.038291979053,
+    1.187051350655,
+    -1.187051350655
+};
+
 __device__ __inline__ uint32_t map_index_8bits(uint32_t index) {
     uint32_t masked_index = (index & 0x1) | ((index & 0x4) >> 1) |
                    ((index & 0x10) >> 2)  | ((index & 0x40) >> 3);
     return masked_index;
+}
+
+[[nodiscard]] __device__ __inline__ uint32_t map_index_10bits(uint32_t index) {
+    return (index & 0x1U) | ((index & 0x4U) >> 1) | ((index & 0x10U) >> 2) |
+           ((index & 0x40U) >> 3) | ((index & 0x100U) >> 4);
 }
 
 __device__ __inline__ uint32_t map_index_6bits(uint32_t index) {
@@ -145,10 +186,30 @@ __device__ uint32_t input_index_calc(int max_bits_per_layer, int allocated_Rbs, 
             bit_values &= 0x03U;
             bit_values |= ((modulation_input[input_index + 1] & 0x0FU) << 2);
         }
+    } else if (Tqam == CUPHY_QAM_1024) {
+        // 10-bit symbols are not 32-bit aligned. When fewer than 10 bits remain
+        // in this word, the rest come from the next word.
+        if (symbol_start_bit > 22) {
+            bit_values |= modulation_input[input_index + 1] << (32 - symbol_start_bit);
+        }
+        bit_values &= 0x3FFU;
     }
     return bit_values;
 }
 
+
+__device__ uint32_t flat_input_index_calc_1024QAM(const uint32_t* __restrict__ modulation_input) {
+
+    const int symbol_id = blockIdx.x * blockDim.x + threadIdx.x;
+    const int bit_offset = symbol_id * CUPHY_QAM_1024;
+    const int input_index = bit_offset >> 5;
+    const int symbol_start_bit = bit_offset & 31;
+    uint32_t bit_values = modulation_input[input_index] >> symbol_start_bit;
+    if (symbol_start_bit > 22) {
+        bit_values |= modulation_input[input_index + 1] << (32 - symbol_start_bit);
+    }
+    return bit_values & 0x3FFU;
+}
 
 __device__ uint32_t flat_input_index_calc_256QAM(const uint32_t* __restrict__ modulation_input) {
 
@@ -195,6 +256,50 @@ __device__ uint32_t flat_input_index_calc_4QAM(const uint32_t* __restrict__ modu
     int symbol_start_bit = ((threadIdx.x & 0xF) << 1); // multiply by 2 within a block, the modulation order
     uint32_t bit_values = (modulation_input[input_index] >> symbol_start_bit);
     return bit_values;
+}
+
+__device__ void modulation_1024QAM(const PdschDmrsParams * __restrict__ params,
+                                   const uint32_t* __restrict__ modulation_input,
+                                   __half2 * __restrict__ modulation_output,
+                                   const struct PdschPerTbParams * workspace,
+                                   int max_bits_per_layer) {
+
+
+    __shared__ __half shmem_qam_1024[32];
+    // nullptr is the contiguous-output mode documented by cuphySetupModulation.
+    // There is no per-TB beta_qam, so symbols use the normalized constellation.
+    // Keep the load in a branch so a null params pointer is never dereferenced.
+    float beta_qam = 1.0f;
+    if (params != nullptr) {
+        beta_qam = params[blockIdx.y].beta_qam;
+    }
+    // blockDim.x can be smaller than 32 when the TB has fewer than 256 symbols.
+    for (int i = threadIdx.x; i < 32; i += blockDim.x) {
+        shmem_qam_1024[i] = (__half) (rev_qam_1024[i] * beta_qam);
+    }
+    __syncthreads();
+
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int num_symbols = workspace[blockIdx.y].G / CUPHY_QAM_1024;
+    if (tid >= num_symbols) {
+        return;
+    }
+
+    int output_index = tid;
+    uint32_t bit_values;
+    if ((params != nullptr) && (params[blockIdx.y].num_Rbs != 0)) {
+        output_index = output_index_calc(params[blockIdx.y].num_Rbs, params[blockIdx.y].symbol_number + params[blockIdx.y].num_dmrs_symbols,
+                       params[blockIdx.y].start_Rb, params[blockIdx.y].num_data_symbols, params);
+        bit_values = input_index_calc<CUPHY_QAM_1024>(max_bits_per_layer, params[blockIdx.y].num_Rbs, params[blockIdx.y].num_data_symbols, params, modulation_input, workspace);
+    } else {
+        bit_values = flat_input_index_calc_1024QAM(modulation_input);
+    }
+
+    int x_index = map_index_10bits(bit_values);
+    int y_index = map_index_10bits(bit_values >> 1);
+
+    modulation_output[output_index] = make_complex<__half2>::create(shmem_qam_1024[x_index],
+                                                                    shmem_qam_1024[y_index]);
 }
 
 __device__ void modulation_256QAM(const PdschDmrsParams * __restrict__ params,
@@ -369,7 +474,9 @@ __global__ void modulation_mapper(modulationDescr_t* p_desc) {
 	modulation_64QAM(params, modulation_input, modulation_output, workspace, max_bits_per_layer);
     } else if (modulation_order == CUPHY_QAM_256) {
 	modulation_256QAM(params, modulation_input, modulation_output, workspace, max_bits_per_layer);
-    } 
+    } else if (modulation_order == CUPHY_QAM_1024) {
+	modulation_1024QAM(params, modulation_input, modulation_output, workspace, max_bits_per_layer);
+    }
 }
 
 cuphyStatus_t CUPHYWINAPI cuphySetupModulation(cuphyModulationLaunchConfig_t modulationLaunchConfig,

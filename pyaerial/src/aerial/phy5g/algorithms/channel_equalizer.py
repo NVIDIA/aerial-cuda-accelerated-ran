@@ -151,7 +151,9 @@ class ChannelEqualizer(Generic[Array]):
               symbols. The size of the first dimension is fixed to eight as modulations up
               to 256QAM are supported and cuPHY returns the same size independently of
               modulation. Only the first entries corresponding to the actual number of bits
-              are used.
+              are used. With one DMRS CDM group without data, LLRs are compacted in
+              symbol order, including data REs on DMRS symbols. Their shape is
+              `8 x number of layers x number of data REs x 1`.
 
             - *List[Array]*:
               Equalized symbols, one Numpy array per UE group. The size of each

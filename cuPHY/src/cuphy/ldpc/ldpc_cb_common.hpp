@@ -18,6 +18,7 @@
 #ifndef CUPHY_LDPC_CB_COMMON_HPP
 #define CUPHY_LDPC_CB_COMMON_HPP
 
+#include "alignment_check.hpp"
 #include "ldpc/ldpc_cb_kernel_api.h"
 
 #include <cstdint>
@@ -60,11 +61,6 @@ inline bool is_valid_kb_for_base_graph(const cuphyLdpcCbBaseGraph_t bg, const ui
         }
     }
     return false;
-}
-
-inline bool is_aligned_to(const void* ptr, const uint32_t alignment_bytes)
-{
-    return alignment_bytes <= 1 || reinterpret_cast<std::uintptr_t>(ptr) % alignment_bytes == 0;
 }
 
 inline cuphyStatus_t validate_key(const cuphyLdpcCbSubgroupKey_t& key)

@@ -16,6 +16,8 @@
  */
 
 #include "order_entity.hpp"
+#include <atomic>
+#include <cstring>
 #include <mutex>
 
 namespace fh_gen
@@ -31,6 +33,11 @@ OrderEntity::OrderEntity(GpuDevice* _gDev, uint64_t _id) :
     });
 
     CUDA_DRIVER_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&order_kernel_config_params), sizeof(orderKernelConfigParams_t)));
+    std::memset(order_kernel_config_params, 0, sizeof(orderKernelConfigParams_t));
+
+    rx_trace_gdr.reset(gDev->newGDRbuf(sizeof(RxKernelTrace) * kMaxCells));
+    std::memset(rx_trace_gdr->addrh(), 0, sizeof(RxKernelTrace) * kMaxCells);
+    order_kernel_config_params->rx_trace = static_cast<RxKernelTrace*>(rx_trace_gdr->addrd());
 
     int index = 0;
     for(auto& order_kernel_exit_cond:order_kernel_exit_cond_gdr){
@@ -102,6 +109,10 @@ int OrderEntity::runOrder(cudaStream_t stream)
         order_kernel_config_params->rx_packets_ts_earliest[cell_idx] = (uint64_t*)rx_packets_ts_earliest[cell_idx]->addrd();
         order_kernel_config_params->rx_packets_ts_latest[cell_idx] = (uint64_t*)rx_packets_ts_latest[cell_idx]->addrd();
     }
+    std::memset(rx_trace_gdr->addrh(), 0, sizeof(RxKernelTrace) * kMaxCells);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    launch_ns_ = now_ns();
+    trace_logs_ = 0;
     kernel_receive_slot(stream, order_kernel_config_params);
     launch_kernel_write(stream, reinterpret_cast<uint32_t*>(order_end->addr()), 1);
     return 1;
@@ -122,6 +133,60 @@ int OrderEntity::checkOrderCPU()
     if(ACCESS_ONCE(*((uint32_t*)order_end->addr())) == 1)
         return 1;
     return 0;
+}
+
+namespace {
+
+const char* rx_trace_stage_name(uint32_t stage)
+{
+    switch(stage)
+    {
+    case RX_TRACE_IDLE: return "IDLE";
+    case RX_TRACE_ENTERED: return "ENTERED";
+    case RX_TRACE_PRE_RECV: return "PRE_RECV";
+    case RX_TRACE_POST_RECV: return "POST_RECV";
+    case RX_TRACE_POST_SEM: return "POST_SEM";
+    case RX_TRACE_PRE_EXIT: return "PRE_EXIT";
+    default: return "UNKNOWN";
+    }
+}
+
+} // namespace
+
+void OrderEntity::logRxTraceIfStuck(uint64_t now)
+{
+    if(trace_logs_ >= 2 || launch_ns_ == 0)
+        return;
+    const uint64_t threshold_ns = (trace_logs_ == 0) ? 5000000ULL : 50000000ULL;
+    if(now < launch_ns_ + threshold_ns)
+        return;
+
+    ++trace_logs_;
+    auto* tr = static_cast<RxKernelTrace*>(rx_trace_gdr->addrh());
+    const int ncells = order_kernel_config_params->num_cells;
+    for(int i = 0; i < ncells; ++i)
+    {
+        const uint32_t stage = ACCESS_ONCE(tr[i].stage);
+        const uint32_t loop_iter = ACCESS_ONCE(tr[i].loop_iter);
+        const int32_t recv_ret = ACCESS_ONCE(tr[i].recv_ret);
+        const uint32_t rx_pkt_num = ACCESS_ONCE(tr[i].rx_pkt_num);
+        const uint64_t rx_buf_idx = ACCESS_ONCE(tr[i].rx_buf_idx);
+        const uint64_t cqe_ci = ACCESS_ONCE(tr[i].cqe_ci);
+        const uint64_t wqe_pi = ACCESS_ONCE(tr[i].wqe_pi);
+        const uint64_t cqe_addr = ACCESS_ONCE(tr[i].cqe_addr);
+        const uint64_t rxq_ptr = ACCESS_ONCE(tr[i].rxq_ptr);
+        const uint64_t sem_ptr = ACCESS_ONCE(tr[i].sem_ptr);
+        const uint32_t cqe_num = ACCESS_ONCE(tr[i].cqe_num);
+        const uint32_t pkt_num = ACCESS_ONCE(tr[i].pkt_num);
+        const uint32_t frame_id = ACCESS_ONCE(tr[i].frame_id);
+        const uint32_t subframe_id = ACCESS_ONCE(tr[i].subframe_id);
+        const uint32_t slot_id = ACCESS_ONCE(tr[i].slot_id);
+        NVLOGC_FMT(TAG,
+            "[FHGEN][RXTRACE] ORDER {} cell {} F{}S{}S{} stage {} ({}) loop {} ret {} pkts {} buf_idx {} rxq {:#x} sem {:#x} cqe_ci {} cqe_num {} wqe_pi {} pkt_num {} cqe_addr {:#x}",
+            id, i, frame_id, subframe_id, slot_id,
+            stage, rx_trace_stage_name(stage), loop_iter, recv_ret, rx_pkt_num, rx_buf_idx,
+            rxq_ptr, sem_ptr, cqe_ci, cqe_num, wqe_pi, pkt_num, cqe_addr);
+    }
 }
 
 uint32_t OrderEntity::getOrderExitCondition(int cell_idx){

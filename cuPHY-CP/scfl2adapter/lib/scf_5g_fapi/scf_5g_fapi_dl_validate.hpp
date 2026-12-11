@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -27,6 +27,43 @@ using namespace slot_command_api;
 
 int validate_dl_tti_req(scf_fapi_dl_tti_req_t& msg, uint64_t validate_mask, bool& pdsch_pdu_check);
 int validate_pdcch_pdu(scf_fapi_pdcch_pdu_t& pdcch_pdu);
+/**
+ * Check that a DL_TTI PDU's pdu_size covers the fixed fields of its PDU type.
+ *
+ * Runs regardless of fapi_config_check_mask, before any PDU body is read. For PDSCH this
+ * includes num_codewords codewords and the PDU tail. Unknown PDU types only need the
+ * generic PDU header.
+ *
+ * @param[in] pdu DL_TTI PDU, already bounded to the received message
+ * @return VALID_FAPI_PDU when pdu_size covers the fixed fields, INVALID_FAPI_PDU otherwise
+ */
+int validate_dl_tti_pdu_size(const scf_fapi_generic_pdu_info_t& pdu);
+
+/**
+ * Check a PDSCH PDU's codeword count and PRB allocation against the DL grid.
+ *
+ * Runs regardless of fapi_config_check_mask. RA type 0 spans from bwp_start to the highest
+ * set rbBitmap bit; any other resource_alloc is RA type 1 (bwp_start + rb_start, rb_size).
+ *
+ * @param[in] pdu_info   PDSCH PDU
+ * @param[in] pdu_size   PDU size from the generic PDU header, including that header
+ * @param[in] num_dl_prb DL carrier width in PRBs, capped at MAX_N_PRBS_SUPPORTED
+ * @return VALID_FAPI_PDU when num_codewords is 1 or 2, pdu_size covers the codewords and the
+ *         PDU tail, and the allocation fits the grid; INVALID_FAPI_PDU otherwise
+ */
+int validate_pdsch_pdu_prb_range(const scf_fapi_pdsch_pdu_t& pdu_info, std::uint16_t pdu_size, std::uint16_t num_dl_prb);
+
+/**
+ * Check a CSI-RS PDU's PRB range against the DL grid.
+ *
+ * Runs regardless of fapi_config_check_mask.
+ *
+ * @param[in] csi_rs_pdu CSI-RS PDU
+ * @param[in] num_dl_prb DL carrier width in PRBs, capped at MAX_N_PRBS_SUPPORTED
+ * @return VALID_FAPI_PDU when start_rb + num_of_rbs fits the grid and at least one RB remains
+ *         after the density 0.5 start-RB adjustment, INVALID_FAPI_PDU otherwise
+ */
+int validate_csirs_pdu_prb_range(const scf_fapi_csi_rsi_pdu_t& csi_rs_pdu, std::uint16_t num_dl_prb);
 #ifdef ENABLE_L2_SLT_RSP
 int validate_pdcch_pdu_l1_limits(const scf_fapi_pdcch_pdu_t& pdu, nv::pdcch_limit_error_t& error);
 void update_pdcch_error_contexts(const scf_fapi_dl_dci_t& dci, nv::pdcch_limit_error_t& pdcch_error, const uint8_t& index);

@@ -1,0 +1,356 @@
+{
+  "archive": {
+    "path": "tests/fixtures/tc7201/tc7201_lls_tx_trace.npz",
+    "sha256": "db634135909146d907215da0f6a7f4917d71fe07060ae7f46c3706fbc6a9d480"
+  },
+  "case_identity": "pusch:7201",
+  "runtime": {
+    "device_policy": "CUDA device selected by the generation command",
+    "fidelity": "exact",
+    "noise_backend": "threefry",
+    "precision": "fp64",
+    "time_domain_trace": true
+  },
+  "schema": "lls.frozen_tensor_trace.v1",
+  "source_revision": "1a26deb20912426e54fdc8609f6808eabc72c711",
+  "tensors": [
+    {
+      "archive_key": "code_block_segments",
+      "axes": [
+        "code_block_bit",
+        "code_block"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "2c50bd71f4d4125529f73b7e22469ab257723698b2428abd7f462db930e08db1",
+      "dtype": "int16",
+      "identity": "pusch.tx:code_block_segments:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/pxsch/genPusch.py",
+      "shape": [
+        3520,
+        5
+      ]
+    },
+    {
+      "archive_key": "data_mapped_grid",
+      "axes": [
+        "subcarrier",
+        "ofdm_symbol",
+        "antenna"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "fd3a6620cbb0caf6eb0fea33dee469b6b85388fc351228f15ac1f209db278946",
+      "dtype": "complex128",
+      "identity": "pusch.tx:data_mapped_grid:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/pxsch/genPusch.py",
+      "shape": [
+        3276,
+        14,
+        4
+      ]
+    },
+    {
+      "archive_key": "data_resource_indices",
+      "axes": [
+        "resource_element",
+        "index_component"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "27a8673e99c39a4349a28b8cbc0404a38d192b6824cea758bfcd5e24b65781be",
+      "dtype": "int64",
+      "identity": "pusch.tx:data_resource_indices:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/pxsch/genPusch.py",
+      "shape": [
+        42588,
+        3
+      ]
+    },
+    {
+      "archive_key": "dmrs_mapped_indices",
+      "axes": [
+        "resource_element",
+        "index_component"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "88ad195c457f4c8c128a7720bcd203b30ca95fbd1f286babfa9499dfae247da0",
+      "dtype": "int64",
+      "identity": "pusch.tx:dmrs_mapped_indices:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/pxsch/genPusch.py",
+      "shape": [
+        1638,
+        3
+      ]
+    },
+    {
+      "archive_key": "dmrs_sequence",
+      "axes": [
+        "dmrs_subcarrier",
+        "dmrs_symbol"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "881060bd6e002a3f6c6a827fc8ab502e829ccaf1f103ce007d0e4a892468e8d2",
+      "dtype": "complex128",
+      "identity": "pusch.tx:dmrs_sequence:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/pxsch/genPusch.py",
+      "shape": [
+        1638,
+        1
+      ]
+    },
+    {
+      "archive_key": "layer_mapped_bits",
+      "axes": [
+        "coded_bit",
+        "layer"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "683a7627f728114d61784f6a704224f1b4d0cb2e1ec04922d0ec8cc5b14a4c34",
+      "dtype": "uint8",
+      "identity": "pusch.tx:layer_mapped_bits:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/pxsch/genPusch.py",
+      "shape": [
+        85176,
+        1
+      ]
+    },
+    {
+      "archive_key": "ldpc_encoded_blocks",
+      "axes": [
+        "encoded_bit",
+        "code_block"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "419b20b3d2093edf5b2f53771052d4c2dfa89da73bed66bb8d587eed2a586858",
+      "dtype": "int16",
+      "identity": "pusch.tx:ldpc_encoded_blocks:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/pxsch/genPusch.py",
+      "shape": [
+        17600,
+        5
+      ]
+    },
+    {
+      "archive_key": "modulated_symbols",
+      "axes": [
+        "modulated_symbol",
+        "layer"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "91e1052ce5ee18704b73fa7a7871a678b2e0449240e51ffea5521927c853c3ba",
+      "dtype": "complex128",
+      "identity": "pusch.tx:modulated_symbols:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/pxsch/genPusch.py",
+      "shape": [
+        42588,
+        1
+      ]
+    },
+    {
+      "archive_key": "ofdm_frequency_input",
+      "axes": [
+        "subcarrier",
+        "ofdm_symbol",
+        "antenna"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "af875a22e9469262e20ed831df75d98792d5d6b732068662f0f512a5c2638b2f",
+      "dtype": "complex128",
+      "identity": "pusch.tx:ofdm_frequency_input:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/UEtransmitter.py",
+      "shape": [
+        3276,
+        14,
+        4
+      ]
+    },
+    {
+      "archive_key": "ofdm_time_waveform",
+      "axes": [
+        "time_sample",
+        "antenna"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "d830c35b1175fdfbdc11e0357d5596948a4de9269a71c6e19975217be03fe2e9",
+      "dtype": "complex128",
+      "identity": "pusch.tx:ofdm_time_waveform:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/UEtransmitter.py",
+      "shape": [
+        61440,
+        4
+      ]
+    },
+    {
+      "archive_key": "precoded_symbols",
+      "axes": [
+        "modulated_symbol",
+        "antenna"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "91e1052ce5ee18704b73fa7a7871a678b2e0449240e51ffea5521927c853c3ba",
+      "dtype": "complex128",
+      "identity": "pusch.tx:precoded_symbols:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/pxsch/genPusch.py",
+      "shape": [
+        42588,
+        1
+      ]
+    },
+    {
+      "archive_key": "rate_matched_bits",
+      "axes": [
+        "rate_matched_bit",
+        "code_block"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "c043affc87b977f878a2deaac254bc391d744702711ac5e4f0bf0fea58a8319c",
+      "dtype": "int16",
+      "identity": "pusch.tx:rate_matched_bits:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/pxsch/genPusch.py",
+      "shape": [
+        85176,
+        1
+      ]
+    },
+    {
+      "archive_key": "resource_grid",
+      "axes": [
+        "subcarrier",
+        "ofdm_symbol",
+        "antenna"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "af875a22e9469262e20ed831df75d98792d5d6b732068662f0f512a5c2638b2f",
+      "dtype": "complex128",
+      "identity": "pusch.tx:resource_grid:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/pxsch/genPusch.py",
+      "shape": [
+        3276,
+        14,
+        4
+      ]
+    },
+    {
+      "archive_key": "scrambled_bits",
+      "axes": [
+        "coded_bit",
+        "codeword"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "683a7627f728114d61784f6a704224f1b4d0cb2e1ec04922d0ec8cc5b14a4c34",
+      "dtype": "uint8",
+      "identity": "pusch.tx:scrambled_bits:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/pxsch/genPusch.py",
+      "shape": [
+        85176,
+        1
+      ]
+    },
+    {
+      "archive_key": "transform_precoding_enabled",
+      "axes": [
+        "flag"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+      "dtype": "uint8",
+      "identity": "pusch.tx:transform_precoding_enabled:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/pxsch/genPusch.py",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "archive_key": "transport_block_crc",
+      "axes": [
+        "transport_block_bit"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "kind": "exact",
+        "rtol": 0.0
+      },
+      "content_sha256": "7d95c9da98c378065980737dc6ac900194d3fa27a836cc67852647779cc8e619",
+      "dtype": "uint8",
+      "identity": "pusch.tx:transport_block_crc:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "lls/pxsch/genPusch.py",
+      "shape": [
+        16160
+      ]
+    }
+  ]
+}

@@ -18,6 +18,7 @@
 #define TAG (NVLOG_TAG_BASE_CUPHY_DRIVER + 9) // "DRV.TASK"
 
 #include "task.hpp"
+#include <algorithm>
 #include <gsl-lite/gsl-lite.hpp>
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -292,14 +293,18 @@ int TaskList::push(Task* t)
             total_tasks++;
             return 0;
         }
-        return -1;  // Queue is full
+        NVLOGW_FMT(TAG, "TaskList::push: worker queue FULL for wid={} size={} capacity={} task='{}' total_tasks={}",
+                   wid, queue.size(), queue.get_capacity(), t->getName(), total_tasks);
+        return -1;
     } else {
         if (generic_priority_list.size() < generic_priority_list.get_capacity()) {
             generic_priority_list.push(std::move(t));
             total_tasks++;
             return 0;
         }
-        return -1;  // Generic queue is full
+        NVLOGW_FMT(TAG, "TaskList::push: generic queue FULL size={} capacity={} task='{}' total_tasks={}",
+                   generic_priority_list.size(), generic_priority_list.get_capacity(), t->getName(), total_tasks);
+        return -1;
     }
 }
 
@@ -318,6 +323,37 @@ int TaskList::push_bulk(std::span<Task* const> tasks)
         if (t != nullptr && push(t) == 0) { ++pushed; }
     }
     return pushed;
+}
+
+bool TaskList::push_slot(std::span<Task* const> tasks)
+{
+    if(tasks.size() > TASK_MAX_PER_SLOT)
+        return false;
+
+    lock();
+    auto unlock_on_exit = gsl_lite::finally([this] { unlock(); });
+    std::array<task_priority_queue*, TASK_MAX_PER_SLOT> targets;
+    std::size_t count = 0;
+    for(Task* task : tasks)
+    {
+        if(task == nullptr)
+            return false;
+        const auto wid = task->getDesiredWID();
+        int index = findWorkerIndex(wid);
+        if(index < 0 && wid != INVALID_WORKER_ID)
+            index = createWorkerIndex(wid);
+        auto& queue = index < 0 ? generic_priority_list : priority_lists[index];
+        const auto end = targets.begin() + count;
+        const auto free = queue.get_capacity() - queue.size();
+        if(free <= count && static_cast<std::size_t>(std::count(targets.begin(), end, &queue)) >= free)
+            return false;
+        targets[count++] = &queue;
+    }
+
+    for(std::size_t i = 0; i < count; ++i)
+        targets[i]->push(tasks[i]);
+    total_tasks += count;
+    return true;
 }
 
 Task* TaskList::get_task(worker_id requesting_wid, t_ns time_threshold_ns)

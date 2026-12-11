@@ -16,6 +16,7 @@
  */
 
 #include "cumac.h"
+#include "common/cumacUtils.h"
 #include "common/schedulerTimeMeasure.h"
 
 // cuMAC namespace
@@ -63,7 +64,7 @@ void multiCellSchedulerCpu::multiCellSchedulerCpu_noPrdMmse()
                 for (int rowIdx = 0; rowIdx < pCpuDynDesc->nUeAnt; rowIdx++) {
                     for (int colIdx = 0; colIdx < pCpuDynDesc->nUeAnt; colIdx++) {
                         if (rowIdx == colIdx) {
-                            CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = pCpuDynDesc->sigmaSqrd;
+                            CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = 0;
                             CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].y = 0;
                         } else {
                             CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = 0;
@@ -79,30 +80,35 @@ void multiCellSchedulerCpu::multiCellSchedulerCpu_noPrdMmse()
                         continue;
                     }
                     uint32_t hInterfMatStart = hTemp + l*nBsUeAntPrd;
-                    matAlg->matMultiplication_aaHplusb(&pCpuDynDesc->estH_fr[hInterfMatStart], pCpuDynDesc->nUeAnt, pCpuDynDesc->nBsAnt, CMat);
+                    matAlg->matMultiplication_aaHplusb_mmseIrc(&pCpuDynDesc->estH_fr[hInterfMatStart], pCpuDynDesc->nUeAnt, pCpuDynDesc->nBsAnt, CMat);
+                }
+                // add the noise term after the interference sum, in the same order as the GPU kernels: C is often
+                // ill-conditioned, so the summation order alone can move the PF metric by ~1e-4 and flip PRG decisions
+                for (int d = 0; d < pCpuDynDesc->nUeAnt; d++) {
+                    CMat[d*pCpuDynDesc->nUeAnt + d].x += pCpuDynDesc->sigmaSqrd;
                 }
                 // compute inverse of C matrix, C^-1, and store result in CInvMat
-                matAlg->matInverse(CMat, pCpuDynDesc->nUeAnt, CInvMat);
+                matAlg->matInverse_mmseIrc(CMat, pCpuDynDesc->nUeAnt, CInvMat);
 
                 // compute H^H*C^-1
                 uint32_t hMatStart = hTemp + cIdx*nBsUeAntPrd;
-                matAlg->matMultiplication_aHb(&pCpuDynDesc->estH_fr[hMatStart], pCpuDynDesc->nUeAnt, pCpuDynDesc->nBsAnt, CInvMat, pCpuDynDesc->nUeAnt, DMat);
+                matAlg->matMultiplication_aHb_mmseIrc(&pCpuDynDesc->estH_fr[hMatStart], pCpuDynDesc->nUeAnt, pCpuDynDesc->nBsAnt, CInvMat, pCpuDynDesc->nUeAnt, DMat);
 
                 // compute H^H*C^-1*H + I
-                matAlg->matMultiplication_ab(DMat, pCpuDynDesc->nBsAnt, pCpuDynDesc->nUeAnt, &pCpuDynDesc->estH_fr[hMatStart], pCpuDynDesc->nBsAnt, EMat);
+                matAlg->matMultiplication_ab_mmseIrc(DMat, pCpuDynDesc->nBsAnt, pCpuDynDesc->nUeAnt, &pCpuDynDesc->estH_fr[hMatStart], pCpuDynDesc->nBsAnt, EMat);
                 for (int rowIdx = 0; rowIdx < pCpuDynDesc->nBsAnt; rowIdx++) {
                     EMat[rowIdx*pCpuDynDesc->nBsAnt+rowIdx].x += 1.0;
                 }
 
                 // compute (H^H*C^-1*H + I)^-1
-                matAlg->matInverse(EMat, pCpuDynDesc->nBsAnt, EInvMat);
+                matAlg->matInverse_mmseIrc(EMat, pCpuDynDesc->nBsAnt, EInvMat);
                 
                 // compute data rate
                 float dataRate = 0;
                 for (int j = 0; j < pCpuDynDesc->nUeAnt; j++) {
                     float sinrTemp = 1.0/EInvMat[j*pCpuDynDesc->nBsAnt+j].x;
                     pCpuDynDesc->postEqSinr[pCpuDynDesc->setSchdUePerCellTTI[ueIdx]*pCpuDynDesc->nPrbGrp*pCpuDynDesc->nUeAnt + rbgIdx*pCpuDynDesc->nUeAnt + j] = sinrTemp - 1.0;
-                    dataRate += pCpuDynDesc->W*static_cast<float>(log2(static_cast<double>(sinrTemp)));
+                    dataRate = util::multiplyAdd(pCpuDynDesc->W, static_cast<float>(log2(static_cast<double>(sinrTemp))), dataRate);
                 }
                 float pfMetric = pow(dataRate, pCpuDynDesc->betaCoeff) / pCpuDynDesc->avgRates[ueIdx];
                 if (pfMetric > maxv) {
@@ -155,7 +161,7 @@ void multiCellSchedulerCpu::multiCellSchedulerCpu_svdMmse()
                 for (int rowIdx = 0; rowIdx < pCpuDynDesc->nUeAnt; rowIdx++) {
                     for (int colIdx = 0; colIdx < pCpuDynDesc->nUeAnt; colIdx++) {
                         if (rowIdx == colIdx) {
-                            CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = pCpuDynDesc->sigmaSqrd;
+                            CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = 0;
                             CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].y = 0;
                         } else {
                             CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = 0;
@@ -173,6 +179,11 @@ void multiCellSchedulerCpu::multiCellSchedulerCpu_svdMmse()
                     }
                     uint32_t hInterfMatStart = hTemp + l*nBsUeAntPrd;
                     matAlg->matMultiplication_aaHplusb(&pCpuDynDesc->estH_fr[hInterfMatStart], pCpuDynDesc->nUeAnt, pCpuDynDesc->nBsAnt, CMat);
+                }
+                // add the noise term after the interference sum, in the same order as the GPU kernels: C is often
+                // ill-conditioned, so the summation order alone can move the PF metric by ~1e-4 and flip PRG decisions
+                for (int d = 0; d < pCpuDynDesc->nUeAnt; d++) {
+                    CMat[d*pCpuDynDesc->nUeAnt + d].x += pCpuDynDesc->sigmaSqrd;
                 }
                 // compute inverse of C matrix, C^-1, and store result in CInvMat
                 matAlg->matInverse(CMat, pCpuDynDesc->nUeAnt, CInvMat);
@@ -268,7 +279,7 @@ void multiCellSchedulerCpu::multiCellSchedulerCpu_type1_svdPrdMmse_cm()
                 for (int rowIdx = 0; rowIdx < pCpuDynDesc->nUeAnt; rowIdx++) {
                     for (int colIdx = 0; colIdx < pCpuDynDesc->nUeAnt; colIdx++) {
                         if (rowIdx == colIdx) {
-                            CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = pCpuDynDesc->sigmaSqrd;
+                            CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = 0;
                             CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].y = 0;
                         } else {
                             CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = 0;
@@ -286,6 +297,11 @@ void multiCellSchedulerCpu::multiCellSchedulerCpu_type1_svdPrdMmse_cm()
                     }
                     uint32_t hInterfMatStart = hTemp + l*nBsUeAntPrd;
                     matAlg->matMultiplication_aaHplusb(&pCpuDynDesc->estH_fr[hInterfMatStart], pCpuDynDesc->nUeAnt, pCpuDynDesc->nBsAnt, CMat);
+                }
+                // add the noise term after the interference sum, in the same order as the GPU kernels: C is often
+                // ill-conditioned, so the summation order alone can move the PF metric by ~1e-4 and flip PRG decisions
+                for (int d = 0; d < pCpuDynDesc->nUeAnt; d++) {
+                    CMat[d*pCpuDynDesc->nUeAnt + d].x += pCpuDynDesc->sigmaSqrd;
                 }
                 // compute inverse of C matrix, C^-1, and store result in CInvMat
                 matAlg->matInverse(CMat, pCpuDynDesc->nUeAnt, CInvMat);
@@ -430,7 +446,7 @@ void multiCellSchedulerCpu::multiCellSchedulerCpu_type1_NoPrdMmse_cm()
                 for (int rowIdx = 0; rowIdx < pCpuDynDesc->nUeAnt; rowIdx++) {
                     for (int colIdx = 0; colIdx < pCpuDynDesc->nUeAnt; colIdx++) {
                         if (rowIdx == colIdx) {
-                            CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = pCpuDynDesc->sigmaSqrd;
+                            CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = 0;
                             CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].y = 0;
                         } else {
                             CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = 0;
@@ -447,31 +463,36 @@ void multiCellSchedulerCpu::multiCellSchedulerCpu_type1_NoPrdMmse_cm()
                         continue;
                     }
                     uint32_t hInterfMatStart = hTemp + l*nBsUeAntPrd;
-                    matAlg->matMultiplication_aaHplusb(&pCpuDynDesc->estH_fr[hInterfMatStart], pCpuDynDesc->nUeAnt, pCpuDynDesc->nBsAnt, CMat);
+                    matAlg->matMultiplication_aaHplusb_mmseIrc(&pCpuDynDesc->estH_fr[hInterfMatStart], pCpuDynDesc->nUeAnt, pCpuDynDesc->nBsAnt, CMat);
+                }
+                // add the noise term after the interference sum, in the same order as the GPU kernels: C is often
+                // ill-conditioned, so the summation order alone can move the PF metric by ~1e-4 and flip PRG decisions
+                for (int d = 0; d < pCpuDynDesc->nUeAnt; d++) {
+                    CMat[d*pCpuDynDesc->nUeAnt + d].x += pCpuDynDesc->sigmaSqrd;
                 }
                 // compute inverse of C matrix, C^-1, and store result in CInvMat
-                matAlg->matInverse(CMat, pCpuDynDesc->nUeAnt, CInvMat);
+                matAlg->matInverse_mmseIrc(CMat, pCpuDynDesc->nUeAnt, CInvMat);
 
                 // compute H^H*C^-1
                 uint32_t hMatStart = hTemp + cIdx*nBsUeAntPrd;
 
-                matAlg->matMultiplication_aHb(&pCpuDynDesc->estH_fr[hMatStart], pCpuDynDesc->nUeAnt, pCpuDynDesc->nBsAnt, CInvMat, pCpuDynDesc->nUeAnt, DMat);
+                matAlg->matMultiplication_aHb_mmseIrc(&pCpuDynDesc->estH_fr[hMatStart], pCpuDynDesc->nUeAnt, pCpuDynDesc->nBsAnt, CInvMat, pCpuDynDesc->nUeAnt, DMat);
 
                 // compute H^H*C^-1*H + I
-                matAlg->matMultiplication_ab(DMat, pCpuDynDesc->nBsAnt, pCpuDynDesc->nUeAnt, &pCpuDynDesc->estH_fr[hMatStart], pCpuDynDesc->nBsAnt, EMat);
+                matAlg->matMultiplication_ab_mmseIrc(DMat, pCpuDynDesc->nBsAnt, pCpuDynDesc->nUeAnt, &pCpuDynDesc->estH_fr[hMatStart], pCpuDynDesc->nBsAnt, EMat);
                 for (int rowIdx = 0; rowIdx < pCpuDynDesc->nBsAnt; rowIdx++) {
                     EMat[rowIdx*pCpuDynDesc->nBsAnt+rowIdx].x += 1.0;
                 }
 
                 // compute (H^H*C^-1*H + I)^-1
-                matAlg->matInverse(EMat, pCpuDynDesc->nBsAnt, EInvMat);
+                matAlg->matInverse_mmseIrc(EMat, pCpuDynDesc->nBsAnt, EInvMat);
                 
                 // compute data rate
                 float dataRate = 0;
                 for (int j = 0; j < pCpuDynDesc->nUeAnt; j++) {
                     float sinrTemp = 1.0/EInvMat[j*pCpuDynDesc->nBsAnt+j].x;
                     pCpuDynDesc->postEqSinr[pCpuDynDesc->setSchdUePerCellTTI[ueIdx]*pCpuDynDesc->nPrbGrp*pCpuDynDesc->nUeAnt + rbgIdx*pCpuDynDesc->nUeAnt + j] = sinrTemp - 1.0;
-                    dataRate += pCpuDynDesc->W*static_cast<float>(log2(static_cast<double>(sinrTemp)));
+                    dataRate = util::multiplyAdd(pCpuDynDesc->W, static_cast<float>(log2(static_cast<double>(sinrTemp))), dataRate);
                 }
 
                 pfTemp.first = pow(dataRate, pCpuDynDesc->betaCoeff) / pCpuDynDesc->avgRates[ueIdx];
@@ -587,7 +608,7 @@ void multiCellSchedulerCpu::multiCellSchedulerCpu_type1_NoPrdMmse_rm()
                 for (int rowIdx = 0; rowIdx < pCpuDynDesc->nUeAnt; rowIdx++) {
                     for (int colIdx = 0; colIdx < pCpuDynDesc->nUeAnt; colIdx++) {
                         if (rowIdx == colIdx) {
-                            CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = pCpuDynDesc->sigmaSqrd;
+                            CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = 0;
                             CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].y = 0;
                         } else {
                             CMat[colIdx*pCpuDynDesc->nUeAnt + rowIdx].x = 0;
@@ -605,6 +626,11 @@ void multiCellSchedulerCpu::multiCellSchedulerCpu_type1_NoPrdMmse_rm()
                     }
                     uint32_t hInterfMatStart = hTemp + l*nBsUeAntPrd;
                     matAlg->matMultiplication_aaHplusb_rm(&pCpuDynDesc->estH_fr[hInterfMatStart], pCpuDynDesc->nUeAnt, pCpuDynDesc->nBsAnt, CMat);
+                }
+                // add the noise term after the interference sum, in the same order as the GPU kernels: C is often
+                // ill-conditioned, so the summation order alone can move the PF metric by ~1e-4 and flip PRG decisions
+                for (int d = 0; d < pCpuDynDesc->nUeAnt; d++) {
+                    CMat[d*pCpuDynDesc->nUeAnt + d].x += pCpuDynDesc->sigmaSqrd;
                 }
                 // compute inverse of C matrix, C^-1, and store result in CInvMat
                 matAlg->matInverse_rm(CMat, pCpuDynDesc->nUeAnt, CInvMat);

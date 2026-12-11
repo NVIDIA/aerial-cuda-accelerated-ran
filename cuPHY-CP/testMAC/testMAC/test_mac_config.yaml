@@ -15,7 +15,7 @@
 
 # MAC configuration file
 ---
-aerial_sdk_version: 26-2-cubb
+aerial_sdk_version: 26-3-cubb
 name: fapi_gnb_configure_mac
 class: test_mac
 
@@ -185,6 +185,9 @@ pdsch_align_bytes: 1
 # Enable CSI P2 FAPI V3
 enable_csip2_v3: 0
 
+# Enable ULPI-A: 0 - disable; 1 - enable
+ulpi_a_enable: 0
+
 # SRS validation option: 0 - full validation; positive number - sample number of partial random validation
 srs_vald_sample_num: 100
 
@@ -193,6 +196,9 @@ transport:
   type: shm
   shm_config:
     prefix: nvipc
+    # CUDA device for the testMAC primary context and GPU_DATA host registration.
+    # Phase-4 setup writes the same index used by cuphycontroller and the L2 adapter.
+    cuda_device_id: 0
 
 message: cell_config_request
 data:
@@ -328,5 +334,11 @@ conf_test:
   pucch:
     ack_nack_pattern: 01
   stats_file: "conformance_test_stats_file.txt"
+
+# offset_to_start_gpu_batched_copy_ns (fapi_tb_loc 3 only; ignored otherwise):
+#   -1        Mode A: cudaMemcpyAsync per staged segment at commit (same as key omitted)
+#   0         Mode B: cuMemcpyBatchAsync at commit, no sleep
+#   1..250000 Mode B: cuMemcpyBatchAsync at SLOT.ind + offset ns (max 250 us)
+offset_to_start_gpu_batched_copy_ns: 200000
 
 ...

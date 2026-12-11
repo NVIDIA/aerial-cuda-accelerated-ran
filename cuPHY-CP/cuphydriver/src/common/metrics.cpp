@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,6 +19,33 @@
 
 #include "metrics.hpp"
 #include "context.hpp"
+
+#include <cstdarg>
+
+namespace {
+
+int append_to_buffer(char* buffer, int buffer_index, int max_len, const char* fmt, ...)
+{
+    if(buffer_index >= max_len - 1)
+    {
+        return max_len - 1;
+    }
+
+    va_list args;
+    va_start(args, fmt);
+    const int written = vsnprintf(buffer + buffer_index, max_len - buffer_index, fmt, args);
+    va_end(args);
+
+    if(written <= 0)
+    {
+        return buffer_index;
+    }
+
+    const int next = buffer_index + written;
+    return (next >= max_len) ? (max_len - 1) : next;
+}
+
+} // namespace
 
 Metrics::Metrics(phydriver_handle _pdh, uint8_t _cpu_core) : pdh(_pdh), cpu_core(_cpu_core)
 {
@@ -195,7 +222,33 @@ void Packet_Statistics::reset()
     }
 }
 
-void Packet_Statistics::flush_counters(int num_cells, bool isSRS)
+namespace {
+
+/// Emit one packet-summary line under the selected tag.
+///
+/// NVLOGC_FMT static_asserts on its tag, so the tag must be a compile-time constant and
+/// cannot be forwarded as a runtime value. Branching here keeps that constraint satisfied
+/// while leaving flush_counters() tag-agnostic, so each order kernel's statistics object
+/// reports under its own tag instead of being summed into a shared one.
+void log_packet_summary_line(int log_tag, const char* buffer)
+{
+    if(log_tag == METRICS_SRS_TAG)
+    {
+        NVLOGC_FMT(METRICS_SRS_TAG, "{}", buffer);
+    }
+    else if(log_tag == METRICS_ULPIA_TAG)
+    {
+        NVLOGC_FMT(METRICS_ULPIA_TAG, "{}", buffer);
+    }
+    else
+    {
+        NVLOGC_FMT(METRICS_TAG, "{}", buffer);
+    }
+}
+
+} // namespace
+
+void Packet_Statistics::flush_counters(int num_cells, int log_tag)
 {
     if(num_cells > MAX_CELLS_PER_SLOT)
     {
@@ -207,44 +260,31 @@ void Packet_Statistics::flush_counters(int num_cells, bool isSRS)
     char buffer[MAX_PRINT_LOG_LENGTH];
 
     buffer_index = 0;
-    buffer_index += snprintf(buffer+buffer_index, MAX_PRINT_LOG_LENGTH-buffer_index, "slot,");
+    buffer_index = append_to_buffer(buffer, buffer_index, MAX_PRINT_LOG_LENGTH, "slot,");
     for(int cell = 0; cell < num_cells; ++cell)
     {
-        buffer_index += snprintf(buffer+buffer_index, MAX_PRINT_LOG_LENGTH-buffer_index, "cell_%d_early,cell_%d_ontime,cell_%d_late,", cell, cell, cell);
+        buffer_index = append_to_buffer(buffer, buffer_index, MAX_PRINT_LOG_LENGTH,
+            "cell_%d_early,cell_%d_ontime,cell_%d_late,", cell, cell, cell);
     }
 
-    if(isSRS)
-    {
-        NVLOGC_FMT(METRICS_SRS_TAG,"{}",buffer);
-    }
-    else
-    {
-        NVLOGC_FMT(METRICS_TAG, "{}",buffer);
-    }
+    log_packet_summary_line(log_tag, buffer);
 
     for(int slot = 0; slot < MAX_LAUNCH_PATTERN_SLOTS; ++slot)
     {
         if(slots[slot])
         {
             buffer_index = 0;
-            buffer_index += snprintf(buffer+buffer_index, MAX_PRINT_LOG_LENGTH-buffer_index, "Slot %d |", slot);
+            buffer_index = append_to_buffer(buffer, buffer_index, MAX_PRINT_LOG_LENGTH, "Slot %d |", slot);
             
             for(int cell = 0; cell < num_cells; ++cell)
             {
                 auto early = stats[cell][slot][EARLY].load();
                 auto ontime = stats[cell][slot][ONTIME].load();
                 auto late = stats[cell][slot][LATE].load();
-                auto total = early + ontime + late;
-                buffer_index += snprintf(buffer+buffer_index, MAX_PRINT_LOG_LENGTH-buffer_index, " %lu,%lu,%lu |", early, ontime, late);
+                buffer_index = append_to_buffer(buffer, buffer_index, MAX_PRINT_LOG_LENGTH,
+                    " %lu,%lu,%lu |", early, ontime, late);
             }
-            if(isSRS)
-            {
-                NVLOGC_FMT(METRICS_SRS_TAG, "{}",buffer);
-            }
-            else
-            {
-                NVLOGC_FMT(METRICS_TAG, "{}",buffer);
-            }
+            log_packet_summary_line(log_tag, buffer);
         }
     }
 
@@ -253,7 +293,7 @@ void Packet_Statistics::flush_counters(int num_cells, bool isSRS)
         if(slots[slot])
         {
             buffer_index = 0;
-            buffer_index += snprintf(buffer+buffer_index, MAX_PRINT_LOG_LENGTH-buffer_index, "Slot %d |", slot);
+            buffer_index = append_to_buffer(buffer, buffer_index, MAX_PRINT_LOG_LENGTH, "Slot %d |", slot);
             
             for(int cell = 0; cell < num_cells; ++cell)
             {
@@ -262,16 +302,10 @@ void Packet_Statistics::flush_counters(int num_cells, bool isSRS)
                 auto late = stats[cell][slot][LATE].load();
                 auto total = early + ontime + late;
                 total = (total == 0) ? 1 : total;
-                buffer_index += snprintf(buffer+buffer_index, MAX_PRINT_LOG_LENGTH-buffer_index, " %.2f,%.2f,%.2f |", (float)early / total * 100.0, (float)ontime / total * 100.0, (float)late / total * 100.0);
+                buffer_index = append_to_buffer(buffer, buffer_index, MAX_PRINT_LOG_LENGTH,
+                    " %.2f,%.2f,%.2f |", (float)early / total * 100.0, (float)ontime / total * 100.0, (float)late / total * 100.0);
             }
-            if(isSRS)
-            {
-                NVLOGC_FMT(METRICS_SRS_TAG, "{}",buffer);
-            }
-            else
-            {
-                NVLOGC_FMT(METRICS_TAG, "{}",buffer);
-            }
+            log_packet_summary_line(log_tag, buffer);
         }
     }
 }
@@ -293,10 +327,11 @@ void Packet_Statistics::flush_counters_file(int num_cells, std::string filename)
     fp = fopen(filename.c_str(), "w+");
 
     buffer_index = 0;
-    buffer_index += snprintf(buffer+buffer_index, MAX_PRINT_LOG_LENGTH-buffer_index, "slot,");
+    buffer_index = append_to_buffer(buffer, buffer_index, MAX_PRINT_LOG_LENGTH, "slot,");
     for(int cell = 0; cell < num_cells; ++cell)
     {
-        buffer_index += snprintf(buffer+buffer_index, MAX_PRINT_LOG_LENGTH-buffer_index, "cell_%d_early,cell_%d_ontime,cell_%d_late,", cell, cell, cell);
+        buffer_index = append_to_buffer(buffer, buffer_index, MAX_PRINT_LOG_LENGTH,
+            "cell_%d_early,cell_%d_ontime,cell_%d_late,", cell, cell, cell);
     }
 
     fprintf(fp, "%s\n", buffer);
@@ -307,15 +342,15 @@ void Packet_Statistics::flush_counters_file(int num_cells, std::string filename)
         if(slots[slot])
         {
             buffer_index = 0;
-            buffer_index += snprintf(buffer+buffer_index, MAX_PRINT_LOG_LENGTH-buffer_index, "%d,", slot);
+            buffer_index = append_to_buffer(buffer, buffer_index, MAX_PRINT_LOG_LENGTH, "%d,", slot);
             
             for(int cell = 0; cell < num_cells; ++cell)
             {
                 auto early = stats[cell][slot][EARLY].load();
                 auto ontime = stats[cell][slot][ONTIME].load();
                 auto late = stats[cell][slot][LATE].load();
-                auto total = early + ontime + late;
-                buffer_index += snprintf(buffer+buffer_index, MAX_PRINT_LOG_LENGTH-buffer_index, "%lu,%lu,%lu,", early, ontime, late);
+                buffer_index = append_to_buffer(buffer, buffer_index, MAX_PRINT_LOG_LENGTH,
+                    "%lu,%lu,%lu,", early, ontime, late);
             }
             fprintf(fp, "%s\n", buffer);
         }

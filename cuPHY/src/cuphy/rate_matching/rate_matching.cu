@@ -26,11 +26,21 @@
 #include "descrambling.hpp"
 #include "derate_matching_modulo.hpp"
 
-// max possible value for NUM_LLRS_PROCESSED_PER_THRD is 32, as this should not exceed warp size
-// using NUM_LLRS_PROCESSED_PER_THRD = 32 will decrease the number of CTAs, but it increases the number of sequential iterations
-// using smaller NUM_LLRS_PROCESSED_PER_THRD would increase number of CTAs, as a result increases number of instructions that are per CTA,
-// but it reduces the number of iterations in the main for loop in de_rate_matching_global2
+// Maximum number of LLRs each thread processes; a CTA covers DERM_BLK_DIM * NUM_LLRS_PROCESSED_PER_THRD
+// LLRs of a code block. 32 or 64. With 64, the grid has half as many CTAs and each lane holds a second
+// descrambling Gold word (nextSeq), which amortizes the per-CTA setup, but each CTA stays resident about
+// twice as long, which can delay kernels launched concurrently on the same GPU.
+#ifndef NUM_LLRS_PROCESSED_PER_THRD
 #define NUM_LLRS_PROCESSED_PER_THRD 32
+#endif
+static_assert(NUM_LLRS_PROCESSED_PER_THRD == 32 || NUM_LLRS_PROCESSED_PER_THRD == 64,
+              "NUM_LLRS_PROCESSED_PER_THRD must be 32 or 64");
+static_assert(descrambling::WORD_SIZE == descrambling::WARP_SIZE,
+              "each lane's bit offset (threadIdx.x & 31) selects one bit of a Gold word");
+// True if each lane needs a second Gold word (nextSeq) for descrambling steps 32..63.
+constexpr bool DERM_TWO_GOLD_WORDS = NUM_LLRS_PROCESSED_PER_THRD > descrambling::WARP_SIZE;
+// LLRs per thread used to size the grid of de_rate_matching_reset_buffer and de_rate_matching_clamp_buffer.
+constexpr uint32_t DERM_BUFFER_LLRS_PER_THRD = 64;
 
 
 using namespace cuphy_i;
@@ -394,8 +404,10 @@ __device__ __forceinline__ void deRateMatchingKernelInner(puschRxRateMatchDescr_
         // at iteration i, each warp reads the corresponding word from the golden sequence, and that is word index NUM_WARPS_PER_TB * i + WARP_IDX  where
         // NUM_WARPS_PER_TB = blockDim.x / WARP_SIZE, and WARP_IDX = threadIdx.x / WARP_SIZE
         // since in this for loop, we retrieve golden sequence word of iteration i in each warp from thread i in that warp, we'd use the following indexing logic
-        // (and this explains why NUM_LLRS_PROCESSED_PER_THRD as the maximum number of iterations can't be bigger than warp size)
+        // mySeq serves seqStep 0..31. With 64 LLRs per thread (DERM_TWO_GOLD_WORDS), nextSeq, which starts
+        // blockDim.x words later, serves seqStep 32..63 (shuffled from lane seqStep & 31).
         uint32_t mySeq = 0;
+        [[maybe_unused]] uint32_t nextSeq = 0;
         if (descramblingOn)
         {
             const uint32_t NUM_WARPS_PER_TB   = blockDim.x / WARP_SIZE;
@@ -403,8 +415,12 @@ __device__ __forceinline__ void deRateMatchingKernelInner(puschRxRateMatchDescr_
             const uint32_t THREAD_IDX_IN_WARP = threadIdx.x % WARP_SIZE;
             const uint32_t index              = THREAD_IDX_IN_WARP * NUM_WARPS_PER_TB + WARP_IDX;
 
-            // each thread in a warp computes a word of the descrambling sequence that will be used at step "warpLane"
+            // each thread in a warp computes a word of the descrambling sequence that will be used at step "seqStep"
             mySeq = gold32n(tbPrms.cinit, cbLLRStartIndex + index * WORD_SIZE);
+            if constexpr (DERM_TWO_GOLD_WORDS)
+            {
+                nextSeq = gold32n(tbPrms.cinit, cbLLRStartIndex + blockDim.x * WORD_SIZE + index * WORD_SIZE);
+            }
         }
 
         //====================================================================================================================================================
@@ -451,7 +467,7 @@ __device__ __forceinline__ void deRateMatchingKernelInner(puschRxRateMatchDescr_
 
         // --------------------------------------------------------------------------
         // Initial indices & bookkeeping
-        uint32_t warpLane         = 0;            // 0,2,4,…,30 (increments by 2)
+        uint32_t seqStep          = 0;            // Gold-word step 0,2,…,NUM_LLRS_PROCESSED_PER_THRD-2 (2 per iteration); source lane is seqStep & 31
 
         // bitOffset used in descrambling is loop-invariant: DERM_BLK_DIM % 32 == 0 and stride (blockDim.x * LLR_PER_ITER) % 32 == 0,
         // so we compute it only once (threadIdx.x & 31), and note both LLR0 and LLR1 share the same bitOffset since blockDim.x % 32 == 0.
@@ -468,7 +484,8 @@ __device__ __forceinline__ void deRateMatchingKernelInner(puschRxRateMatchDescr_
                 uint32_t idx0 = compute_llr_index(tid0, jIdx0, kIdx0,
                                                   codeBlockQAMStartIndex, adjustedCodeBlockQAMStartIndex,
                                                   Nl, nBBULayers, layer_map_array, uciOnPuschFlag);
-                llr0 = llr_vec_in[idx0];
+                // Stream single-use LLR inputs through cache.
+                llr0 = __ldcs(llr_vec_in + idx0);
             }
         }
 
@@ -482,7 +499,7 @@ __device__ __forceinline__ void deRateMatchingKernelInner(puschRxRateMatchDescr_
                     uint32_t idx1 = compute_llr_index(tid1_init, jIdx1, kIdx1,
                                                       codeBlockQAMStartIndex, adjustedCodeBlockQAMStartIndex,
                                                       Nl, nBBULayers, layer_map_array, uciOnPuschFlag);
-                    llr1 = llr_vec_in[idx1];
+                    llr1 = __ldcs(llr_vec_in + idx1);
                 }
             }
         }
@@ -509,7 +526,7 @@ __device__ __forceinline__ void deRateMatchingKernelInner(puschRxRateMatchDescr_
 
         for (/* tid0 already set */;
              tid0 < maxIndex;
-             warpLane += LLR_PER_ITER)
+             seqStep += LLR_PER_ITER)
         {
             // ------------------- Prefetch next pair into registers -------------------
             int n_tid0 = tid0 + tileSpan;
@@ -522,7 +539,7 @@ __device__ __forceinline__ void deRateMatchingKernelInner(puschRxRateMatchDescr_
                                                         smem_cli->codeBlockQAMStartIndex, smem_cli->adjustedCodeBlockQAMStartIndex,
                                                         smem_cli->Nl, smem_cli->nBBULayers, layer_map_array,
                                                         static_cast<uint8_t>(smem_cli->uciOnPuschFlag));
-                    n_llr0 = llr_vec_in[n_idx0];
+                    n_llr0 = __ldcs(llr_vec_in + n_idx0);
                 }
             }
 
@@ -536,7 +553,7 @@ __device__ __forceinline__ void deRateMatchingKernelInner(puschRxRateMatchDescr_
                                                         smem_cli->codeBlockQAMStartIndex, smem_cli->adjustedCodeBlockQAMStartIndex,
                                                         smem_cli->Nl, smem_cli->nBBULayers, layer_map_array,
                                                         static_cast<uint8_t>(smem_cli->uciOnPuschFlag));
-                    n_llr1 = llr_vec_in[n_idx1];
+                    n_llr1 = __ldcs(llr_vec_in + n_idx1);
                 }
             }
 
@@ -550,8 +567,10 @@ __device__ __forceinline__ void deRateMatchingKernelInner(puschRxRateMatchDescr_
 
             if (descramblingOn)
             {
-                uint32_t seqWord0 = __shfl_sync(0xFFFFFFFF, mySeq, warpLane);
-                uint32_t seqWord1 = __shfl_sync(0xFFFFFFFF, mySeq, warpLane + 1);
+                // seqStep is even, so seqStep and seqStep + 1 always come from the same word.
+                const uint32_t seqSrc   = (DERM_TWO_GOLD_WORDS && seqStep >= WARP_SIZE) ? nextSeq : mySeq;
+                uint32_t       seqWord0 = __shfl_sync(0xFFFFFFFF, seqSrc, seqStep & 31);
+                uint32_t       seqWord1 = __shfl_sync(0xFFFFFFFF, seqSrc, (seqStep + 1) & 31);
                 llr_pair = rate_match_xor_sign_pair(seqWord0, seqWord1, bitOffset, bitOffset, llr_pair);
             }
 
@@ -598,20 +617,33 @@ __device__ __forceinline__ void deRateMatchingKernelInner(puschRxRateMatchDescr_
 
                     const uint32_t jIdxBase = static_cast<uint32_t>(tileBase) / Qm;
 
-                    // First half: smem[0..DERM_BLK_DIM-1]
-                    processOneLLR<T_OUT, ndi>(jIdxBase + static_cast<uint32_t>(remap_jIdx),
-                                              static_cast<uint32_t>(remap_kIdx),
-                                              smem_llr[remap_llrIdx], EoverQm,
-                                              Kd, F, k0, Ncb, potentialRaceIfPositive,
-                                              LLR_CLAMP_MIN, LLR_CLAMP_MAX, out);
+                    // The no-overlap bound also excludes wrap. A complete input
+                    // tile needs neither per-value bounds checks nor combining.
+                    if(ndi && potentialRaceIfPositive <= 0 && k0 < Kd &&
+                       static_cast<uint32_t>(tileBase + tileSpan) <= E)
+                    {
+                        const uint32_t index0 = remap_kIdx * EoverQm + jIdxBase + remap_jIdx + k0;
+                        const uint32_t index1 = index0 + DERM_BLK_DIM / Qm;
+                        out[index0 + (index0 >= Kd ? F : 0u)] = smem_llr[remap_llrIdx];
+                        out[index1 + (index1 >= Kd ? F : 0u)] = smem_llr[DERM_BLK_DIM + remap_llrIdx];
+                    }
+                    else
+                    {
+                        // First half: smem[0..DERM_BLK_DIM-1]
+                        processOneLLR<T_OUT, ndi>(jIdxBase + static_cast<uint32_t>(remap_jIdx),
+                                                  static_cast<uint32_t>(remap_kIdx),
+                                                  smem_llr[remap_llrIdx], EoverQm,
+                                                  Kd, F, k0, Ncb, potentialRaceIfPositive,
+                                                  LLR_CLAMP_MIN, LLR_CLAMP_MAX, out);
 
-                    // Second half: smem[DERM_BLK_DIM..2*DERM_BLK_DIM-1]
-                    constexpr uint32_t HALF_J_OFFSET = DERM_BLK_DIM / Qm;
-                    processOneLLR<T_OUT, ndi>(jIdxBase + HALF_J_OFFSET + static_cast<uint32_t>(remap_jIdx),
-                                              static_cast<uint32_t>(remap_kIdx),
-                                              smem_llr[DERM_BLK_DIM + remap_llrIdx], EoverQm,
-                                              Kd, F, k0, Ncb, potentialRaceIfPositive,
-                                              LLR_CLAMP_MIN, LLR_CLAMP_MAX, out);
+                        // Second half: smem[DERM_BLK_DIM..2*DERM_BLK_DIM-1]
+                        constexpr uint32_t HALF_J_OFFSET = DERM_BLK_DIM / Qm;
+                        processOneLLR<T_OUT, ndi>(jIdxBase + HALF_J_OFFSET + static_cast<uint32_t>(remap_jIdx),
+                                                  static_cast<uint32_t>(remap_kIdx),
+                                                  smem_llr[DERM_BLK_DIM + remap_llrIdx], EoverQm,
+                                                  Kd, F, k0, Ncb, potentialRaceIfPositive,
+                                                  LLR_CLAMP_MIN, LLR_CLAMP_MAX, out);
+                    }
                 }
 
                 __syncthreads(); // flush complete — safe to overwrite smem on next iter
@@ -1118,6 +1150,9 @@ void puschRxRateMatch::setup(uint16_t                          nSchUes,         
     // using larger block size could result in load imbalance in some cases and lower occupancy
     dim3 gridDim(div_round_up(EMax, DERM_BLK_DIM * NUM_LLRS_PROCESSED_PER_THRD), CMax, nSchUes);
     dim3 blockDim(DERM_BLK_DIM, 1, 1);
+    // The reset and clamp kernels use grid-stride loops over each code block, so any grid width is
+    // correct. Their CTAs are short, so a coarser grid (fewer, longer CTAs) costs little residency.
+    dim3 bufferGridDim(div_round_up(EMax, DERM_BLK_DIM * DERM_BUFFER_LLRS_PER_THRD), CMax, nSchUes);
     // printf("gridDim(%d %d %d) blockDim(%d %d %d)\n", gridDim.x, gridDim.y, gridDim.z, blockDim.x, blockDim.y, blockDim.z);
 
     pLaunchCfg->desc                                  = pGpuDesc;
@@ -1139,10 +1174,10 @@ void puschRxRateMatch::setup(uint16_t                          nSchUes,         
     pLaunchCfg->kernelNodeParamsDriver.sharedMemBytes = sharedMemBytes;
     pLaunchCfg->kernelNodeParamsDriver.extra          = nullptr;
     
-    // Configure reset buffer kernel (same grid/block dimensions)
-    pLaunchCfg->resetKernelNodeParamsDriver.gridDimX       = gridDim.x;
-    pLaunchCfg->resetKernelNodeParamsDriver.gridDimY       = gridDim.y;
-    pLaunchCfg->resetKernelNodeParamsDriver.gridDimZ       = gridDim.z;
+    // Configure reset buffer kernel (buffer grid, same block dimensions)
+    pLaunchCfg->resetKernelNodeParamsDriver.gridDimX       = bufferGridDim.x;
+    pLaunchCfg->resetKernelNodeParamsDriver.gridDimY       = bufferGridDim.y;
+    pLaunchCfg->resetKernelNodeParamsDriver.gridDimZ       = bufferGridDim.z;
     pLaunchCfg->resetKernelNodeParamsDriver.blockDimX      = blockDim.x;
     pLaunchCfg->resetKernelNodeParamsDriver.blockDimY      = blockDim.y;
     pLaunchCfg->resetKernelNodeParamsDriver.blockDimZ      = blockDim.z;
@@ -1152,10 +1187,10 @@ void puschRxRateMatch::setup(uint16_t                          nSchUes,         
     pLaunchCfg->resetKernelNodeParamsDriver.sharedMemBytes = 0;
     pLaunchCfg->resetKernelNodeParamsDriver.extra          = nullptr;
 
-    // Configure clamp buffer kernel (same grid/block dimensions)
-    pLaunchCfg->clampKernelNodeParamsDriver.gridDimX       = gridDim.x;
-    pLaunchCfg->clampKernelNodeParamsDriver.gridDimY       = gridDim.y;
-    pLaunchCfg->clampKernelNodeParamsDriver.gridDimZ       = gridDim.z;
+    // Configure clamp buffer kernel (buffer grid, same block dimensions)
+    pLaunchCfg->clampKernelNodeParamsDriver.gridDimX       = bufferGridDim.x;
+    pLaunchCfg->clampKernelNodeParamsDriver.gridDimY       = bufferGridDim.y;
+    pLaunchCfg->clampKernelNodeParamsDriver.gridDimZ       = bufferGridDim.z;
     pLaunchCfg->clampKernelNodeParamsDriver.blockDimX      = blockDim.x;
     pLaunchCfg->clampKernelNodeParamsDriver.blockDimY      = blockDim.y;
     pLaunchCfg->clampKernelNodeParamsDriver.blockDimZ      = blockDim.z;

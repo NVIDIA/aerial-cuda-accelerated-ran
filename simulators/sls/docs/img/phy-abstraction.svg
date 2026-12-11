@@ -1,0 +1,66 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 300" role="img" aria-labelledby="title desc">
+  <title id="title">PHY abstraction pipeline</title>
+  <desc id="desc">Frequency-selective linear SINR samples and a candidate or selected MCS enter exponential effective-SINR mapping. The effective SINR is mapped through an AWGN BLER curve and allocation scaling. Reception draws ACK or NACK; scheduling uses the BLER prediction.</desc>
+  <style>
+    :root { --fg:#24323a; --muted:#5b6870; --line:#73818a; --blue:#e5edff; --blue-stroke:#728bcc; --green:#def4ec; --green-stroke:#4f9a85; --orange:#fff0d8; --orange-stroke:#c98635; --gray:#eef1f3; }
+    @media (prefers-color-scheme: dark) { :root { --fg:#f2f5f6; --muted:#c0c9ce; --line:#9dabb3; --blue:#263650; --blue-stroke:#9eb6ff; --green:#173f37; --green-stroke:#80d1ba; --orange:#49351e; --orange-stroke:#efb76d; --gray:#293238; } }
+    text { fill:var(--fg); font-family:system-ui,sans-serif; font-size:15px; }
+    .small { fill:var(--muted); font-size:12px; }
+    .label { font-weight:700; }
+    .box { stroke-width:1.5; rx:9; }
+    .input { fill:var(--blue); stroke:var(--blue-stroke); }
+    .process { fill:var(--green); stroke:var(--green-stroke); }
+    .output { fill:var(--orange); stroke:var(--orange-stroke); }
+    .neutral { fill:var(--gray); stroke:var(--line); }
+    .arrow { fill:none; marker-end:url(#arrow); stroke:var(--line); stroke-width:1.7; }
+    .branch { stroke-dasharray:6 5; }
+  </style>
+  <defs><marker id="arrow" markerHeight="7" markerWidth="7" orient="auto" refX="6" refY="3.5"><path d="M0 0L7 3.5 0 7Z" fill="var(--line)"/></marker></defs>
+
+  <rect class="box input" x="25" y="65" width="200" height="80"/>
+  <text class="label" x="125" y="96" text-anchor="middle">SINR samples γₙ</text>
+  <text class="small" x="125" y="120" text-anchor="middle">stream × frequency</text>
+  <rect class="box input" x="25" y="175" width="200" height="80"/>
+  <text class="label" x="125" y="206" text-anchor="middle">MCS and allocation</text>
+  <text class="small" x="125" y="230" text-anchor="middle">m · layers · RBs</text>
+
+  <rect class="box process" x="300" y="98" width="210" height="124"/>
+  <text class="label" x="405" y="132" text-anchor="middle">EESM</text>
+  <text class="small" x="405" y="158" text-anchor="middle">compress N samples</text>
+  <text class="small" x="405" y="184" text-anchor="middle">with MCS calibration βₘ</text>
+
+  <rect class="box process" x="585" y="98" width="225" height="124"/>
+  <text class="label" x="698" y="132" text-anchor="middle">BLER mapping</text>
+  <text class="small" x="698" y="158" text-anchor="middle">AWGN curve interpolation</text>
+  <text class="small" x="698" y="184" text-anchor="middle">transport-block scaling</text>
+
+  <rect class="box neutral" x="885" y="35" width="265" height="90"/>
+  <text class="label" x="1018" y="68" text-anchor="middle">scheduler path</text>
+  <text class="small" x="1018" y="93" text-anchor="middle">predicted BLER for candidate MCS</text>
+  <rect class="box output" x="885" y="190" width="265" height="90"/>
+  <text class="label" x="1018" y="223" text-anchor="middle">reception path</text>
+  <text class="small" x="1018" y="248" text-anchor="middle">uniform draw → ACK/NACK</text>
+
+  <path class="arrow" d="M225 105H260V135H298"/>
+  <path class="arrow" d="M225 215H260V185H298"/>
+  <path class="arrow" d="M510 160H583"/>
+  <path class="arrow branch" d="M810 145H845V80H883"/>
+  <path class="arrow" d="M810 175H845V235H883"/>
+</svg>

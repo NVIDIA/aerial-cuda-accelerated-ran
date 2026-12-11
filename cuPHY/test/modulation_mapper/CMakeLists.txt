@@ -19,6 +19,7 @@ add_executable(testModulationMapper "${PROJECT_SOURCE_DIR}/src/cuphy/modulation_
 target_link_libraries(testModulationMapper cuphy_hdf5 cuphy)
 target_link_libraries(testModulationMapper gtest gtest_main)
 add_test(NAME testModulationMapper COMMAND testModulationMapper WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/test/modulation_mapper)
+cuphy_label_gpu_tests(testModulationMapper)
 
 add_executable(test_modulation_mapper test_modulation_mapper.cpp dummy.cu)
 target_include_directories(test_modulation_mapper PRIVATE ${PROJECT_SOURCE_DIR}/examples/common)
@@ -27,5 +28,6 @@ target_compile_options(test_modulation_mapper PRIVATE $<$<COMPILE_LANGUAGE:CUDA>
                        -lineinfo
                        >)
 add_test(NAME test_modulation_mapper COMMAND test_modulation_mapper)
+cuphy_label_gpu_tests(test_modulation_mapper)
 
 #                        --keep

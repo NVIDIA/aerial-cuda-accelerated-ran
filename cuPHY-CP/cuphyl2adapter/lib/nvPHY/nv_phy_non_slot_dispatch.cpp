@@ -100,8 +100,22 @@ void phy_module_process_item(void* context, std::uint16_t cell_id, phy_mac_msg_d
     case SCF_FAPI_STOP_REQUEST:
         phy_instance.on_cell_stop_request_offload(cell_id);
         return;
+    case CV_MEM_BANK_CONFIG_REQUEST:
+        // Same handler as the inline path. Its "ready to free" result is moot: the
+        // executor releases the descriptor after every item (release_item()).
+        static_cast<void>(phy_instance.on_msg(msg));
+        return;
     default:
         gsl_Expects(false);
+    }
+}
+
+void phy_module_publish_cplane(void* context)
+{
+    auto* module = static_cast<PHY_module*>(context);
+    if (module != nullptr)
+    {
+        module->publish_pending_cplane_replaces();
     }
 }
 
@@ -110,7 +124,7 @@ void phy_module_process_item(void* context, std::uint16_t cell_id, phy_mac_msg_d
  */
 [[nodiscard]] NonSlotLpRuntime make_phy_module_runtime(PHY_module& module) noexcept
 {
-    return NonSlotLpRuntime{&module, phy_module_cell_count, phy_module_process_item, phy_module_rx_release};
+    return NonSlotLpRuntime{&module, phy_module_cell_count, phy_module_process_item, phy_module_rx_release, phy_module_publish_cplane};
 }
 #endif
 
@@ -130,9 +144,13 @@ template <typename T>
 
 } // namespace
 
-// CONFIG/START/STOP are the messages the nonslot_lp worker owns. Single source of truth:
-// is_parallel_nonslot_msg() in nv_phy_slot_dispatch.cpp delegates here so the dispatch gate
-// and this executor-side filter can never disagree.
+// CONFIG/START/STOP and CV_MEM_BANK_CONFIG are the messages the nonslot_lp worker owns.
+// Single source of truth: is_parallel_nonslot_msg() in nv_phy_slot_dispatch.cpp delegates
+// here so the dispatch gate and this executor-side filter can never disagree.
+// CV_MEM_BANK_CONFIG.req is owned by the worker because each request copies SRS channel
+// estimates to the GPU with one synchronous cuMemcpyHtoD per UE antenna pair; a cell's
+// burst of requests takes tens of ms and would stall msg_processing (and thus every other
+// running cell's FAPI traffic) if handled inline.
 bool is_nonslot_lp_message(int32_t msg_id) noexcept
 {
     switch (msg_id)
@@ -140,6 +158,7 @@ bool is_nonslot_lp_message(int32_t msg_id) noexcept
     case SCF_FAPI_CONFIG_REQUEST:
     case SCF_FAPI_START_REQUEST:
     case SCF_FAPI_STOP_REQUEST:
+    case CV_MEM_BANK_CONFIG_REQUEST:
         return true;
     default:
         return false;
@@ -334,6 +353,29 @@ bool NonSlotLpExecutor::enqueue(phy_mac_msg_desc& smsg)
     return true;
 }
 
+bool NonSlotLpExecutor::enqueue_cplane_publish()
+{
+    bool expected = false;
+    if (!cplane_publish_queued_.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+    {
+        return false;
+    }
+
+    WorkItem item{};
+    item.publish_only = true;
+    if (!queue_.try_push(item))
+    {
+        cplane_publish_queued_.store(false, std::memory_order_release);
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(wakeup_mutex_);
+        cv_.notify_one();
+    }
+    return true;
+}
+
 std::size_t NonSlotLpExecutor::depth() const noexcept
 {
     return queue_.size();
@@ -354,9 +396,8 @@ void NonSlotLpExecutor::thread_func(std::stop_token stop_token)
     configure_thread();
     nvlog_fmtlog_thread_init(NONSLOT_LP_THREAD_NAME);
 
-    // Arm the memtrace tripwire: any heap allocation in the steady-state loop is
-    // a latency bug.  No-op without LD_PRELOAD=<patched libmimalloc.so> + AERIAL_MEMTRACE=1.
-    memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
+    // Arm memtrace: any heap allocation in the steady-state loop is a latency bug.
+    memtrace_arm_hotpath_thread();
 
     while (true)
     {
@@ -429,26 +470,12 @@ void NonSlotLpExecutor::configure_thread()
         NVLOGW_FMT(TAG, "{}: no CPU affinity configured; nonslot_lp is running unpinned", __func__);
     }
 
-    if (config_.worker_cfg.sched_priority > 0)
+    // Set SCHED_OTHER explicitly rather than inheriting the creating thread's policy.
+    const sched_param other_sch{}; // SCHED_OTHER requires priority 0
+    status = pthread_setschedparam(pthread_self(), SCHED_OTHER, &other_sch);
+    if (status != 0)
     {
-        sched_param sch{};
-        int policy{};
-        status = pthread_getschedparam(pthread_self(), &policy, &sch);
-        if (status != 0)
-        {
-            NVLOGW_FMT(TAG, "{}: pthread_getschedparam failed with status={}", __func__, strerr(status));
-        }
-        else
-        {
-            sch.sched_priority = config_.worker_cfg.sched_priority;
-            status = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sch);
-            if (status != 0)
-            {
-                NVLOGW_FMT(TAG,
-                           "{}: setschedparam SCHED_FIFO priority={} failed with status={}",
-                           __func__, config_.worker_cfg.sched_priority, strerr(status));
-            }
-        }
+        NVLOGW_FMT(TAG, "{}: setschedparam SCHED_OTHER failed with status={}", __func__, strerr(status));
     }
 
     sched_param actual_sch{};
@@ -460,17 +487,43 @@ void NonSlotLpExecutor::configure_thread()
     }
 
     NVLOGI_FMT(TAG,
-               "{}: nonslot_lp started cpu={} configured_cpu={} policy={} priority={} configured_priority={}",
+               "{}: nonslot_lp started cpu={} configured_cpu={} policy={} priority={}",
                __func__,
                sched_getcpu(),
                config_.worker_cfg.cpu_affinity,
                actual_policy,
-               actual_sch.sched_priority,
-               config_.worker_cfg.sched_priority);
+               actual_sch.sched_priority);
 }
 
 void NonSlotLpExecutor::process_item(WorkItem& item)
 {
+    if (item.publish_only)
+    {
+        // Hold the coalesce flag until this item returns. The service pending bit
+        // stays set for the whole reinstall, so clearing the flag here would let
+        // every SLOT.indication enqueue another publish. A cell that is still
+        // pending when this returns is picked up by the next indication.
+        [[maybe_unused]] const auto clear_queued = gsl_lite::finally([this] {
+            cplane_publish_queued_.store(false, std::memory_order_release);
+        });
+        if (runtime_.publish_cplane != nullptr)
+        {
+            try
+            {
+                runtime_.publish_cplane(runtime_.context);
+            }
+            catch (const std::exception& ex)
+            {
+                NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: exception publishing C-plane replaces: {}", __func__, ex.what());
+            }
+            catch (...)
+            {
+                NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: unknown exception publishing C-plane replaces", __func__);
+            }
+        }
+        return;
+    }
+
     if (runtime_.process_item == nullptr)
     {
         NVLOGW_FMT(TAG,
@@ -556,6 +609,11 @@ void NonSlotLpExecutor::drain()
     WorkItem item{};
     while (queue_.try_pop(item))
     {
+        if (item.publish_only)
+        {
+            cplane_publish_queued_.store(false, std::memory_order_release);
+            continue;
+        }
         clear_config_inflight(item);
         release_item(item);
         ++released;
@@ -677,6 +735,15 @@ bool NonSlotDispatchState::enqueue_work(phy_mac_msg_desc& smsg)
     return executor->enqueue(smsg);
 }
 
+bool NonSlotDispatchState::enqueue_cplane_publish()
+{
+    if (!executor.has_value())
+    {
+        return false;
+    }
+    return executor->enqueue_cplane_publish();
+}
+
 uint64_t PHY_module::get_active_cell_bitmap() const noexcept
 {
     return nonslot_dispatch_state_.active_cell_bitmap();
@@ -732,13 +799,46 @@ void PHY_module::mark_cell_produced(const uint16_t cell_id) noexcept
     nonslot_dispatch_state_.mark_produced(cell_id);
 }
 
-void PHY_module::snapshot_active_cell_state(const uint32_t slot_u32) noexcept
+void PHY_module::snapshot_active_cell_state(const PackedSlot packed_slot) noexcept
 {
-    const auto ring_idx = ring_idx_from_slot(slot_u32);
+    const auto ring_idx = ring_idx_from_slot(packed_slot).get();
     const auto committed = nonslot_dispatch_state_.active_cell_bitmap();
-    task_pool_.active_cell_bitmap_snapshot[ring_idx] = committed;
-    task_pool_.active_cell_count_snapshot[ring_idx] =
-        static_cast<uint8_t>(std::popcount(committed));
+    const auto pending = l1_cplane_replace_pending(PHYDriverProxy::getInstance().get_driver());
+    task_pool_.snapshot_active_cells(ring_idx, committed);
+    if (pending == 0ULL) {
+        return;
+    }
+    (void)nonslot_dispatch_state_.enqueue_cplane_publish();
+}
+
+void PHY_module::arm_cplane_replace(const std::uint16_t cell_id) noexcept
+{
+    // The service bit is what send checks. This queue is single-producer, and
+    // arm runs on nonslot_lp, the OAM thread, or the config callback, so only
+    // the next SLOT.indication enqueues the publish item.
+    const auto phydriver = PHYDriverProxy::getInstance().get_driver();
+    if (l1_arm_cplane_replace(phydriver, cell_id) != 0) {
+        return;
+    }
+}
+
+void PHY_module::publish_pending_cplane_replaces()
+{
+    const auto phydriver = PHYDriverProxy::getInstance().get_driver();
+    const auto cell_count = PHY_instances().size();
+    for (std::uint16_t cell_id = 0; cell_id < cell_count &&
+                                    cell_id < nv::ActiveCellMask::kMaxCells;
+         ++cell_id)
+    {
+        // try_reinstall maps this FAPI id to the service cell index. The pending
+        // word is that index, so it cannot be used as this loop's bit test.
+        const int rc = l1_try_reinstall_cplane_cell(phydriver, cell_id);
+        if (rc == L1_CPLANE_REPLACE_BUSY || rc == 0) {
+            continue;
+        }
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                   "C-plane reinstall failed for cell {}", cell_id);
+    }
 }
 
 void PHY_module::start_nonslot_lp_worker()

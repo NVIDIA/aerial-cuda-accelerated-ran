@@ -28,9 +28,11 @@
 #include <gsl-lite/gsl-lite.hpp>
 
 #include "aerial/casts/casts.hpp"
+#include "scf_5g_fapi_l1_limits.hpp"
 #include "scf_5g_fapi_parser_helpers.hpp"
 #include "scf_5g_fapi_slot_concepts.hpp"
 #include "scf_5g_fapi_srs_consts.hpp"
+#include "scf_5g_fapi_srs_pdu_checks.hpp"
 #include "scf_5g_fapi_tags.hpp"
 #include "scf_5g_fapi.h"
 #include "nv_phy_mac_transport.hpp"
@@ -393,6 +395,15 @@ public:
                     const void* payload_end = nullptr, int32_t expected_srs = -1) noexcept;
 
     /**
+     * Sets the L1-limit admission of the next message's SRS PDUs. A rejected
+     * PDU is dropped before any slot-command write. While the admission is
+     * disabled, parse() applies its own per-cell SRS limit.
+     *
+     * @param[in] admission  Admission for the message's SRS PDUs.
+     */
+    void set_l1_admission(const L1Admission<SrsL1Limit>& admission) noexcept { l1_admission_ = admission; }
+
+    /**
      * Process one SRS PDU for the given sfn/slot.
      *
      * @param[in] sfn   System Frame Number.
@@ -430,6 +441,7 @@ private:
     uint16_t accepted_srs_pdus_{};
     bool srs_order_prbs_finalized_{};
     bool publish_srs_order_prbs_{};
+    L1Admission<SrsL1Limit> l1_admission_; //!< Disabled until set for a message.
 
     // Helpers below are NOT marked noexcept: they call view methods
     // (send_fapi_error_indication, classify_srs_chest_buffer, transport) that
@@ -526,20 +538,14 @@ bool SrsPduParser<V>::validate_pdu(uint16_t sfn, uint16_t slot, const pdu_t& pdu
         return false;
     }
 
-    if (pdu.num_ant_ports >= std::size(detail::srs_ant_idx_to_port)
-        || pdu.num_symbols >= std::size(detail::srs_symb_idx_to_num_symb)
-        || pdu.num_repetitions >= std::size(detail::srs_rep_factor_idx_to_num_rep_factor)
-        || pdu.comb_size >= std::size(detail::srs_comb_idx_to_comb_size)
-        || pdu.config_index >= std::size(slot_command_api::srs_bw_table)
-        || pdu.bandwidth_index >= std::size(slot_command_api::srs_bw_table[0].bsrs_info))
+#ifndef SCF_FAPI_10_04_SRS
+    // Single-section SRS parsing requires SCF_FAPI_10_04_SRS support.
+    // Bypass before enable_srs, field validation, and order-metadata generation.
+    if (ru_ == SINGLE_SECT_MODE)
     {
-        NVLOGE_FMT(detail::k_tag, AERIAL_L2ADAPTER_EVENT,
-                   "SrsPduParser: invalid SRS table index/period ant_ports={} num_symbols={} "
-                   "num_repetitions={} comb_size={} config_index={} bandwidth_index={}",
-                   pdu.num_ant_ports, pdu.num_symbols, pdu.num_repetitions, pdu.comb_size,
-                   pdu.config_index, pdu.bandwidth_index);
         return false;
     }
+#endif
 
     if (!srs_enabled_)
     {
@@ -549,7 +555,7 @@ bool SrsPduParser<V>::validate_pdu(uint16_t sfn, uint16_t slot, const pdu_t& pdu
         return false;
     }
 
-#if defined(SCF_FAPI_10_04_SRS) || !defined(SCF_FAPI_10_04)
+#ifdef SCF_FAPI_10_04_SRS
     if (ru_ == SINGLE_SECT_MODE && !has_pusch_)
     {
         NVLOGI_FMT(detail::k_tag,
@@ -561,30 +567,40 @@ bool SrsPduParser<V>::validate_pdu(uint16_t sfn, uint16_t slot, const pdu_t& pdu
         stop_srs_ = true;
         return false;
     }
-#elif defined(SCF_FAPI_10_04)
-    if (ru_ == SINGLE_SECT_MODE)
-    {
-        return false;
-    }
 #endif
 
-#ifdef ENABLE_L2_SLT_RSP
-    auto& cell_l1_limit = view_->get_cell_limit_errors(static_cast<uint16_t>(cell_index_));
-    if (cell_l1_limit.srs_errors.parsed < slot_command_api::MAX_SRS_PDU_PER_SLOT)
+    if (const auto fields = check_srs_pdu_index_fields(pdu); !fields)
     {
-        ++cell_l1_limit.srs_errors.parsed;
-    }
-    else
-    {
-        ++cell_l1_limit.srs_errors.errors;
-        NVLOGD_FMT(detail::k_tag,
-                   "SrsPduParser: SRS PDU L1 limit error sfn={} slot={} cell_index={}",
-                   sfn, slot, cell_index_);
-        view_->send_fapi_error_indication(logical_cell_id_, SCF_FAPI_UL_TTI_REQUEST,
-                                          SCF_FAPI_SRS_L1_LIMIT_EXCEEDED,
-                                          sfn, slot);
-        stop_srs_ = true;
+        NVLOGE_FMT(detail::k_tag, AERIAL_L2ADAPTER_EVENT,
+                   "SrsPduParser: invalid SRS field {}: ant_ports={} num_symbols={} num_repetitions={} "
+                   "comb_size={} config_index={} bandwidth_index={} time_start_position={}; dropping PDU",
+                   wise_enum::to_string(fields.error()), pdu.num_ant_ports, pdu.num_symbols, pdu.num_repetitions,
+                   pdu.comb_size, pdu.config_index, pdu.bandwidth_index, pdu.time_start_position);
         return false;
+    }
+
+    // Under L1-limit admission the PDU is admitted in parse(), after every check
+    // that can still discard it; without it, the per-cell limit applies here.
+#ifdef ENABLE_L2_SLT_RSP
+    if (!l1_admission_.enabled())
+    {
+        auto& cell_l1_limit = view_->get_cell_limit_errors(static_cast<uint16_t>(cell_index_));
+        if (cell_l1_limit.srs_errors.parsed < slot_command_api::MAX_SRS_PDU_PER_SLOT)
+        {
+            ++cell_l1_limit.srs_errors.parsed;
+        }
+        else
+        {
+            ++cell_l1_limit.srs_errors.errors;
+            NVLOGD_FMT(detail::k_tag,
+                       "SrsPduParser: SRS PDU L1 limit error sfn={} slot={} cell_index={}",
+                       sfn, slot, cell_index_);
+            view_->send_fapi_error_indication(logical_cell_id_, SCF_FAPI_UL_TTI_REQUEST,
+                                              SCF_FAPI_SRS_L1_LIMIT_EXCEEDED,
+                                              sfn, slot);
+            stop_srs_ = true;
+            return false;
+        }
     }
 #endif
 
@@ -1011,6 +1027,14 @@ bool SrsPduParser<V>::parse(uint16_t sfn, uint16_t slot, const pdu_t& pdu) noexc
                            params->cell_grp_info.nCells);
                 return false;
             }
+        }
+
+        // Last point before the PDU takes resources. A rejection leaves
+        // stop_srs_ unset: every later SRS PDU of the message must still be
+        // decided, so the slot's report counts it.
+        if (l1_admission_.enabled() && l1_admission_.admit(pdu) == Admission::Rejected) [[unlikely]]
+        {
+            return true;
         }
 
         if (!ensure_srs_ind_buffer(*params))

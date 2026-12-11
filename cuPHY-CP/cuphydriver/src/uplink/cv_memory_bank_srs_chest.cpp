@@ -22,6 +22,8 @@
 #include "nvlog.hpp"
 #include "exceptions.hpp"
 
+#include <cerrno>
+
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////
 //// Channel Vector Memory Bank
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -101,7 +103,7 @@ int CvSrsChestMemoryBank::preAllocateBuffer(uint32_t cell_id, uint32_t rnti, uin
 
     if(buffer_idx >= srsChEstBuffIndexMap[cell_id].mempoolSize)
     {
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Invalid buffer_idx {} for cellId {} with mempoolsize {} rnti={} ", buffer_idx, cell_id, srsChEstBuffIndexMap[cell_id].mempoolSize, rnti);
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Invalid buffer_idx {} for cellId {} with mempoolsize {} rnti={} ", buffer_idx, cell_id, srsChEstBuffIndexMap[cell_id].mempoolSize.load(), rnti);
         return -1;
     }
 
@@ -150,7 +152,7 @@ int CvSrsChestMemoryBank::retrieveBuffer(uint32_t cell_id, uint32_t rnti, uint16
     //Range check
     if(buffer_idx >= srsChEstBuffIndexMap[cell_id].mempoolSize)
     {
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Invalid buffer_idx {} for cellId {} with mempoolsize {} rnti={} ", buffer_idx, cell_id, srsChEstBuffIndexMap[cell_id].mempoolSize, rnti);
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Invalid buffer_idx {} for cellId {} with mempoolsize {} rnti={} ", buffer_idx, cell_id, srsChEstBuffIndexMap[cell_id].mempoolSize.load(), rnti);
         return -1;
     }
 
@@ -189,7 +191,7 @@ void CvSrsChestMemoryBank::updateSrsChestBufferState(uint32_t cell_id, uint16_t 
     //Range check
     if(buffer_idx >= srsChEstBuffIndexMap[cell_id].mempoolSize)
     {
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "updateSrsChestBufferState: Invalid buffer_idx {} for cellId {} with mempoolsize {} ", buffer_idx, cell_id, srsChEstBuffIndexMap[cell_id].mempoolSize);
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "updateSrsChestBufferState: Invalid buffer_idx {} for cellId {} with mempoolsize {} ", buffer_idx, cell_id, srsChEstBuffIndexMap[cell_id].mempoolSize.load());
         return;
     }
 
@@ -200,25 +202,28 @@ void CvSrsChestMemoryBank::updateSrsChestBufferState(uint32_t cell_id, uint16_t 
     
 }
 
-slot_command_api::srsChestBuffState CvSrsChestMemoryBank::getSrsChestBufferState(uint32_t cell_id, uint16_t buffer_idx)
+int CvSrsChestMemoryBank::getSrsChestBufferState(uint32_t cell_id, uint16_t buffer_idx, slot_command_api::srsChestBuffState& state)
 {
-    if(srsChEstBuffIndexMap.find(cell_id) == srsChEstBuffIndexMap.end())
+    state = slot_command_api::SRS_CHEST_BUFF_NONE;
+    const auto it = srsChEstBuffIndexMap.find(cell_id);
+    if((it == srsChEstBuffIndexMap.end()) || (it->second.mempoolSize == 0))
     {
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Cell Id {} doesn't exist !!", cell_id);
-        return slot_command_api::SRS_CHEST_BUFF_NONE;
+        // Expected when cell stop has released the pool; the caller decides how to report it.
+        return -ENOENT;
     }
 
     //Range check
-    if(buffer_idx >= srsChEstBuffIndexMap[cell_id].mempoolSize)
+    if(buffer_idx >= it->second.mempoolSize)
     {
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "getSrsChestBufferState: Invalid buffer_idx {} for cellId {} with mempoolsize {} ", buffer_idx, cell_id, srsChEstBuffIndexMap[cell_id].mempoolSize);
-        return slot_command_api::SRS_CHEST_BUFF_NONE;
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "getSrsChestBufferState: Invalid buffer_idx {} for cellId {} with mempoolsize {} ", buffer_idx, cell_id, it->second.mempoolSize.load());
+        return -1;
     }
 
-    uint32_t realBuffIndex = srsChEstBuffIndexMap[cell_id].indexMap.at(buffer_idx);
-
-    CVSrsChestBuff* buffer = arr_cv_srs_chest_buff[realBuffIndex];
-    return (buffer->getSrsChestBuffState());
+    // Pairs with the atomic_ref store in memPoolAllocatePerCell: a stale UL worker
+    // racing a STOP->START refill reads the old or the new index, never a torn value.
+    const uint32_t realBuffIndex = std::atomic_ref<uint32_t>(it->second.indexMap[buffer_idx]).load(std::memory_order_relaxed);
+    state = arr_cv_srs_chest_buff[realBuffIndex]->getSrsChestBuffState();
+    return 0;
 }
 
 uint32_t CvSrsChestMemoryBank::getSrsChestBufferUsage(uint32_t cell_id, uint32_t rnti, uint16_t buffer_idx)
@@ -232,7 +237,7 @@ uint32_t CvSrsChestMemoryBank::getSrsChestBufferUsage(uint32_t cell_id, uint32_t
     //Range check
     if(buffer_idx >= srsChEstBuffIndexMap[cell_id].mempoolSize)
     {
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "getSrsChestBufferUsage: Invalid buffer_idx {} for cellId {} with mempoolsize {} rnti={} ", buffer_idx, cell_id, srsChEstBuffIndexMap[cell_id].mempoolSize, rnti);
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "getSrsChestBufferUsage: Invalid buffer_idx {} for cellId {} with mempoolsize {} rnti={} ", buffer_idx, cell_id, srsChEstBuffIndexMap[cell_id].mempoolSize.load(), rnti);
         return slot_command_api::SRS_CHEST_BUFF_NONE;
     }
 
@@ -253,7 +258,7 @@ void CvSrsChestMemoryBank::updateSrsChestBufferUsage(uint32_t cell_id, uint32_t 
     //Range check
     if(buffer_idx >= srsChEstBuffIndexMap[cell_id].mempoolSize)
     {
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "updateSrsChestBufferUsage: Invalid buffer_idx {} for cellId {} with mempoolsize {} rnti={} ", buffer_idx, cell_id, srsChEstBuffIndexMap[cell_id].mempoolSize, rnti);
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "updateSrsChestBufferUsage: Invalid buffer_idx {} for cellId {} with mempoolsize {} rnti={} ", buffer_idx, cell_id, srsChEstBuffIndexMap[cell_id].mempoolSize.load(), rnti);
         return;
     }
 
@@ -269,7 +274,8 @@ bool CvSrsChestMemoryBank::memPoolAllocatePerCell(uint32_t requestedBy, uint16_t
     if((mempoolSize > memIndexPool.size()) || 
        ((requestedBy != SCF_FAPI_CONFIG_REQUEST) && (requestedBy != CV_MEM_BANK_CONFIG_REQUEST) && (requestedBy != SCF_FAPI_START_REQUEST)))
     {
-        if(srsChEstBuffIndexMap.find(cell_id) != srsChEstBuffIndexMap.end())
+        const auto existing = srsChEstBuffIndexMap.find(cell_id);
+        if((existing != srsChEstBuffIndexMap.end()) && (existing->second.mempoolSize != 0))
         {
             retVal = true;
             NVLOGI_FMT(TAG, "Cell id {} already exists in srsChEstBuffIndexMap", cell_id);
@@ -282,7 +288,8 @@ bool CvSrsChestMemoryBank::memPoolAllocatePerCell(uint32_t requestedBy, uint16_t
     }
     else
     {
-        if(srsChEstBuffIndexMap.find(cell_id) != srsChEstBuffIndexMap.end())
+        const auto existing = srsChEstBuffIndexMap.find(cell_id);
+        if((existing != srsChEstBuffIndexMap.end()) && (existing->second.mempoolSize != 0))
         {
             /* Cell id already exists */
             switch(requestedBy)
@@ -345,15 +352,18 @@ bool CvSrsChestMemoryBank::memPoolAllocatePerCell(uint32_t requestedBy, uint16_t
         {
             MemtraceDisableScope md;
             srsChEstBuffIndexMap[cell_id].requestedBy = requestedBy;
-            srsChEstBuffIndexMap[cell_id].mempoolSize = mempoolSize;
-            srsChEstBuffIndexMap[cell_id].indexMap.resize(mempoolSize);
+            // Size to the max once: a node reused after cell stop is never resized, so a
+            // stale UL worker reading indexMap always reads a live element.
+            srsChEstBuffIndexMap[cell_id].indexMap.resize(total_num_srs_chest_buffers);
             for(uint32_t idx = 0; idx < mempoolSize; idx++)
             {
                 uint32_t realBuffIndex = memIndexPool.front();
-                srsChEstBuffIndexMap[cell_id].indexMap[idx] = realBuffIndex;
+                std::atomic_ref<uint32_t>(srsChEstBuffIndexMap[cell_id].indexMap[idx]).store(realBuffIndex, std::memory_order_relaxed);
                 NVLOGD_FMT(TAG, "cell_id={}, idx={}, realBuffIndex={}", cell_id, idx, realBuffIndex);
                 memIndexPool.pop();
             }
+            // Publish the size last so a reader that sees it non-zero sees a filled indexMap.
+            srsChEstBuffIndexMap[cell_id].mempoolSize = mempoolSize;
             NVLOGD_FMT(TAG, "memPoolAllocatePerCell: cell_id {} mempoolSize={}", cell_id, mempoolSize);
         }
     }
@@ -363,17 +373,19 @@ bool CvSrsChestMemoryBank::memPoolAllocatePerCell(uint32_t requestedBy, uint16_t
 bool CvSrsChestMemoryBank::memPoolDeAllocatePerCell(uint16_t cell_id)
 {
     bool retVal = true;
-    if(srsChEstBuffIndexMap.find(cell_id) != srsChEstBuffIndexMap.end())
+    const auto it = srsChEstBuffIndexMap.find(cell_id);
+    if((it != srsChEstBuffIndexMap.end()) && (it->second.mempoolSize != 0))
     {
         MemtraceDisableScope md;
-        uint32_t mempoolSize = srsChEstBuffIndexMap[cell_id].mempoolSize;
+        const uint32_t mempoolSize = it->second.mempoolSize;
+        // Keep the map node: UL workers of an in-flight slot may still look this cell up
+        // after STOP.req. mempoolSize = 0 marks the pool released; the next allocation reuses the node.
+        it->second.mempoolSize = 0;
         for(uint32_t idx = 0; idx < mempoolSize; idx++)
         {
-            uint32_t realBuffIndex = srsChEstBuffIndexMap[cell_id].indexMap[idx];
-            memIndexPool.push(realBuffIndex);
+            memIndexPool.push(it->second.indexMap[idx]);
         }
         NVLOGD_FMT(TAG, "memPoolDeAllocatePerCell: cell_id {} mempoolSize={}", cell_id, mempoolSize);
-        srsChEstBuffIndexMap.erase(cell_id);
     }
     else
     {

@@ -77,6 +77,7 @@ set(SOURCES
 	downlink/phypbch_aggr.cpp
 	downlink/phycsirs_aggr.cpp
 	downlink/phydlbfw_aggr.cpp
+	downlink/ml_bfw_config_loader.cpp
 	downlink/task_function_dl_aggr.cpp
 	downlink/task_function_dl_val.cpp
 	downlink/slot_map_dl.cpp
@@ -91,6 +92,9 @@ set(SOURCES
 
 add_library(${TARGET} SHARED ${SOURCES})
 set_property(TARGET ${TARGET} PROPERTY POSITION_INDEPENDENT_CODE ON)
+# Heavy target: order_cuda_kernels.cu plus a measured compile-memory heavy
+# host-C++ tail.  Pool-bounded; depth auto-derived from available RAM (cmake/JobPools.cmake).
+cuphy_target_compile_pool(${TARGET} "${ACAR_CUDA_POOL_NAME}")
 
 # Offload (nonslot_lp) active-cell PRACH reconfiguration is part of the
 # store-and-replay feature, so its sources compile only under
@@ -105,32 +109,14 @@ if(ENABLE_FAPI_STORE_REPLAY)
         ${CMAKE_CURRENT_SOURCE_DIR}/common/prach_offload_reconfig.cpp)
 endif()
 
-# FrameworkCPlaneService: real impl when aerial-framework is available, stub otherwise.
-# Gated on AERIAL_FRAMEWORK_AVAILABLE (not `TARGET ran::oran`) because this subdirectory
-# is processed before aerial-framework is added; target_link_libraries resolves ran::oran
-# later at generate time.
-if(ENABLE_FAPI_STORE_REPLAY AND AERIAL_FRAMEWORK_AVAILABLE)
-    target_sources(${TARGET} PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/common/direct_uplane_modcomp.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/common/framework_cplane_service.cpp)
-    target_link_libraries(${TARGET} PRIVATE ran::oran)
-    # nv_phy_mac_transport.hpp lives under cuphyl2adapter (header-only dependency).
-    target_include_directories(${TARGET} PRIVATE
-        $<BUILD_INTERFACE:${CUBB_HOME}/cuPHY-CP/cuphyl2adapter/lib/nvPHY>)
-    # ran::oran's static archive leaks -lrte_* names but not DPDK's -L path.
-    target_link_directories(${TARGET} PRIVATE ${DPDK_LIBRARY_DIRS})
-else()
-    target_sources(${TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common/framework_cplane_service_stub.cpp)
-endif()
-
-# Always compile the stub to verify it satisfies FrameworkCPlaneServiceContract.
-# This OBJECT library is never linked — it exists solely for compile-time checking.
-add_library(fcs_interface_check OBJECT
-    ${CMAKE_CURRENT_SOURCE_DIR}/common/framework_cplane_service_stub.cpp)
-set_property(TARGET fcs_interface_check PROPERTY POSITION_INDEPENDENT_CODE ON)
-target_include_directories(fcs_interface_check PRIVATE
-    $<BUILD_INTERFACE:${CUPHYDRIVER_HOME}/include>)
-target_link_libraries(fcs_interface_check PRIVATE scf::scf_5g_fapi_h)
+target_sources(${TARGET} PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/common/direct_uplane_modcomp.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common/framework_cplane_service.cpp)
+target_link_libraries(${TARGET} PRIVATE aerial::oran)
+target_include_directories(${TARGET} PRIVATE
+    $<BUILD_INTERFACE:${aerial_sdk_SOURCE_DIR}/cuPHY-CP/cuphyl2adapter/lib/nvPHY>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/downlink>)
+target_link_directories(${TARGET} PRIVATE ${DPDK_LIBRARY_DIRS})
 
 if (TARGET aerial_metrics)
 	target_link_libraries(${TARGET} PRIVATE aerial_metrics)
@@ -155,19 +141,12 @@ target_compile_options(${TARGET} PRIVATE
     $<$<AND:$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>,$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>>:-g3>
 )
 
-if (DEFINED CUBB_HOME)
-	target_include_directories(${TARGET} PRIVATE $<BUILD_INTERFACE:${CUBB_HOME}/cuPHY/examples/common>)
-	#Super ugly, can't link properly header-only compression decompression lib
-	target_include_directories(${TARGET} PRIVATE $<BUILD_INTERFACE:${CUBB_HOME}/cuPHY-CP/compression_decompression/comp_decomp_lib/include>)
-	target_include_directories(${TARGET} PRIVATE $<BUILD_INTERFACE:${CUBB_HOME}/cuPHY-CP/scfl2adapter/lib/scf_5g_fapi>)
-	
-	# E3 Agent dependency
-	find_package(nlohmann_json REQUIRED)
-	target_link_libraries(${TARGET} PRIVATE nlohmann_json::nlohmann_json)
-else ()
-	target_include_directories(${TARGET} PRIVATE $<BUILD_INTERFACE:${CUPHYDRIVER_HOME}/../compression_decompression/comp_decomp_lib/include>)
-	target_include_directories(${TARGET} PRIVATE $<BUILD_INTERFACE:${CUPHYDRIVER_HOME}/scfl2adapter/lib/scf_5g_fapi>)
-endif()
+target_include_directories(${TARGET} PRIVATE $<BUILD_INTERFACE:${aerial_sdk_SOURCE_DIR}/cuPHY/examples/common>)
+target_include_directories(${TARGET} PRIVATE $<BUILD_INTERFACE:${aerial_sdk_SOURCE_DIR}/cuPHY-CP/scfl2adapter/lib/scf_5g_fapi>)
+
+# E3 Agent dependency
+find_package(nlohmann_json REQUIRED)
+target_link_libraries(${TARGET} PRIVATE nlohmann_json::nlohmann_json)
 
 #Super ugly, can't link properly header-only compression decompression lib
 target_include_directories(${TARGET} PRIVATE $<BUILD_INTERFACE:${CUPHYDRIVER_HOME}/../compression_decompression/comp_decomp_lib/include>)
@@ -185,9 +164,14 @@ target_include_directories(${TARGET} PRIVATE $<BUILD_INTERFACE:${CUPHYDRIVER_HOM
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
 
 target_link_libraries(${TARGET} PRIVATE CUDA::cudart CUDA::cuda_driver ${MISC_REQ_LIBS})
+# ML-BFW config file parsing (downlink/ml_bfw_config_loader.cpp) - same yaml-cpp
+# target cuPHY/examples/srs_bfw links for the equivalent example-side parser.
+target_link_system_libraries(${TARGET} PRIVATE yaml-cpp)
 target_link_libraries(${TARGET} PRIVATE aerial-fh cuphy_channels cuphy cuphy_hdf5 cuphy_cpp_header_only ${NVTX_LIB})
 target_link_libraries(${TARGET} PRIVATE gsl-lite::gsl-lite)
 target_link_libraries(${TARGET} PUBLIC slot_command nvlog oran_utils cuda_driver_utils app_config app_utils comp_decomp_lib Backward::Backward nvipc)
+# SYSTEM so wise_enum headers stay -isystem under -Werror (matches oran / aerial_common).
+target_link_system_libraries(${TARGET} PUBLIC wise_enum::wise_enum)
 target_link_libraries(${TARGET} PRIVATE cuphyoamlib gdrapi perf_metrics)
 target_link_libraries(${TARGET} PUBLIC task_instrumentation pmu_reader)
 target_link_libraries(${TARGET} PRIVATE aerial_common)

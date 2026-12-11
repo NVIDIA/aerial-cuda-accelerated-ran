@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "name": "m3",
+  "precision": "float32",
+  "n_stages": 2,
+  "architecture": "M3/conv_h_p4/alpha-fair",
+  "parameters": 17993,
+  "files": {
+    "weights": "weights.pt",
+    "model_kwargs": "model_kwargs.json",
+    "golden": "golden.pt"
+  },
+  "sha256": {
+    "weights": "422c1e68d41a6afeba5853699bb4e1c9e6f237c89609106145330773822a5712",
+    "model_kwargs": "1b07ff188e7472f492e4926e06465fd48195060788a2c4d41706094473f25482",
+    "golden": "356e567ca78e77cbcde3665117b96bfe141ec676163a171034f614a7e9286b6f"
+  },
+  "source_sha256": {
+    "model.py": "ac466dc8f8b950d9e9884e5b5d46e2800f0e5eade3b0eb28f542d588abc2f3af",
+    "solver.py": "fa496434f2669606b64718b696ee8d690077abdf2ca886acc0ee25091ff66ee9",
+    "utils.py": "5f99f9d0aefa9b5365d128e9cfdc97fad969f85baabae21193cfac7730531315"
+  },
+  "source": {
+    "repository": "MLsim",
+    "commit": "4be1d997c186c55b794f99488d7b7b933b2950e5",
+    "path": "L1/bfw/mlbf/inference",
+    "upstream_commit": "766bbcbb4b439081e596a066e44c31d7048ce5ce"
+  },
+  "runtime": {
+    "noise_variance": 1.0,
+    "snr_in_channel": "preserved",
+    "physics": "cuda_spd_pytorch",
+    "body": "fp32_tanh_gelu",
+    "rzf_fp16_boundary": true,
+    "rzf_lambda_c": 0.3,
+    "snr_limits_db": [
+      -10,
+      40
+    ]
+  },
+  "checkpoint": {
+    "commit": "766bbcbb4b439081e596a066e44c31d7048ce5ce",
+    "path": "L1/bfw/mlbf/checkpoints/m3_alpha/best.pt",
+    "sha256": "947fad236782477b133119125c3e9f1a9095a42e041d03ecc0635f2629965b3a",
+    "tensor_set": "model_state_dict",
+    "use_ema": false
+  },
+  "version": "3.6.4",
+  "training": {
+    "loss": "alpha",
+    "alpha": 0.1
+  },
+  "golden_generation": {
+    "source_commit": "766bbcbb4b439081e596a066e44c31d7048ce5ce",
+    "use_ema": false,
+    "device": "cpu",
+    "torch_version": "2.11.0+cu130",
+    "physics_mode": "cuda_spd",
+    "body_mode": "fp32_tanh_gelu",
+    "rzf_fp16": true,
+    "rzf_lambda_c": 0.3,
+    "upstream_source_sha256": {
+      "model.py": "83a559a0df0ea75c2929b7170694a74544600605ccdb7fcb124b0fa911d1f39d",
+      "solver.py": "02b705498ff61f2fcc444073f79f6341284f9c7e9481116130563f1a02625567",
+      "physics.py": "a907646610fcba1be3792c06c8e8fc658c95d603b87bdf1d878d4c9ed8b3eee3",
+      "utils.py": "aafda0a78c63fa3585ba1a47f52f503690178f783f5a7abacb63ba6fcdc7e210",
+      "runtime.py": "d911835e326d9808e947434b4e139874552c387a6001a99c384d3949b883e575",
+      "unfold.py": "92a43c8cfb582ffbeecb6be46ef79e61cbac7e36c98e0d3af67cfa203d368058"
+    },
+    "input_fixture": {
+      "repository": "aerial_sdk",
+      "commit": "476ea712e025e45bf20cd386db4012693f5ef328",
+      "path": "simulators/lls/ml/bf/m3_v362_da07/golden.pt",
+      "sha256": "57b2c8694f5719bce50eca3581aff307916c9aa550acce3c234f092a30e3cc84"
+    }
+  },
+  "deployment": {
+    "repository": "aerial_sdk",
+    "commit": "3ed9b89167e86f2b6b0489b04fe120772a28140d",
+    "weight_pack_path": "cuPHY/src/cuphy/ml_bfw/weights/ml_bfw_weights_conv_h_p4_alpha.bin",
+    "weight_pack_format": "MLBFWPK1/v1/little-endian",
+    "weight_pack_sha256": "74a42f053af3d616d24239a12437ba03b81bae008442feea4e69ac613d9e46bb",
+    "weight_pack_bytes": 36932,
+    "matched_fp16_tensors": 38,
+    "conversion": "FP32 to IEEE binary16 round-to-nearest-even; contiguous row-major; no transpose or permutation",
+    "rzf_lambda_c": 0.3,
+    "tensor_mapping": {
+      "hconv_w": "h_conv.weight",
+      "hconv_b": "h_conv.bias",
+      "le0_w": "local_encoder.0.weight",
+      "le0_b": "local_encoder.0.bias",
+      "le2_w": "local_encoder.2.weight",
+      "le2_b": "local_encoder.2.bias",
+      "g0_w": "snr_film.gamma_net.0.weight",
+      "g0_b": "snr_film.gamma_net.0.bias",
+      "g2_w": "snr_film.gamma_net.2.weight",
+      "g2_b": "snr_film.gamma_net.2.bias",
+      "b0_w": "snr_film.beta_net.0.weight",
+      "b0_b": "snr_film.beta_net.0.bias",
+      "b2_w": "snr_film.beta_net.2.weight",
+      "b2_b": "snr_film.beta_net.2.bias",
+      "q_w": "encoder.layers.0.self_attn.q_proj.weight",
+      "q_b": "encoder.layers.0.self_attn.q_proj.bias",
+      "k_w": "encoder.layers.0.self_attn.k_proj.weight",
+      "k_b": "encoder.layers.0.self_attn.k_proj.bias",
+      "v_w": "encoder.layers.0.self_attn.v_proj.weight",
+      "v_b": "encoder.layers.0.self_attn.v_proj.bias",
+      "o_w": "encoder.layers.0.self_attn.out_proj.weight",
+      "o_b": "encoder.layers.0.self_attn.out_proj.bias",
+      "l1_w": "encoder.layers.0.linear1.weight",
+      "l1_b": "encoder.layers.0.linear1.bias",
+      "l2_w": "encoder.layers.0.linear2.weight",
+      "l2_b": "encoder.layers.0.linear2.bias",
+      "n1_w": "encoder.layers.0.norm1.weight",
+      "n1_b": "encoder.layers.0.norm1.bias",
+      "n2_w": "encoder.layers.0.norm2.weight",
+      "n2_b": "encoder.layers.0.norm2.bias",
+      "oh0_w": "ue_output_head.0.weight",
+      "oh0_b": "ue_output_head.0.bias",
+      "oh2_w": "ue_output_head.2.weight",
+      "oh2_b": "ue_output_head.2.bias",
+      "mu0_w": "mu_head.0.weight",
+      "mu0_b": "mu_head.0.bias",
+      "mu2_w": "mu_head.2.weight",
+      "mu2_b": "mu_head.2.bias"
+    }
+  }
+}

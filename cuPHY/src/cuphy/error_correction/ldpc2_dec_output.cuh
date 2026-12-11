@@ -37,33 +37,8 @@ namespace ldpc2
 [[maybe_unused]] static __constant__ uint32_t c_ldpc_full_warp_mask = 0xFFFFFFFFu;
 
 ////////////////////////////////////////////////////////////////////////
-// output_codeword_addr
-// Provides the output address for a codeword when using the tensor-
-// based LDPC decoder interface.
-struct output_codeword_addr
-{
-    static __device__ uint32_t* get(const LDPC_kernel_params& params, int idx)
-    {
-        return reinterpret_cast<uint32_t*>(params.out + (idx * sizeof(uint32_t) * params.output_stride_words));
-    }
-};
 
 ////////////////////////////////////////////////////////////////////////
-// output_LLR_addr
-// Provides the output address for codeword LLR values when using the
-// tensor-based LDPC decoder interface.
-// Each thread will write 32 bits. Since only fp16 is supported for
-// soft outputs, that means that each thread will write 2 fp16 values.
-// The stride must be a multiple of 2 (elements) for uint32_t storage.
-template <typename T>
-struct output_LLR_addr
-{
-    static __device__ uint32_t* get(const LDPC_kernel_params& params, int idx)
-    {
-        T* tOut = static_cast<T*>(params.soft_out);
-        return reinterpret_cast<uint32_t*>(tOut + (idx * params.soft_out_stride_elements));
-    }
-};
 
 ////////////////////////////////////////////////////////////////////////
 // decode_desc_output_addr()
@@ -190,13 +165,6 @@ template <typename T> struct ldpc_dec_output_params
     int       num_cw_bits;      // needed for variable outputs
     int       out_words_per_cw; // NOTE: can be derived from above...
     __device__
-    ldpc_dec_output_params(const LDPC_kernel_params& params, int cwIndex) :
-        dst_gmem(output_codeword_addr::get(params, cwIndex)),
-        num_cw_bits(get_num_output_bits(params)),
-        out_words_per_cw((num_cw_bits + 31) / 32)
-    {
-    }
-    __device__
     ldpc_dec_output_params(uint32_t* dst,
                            int       nbits,
                            int       nwords) :
@@ -237,15 +205,6 @@ struct ldpc_dec_output_params<__half2>
     int       out_words_per_cw; // NOTE: can be derived from above...
     int       out_stride_words; // needed for 2x codewords, where output stores two consecutive outputs
     int       num_out_cw;       // number of output codewords (by this CTA!), needed for 2x codeword kernels only
-    __device__
-    ldpc_dec_output_params(const LDPC_kernel_params& params) :
-        dst_gmem(output_codeword_addr::get(params, blockIdx.x * codewords_per_CTA<__half2>::value)),
-        num_cw_bits(get_num_output_bits(params)),
-        out_words_per_cw((num_cw_bits + 31) / 32),
-        out_stride_words(params.output_stride_words),
-        num_out_cw(num_cta_output_codewords<__half2>(params.num_codewords))
-    {
-    }
     __device__
     ldpc_dec_output_params(const cuphyLDPCDecodeDesc_t& decodeDesc) :
         dst_gmem(nullptr),
@@ -296,7 +255,6 @@ struct ldpc_dec_output_params<__half2>
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_soft_output_params
 // This struct converts from the two different parameter structures
-// (LDPC_kernel_params for the legacy tensor interface and cuphyLDPCDecodeDesc_t
 // for the transport block interface) to a common structure, allowing
 // a single function to implement the looping logic.
 // This structure assumes that threads will write values packed into a
@@ -308,12 +266,6 @@ struct ldpc_dec_soft_output_params
 {
     uint32_t* dst_gmem;      // output address for this CTA
     int       num_cw_values;
-    __device__
-    ldpc_dec_soft_output_params(const LDPC_kernel_params& params, int cwIndex) :
-        dst_gmem(output_LLR_addr<T>::get(params, cwIndex)),
-        num_cw_values(get_num_output_bits(params))
-    {
-    }
     __device__
     ldpc_dec_soft_output_params(const cuphyLDPCDecodeDesc_t& decodeDesc, int cwIndex) :
         dst_gmem(decode_desc_soft_output_addr<T>::get(decodeDesc, cwIndex)),
@@ -349,16 +301,8 @@ struct ldpc_dec_soft_output_params<__half2>
     int       out_stride_elems; // needed for 2x codewords, where output stores two consecutive outputs
     int       num_out_cw;       // number of output codewords (by this CTA!), needed for 2x codeword kernels only
 
-    // We use __half for output_LLR_addr, even though the kernel uses __half2,
+    // We use __half output addresses, even though the kernel uses __half2,
     // because the outputs are separated.
-    __device__
-    ldpc_dec_soft_output_params(const LDPC_kernel_params& params) :
-        dst_gmem(output_LLR_addr<__half>::get(params, blockIdx.x * codewords_per_CTA<__half2>::value)),
-        num_cw_values(get_num_output_bits(params)),
-        out_stride_elems(params.soft_out_stride_elements),
-        num_out_cw(num_cta_output_codewords<__half2>(params.num_codewords))
-    {
-    }
     __device__
     ldpc_dec_soft_output_params(const cuphyLDPCDecodeDesc_t& decodeDesc) :
         dst_gmem(nullptr),
@@ -669,12 +613,6 @@ inline __device__ void ldpc_dec_output_variable_loop(const ldpc_dec_output_param
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable()
-inline __device__ void ldpc_dec_output_variable(const LDPC_kernel_params& kernelParams,
-                                                const __half*             app_smem)
-{
-    ldpc_dec_output_params<__half> params(kernelParams, blockIdx.x);
-    ldpc_dec_output_variable_impl(params, app_smem);
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable()
@@ -687,12 +625,6 @@ inline __device__ void ldpc_dec_output_variable(const cuphyLDPCDecodeDesc_t& dec
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable()
-inline __device__ void ldpc_dec_output_variable(const LDPC_kernel_params& kernelParams,
-                                                const __nv_fp8_e5m2*      app_smem)
-{
-    ldpc_dec_output_params<__nv_fp8_e5m2> params(kernelParams, blockIdx.x);
-    ldpc_dec_output_variable_impl(params, app_smem);
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable()
@@ -705,12 +637,6 @@ inline __device__ void ldpc_dec_output_variable(const cuphyLDPCDecodeDesc_t& dec
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable()
-inline __device__ void ldpc_dec_output_variable(const LDPC_kernel_params& kernelParams,
-                                                const __nv_fp8_e4m3*      app_smem)
-{
-    ldpc_dec_output_params<__nv_fp8_e4m3> params(kernelParams, blockIdx.x);
-    ldpc_dec_output_variable_impl(params, app_smem);
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable()
@@ -723,22 +649,6 @@ inline __device__ void ldpc_dec_output_variable(const cuphyLDPCDecodeDesc_t& dec
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable_multi()
-inline __device__ void ldpc_dec_output_variable_multi(const LDPC_kernel_params&    kernelParams,
-                                                      const __half*                app_smem,
-                                                      const multi_codeword_config& mconfig)
-{
-    const int LLR_STRIDE_VALUES   = round_up_to_next(get_num_LLRs(kernelParams),
-                                                     static_cast<int>(sizeof(ldpc_traits<__half>::llr_sts_t) / sizeof(__half)));
-    const int OUTPUT_STRIDE_BYTES = sizeof(uint32_t) * kernelParams.output_stride_words;
-    for(int i = 0; i < mconfig.cta_codeword_count; ++i)
-    {
-        char* dst = kernelParams.out + ((mconfig.cta_start_index + i) * OUTPUT_STRIDE_BYTES);
-        ldpc_dec_output_params<__half> params(reinterpret_cast<uint32_t*>(dst),               // output address
-                                              get_num_output_bits(kernelParams),              // output bits
-                                              (get_num_output_bits(kernelParams) + 31) / 32); // num output words
-        ldpc_dec_output_variable_impl(params, app_smem + (i * LLR_STRIDE_VALUES));
-    }
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable_multi()
@@ -758,13 +668,6 @@ inline __device__ void ldpc_dec_output_variable_multi(const cuphyLDPCDecodeDesc_
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable_loop()
-// Overload for __half APP type using the LDPC_kernel_params struct
-inline __device__ void ldpc_dec_output_variable_loop(const LDPC_kernel_params& kernelParams,
-                                                     const __half*             app_smem)
-{
-    ldpc_dec_output_params<__half> params(kernelParams, blockIdx.x);
-    ldpc_dec_output_variable_loop_impl(params, app_smem);
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable_loop()
@@ -778,13 +681,6 @@ inline __device__ void ldpc_dec_output_variable_loop(const cuphyLDPCDecodeDesc_t
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable_loop()
-// Overload for __nv_fp8_e5m2 APP type using the LDPC_kernel_params struct
-inline __device__ void ldpc_dec_output_variable_loop(const LDPC_kernel_params& kernelParams,
-                                                     const __nv_fp8_e5m2*      app_smem)
-{
-    ldpc_dec_output_params<__nv_fp8_e5m2> params(kernelParams, blockIdx.x);
-    ldpc_dec_output_variable_loop_impl(params, app_smem);
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable_loop()
@@ -798,13 +694,6 @@ inline __device__ void ldpc_dec_output_variable_loop(const cuphyLDPCDecodeDesc_t
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable_loop()
-// Overload for __nv_fp8_e4m3 APP type using the LDPC_kernel_params struct
-inline __device__ void ldpc_dec_output_variable_loop(const LDPC_kernel_params& kernelParams,
-                                                     const __nv_fp8_e4m3*      app_smem)
-{
-    ldpc_dec_output_params<__nv_fp8_e4m3> params(kernelParams, blockIdx.x);
-    ldpc_dec_output_variable_loop_impl(params, app_smem);
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable_loop()
@@ -1003,12 +892,6 @@ inline __device__ void ldpc_dec_output_variable_loop(const ldpc_dec_output_param
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable()
-inline __device__ void ldpc_dec_output_variable(const LDPC_kernel_params& kernelParams,
-                                                const __half2*            app_smem)
-{
-    ldpc_dec_output_params<__half2> params(kernelParams);
-    ldpc_dec_output_variable_impl(params, app_smem);
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable()
@@ -1032,13 +915,6 @@ inline __device__ void ldpc_dec_output_variable(const cuphyLDPCDecodeDesc_t& dec
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable_loop()
 // Overload for __half2 APP type (2 codewords per CTA) using the
-// LDPC_kernel_params struct
-inline __device__ void ldpc_dec_output_variable_loop(const LDPC_kernel_params& kernelParams,
-                                                     const __half2*            app_smem)
-{
-    ldpc_dec_output_params<__half2> params(kernelParams);
-    ldpc_dec_output_variable_loop_impl(params, app_smem);
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_output_variable_loop()
@@ -1120,12 +996,80 @@ static inline __device__ void ldpc_dec_output_x2_all_warps(const ldpc_dec_output
     }
 }
 
-template <int WORDS_PER_WARP>
-static inline __device__ void ldpc_dec_output_x2_all_warps(const LDPC_kernel_params& kernelParams,
-                                                           const __half2*            app_smem)
+////////////////////////////////////////////////////////////////////////
+/**
+ * Write twin-codeword hard output using only full warps.
+ * @pre 1 <= num_full_warps <= floor(blockDim.x / 32); all participating lanes call together.
+ */
+// Remainder-aware twin of ldpc_dec_output_x2_all_warps(), for the band
+// decoders at liftings with Z % 32 != 0. Those break the all-warps
+// writer's precondition twice over: blockDim.x == Z leaves a SHORT final
+// warp, and a warp no longer owns a whole number of output words. Words
+// are addressed linearly by bit index rather than by (column, z), which
+// is what makes this form Z-agnostic; the packed bytes are identical to
+// ldpc_dec_output_variable_loop's, tail padding included.
+//
+// Two details are load-bearing:
+//  - only FULL warps take part. The short warp must never reach a
+//    full-mask ballot, so it returns first; there must be no barrier
+//    after this point.
+//  - the words are STRIDED over the full warps rather than giving each
+//    warp a fixed 32. A fixed 32 needs ceil(num_cw_bits/1024) warps,
+//    which exceeds floor(Z/32) at Z = 48, 56 and 60 -- a full-mask
+//    ballot on a partial warp at exactly those three liftings.
+static inline __device__ void ldpc_dec_output_x2_remainder(const ldpc_dec_output_params<__half2>& params,
+                                                           const __half2*                         app_smem,
+                                                           int num_full_warps = static_cast<int>(blockDim.x) / 32)
 {
-    ldpc_dec_output_params<__half2> params(kernelParams);
-    ldpc_dec_output_x2_all_warps<WORDS_PER_WARP>(params, app_smem);
+    enum { THREADS_PER_WARP = 32 };
+    const int NUM_FULL_WARPS = num_full_warps;
+    const int WARP_IDX       = threadIdx.x / THREADS_PER_WARP;
+    if(WARP_IDX >= NUM_FULL_WARPS)
+    {
+        return;
+    }
+    const int LANE        = threadIdx.x % THREADS_PER_WARP;
+    const int num_cw_bits = params.num_cw_bits;
+    const int out_words   = params.out_words_per_cw;
+
+    // Each pass turns 32 consecutive output words into one coalesced
+    // store: ballot ii produces word (base + ii), and lane ii keeps it.
+    for(int base = WARP_IDX * THREADS_PER_WARP;
+        base < out_words;
+        base += NUM_FULL_WARPS * THREADS_PER_WARP)
+    {
+        uint32_t output[2] = {0, 0};
+        #pragma unroll
+        for(int ii = 0; ii < THREADS_PER_WARP; ++ii)
+        {
+            const int APP_IDX = ((base + ii) * THREADS_PER_WARP) + LANE;
+            // Past the last information bit, vote a value whose hard
+            // decision is 0 so the ballot still spans all 32 lanes. Those
+            // bits land only in the tail word, where the generic writer
+            // leaves zeros too.
+            __half2 fp16x2 = (APP_IDX < num_cw_bits)
+                                 ? __half2(app_smem[APP_IDX])
+                                 : __half2(__float2half2_rn(1.0f));
+            const unsigned int vote0 = __ballot_sync(c_ldpc_full_warp_mask,
+                                                     llr_hard_decision(fp16x2.x));
+            const unsigned int vote1 = __ballot_sync(c_ldpc_full_warp_mask,
+                                                     llr_hard_decision(fp16x2.y));
+            if(LANE == ii)
+            {
+                output[0] = vote0;
+                output[1] = vote1;
+            }
+        }
+        const int output_idx = base + LANE;
+        if(output_idx < out_words)
+        {
+            params.dst_gmem[output_idx] = output[0];
+            if(2 == params.num_out_cw)
+            {
+                params.dst_gmem[output_idx + params.out_stride_words] = output[1];
+            }
+        }
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -1254,31 +1198,12 @@ inline __device__ void ldpc_dec_soft_output_impl_fp8(const ldpc_dec_soft_output_
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_soft_output()
-// Adaptor function for writing soft outputs with the legacy tensor
 // interface to the LDPC decoder. Constructs an instance of the
 // ldpc_dec_soft_output_params structure that is common to both the
 // legacy and transport block interfaces, and forwards to the function
 // with the actual write logic.
-inline __device__ void ldpc_dec_soft_output(const LDPC_kernel_params& kernelParams,
-                                            const __half*             app_smem)
-{
-    ldpc_dec_soft_output_params<__half> params(kernelParams, blockIdx.x);
-    ldpc_dec_soft_output_impl(params, app_smem);
-}
 
-inline __device__ void ldpc_dec_soft_output(const LDPC_kernel_params& kernelParams,
-                                            const __nv_fp8_e4m3*      app_smem)
-{
-    ldpc_dec_soft_output_params<__nv_fp8_e4m3> params(kernelParams, blockIdx.x);
-    ldpc_dec_soft_output_impl_fp8(params, app_smem);
-}
 
-inline __device__ void ldpc_dec_soft_output(const LDPC_kernel_params& kernelParams,
-                                            const __nv_fp8_e5m2*      app_smem)
-{
-    ldpc_dec_soft_output_params<__nv_fp8_e5m2> params(kernelParams, blockIdx.x);
-    ldpc_dec_soft_output_impl_fp8(params, app_smem);
-}
 
 
 ////////////////////////////////////////////////////////////////////////
@@ -1361,12 +1286,6 @@ inline __device__ void ldpc_dec_soft_output(const ldpc_dec_soft_output_params<__
     ldpc_dec_soft_output_impl(params, app_smem);
 }
 
-inline __device__ void ldpc_dec_soft_output(const LDPC_kernel_params& kernelParams,
-                                            const __half2*            app_smem)
-{
-    ldpc_dec_soft_output_params<__half2> params(kernelParams);
-    ldpc_dec_soft_output_impl(params, app_smem);
-}
 
 inline __device__ void ldpc_dec_soft_output(const cuphyLDPCDecodeDesc_t& decodeDesc,
                                             tb_token                     token,
@@ -1384,18 +1303,6 @@ inline __device__ void ldpc_dec_soft_output(const cuphyLDPCDecodeDesc_t& decodeD
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_soft_output_multi()
-inline __device__ void ldpc_dec_soft_output_multi(const LDPC_kernel_params&    kernelParams,
-                                                  const __half*                app_smem,
-                                                  const multi_codeword_config& mconfig)
-{
-    const int LLR_STRIDE_VALUES   = round_up_to_next(get_num_LLRs(kernelParams),
-                                                     static_cast<int>(sizeof(ldpc_traits<__half>::llr_sts_t) / sizeof(__half)));
-    for(int i = 0; i < mconfig.cta_codeword_count; ++i)
-    {
-        ldpc_dec_soft_output_params<__half> params(kernelParams, mconfig.cta_start_index + i);
-        ldpc_dec_soft_output_impl(params, app_smem + (i * LLR_STRIDE_VALUES));
-    }
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc_dec_soft_output_multi()
@@ -1407,9 +1314,9 @@ inline __device__ void ldpc_dec_soft_output_multi(const cuphyLDPCDecodeDesc_t& d
                                                    static_cast<int>(sizeof(ldpc_traits<__half>::llr_sts_t) / sizeof(__half)));
     for(int i = 0; i < mconfig.cta_codeword_count; ++i)
     {
-        ldpc_dec_output_params<__half> params(decodeDesc,
-                                              mconfig.cta_start_index + i);
-        ldpc_dec_output_variable_impl(params, app_smem + (i * LLR_STRIDE_VALUES));
+        ldpc_dec_soft_output_params<__half> params(decodeDesc,
+                                                   mconfig.cta_start_index + i);
+        ldpc_dec_soft_output_impl(params, app_smem + (i * LLR_STRIDE_VALUES));
     }
 }
 
@@ -1457,30 +1364,8 @@ inline __device__ void ldpc_dec_soft_output_impl_fp8_to_fp16(const ldpc_dec_soft
 // ldpc_dec_soft_output_convert()
 // Write soft outputs using a data type different than the type used
 // to store APP values inside the kernel.
-template <typename TDst, typename TSrc>
-__device__
-void ldpc_dec_soft_output_convert(const LDPC_kernel_params& kernelParams,
-                                  const TSrc*               app_smem);
 
-template <>
-__device__ inline
-void ldpc_dec_soft_output_convert<__half, __nv_fp8_e4m3>(const LDPC_kernel_params& kernelParams,
-                                                         const __nv_fp8_e4m3*      app_smem)
-{
-    // Output params use the output variable type (__half)
-    ldpc_dec_soft_output_params<__half> params(kernelParams, blockIdx.x);
-    ldpc_dec_soft_output_impl_fp8_to_fp16<__nv_fp8_e4m3>(params, app_smem);
-}
 
-template <>
-__device__ inline
-void ldpc_dec_soft_output_convert<__half, __nv_fp8_e5m2>(const LDPC_kernel_params& kernelParams,
-                                                         const __nv_fp8_e5m2*      app_smem)
-{
-    // Output params use the output variable type (__half)
-    ldpc_dec_soft_output_params<__half> params(kernelParams, blockIdx.x);
-    ldpc_dec_soft_output_impl_fp8_to_fp16<__nv_fp8_e5m2>(params, app_smem);
-}
 
 template <typename TDst, typename TSrc>
 __device__

@@ -131,8 +131,8 @@ typedef enum _cuphyPuschLdpcKernelLaunch
 {
     PUSCH_RX_ENABLE_DRIVER_LDPC_LAUNCH = 0x1,         // driver API is used to launch the LDPC decoder kernel on a single stream. Note: requires CUDA 11.0 or higher
     PUSCH_RX_LDPC_STREAM_POOL          = 0x2,         // LDPC kernel launch will run on multiple-stream via internal PUSCH stream-pool
-    PUSCH_RX_LDPC_STREAM_SEQUENTIAL    = 0x4,         // LDPC kernel launches will occur in a single stream, and each transport block will be
-                                                      // processed via a separate kernel launch. In general, this may result in using fewer
+    PUSCH_RX_LDPC_STREAM_SEQUENTIAL    = 0x4,         // LDPC kernel launches will occur in a single stream, and each group of transport blocks
+                                                      // with the same LDPC configuration will be processed via a separate kernel launch. In general, this may result in using fewer
                                                       // GPU resources, but may increase latency
     PUSCH_RX_ENABLE_LDPC_DEC_SINGLE_STREAM_OPT = 0x8, // inputs that have certain conditions will result in an LDPC decoder kernel
                                                       // launch in the same stream as other components. (For this to occur, there must
@@ -167,11 +167,28 @@ typedef enum _cuphyPuschWorkCancelMode
 
 /**
  * PUSCH Open RAN Functional Split mode
+ *
+ * 7.2a denotes the O-RAN 7-2x Category A functional split.
+ * ULPIA denotes Uplink Performance Improvement, Class A (also known as DMRS-BF-EQ).
+ *
+ * PUSCH_7_2_A processing:
+ * 1. Receive antenna-domain IQ samples.
+ * 2. Run the cuPHY PUSCH front end: channel estimation, noise/interference
+ *    estimation, CFO/timing estimation, and equalizer coefficient computation
+ *    as configured.
+ * 3. Apply equalization and soft demapping in cuPHY.
+ * 4. Perform rate dematching and decoding in cuPHY when enabled.
+ *
+ * PUSCH_ULPIA processing:
+ * 1. Receive externally equalized symbols (pTX_ULPIA) and inverse Ree matrices
+ *    (pTReeInv_ULPIA), bypassing the cuPHY front-end stages listed above.
+ * 2. Perform soft demapping in cuPHY using these inputs.
+ * 3. Perform rate dematching and decoding in cuPHY when enabled.
  */
 typedef enum _cuphyPuschOpenRanFunctionalSplitMode
 {
     PUSCH_7_2_A                        = 0x0,  
-    PUSCH_7_2_E                        = 0x1,
+    PUSCH_ULPIA                        = 0x1,
     PUSCH_MAX_SPLIT_MODES              = 0x2 
 } cuphyPuschOpenRanFunctionalSplitMode_t;
 
@@ -353,6 +370,10 @@ typedef struct _cuphyPuschStatPrms
     uint32_t delayUs;             //!< PUSCH full-slot delay in us. 
     
     uint32_t subSlotDelayUs;      //!< PUSCH sub-slot delay in us.  
+
+    uint32_t tbPayloadD2hPaceChunkBytes; //!< Optional pacing of the full-slot (non early-HARQ) output D2H batch, dominated by TB payloads: max bytes per chunk. 0 disables pacing.
+
+    uint32_t tbPayloadD2hPaceGapNs;      //!< Optional pacing of the full-slot (non early-HARQ) output D2H batch, dominated by TB payloads: GPU-side gap between chunks in ns. 0 disables pacing.
 } cuphyPuschStatPrms_t;
 
 //-----------------------------------------------------------------------------------------------------------
@@ -437,7 +458,7 @@ typedef struct _cuphyUciOnPusch
     float   DTXthreshold;
 
     // FAPIv3 method for computing number of CSI-P2 bits:
-    uint16_t                nCsi2Reports;      // number of CSI-2 reports. 0-100.
+    uint16_t                nCsi2Reports;      //!< Supported CSI-2 report count: 0..CUPHY_MAX_N_CSI2_REPORTS_PER_UE (16).
     cuphyCalcCsi2SizePrm_t* pCalcCsi2SizePrms; // pointer to paramaters used to compute CSI-P2 size. Null if zero CSI-2 reports
 
 } cuphyUciOnPuschPrm_t;
@@ -467,7 +488,7 @@ typedef struct _cuphyPuschUePrm
     uint8_t  nlAbove16{0}; // This is not used for pusch. Keeping it in parity with pdsch. Will always be set to 0. This helps to use a common function track_eaxcids_fh for both PDSCH and PUSCH.
 
     /// Backend parameters
-    uint8_t  mcsTableIndex; /*!< mcsTableIndex and mcsIndx only used for enabling Tb size checking (mcsTableIndex 0:Table 5.1.3.1-1, 1:Table 5.1.3.1-2, 2:Table 5.1.3.1-3, 3:Table 6.1.4.1-1, 4:Table 6.1.4.1-2) */
+    uint8_t  mcsTableIndex; /*!< mcsTableIndex and mcsIndex only used for enabling Tb size checking (mcsTableIndex 0:Table 5.1.3.1-1, 1:Table 5.1.3.1-2, 2:Table 5.1.3.1-3, 3:Table 5.1.3.1-4, 4:Table 6.1.4.1-1, 5:Table 6.1.4.1-2) */
     uint8_t  mcsIndex;
 
     /// Parameters to enable MCS greater than 28
@@ -529,9 +550,16 @@ typedef struct _cuphyPuschDataIn
                                        Each cell's tensor may have a different geometry */
     cuphyTensorPrm_t* pTNoisePwr;   /*!< array of noise power metric tensors with each tensor (indexed by cellPrmDynIdx) for given a cell in the cell group */
     
-    cuphyTensorPrm_t* pTX_72e;       /*!< array of tensors containing equalized symbols for 7.2e split (indexed by cellPrmDynIdx) */
+    cuphyTensorPrm_t* pTX_ULPIA;       /*!< array of tensors containing equalized symbols for ULPIA split (indexed by cellPrmDynIdx) */
     
-    cuphyTensorPrm_t* pTReeInv_72e;  /*!< array of tensors containing inverse Ree matrices for 7.2e split (indexed by cellPrmDynIdx) */
+    cuphyTensorPrm_t* pTReeInv_ULPIA;  /*!< array of tensors containing inverse Ree matrices for ULPIA split (indexed by cellPrmDynIdx) */
+
+    float* pNoiseVarForDtx_ULPIA;    /*!< ULPIA split only, optional: device array of the post-equalization noise variance (linear),
+                                          one value per UE group (indexed by UE group index), that the UCI decoders use for DTX
+                                          detection. On ULPIA the O-RU uses the DMRS, so the noise estimate that sets this value on
+                                          the other splits does not run. NULL keeps the internal value.
+                                          When set: at least nUeGrps values, valid until the run completes; a value at or
+                                          below the noise regularizer (1e-8) makes the decoders report DTX */
 
 } cuphyPuschDataIn_t;
 
@@ -644,6 +672,9 @@ typedef struct _cuphyPuschDataOut
                                    When nPerCellTbDests > 0, copyOutputToCPU emits per-cell D2H via
                                    cuMemcpyBatchAsync instead of a single bulk copy to pTbPayloads. */
     uint8_t* pPerCellTbPayloads[MAX_CELLS_PER_SLOT]; //!< Array of per-cell host destination pointers for batched D2H
+    uint8_t packTbPayloadsToFapi; /*!< When 1, D2H writes payload-only TBs packed for FAPI
+                                       (no per-UE CRC/pad). send_rx_data_indication then skips
+                                       host memmove except to close CRC-fail gaps. */
 
 } cuphyPuschDataOut_t;
 
@@ -704,6 +735,11 @@ typedef struct cuphyPuschBatchPrm* cuphyPuschBatchPrmHndl_t;
  *
  * Allocates a cuPHY PUSCH receiver pipeline and returns a handle in the
  * address provided by the caller.
+ *
+ * Graph topology policies are derived from @p pStatPrms (including
+ * @c openRanFunctionalSplitOption) at this API boundary and injected into the
+ * pipeline; the PuschRx graph builders consume that recipe rather than the
+ * split enum directly.
  *
  * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pPuschRxHndl and/or \p pStatPrms is NULL.
  *
@@ -1052,7 +1088,17 @@ typedef struct _cuphyPucchStatPrms
     // 
     uint16_t nMaxCellsPerSlot;  /*!< Maximum # of cells scheduled in a slot. 
                                     Out of nMaxCells, the nMaxCellsPerSlot most resource hungry cells are used for resource provisioning purposes
-                                    nMaxCellsPerSlot <= nMaxCells */
+                                    nMaxCellsPerSlot <= nMaxCells. Used only for cell-indexed resources; NOT for UCI capacity. */
+
+    // Aggregate per-slot PUCCH UCI capacities (shared pool across all cells of
+    // the group). REQUIRED at init; 0 disables that format. These are NOT
+    // derived from nMaxCellsPerSlot -- a single cell may consume more than the
+    // former per-cell heuristic. Per-cell fairness is scheduler policy.
+    uint16_t nMaxF0UciGrps; /*!< Max F0 UCI groups per slot (0 = F0 disabled). Bounds F0 descriptor/output sizing. */
+    uint16_t nMaxF1UciGrps; /*!< Max F1 UCI groups per slot (0 = F1 disabled). Bounds F1 descriptor/output sizing. */
+    uint16_t nMaxF2Ucis;    /*!< Max F2 UCIs per slot (0 = F2 disabled). Bounds F2 descriptor/output sizing. */
+    uint16_t nMaxF3Ucis;    /*!< Max F3 UCIs per slot (0 = F3 disabled). Bounds F3 descriptor/output sizing. */
+    uint16_t nMaxF4Ucis;    /*!< Max F4 UCIs per slot (0 = F4 disabled). Slot-command storage/validator only; cuPHY has no F4 decoder. */
 
     uint8_t uciOutputMode; /*!< 0 --> decoded UCI segment1 outputed in a single buffer \n
                                 1 --> decoded UCI segment1 seperated into three buffers (HARQ, SR, CSI-P1) */
@@ -1683,7 +1729,83 @@ typedef struct _cuphyBfwStatDbgPrms
     uint8_t     enableApiLogging; // control the API logging of BFW static parameters
 } cuphyBfwStatDbgPrms_t;
 
+/** DL BFW implementation selected when the channel object is created. */
+typedef enum cuphyDlBfwModule
+{
+    CUPHY_DL_BFW_MODULE_RZF  = 0,
+    CUPHY_DL_BFW_MODULE_MLBF = 1
+} cuphyDlBfwModule_t;
 
+typedef enum cuphyMlBfwExecutionMode
+{
+    CUPHY_ML_BFW_EXECUTION_STREAM = 0,
+    CUPHY_ML_BFW_EXECUTION_GRAPH  = 1
+} cuphyMlBfwExecutionMode_t;
+
+/** One (UEs, per-UE rank) topology an MLBF instance is asked to serve. */
+typedef struct cuphyMlBfwPoint
+{
+    uint16_t nBfUes; //!< Number of UEs in this topology.
+    uint16_t rank;   //!< Per-UE rank (1--4), or common block width (1, 2, or 4) for mixed-rank groups.
+} cuphyMlBfwPoint_t;
+
+/** Creation-time MLBF deployment settings. Model architecture is library-owned. */
+typedef struct cuphyMlBfwConfig
+{
+    cuphyMlBfwExecutionMode_t executionMode;  /*!< Stream or graph launch of the model pipeline. */
+    const char*               modelLibrary;   /*!< Required non-empty model library path for MLBF; ignored for rZF. */
+    uint32_t                  batchCapacity;  /*!< Maximum total PRG entries in one model invocation: sum of nPrbGrp across its UE groups. */
+    /**
+     * The (UEs, per-UE rank) point to serve. Both 0 means "whatever the model
+     * library was built to default to", which is what every caller predating
+     * MLBF contract v4 asks for and what keeps a narrow library behaving as it
+     * always has.
+     *
+     * Setting them is how one library serves several cell topologies: a library
+     * built with MAX_STREAMS=32 and MAX_UES=16 reaches 8x2, 16x2 and 16x1 by
+     * these two fields alone. The library refuses a point it cannot serve, and
+     * says which build flag would reach it.
+     *
+     * They are creation-time, not per-slot: the model plans its window split
+     * from this point, and in graph mode this is the point whose graph is
+     * captured unless pGraphPoints names others.
+     *
+     * In STREAM mode this point does not restrict a slot at all -- the library
+     * routes each UE group to its own topology, and the module offers it every
+     * topology the library reports. In GRAPH mode it is the default member of the
+     * capturable set; see pGraphPoints.
+     */
+    uint32_t                   nBfUes; //!< Default UE count; zero selects the model default.
+    uint32_t                   rank;   //!< Default per-UE rank; zero selects the model default.
+    /**
+     * GRAPH MODE ONLY: the topologies to capture a graph for, beyond (nBfUes, rank).
+     *
+     * One graphExec per point, chosen per slot from the topology the slot's UE
+     * groups carry. That is what lets graph mode serve more than one cell shape
+     * from one module instance, and the cost is linear: each point holds its own
+     * instantiated graph, so the list should name the shapes a deployment
+     * actually sees rather than every shape the library could route.
+     *
+     * A SLOT STILL CARRIES ONE TOPOLOGY. A captured graph bakes the base pointer
+     * of every launch, and a slot carrying two topologies gives the second one a
+     * window offset the graph was not captured over -- so a mixed slot is refused
+     * in graph mode and served in stream mode. What this field removes is the
+     * requirement that the one topology be fixed at creation.
+     *
+     * Null with a zero count is the previous behaviour exactly: the configured
+     * point, and nothing else, has a graph.
+     *
+     * Ignored in stream mode, where there is no capture to take and every
+     * reported topology is already served.
+     */
+    const cuphyMlBfwPoint_t*   pGraphPoints; //!< Additional graph-mode topologies; null when none are configured.
+    uint32_t                   nGraphPoints; //!< Number of entries in pGraphPoints.
+} cuphyMlBfwConfig_t;
+
+
+/**
+ * BFW static parameters, held constant throughout the pipeline lifecycle.
+ */
 typedef struct _cuphyBfwStatPrms
 {
     float                  lambda;           // Regularization constant used in regularized zero-forcing beamformer
@@ -1701,6 +1823,13 @@ typedef struct _cuphyBfwStatPrms
     cuphyTracker_t*        pOutInfo;      /*!< pointer to cuphyTracker_t. Its pMemoryFootprint pointer will be updated by cuPHY in channel objection creation. The caller will thus have access to the cuphyMemoryFootprint object of that cuPHY BFW channel object. The cuphyMemoryFootprint object tracks the size of the GPU memory allocations owned by that cuPHY BFW channel object. */
 
     uint8_t                enableBatchedMemcpy;  /*!< When 1, enables batched memcpys where applicable. Affects: D2H of BFW outputs only when useKernelCopy==0 and Host output buffers are used; and H2D transfers during BFW CoefComp setup. When 0, fall back to individual memcpys. Values: 0->1. */
+#if defined(__cplusplus)
+    cuphyDlBfwModule_t     dlBfwModule{CUPHY_DL_BFW_MODULE_RZF}; /*!< ML-based BFW is explicit opt-in; legacy C++ callers default to rZF. */
+    cuphyMlBfwConfig_t     mlBfw{};              /*!< Used only when dlBfwModule is explicitly MLBF. ML qualification limits route the complete invocation to rZF when supported; runtime failures are not retried. */
+#else
+    cuphyDlBfwModule_t     dlBfwModule;          /*!< C callers must initialize this field; only the explicit MLBF value selects ML-based BFW. */
+    cuphyMlBfwConfig_t     mlBfw;                /*!< Used only when dlBfwModule is explicitly MLBF. ML qualification limits route the complete invocation to rZF when supported; runtime failures are not retried. */
+#endif
 } cuphyBfwStatPrms_t;
 
 //-----------------------------------------------------------------------------------------------------------
@@ -1726,6 +1855,13 @@ typedef struct _cuphyBfwDataIn
                                          // Note: in the representation: nPrbGrpChEsts x nGnbAnt x nUeLayers, nPrbGrpChEsts is the innermost i.e. fastest changing dimension
                                          // and nUeLayers is the outermost dimension i.e. slowest changing dimension
                                          // Each SRS channel estimate tensor may have a different geometry
+#if defined(__cplusplus)
+    // NOLINTNEXTLINE(readability-identifier-naming) -- Preserve the public ABI naming convention.
+    uint32_t nChEstInfo{};               //!< Number of entries available through pChEstInfo; zero preserves legacy rZF callers.
+#else
+    // NOLINTNEXTLINE(readability-identifier-naming) -- Preserve the public ABI naming convention.
+    uint32_t nChEstInfo;                 //!< Number of entries available through pChEstInfo; C callers must initialize this field.
+#endif
 } cuphyBfwDataIn_t;
 
 typedef struct _cuphyBfwDataOut
@@ -1759,8 +1895,7 @@ typedef struct _cuphyBfwDynPrms
     // debug paramaters
     cuphyBfwDynDbgPrms_t*   pDynDbg; // Dynamic debug paramaters
 
-    /// status parameter
-    cuphyBfwStatusOut_t*    pStatusOut;
+    cuphyBfwStatusOut_t*    pStatusOut; //!< Optional detailed setup status. The API return value always reports failure.
 
 } cuphyBfwDynPrms_t;
 
@@ -1775,7 +1910,8 @@ typedef struct cuphyBfwBatchPrm* cuphyBfwBatchPrmHndl_t;
  * \brief Allocates and initializes a cuPHY BFW pipeline
  *
  * Allocates a cuPHY Downlink Beamforming Weight (BFW) computation pipeline for Downlink and returns a handle in the
- * address provided by the caller.
+ * address provided by the caller. The implementation is selected from
+ * ::cuphyBfwStatPrms_t; the default selector creates the legacy rZF module.
  *
  * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pBfwTxHndl and/or \p pStatPrms is NULL.
  *
@@ -2113,17 +2249,18 @@ typedef struct _cuphyPdschCwPrm
 
     /** Coding parameters: */
     uint8_t mcsTableIndex; /*!< Solely used in optional TB size checking; use targetCodeRate and qamModOrder for everything else
-                                MCS (Modulation and Coding Scheme) Table Id. Value: 0->2
+                                MCS (Modulation and Coding Scheme) Table Id. Value: 0->3
                                 0: Table 5.1.3.1-1
                                 1: Table 5.1.3.1-2
-                                2: Table 5.1.3.1-3 */
-    uint8_t mcsIndex;      /*!< Solely used in optional TB size checking; use targetCodeRate and qamModOrer for everything else
+                                2: Table 5.1.3.1-3
+                                3: Table 5.1.3.1-4 */
+    uint8_t mcsIndex;      /*!< Solely used in optional TB size checking; use targetCodeRate and qamModOrder for everything else
                                 MCS index within the mcsTableIndex table. Value: 0->31 */
 
     // Parameters to enable MCS greater than 28
     uint16_t targetCodeRate; /*!< Target code rate. Assuming code rate is codeRate = x/1024.0 where x contains a single digit after decimal point,
                                   then targetCodeRate = static_cast<uint16_t>(x * 10) = static_cast<uint16_t>(codeRate * 1024 * 10) */
-    uint8_t  qamModOrder;    /*!< Modulation order. Values: 2, 4, 6 or 8. */
+    uint8_t  qamModOrder;    /*!< Modulation order. Values: 2, 4, 6, 8 or 10. */
 
     uint8_t rv;            /*!< redundancy version. Value: 0->3 */
 
@@ -2134,7 +2271,7 @@ typedef struct _cuphyPdschCwPrm
     /** Parameters used for LBRM (Limited Buffer Rate-Matching) transport block (TB) size computation */
     uint16_t n_PRB_LBRM; /*!< number of PRBs used for LBRM TB size computation. Possible values: {32, 66, 107, 135, 162, 217, 273}. */
     uint8_t  maxLayers;  /*!< number of layers used for LBRM TB size computation (at most 4). */
-    uint8_t  maxQm;      /*!< modulation order used for LBRM TB size computation. Value: 6 or 8. */
+    uint8_t  maxQm;      /*!< modulation order used for LBRM TB size computation. Value: 6, 8 or 10. */
 
 } cuphyPdschCwPrm_t;
 
@@ -2897,7 +3034,7 @@ typedef struct _cuphyCsirsCellDynPrm
 
 typedef struct _cuphyCsirsUeDynPrm
 {
-    uint16_t cellPrmStatIdx; 
+    uint16_t cellPrmStatIdx; /*!< Static cell index matching an active RX cell record. Multiple UEs may reference the same cell. */
     uint8_t  nRxAnt; 
 } cuphyCsirsUeDynPrm_t;
 
@@ -2936,7 +3073,7 @@ typedef struct _cuphyCsirsRxDynPrms
 
     uint16_t nCells; /*!< Number of cells for which CSI-RS will be computed in this slot */
 
-    cuphyCsirsCellDynPrm_t* pCellParam; /*!< Array with nCells elements */
+    cuphyCsirsCellDynPrm_t* pCellParam; /*!< Array of nCells active cells in any order, each with a distinct cellPrmStatIdx. */
     
     uint16_t nUes;  /*!< Number of UEs for which CSI-RS will be processed in this slot */
     
@@ -3567,7 +3704,7 @@ typedef struct _cuphyPrachOccaDynPrms
        - Since occaPrmDynIdx is used for both input and output indexing, number of detected preambles for cell3, occasion1 would be located at tNumDetectedPrmb(3)
     */
     uint16_t occaPrmStatIdx; /*!< Index to occasion static/quasi-static parameter information (index into pOccaPrms created during PrachRx object construction) */
-    uint16_t occaPrmDynIdx;  /*!< Index to occasion-dynamic parameter information (index into: pTDataRx in cuphyPrachDataIn_t, numDetectedPrmb in cuphyPrachDataOut_t, ...) */
+    uint16_t occaPrmDynIdx;  /*!< Index into input/output occasion storage; must be less than the sum of nFdmOccasions across the static cell configurations. */
 
     float    force_thr0;     /*!< 0: use the default threshold computed by cuPHY, > 0: use this value as threshold (overwrite cuPHY computed threshold) */
     
@@ -3576,24 +3713,32 @@ typedef struct _cuphyPrachOccaDynPrms
 
 /**
  * PRACH Data Input
+ *
+ * The caller must provide at least one tensor entry per configured occasion:
+ * sum(pCellPrms[c].nFdmOccasions) across the nMaxCells static cell configurations.
+ * This bound is independent of the current nOccaProc; sparse occasion indices are supported.
  */
 typedef struct _cuphyPrachDataIn
 {
-    cuphyTensorPrm_t* pTDataRx; /*!< Array of tensors with each tensor (indexed by occaPrmDynIdx) representing the PRACH occasion buffer */
+    cuphyTensorPrm_t* pTDataRx; /*!< Array of input tensors, indexed by occaPrmDynIdx, with at least the configured occasion count described above. */
 } cuphyPrachDataIn_t;
 
 /**
  * PRACH Data Output
+ *
+ * Each output tensor must have an occasion dimension of at least nConfiguredOccasions,
+ * defined as sum(pCellPrms[c].nFdmOccasions) across the nMaxCells static cell configurations.
+ * occaPrmDynIdx selects the output slot; nOccaProc only determines how many occasions are processed.
  */
 typedef struct _cuphyPrachDataOut
 {
-    cuphyTensorPrm_t numDetectedPrmb;     /*!< 1D Tensor containing the number of detected preambles (<= CUPHY_PRACH_RX_NUM_PREAMBLE), dim: nOccaProc */
-    cuphyTensorPrm_t prmbIndexEstimates;  /*!< 2D Tensor containing per cell preamble indices (length NumDetectedPrmb), dim: CUPHY_PRACH_RX_NUM_PREAMBLE, nOccaProc */
-    cuphyTensorPrm_t prmbDelayEstimates;  /*!< 2D Tensor containing per cell delay estimate for the detected preamble (length NumDetectedPrmb), dim: CUPHY_PRACH_RX_NUM_PREAMBLE, nOccaProc */
-    cuphyTensorPrm_t prmbPowerEstimates;  /*!< 2D Tensor containing per cell power estimate for the detected preamble (length NumDetectedPrmb), dim: CUPHY_PRACH_RX_NUM_PREAMBLE, nOccaProc */
-    cuphyTensorPrm_t rssi;                /*!< 1D Tensor containing per occasion RSSI, dim: nOccaProc; use pinned memory */
-    cuphyTensorPrm_t antRssi;             /*!< 2D Tensor containing per antenna, per occasion RSSI indices (length N_ant in cuphyPrachCellStatPrms_t), dim: MAX_N_ANTENNAS_SUPPORTED, nOccaProc; , use pinned memory */
-    cuphyTensorPrm_t interference;        /*!< 1D Tensor containing per occasion interference in dB, dim: nOccaProc; use pinned memory */
+    cuphyTensorPrm_t numDetectedPrmb;     /*!< 1D tensor of detected preamble counts (<= CUPHY_PRACH_RX_NUM_PREAMBLE), dim: nConfiguredOccasions. */
+    cuphyTensorPrm_t prmbIndexEstimates;  /*!< 2D tensor of detected preamble indices, dim: CUPHY_PRACH_RX_NUM_PREAMBLE, nConfiguredOccasions. */
+    cuphyTensorPrm_t prmbDelayEstimates;  /*!< 2D tensor of detected preamble delays, dim: CUPHY_PRACH_RX_NUM_PREAMBLE, nConfiguredOccasions. */
+    cuphyTensorPrm_t prmbPowerEstimates;  /*!< 2D tensor of detected preamble powers, dim: CUPHY_PRACH_RX_NUM_PREAMBLE, nConfiguredOccasions. */
+    cuphyTensorPrm_t rssi;                /*!< 1D tensor of per-occasion RSSI, dim: nConfiguredOccasions; use pinned memory. */
+    cuphyTensorPrm_t antRssi;             /*!< 2D tensor of per-antenna RSSI, dim: MAX_N_ANTENNAS_SUPPORTED, nConfiguredOccasions; use pinned memory. */
+    cuphyTensorPrm_t interference;        /*!< 1D tensor of per-occasion interference in dB, dim: nConfiguredOccasions; use pinned memory. */
 } cuphyPrachDataOut_t;
 
 /**

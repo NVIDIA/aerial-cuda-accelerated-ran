@@ -160,16 +160,16 @@ def main(args):
     for ii in range(len(df_du_rx_timing_list)):
         #For UL data, all data is ULU (no task field)
         temp_gb = df_du_rx_timing_list[ii].groupby(['t0_timestamp','symbol'])
-        temp_df = df_du_rx_timing_list[ii].assign(start_offset_min=temp_gb.start_offset.transform(min),
-                                                  end_offset_max=temp_gb.end_offset.transform(max))
+        temp_df = df_du_rx_timing_list[ii].assign(start_offset_min=temp_gb.start_offset.transform("min"),
+                                                  end_offset_max=temp_gb.end_offset.transform("max"))
         temp_df = temp_df.assign(duration=temp_df.end_offset_max - temp_df.start_offset_min)
         #Downselect to only fields we care about
         df_du_rx_timing_list[ii] = temp_df[temp_df.cell==0][['t0_timestamp','sfn','slot','symbol','start_offset_min','end_offset_max','duration']]
     for ii in range(len(df_ru_rx_timing_list)):
         #For DL data, make sure we separate tasks
         temp_gb = df_ru_rx_timing_list[ii].groupby(['t0_timestamp','symbol','task'])
-        temp_df = df_ru_rx_timing_list[ii].assign(start_offset_min=temp_gb.start_offset.transform(min),
-                                                  end_offset_max=temp_gb.end_offset.transform(max))
+        temp_df = df_ru_rx_timing_list[ii].assign(start_offset_min=temp_gb.start_offset.transform("min"),
+                                                  end_offset_max=temp_gb.end_offset.transform("max"))
         temp_df = temp_df.assign(duration=temp_df.end_offset_max - temp_df.start_offset_min)
         #Downselect to only fields we care about
         df_ru_rx_timing_list[ii] = temp_df[temp_df.cell==0][['t0_timestamp','sfn','slot','symbol','start_offset_min','end_offset_max','duration','task']]

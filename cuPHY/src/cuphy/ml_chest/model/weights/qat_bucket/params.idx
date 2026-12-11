@@ -1,0 +1,438 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+embed.proj.v4_dn.weight f32 0 1 16
+embed.proj.v4_dn.bias f32 64 1 16
+embed.proj.v4_dn.clamp_b f32 128 0 
+embed.proj.v4_dn.clamp_a f32 132 0 
+embed.proj.v4_dn.clamp_tb f32 136 0 
+embed.proj.v4_dn.clamp_ta f32 140 0 
+embed.proj.v4_dconv1.weight f32 144 4 16 16 3 1
+embed.proj.v4_dconv1.bias f32 3216 1 16
+embed.proj.v4_dpw.weight f32 3280 4 16 16 1 1
+embed.proj.v4_dpw.bias f32 4304 1 16
+embed.proj.v4_body_bd.weight f32 4368 4 3 1 16 32
+embed.proj.v4_body_bd.bias f32 10512 1 32
+embed.proj.v4_body_pw.weight f32 10640 4 32 32 1 1
+embed.proj.v4_body_pw.bias f32 14736 1 32
+embed_skip_feat.direct_scale f32 14864 4 1 32 1 1
+embed_skip_feat.direct_norm._pw.weight f32 14992 1 32
+embed_skip_feat.direct_norm._pw.bias f32 15120 1 32
+embed_skip_feat.direct_norm._pw.clamp_b f32 15248 0 
+embed_skip_feat.direct_norm._pw.clamp_a f32 15252 0 
+embed_skip_feat.direct_norm._pw.clamp_tb f32 15256 0 
+embed_skip_feat.direct_norm._pw.clamp_ta f32 15260 0 
+enc_stages.0.swin.block.clamp_a f32 15264 0 
+enc_stages.0.swin.block.clamp_gap f32 15268 0 
+enc_stages.0.swin.block.clamp_ta f32 15272 0 
+enc_stages.0.swin.block.clamp_tb f32 15276 0 
+enc_stages.0.swin.block.window_norm.weight f32 15280 1 32
+enc_stages.0.swin.block.window_norm.bias f32 15408 1 32
+enc_stages.0.swin.block.window_attention.cross_kv_alpha f32 15536 1 1
+enc_stages.0.swin.block.window_attention.pos_embedding f32 15540 3 2 31 1
+enc_stages.0.swin.block.window_attention.query_scale f32 15788 1 2
+enc_stages.0.swin.block.window_attention.to_qkv.weight f32 15796 2 96 32
+enc_stages.0.swin.block.window_attention.to_out.weight f32 28084 2 32 32
+enc_stages.0.swin.block.window_attention.to_out.bias f32 32180 1 32
+enc_stages.0.swin.block.ff_norm.weight f32 32308 1 32
+enc_stages.0.swin.block.ff_norm.bias f32 32436 1 32
+enc_stages.0.swin.block.feed_forward.net.0.weight f32 32564 2 64 32
+enc_stages.0.swin.block.feed_forward.net.0.bias f32 40756 1 64
+enc_stages.0.swin.block.feed_forward.net.2.weight f32 41012 2 32 64
+enc_stages.0.swin.block.feed_forward.net.2.bias f32 49204 1 32
+enc_stages.0.pool.linear.bias f32 49332 1 64
+enc_stages.1.swin.blocks.0.beta f32 49588 1 64
+enc_stages.1.swin.blocks.0.norm.weight f32 49844 1 64
+enc_stages.1.swin.blocks.0.norm.bias f32 50100 1 64
+enc_stages.1.swin.blocks.0.norm.clamp_b f32 50356 0 
+enc_stages.1.swin.blocks.0.norm.clamp_a f32 50360 0 
+enc_stages.1.swin.blocks.0.norm.clamp_tb f32 50364 0 
+enc_stages.1.swin.blocks.0.norm.clamp_ta f32 50368 0 
+enc_stages.1.swin.blocks.0.dense.bias f32 50372 1 64
+enc_stages.1.swin.blocks.0.pw.bias f32 50628 1 128
+enc_stages.1.swin.blocks.0.out_pw.bias f32 51140 1 64
+enc_stages.1.pool.linear.bias f32 51396 1 128
+enc_stages.2.swin.block.clamp_a f32 51908 0 
+enc_stages.2.swin.block.clamp_gap f32 51912 0 
+enc_stages.2.swin.block.clamp_ta f32 51916 0 
+enc_stages.2.swin.block.clamp_tb f32 51920 0 
+enc_stages.2.swin.block.window_norm.weight f32 51924 1 128
+enc_stages.2.swin.block.window_norm.bias f32 52436 1 128
+enc_stages.2.swin.block.window_attention.cross_kv_alpha f32 52948 1 1
+enc_stages.2.swin.block.window_attention.pos_embedding f32 52952 3 6 31 1
+enc_stages.2.swin.block.window_attention.query_scale f32 53696 1 6
+enc_stages.2.swin.block.window_attention.to_out.bias f32 53720 1 128
+enc_stages.2.swin.block.ff_norm.weight f32 54232 1 128
+enc_stages.2.swin.block.ff_norm.bias f32 54744 1 128
+enc_stages.2.swin.block.feed_forward.net.0.bias f32 55256 1 256
+enc_stages.2.swin.block.feed_forward.net.2.bias f32 56280 1 128
+enc_stages.2.pool.linear.bias f32 56792 1 128
+bottleneck.swin.blocks.0.beta f32 57304 1 128
+bottleneck.swin.blocks.0.norm.weight f32 57816 1 128
+bottleneck.swin.blocks.0.norm.bias f32 58328 1 128
+bottleneck.swin.blocks.0.norm.clamp_b f32 58840 0 
+bottleneck.swin.blocks.0.norm.clamp_a f32 58844 0 
+bottleneck.swin.blocks.0.norm.clamp_tb f32 58848 0 
+bottleneck.swin.blocks.0.norm.clamp_ta f32 58852 0 
+bottleneck.swin.blocks.0.dense.bias f32 58856 1 128
+bottleneck.swin.blocks.0.pw.bias f32 59368 1 256
+bottleneck.swin.blocks.0.out_pw.bias f32 60392 1 128
+dec_stages.0.up.soft_clamp_beta f32 60904 1 128
+dec_stages.0.up.linear.bias f32 61416 1 256
+dec_stages.0.up.skip_norm.weight f32 62440 1 256
+dec_stages.0.up.skip_norm.bias f32 63464 1 256
+dec_stages.0.up.skip_norm.clamp_b f32 64488 0 
+dec_stages.0.up.skip_norm.clamp_a f32 64492 0 
+dec_stages.0.up.skip_norm.clamp_tb f32 64496 0 
+dec_stages.0.up.skip_norm.clamp_ta f32 64500 0 
+dec_stages.0.up.skip_geglu_dw.0.bias f32 64504 1 256
+dec_stages.0.up.skip_post_conv.bias f32 65528 1 128
+dec_stages.0.up.skip_geglu_v.bias f32 66040 1 128
+dec_stages.0.up.skip_geglu_g.bias f32 66552 1 128
+dec_stages.0.swin.block.clamp_a f32 67064 0 
+dec_stages.0.swin.block.clamp_gap f32 67068 0 
+dec_stages.0.swin.block.clamp_ta f32 67072 0 
+dec_stages.0.swin.block.clamp_tb f32 67076 0 
+dec_stages.0.swin.block.window_norm.weight f32 67080 1 128
+dec_stages.0.swin.block.window_norm.bias f32 67592 1 128
+dec_stages.0.swin.block.window_attention.cross_kv_alpha f32 68104 1 1
+dec_stages.0.swin.block.window_attention.pos_embedding f32 68108 3 6 63 1
+dec_stages.0.swin.block.window_attention.query_scale f32 69620 1 6
+dec_stages.0.swin.block.window_attention.to_out.bias f32 69644 1 128
+dec_stages.0.swin.block.ff_norm.weight f32 70156 1 128
+dec_stages.0.swin.block.ff_norm.bias f32 70668 1 128
+dec_stages.0.swin.block.feed_forward.net.0.bias f32 71180 1 256
+dec_stages.0.swin.block.feed_forward.net.2.bias f32 72204 1 128
+dec_stages.1.up.cg_geglu_beta f32 72716 1 64
+dec_stages.1.up.linear.bias f32 72972 1 256
+dec_stages.1.up.skip_norm.weight f32 73996 1 128
+dec_stages.1.up.skip_norm.bias f32 74508 1 128
+dec_stages.1.up.skip_norm.clamp_b f32 75020 0 
+dec_stages.1.up.skip_norm.clamp_a f32 75024 0 
+dec_stages.1.up.skip_norm.clamp_tb f32 75028 0 
+dec_stages.1.up.skip_norm.clamp_ta f32 75032 0 
+dec_stages.1.up.cg_reduce.weight f32 75036 4 33 32 16 2
+dec_stages.1.up.cg_reduce.bias f32 210204 1 64
+dec_stages.1.up.cg_geglu_pw.weight f32 210460 4 128 64 1 1
+dec_stages.1.up.cg_geglu_pw.bias f32 243228 1 128
+dec_stages.1.up.cg_expand.weight f32 243740 4 3 4 16 64
+dec_stages.1.up.cg_expand.bias f32 292892 1 256
+dec_stages.1.swin.blocks.0.beta f32 293916 1 64
+dec_stages.1.swin.blocks.0.norm.weight f32 294172 1 64
+dec_stages.1.swin.blocks.0.norm.bias f32 294428 1 64
+dec_stages.1.swin.blocks.0.norm.clamp_b f32 294684 0 
+dec_stages.1.swin.blocks.0.norm.clamp_a f32 294688 0 
+dec_stages.1.swin.blocks.0.norm.clamp_tb f32 294692 0 
+dec_stages.1.swin.blocks.0.norm.clamp_ta f32 294696 0 
+dec_stages.1.swin.blocks.0.dense.bias f32 294700 1 64
+dec_stages.1.swin.blocks.0.pw.bias f32 294956 1 128
+dec_stages.1.swin.blocks.0.out_pw.bias f32 295468 1 64
+dec_stages.2.up.linear.weight f32 295724 4 128 64 1 1
+dec_stages.2.up.linear.bias f32 328492 1 128
+dec_stages.2.up.skip_norm.weight f32 329004 1 64
+dec_stages.2.up.skip_norm.bias f32 329260 1 64
+dec_stages.2.up.skip_norm.clamp_b f32 329516 0 
+dec_stages.2.up.skip_norm.clamp_a f32 329520 0 
+dec_stages.2.up.skip_norm.clamp_tb f32 329524 0 
+dec_stages.2.up.skip_norm.clamp_ta f32 329528 0 
+dec_stages.2.up.cg_reduce.weight f32 329532 4 15 16 16 2
+dec_stages.2.up.cg_reduce.bias f32 360252 1 32
+dec_stages.2.up.cg_pw.weight f32 360380 4 32 32 1 1
+dec_stages.2.up.cg_pw.bias f32 364476 1 32
+dec_stages.2.up.cg_expand.weight f32 364604 4 3 1 32 128
+dec_stages.2.up.cg_expand.bias f32 413756 1 128
+dec_stages.2.swin.block.clamp_a f32 414268 0 
+dec_stages.2.swin.block.clamp_gap f32 414272 0 
+dec_stages.2.swin.block.clamp_ta f32 414276 0 
+dec_stages.2.swin.block.clamp_tb f32 414280 0 
+dec_stages.2.swin.block.window_norm.weight f32 414284 1 32
+dec_stages.2.swin.block.window_norm.bias f32 414412 1 32
+dec_stages.2.swin.block.window_attention.cross_kv_alpha f32 414540 1 1
+dec_stages.2.swin.block.window_attention.pos_embedding f32 414544 3 2 31 1
+dec_stages.2.swin.block.window_attention.query_scale f32 414792 1 2
+dec_stages.2.swin.block.window_attention.to_out.bias f32 414800 1 32
+dec_stages.2.swin.block.ff_norm.weight f32 414928 1 32
+dec_stages.2.swin.block.ff_norm.bias f32 415056 1 32
+dec_stages.2.swin.block.feed_forward.gmc_b f32 415184 1 64
+dec_stages.2.swin.block.feed_forward.gmc_log_tau f32 415440 1 64
+dec_stages.2.swin.block.feed_forward.value_proj.weight f32 415696 2 64 32
+dec_stages.2.swin.block.feed_forward.value_proj.bias f32 423888 1 64
+dec_stages.2.swin.block.feed_forward.gate_proj.weight f32 424144 2 64 32
+dec_stages.2.swin.block.feed_forward.gate_proj.bias f32 432336 1 64
+dec_stages.2.swin.block.feed_forward.fc2.weight f32 432592 2 32 64
+dec_stages.2.swin.block.feed_forward.fc2.bias f32 440784 1 32
+head.gmc_b f32 440912 1 64
+head.gmc_log_tau f32 441168 1 64
+head.expand.dw.weight f32 441424 4 32 1 5 1
+head.expand.dw.bias f32 442064 1 32
+head.expand.pw_v.weight f32 442192 4 64 32 1 1
+head.expand.pw_v.bias f32 450384 1 64
+head.expand.pw_g.weight f32 450640 4 64 32 1 1
+head.expand.pw_g.bias f32 458832 1 64
+head.hidden_norm._pw.weight f32 459088 1 64
+head.hidden_norm._pw.bias f32 459344 1 64
+head.hidden_norm._pw.clamp_b f32 459600 0 
+head.hidden_norm._pw.clamp_a f32 459604 0 
+head.hidden_norm._pw.clamp_tb f32 459608 0 
+head.hidden_norm._pw.clamp_ta f32 459612 0 
+head.upsample.linear.weight f32 459616 4 16 64 1 1
+head.upsample.linear.bias f32 463712 1 16
+split_ffr.head_2x.weight f32 463776 4 16 32 1 1
+split_ffr.head_2x.bias f32 465824 1 16
+split_ffr.fuse_v.weight f32 465888 4 16 32 5 1
+split_ffr.fuse_v.bias f32 476128 1 16
+split_ffr.fuse_g.weight f32 476192 4 16 32 5 1
+split_ffr.fuse_g.bias f32 486432 1 16
+split_ffr.up.linear.weight f32 486496 4 16 16 1 1
+split_ffr.up.linear.bias f32 487520 1 16
+embed.proj.v4_dn.running_sqmean f32 487584 1 16
+embed.proj.v4_dn._pn_init f32 487648 1 1
+embed_skip_feat.direct_norm._pw.running_sqmean f32 487652 1 32
+embed_skip_feat.direct_norm._pw._pn_init f32 487780 1 1
+enc_stages.0.swin.block.window_norm.running_sqmean f32 487784 1 32
+enc_stages.0.swin.block.window_norm._pn_init f32 487912 1 1
+enc_stages.0.swin.block.window_attention.relative_indices i32 487916 3 16 16 2
+enc_stages.0.swin.block.ff_norm.running_sqmean f32 489964 1 32
+enc_stages.0.swin.block.ff_norm._pn_init f32 490092 1 1
+enc_stages.1.swin.blocks.0.norm.running_sqmean f32 490096 1 64
+enc_stages.1.swin.blocks.0.norm._pn_init f32 490352 1 1
+enc_stages.2.swin.block.window_norm.running_sqmean f32 490356 1 128
+enc_stages.2.swin.block.window_norm._pn_init f32 490868 1 1
+enc_stages.2.swin.block.window_attention.relative_indices i32 490872 3 16 16 2
+enc_stages.2.swin.block.ff_norm.running_sqmean f32 492920 1 128
+enc_stages.2.swin.block.ff_norm._pn_init f32 493432 1 1
+bottleneck.swin.blocks.0.norm.running_sqmean f32 493436 1 128
+bottleneck.swin.blocks.0.norm._pn_init f32 493948 1 1
+dec_stages.0.up.skip_norm.running_sqmean f32 493952 1 256
+dec_stages.0.up.skip_norm._pn_init f32 494976 1 1
+dec_stages.0.swin.block.window_norm.running_sqmean f32 494980 1 128
+dec_stages.0.swin.block.window_norm._pn_init f32 495492 1 1
+dec_stages.0.swin.block.window_attention.relative_indices i32 495496 3 32 32 2
+dec_stages.0.swin.block.ff_norm.running_sqmean f32 503688 1 128
+dec_stages.0.swin.block.ff_norm._pn_init f32 504200 1 1
+dec_stages.1.up.skip_norm.running_sqmean f32 504204 1 128
+dec_stages.1.up.skip_norm._pn_init f32 504716 1 1
+dec_stages.1.swin.blocks.0.norm.running_sqmean f32 504720 1 64
+dec_stages.1.swin.blocks.0.norm._pn_init f32 504976 1 1
+dec_stages.2.up.skip_norm.running_sqmean f32 504980 1 64
+dec_stages.2.up.skip_norm._pn_init f32 505236 1 1
+dec_stages.2.swin.block.window_norm.running_sqmean f32 505240 1 32
+dec_stages.2.swin.block.window_norm._pn_init f32 505368 1 1
+dec_stages.2.swin.block.window_attention.relative_indices i32 505372 3 16 16 2
+dec_stages.2.swin.block.ff_norm.running_sqmean f32 507420 1 32
+dec_stages.2.swin.block.ff_norm._pn_init f32 507548 1 1
+head.hidden_norm._pw.running_sqmean f32 507552 1 64
+head.hidden_norm._pw._pn_init f32 507808 1 1
+embed.proj.v4_dn.hc_lo f32 507812 1 16
+embed.proj.v4_dn.hc_hi f32 507876 1 16
+enc_stages.1.swin.blocks.0.norm.hc_lo f32 507940 1 64
+enc_stages.1.swin.blocks.0.norm.hc_hi f32 508196 1 64
+bottleneck.swin.blocks.0.norm.hc_lo f32 508452 1 128
+bottleneck.swin.blocks.0.norm.hc_hi f32 508964 1 128
+dec_stages.0.up.skip_norm.hc_lo f32 509476 1 256
+dec_stages.0.up.skip_norm.hc_hi f32 510500 1 256
+dec_stages.1.swin.blocks.0.norm.hc_lo f32 511524 1 64
+dec_stages.1.swin.blocks.0.norm.hc_hi f32 511780 1 64
+embed_skip_feat.direct_norm._pw.hc_lo f32 512036 1 32
+embed_skip_feat.direct_norm._pw.hc_hi f32 512164 1 32
+enc_stages.2.swin.block.hc_attn_lo f32 512292 1 128
+enc_stages.2.swin.block.hc_attn_hi f32 512804 1 128
+enc_stages.2.swin.block.hc_attn_alpha f32 513316 1 128
+enc_stages.2.swin.block.hc_attn_beta f32 513828 1 128
+enc_stages.2.swin.block.hc_ffn_lo f32 514340 1 128
+enc_stages.2.swin.block.hc_ffn_hi f32 514852 1 128
+enc_stages.2.swin.block.hc_ffn_alpha f32 515364 1 128
+enc_stages.2.swin.block.hc_ffn_beta f32 515876 1 128
+dec_stages.0.swin.block.hc_attn_lo f32 516388 1 128
+dec_stages.0.swin.block.hc_attn_hi f32 516900 1 128
+dec_stages.0.swin.block.hc_attn_alpha f32 517412 1 128
+dec_stages.0.swin.block.hc_attn_beta f32 517924 1 128
+dec_stages.0.swin.block.hc_ffn_lo f32 518436 1 128
+dec_stages.0.swin.block.hc_ffn_hi f32 518948 1 128
+dec_stages.0.swin.block.hc_ffn_alpha f32 519460 1 128
+dec_stages.0.swin.block.hc_ffn_beta f32 519972 1 128
+dec_stages.1.up.skip_norm.sm_lo f32 520484 0 
+dec_stages.1.up.skip_norm.sm_hi f32 520488 0 
+dec_stages.1.up.skip_norm.sm_tlo f32 520492 0 
+dec_stages.1.up.skip_norm.sm_thi f32 520496 0 
+dec_stages.2.up.skip_norm.sm_lo f32 520500 0 
+dec_stages.2.up.skip_norm.sm_hi f32 520504 0 
+dec_stages.2.up.skip_norm.sm_tlo f32 520508 0 
+dec_stages.2.up.skip_norm.sm_thi f32 520512 0 
+enc_stages.0.swin.block.sm_attn_lo f32 520516 0 
+enc_stages.0.swin.block.sm_attn_hi f32 520520 0 
+enc_stages.0.swin.block.sm_attn_tlo f32 520524 0 
+enc_stages.0.swin.block.sm_attn_thi f32 520528 0 
+enc_stages.0.swin.block.sm_ffn_lo f32 520532 0 
+enc_stages.0.swin.block.sm_ffn_hi f32 520536 0 
+enc_stages.0.swin.block.sm_ffn_tlo f32 520540 0 
+enc_stages.0.swin.block.sm_ffn_thi f32 520544 0 
+dec_stages.2.swin.block.sm_attn_lo f32 520548 0 
+dec_stages.2.swin.block.sm_attn_hi f32 520552 0 
+dec_stages.2.swin.block.sm_attn_tlo f32 520556 0 
+dec_stages.2.swin.block.sm_attn_thi f32 520560 0 
+dec_stages.2.swin.block.sm_ffn_lo f32 520564 0 
+dec_stages.2.swin.block.sm_ffn_hi f32 520568 0 
+dec_stages.2.swin.block.sm_ffn_tlo f32 520572 0 
+dec_stages.2.swin.block.sm_ffn_thi f32 520576 0 
+dec_stages.2.swin.block.feed_forward.sm_hi f32 520580 1 64
+dec_stages.2.swin.block.feed_forward.sm_thi f32 520836 1 64
+enc_stages.0.swin.block.window_attention.to_qkv.weight_q u8 521092 2 96 32
+enc_stages.0.swin.block.window_attention.to_qkv.weight_scale f32 524164 1 96
+enc_stages.0.swin.block.window_attention.to_qkv.act_scale f32 524548 0 
+enc_stages.0.swin.block.window_attention.to_out.weight_q u8 524552 2 32 32
+enc_stages.0.swin.block.window_attention.to_out.weight_scale f32 525576 1 32
+enc_stages.0.swin.block.window_attention.to_out.act_scale f32 525704 0 
+enc_stages.0.swin.block.feed_forward.net.0.weight_q u8 525708 2 64 32
+enc_stages.0.swin.block.feed_forward.net.0.weight_scale f32 527756 1 64
+enc_stages.0.swin.block.feed_forward.net.0.act_scale f32 528012 0 
+enc_stages.0.swin.block.feed_forward.net.2.weight_q u8 528016 2 32 64
+enc_stages.0.swin.block.feed_forward.net.2.weight_scale f32 530064 1 32
+enc_stages.0.swin.block.feed_forward.net.2.act_scale f32 530192 0 
+enc_stages.0.pool.linear.weight_q u8 530196 4 64 128 1 1
+enc_stages.0.pool.linear.weight_scale f32 538388 1 64
+enc_stages.0.pool.linear.act_scale f32 538644 0 
+enc_stages.1.swin.blocks.0.dense.weight_q u8 538648 4 25 4 16 16
+enc_stages.1.swin.blocks.0.dense.weight_scale f32 564248 1 64
+enc_stages.1.swin.blocks.0.dense.act_scale f32 564504 0 
+enc_stages.1.swin.blocks.0.pw.weight_q u8 564508 4 128 64 1 1
+enc_stages.1.swin.blocks.0.pw.weight_scale f32 572700 1 128
+enc_stages.1.swin.blocks.0.pw.act_scale f32 573212 0 
+enc_stages.1.swin.blocks.0.out_pw.weight_q u8 573216 4 64 64 1 1
+enc_stages.1.swin.blocks.0.out_pw.weight_scale f32 577312 1 64
+enc_stages.1.swin.blocks.0.out_pw.act_scale f32 577568 0 
+enc_stages.1.pool.linear.weight_q u8 577572 4 128 256 1 1
+enc_stages.1.pool.linear.weight_scale f32 610340 1 128
+enc_stages.1.pool.linear.act_scale f32 610852 0 
+enc_stages.2.swin.block.window_attention.to_qkv.weight_q u8 610856 2 288 128
+enc_stages.2.swin.block.window_attention.to_qkv.weight_scale f32 647720 1 288
+enc_stages.2.swin.block.window_attention.to_qkv.act_scale f32 648872 0 
+enc_stages.2.swin.block.window_attention.to_out.weight_q u8 648876 2 128 96
+enc_stages.2.swin.block.window_attention.to_out.weight_scale f32 661164 1 128
+enc_stages.2.swin.block.window_attention.to_out.act_scale f32 661676 0 
+enc_stages.2.swin.block.feed_forward.net.0.weight_q u8 661680 2 256 128
+enc_stages.2.swin.block.feed_forward.net.0.weight_scale f32 694448 1 256
+enc_stages.2.swin.block.feed_forward.net.0.act_scale f32 695472 0 
+enc_stages.2.swin.block.feed_forward.net.2.weight_q u8 695476 2 128 256
+enc_stages.2.swin.block.feed_forward.net.2.weight_scale f32 728244 1 128
+enc_stages.2.swin.block.feed_forward.net.2.act_scale f32 728756 0 
+enc_stages.2.pool.linear.weight_q u8 728760 4 128 256 1 1
+enc_stages.2.pool.linear.weight_scale f32 761528 1 128
+enc_stages.2.pool.linear.act_scale f32 762040 0 
+bottleneck.swin.blocks.0.dense.weight_q u8 762044 4 19 8 16 16
+bottleneck.swin.blocks.0.dense.weight_scale f32 800956 1 128
+bottleneck.swin.blocks.0.dense.act_scale f32 801468 0 
+bottleneck.swin.blocks.0.pw.weight_q u8 801472 4 256 128 1 1
+bottleneck.swin.blocks.0.pw.weight_scale f32 834240 1 256
+bottleneck.swin.blocks.0.pw.act_scale f32 835264 0 
+bottleneck.swin.blocks.0.out_pw.weight_q u8 835268 4 128 128 1 1
+bottleneck.swin.blocks.0.out_pw.weight_scale f32 851652 1 128
+bottleneck.swin.blocks.0.out_pw.act_scale f32 852164 0 
+dec_stages.0.up.linear.weight_q u8 852168 4 256 128 1 1
+dec_stages.0.up.linear.weight_scale f32 884936 1 256
+dec_stages.0.up.linear.act_scale f32 885960 0 
+dec_stages.0.up.skip_geglu_dw.0.weight_q u8 885964 4 33 16 16 16
+dec_stages.0.up.skip_geglu_dw.0.weight_scale f32 1021132 1 256
+dec_stages.0.up.skip_geglu_dw.0.act_scale f32 1022156 0 
+dec_stages.0.up.skip_geglu_v.weight_q u8 1022160 4 128 256 1 1
+dec_stages.0.up.skip_geglu_v.weight_scale f32 1054928 1 128
+dec_stages.0.up.skip_geglu_v.act_scale f32 1055440 0 
+dec_stages.0.up.skip_geglu_g.weight_q u8 1055444 4 128 256 1 1
+dec_stages.0.up.skip_geglu_g.weight_scale f32 1088212 1 128
+dec_stages.0.up.skip_geglu_g.act_scale f32 1088724 0 
+dec_stages.0.up.skip_post_conv.weight_q u8 1088728 4 128 32 3 1
+dec_stages.0.up.skip_post_conv.weight_scale f32 1101016 1 128
+dec_stages.0.up.skip_post_conv.act_scale f32 1101528 0 
+dec_stages.0.swin.block.window_attention.to_qkv.weight_q u8 1101532 2 288 128
+dec_stages.0.swin.block.window_attention.to_qkv.weight_scale f32 1138396 1 288
+dec_stages.0.swin.block.window_attention.to_qkv.act_scale f32 1139548 0 
+dec_stages.0.swin.block.window_attention.to_out.weight_q u8 1139552 2 128 96
+dec_stages.0.swin.block.window_attention.to_out.weight_scale f32 1151840 1 128
+dec_stages.0.swin.block.window_attention.to_out.act_scale f32 1152352 0 
+dec_stages.0.swin.block.feed_forward.net.0.weight_q u8 1152356 2 256 128
+dec_stages.0.swin.block.feed_forward.net.0.weight_scale f32 1185124 1 256
+dec_stages.0.swin.block.feed_forward.net.0.act_scale f32 1186148 0 
+dec_stages.0.swin.block.feed_forward.net.2.weight_q u8 1186152 2 128 256
+dec_stages.0.swin.block.feed_forward.net.2.weight_scale f32 1218920 1 128
+dec_stages.0.swin.block.feed_forward.net.2.act_scale f32 1219432 0 
+dec_stages.1.up.linear.weight_q u8 1219436 4 256 128 1 1
+dec_stages.1.up.linear.weight_scale f32 1252204 1 256
+dec_stages.1.up.linear.act_scale f32 1253228 0 
+dec_stages.1.up.cg_reduce.weight_q u8 1253232 4 33 32 16 2
+dec_stages.1.up.cg_reduce.weight_scale f32 1287024 1 64
+dec_stages.1.up.cg_reduce.act_scale f32 1287280 0 
+dec_stages.1.up.cg_geglu_pw.weight_q u8 1287284 4 128 64 1 1
+dec_stages.1.up.cg_geglu_pw.weight_scale f32 1295476 1 128
+dec_stages.1.up.cg_geglu_pw.act_scale f32 1295988 0 
+dec_stages.1.up.cg_expand.weight_q u8 1295992 4 3 4 16 64
+dec_stages.1.up.cg_expand.weight_scale f32 1308280 1 256
+dec_stages.1.up.cg_expand.act_scale f32 1309304 0 
+dec_stages.1.swin.blocks.0.dense.weight_q u8 1309308 4 25 4 16 16
+dec_stages.1.swin.blocks.0.dense.weight_scale f32 1334908 1 64
+dec_stages.1.swin.blocks.0.dense.act_scale f32 1335164 0 
+dec_stages.1.swin.blocks.0.pw.weight_q u8 1335168 4 128 64 1 1
+dec_stages.1.swin.blocks.0.pw.weight_scale f32 1343360 1 128
+dec_stages.1.swin.blocks.0.pw.act_scale f32 1343872 0 
+dec_stages.1.swin.blocks.0.out_pw.weight_q u8 1343876 4 64 64 1 1
+dec_stages.1.swin.blocks.0.out_pw.weight_scale f32 1347972 1 64
+dec_stages.1.swin.blocks.0.out_pw.act_scale f32 1348228 0 
+dec_stages.2.up.linear.weight_q u8 1348232 4 128 64 1 1
+dec_stages.2.up.linear.weight_scale f32 1356424 1 128
+dec_stages.2.up.linear.act_scale f32 1356936 0 
+dec_stages.2.up.cg_reduce.weight_q u8 1356940 4 15 16 16 2
+dec_stages.2.up.cg_reduce.weight_scale f32 1364620 1 32
+dec_stages.2.up.cg_reduce.act_scale f32 1364748 0 
+dec_stages.2.up.cg_pw.weight_q u8 1364752 4 32 32 1 1
+dec_stages.2.up.cg_pw.weight_scale f32 1365776 1 32
+dec_stages.2.up.cg_pw.act_scale f32 1365904 0 
+dec_stages.2.up.cg_expand.weight_q u8 1365908 4 3 1 32 128
+dec_stages.2.up.cg_expand.weight_scale f32 1378196 1 128
+dec_stages.2.up.cg_expand.act_scale f32 1378708 0 
+dec_stages.2.swin.block.window_attention.to_qkv.weight_q u8 1378712 2 96 32
+dec_stages.2.swin.block.window_attention.to_qkv.weight_scale f32 1381784 1 96
+dec_stages.2.swin.block.window_attention.to_qkv.act_scale f32 1382168 0 
+dec_stages.2.swin.block.window_attention.to_out.weight_q u8 1382172 2 32 32
+dec_stages.2.swin.block.window_attention.to_out.weight_scale f32 1383196 1 32
+dec_stages.2.swin.block.window_attention.to_out.act_scale f32 1383324 0 
+dec_stages.2.swin.block.feed_forward.value_proj.weight_q u8 1383328 2 64 32
+dec_stages.2.swin.block.feed_forward.value_proj.weight_scale f32 1385376 1 64
+dec_stages.2.swin.block.feed_forward.value_proj.act_scale f32 1385632 0 
+dec_stages.2.swin.block.feed_forward.gate_proj.weight_q u8 1385636 2 64 32
+dec_stages.2.swin.block.feed_forward.gate_proj.weight_scale f32 1387684 1 64
+dec_stages.2.swin.block.feed_forward.gate_proj.act_scale f32 1387940 0 
+dec_stages.2.swin.block.feed_forward.fc2.weight_q u8 1387944 2 32 64
+dec_stages.2.swin.block.feed_forward.fc2.weight_scale f32 1389992 1 32
+dec_stages.2.swin.block.feed_forward.fc2.act_scale f32 1390120 0 
+S2.abi_scale f32 1390124 0 
+PS0.abi_scale f32 1390128 0 
+PS0.abi_enc_mul f32 1390132 1 128
+PS0.abi_enc_add f32 1390644 1 128
+PS0.abi_enc_lo f32 1391156 1 128
+PS0.abi_enc_hi f32 1391668 1 128
+U0.abi_scale f32 1392180 0 
+PS1.abi_scale f32 1392184 0 
+PS1.abi_enc_mul f32 1392188 1 64
+PS1.abi_enc_add f32 1392444 1 64
+PS1.abi_enc_lo f32 1392700 1 64
+PS1.abi_enc_hi f32 1392956 1 64
+PS1.abi_enc_tlo f32 1393212 1 64
+PS1.abi_enc_thi f32 1393468 1 64
+PS2.abi_scale f32 1393724 0 
+PS2.abi_enc_mul f32 1393728 1 32
+PS2.abi_enc_add f32 1393856 1 32
+PS2.abi_enc_lo f32 1393984 1 32
+PS2.abi_enc_hi f32 1394112 1 32
+PS2.abi_enc_tlo f32 1394240 1 32
+PS2.abi_enc_thi f32 1394368 1 32

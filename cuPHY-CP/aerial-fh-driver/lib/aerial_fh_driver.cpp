@@ -167,12 +167,12 @@ int aerial_fh::reset_stats(NicHandle handle)
     return 0;
 }
 
-int aerial_fh::add_peer(NicHandle handle, PeerInfo const* info, PeerHandle* output_handle,std::vector<uint16_t>& eAxC_list_ul,std::vector<uint16_t>& eAxC_list_srs, std::vector<uint16_t>& eAxC_list_dl)
+int aerial_fh::add_peer(NicHandle handle, PeerInfo const* info, PeerHandle* output_handle, std::vector<uint16_t>& eAxC_list_ul, std::vector<uint16_t>& eAxC_list_srs, const std::vector<uint16_t>& eAxC_list_ulpia, std::vector<uint16_t>& eAxC_list_dl)
 {
     try
     {
         auto nic       = static_cast<Nic*>(handle);
-        *output_handle = new Peer(nic, info,eAxC_list_ul,eAxC_list_srs,eAxC_list_dl);
+        *output_handle = new Peer(nic, info, eAxC_list_ul, eAxC_list_srs, eAxC_list_ulpia, eAxC_list_dl);
     }
     FH_CATCH_EXCEPTIONS();
     return 0;
@@ -346,6 +346,25 @@ int aerial_fh::get_doca_rxq_items_srs(PeerHandle handle,void* rxq_items)
     return 0;
 }
 
+int aerial_fh::get_doca_rxq_items_ulpia(PeerHandle handle, void* rxq_items)
+{
+    try
+    {
+        auto* peer       = static_cast<Peer*>(handle);
+        auto* ulpia_rxq  = peer->get_rxq_ulpia();
+        // Unlike the UL and SRS queues, the ULPI-A RXQ is only assigned when the peer was
+        // created with a non-empty ULPI-A eAxC list, so null is a reachable state here.
+        if(unlikely(rxq_items == nullptr || ulpia_rxq == nullptr))
+        {
+            NVLOGE_FMT(TAG, AERIAL_ORAN_FH_EVENT, "ULPI-A RXQ is not available for this peer");
+            return EINVAL;
+        }
+        *(static_cast<doca_rx_items_t*>(rxq_items)) = *(ulpia_rxq->get_doca_rx_items());
+    }
+    FH_CATCH_EXCEPTIONS();
+    return 0;
+}
+
 int aerial_fh::add_flow(PeerHandle handle, FlowInfo* info, FlowHandle* output_handle)
 {
     try
@@ -488,6 +507,18 @@ int aerial_fh::prepare_uplane_with_preallocated_tx_request(PeerHandle handle, UP
         auto             peer = static_cast<Peer*>(handle);
         TxRequestUplane* tx_request =  static_cast<TxRequestUplane*>(*output_handle);
         peer->prepare_uplane_with_preallocated_tx_request(info, notification, &tx_request, txq_index);
+    }
+    FH_CATCH_EXCEPTIONS();
+    return 0;
+}
+
+int aerial_fh::prepare_cplane_raw_with_preallocated_tx_request(PeerHandle handle, CPlaneRawMsgSendInfo const* info, TxRequestHandle* output_handle)
+{
+    try
+    {
+        auto             peer = static_cast<Peer*>(handle);
+        auto*            tx_request = static_cast<TxRequestUplane*>(*output_handle);
+        peer->prepare_cplane_raw_with_preallocated_tx_request(info, &tx_request);
     }
     FH_CATCH_EXCEPTIONS();
     return 0;
@@ -828,6 +859,13 @@ int aerial_fh::update_metrics(FronthaulHandle handle)
 
 int aerial_fh::gpu_comm_update_tx_metrics(PeerHandle handle, TxRequestGpuCommHandle tx_request_handle)
 {
+    if(handle == nullptr || tx_request_handle == nullptr)
+    {
+        NVLOGE_FMT(TAG, AERIAL_ORAN_FH_EVENT,
+                   "gpu_comm_update_tx_metrics: null handle (peer_is_null={}, tx_request_is_null={})",
+                   handle == nullptr, tx_request_handle == nullptr);
+        return -EINVAL;
+    }
     try
     {
         auto peer = static_cast<Peer*>(handle);
@@ -1006,6 +1044,19 @@ std::optional<aerial_fh::CplaneSender> aerial_fh::make_cplane_sender(NicHandle n
     }
 
     return CplaneSender(static_cast<TxqHandle>(txq), pool);
+}
+
+void aerial_fh::CplaneSender::release(NicHandle nic_handle)
+{
+    if (txq_handle_ == nullptr) {
+        return;
+    }
+    auto* nic = static_cast<Nic*>(nic_handle);
+    if (nic != nullptr) {
+        nic->get_queue_manager().reclaim(static_cast<Txq*>(txq_handle_));
+    }
+    txq_handle_ = nullptr;
+    mempool_ = nullptr;
 }
 
 int aerial_fh::CplaneSender::alloc(rte_mbuf** mbufs, unsigned count)

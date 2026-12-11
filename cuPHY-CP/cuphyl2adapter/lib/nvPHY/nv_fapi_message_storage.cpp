@@ -17,6 +17,7 @@
 
 #include "nv_fapi_message_storage.hpp"
 #include "nv_fapi_tti_pdu_counts.hpp"
+#include "nv_ipc_utils.h"
 #include "nvlog.hpp"
 #include "scf_5g_fapi.h"
 #include <utility>
@@ -68,6 +69,15 @@ bool FapiSlotMessageStorage::dl_tti_has_pdsch_pdu(const uint16_t index) const
         return false;
     }
     return dl_tti_pdu_counts_[index].by_type[DL_TTI_NPDUS_IDX_PDSCH] > 0;
+}
+
+bool FapiSlotMessageStorage::dl_tti_has_csirs_pdu(const uint16_t index) const
+{
+    if (index >= count(MsgType::DL_TTI))
+    {
+        return false;
+    }
+    return dl_tti_pdu_counts_[index].by_type[DL_TTI_NPDUS_IDX_CSI_RS] > 0;
 }
 
 NvDlTtiPduCounts FapiSlotMessageStorage::dl_tti_pdu_counts(uint16_t index) const noexcept
@@ -145,6 +155,37 @@ StoreResult FapiSlotMessageStorage::store_message(const phy_mac_msg_desc& msg)
     return StoreResult::Stored;
 }
 
+const char* FapiSlotMessageStorage::stored_duplicate_name(uint8_t msg_id, int32_t cell_id) const noexcept
+{
+    MsgType type{};
+    const char* name = nullptr;
+    switch (msg_id)
+    {
+    case SCF_FAPI_DL_TTI_REQUEST:     type = MsgType::DL_TTI;  name = "DL_TTI.req";     break;
+    case SCF_FAPI_UL_TTI_REQUEST:     type = MsgType::UL_TTI;  name = "UL_TTI.req";     break;
+    case SCF_FAPI_UL_DCI_REQUEST:     type = MsgType::UL_DCI;  name = "UL_DCI.req";     break;
+    case SCF_FAPI_TX_DATA_REQUEST:    type = MsgType::TX_DATA; name = "TX_DATA.req";    break;
+    case SCF_FAPI_DL_BFW_CVI_REQUEST: type = MsgType::DL_BFW;  name = "DL_BFW_CVI.req"; break;
+    case SCF_FAPI_UL_BFW_CVI_REQUEST: type = MsgType::UL_BFW;  name = "UL_BFW_CVI.req"; break;
+    default:
+        return nullptr;
+    }
+    const phy_mac_msg_desc* msgs = lane(type);
+    const uint16_t n = count(type);
+    if (msgs == nullptr)
+    {
+        return nullptr;
+    }
+    for (uint16_t i = 0; i < n; ++i)
+    {
+        if (msgs[i].cell_id == cell_id)
+        {
+            return name;
+        }
+    }
+    return nullptr;
+}
+
 /**
  * @brief Clear stored messages without releasing transport buffers.
  *
@@ -154,18 +195,28 @@ StoreResult FapiSlotMessageStorage::store_message(const phy_mac_msg_desc& msg)
  */
 void FapiSlotMessageStorage::clear()
 {
+    if (const uint16_t tx_data = tx_data_count(); tx_data != 0U)
+    {
+        NVLOGE_FMT(TAG,
+                   AERIAL_L2ADAPTER_EVENT,
+                   "clear: discarding {} unreleased TX_DATA message(s) owner=0x{:08X} - nvIPC buffers leaked",
+                   tx_data,
+                   tx_data_owner_.value_or(SFN_SLOT_INVALID));
+    }
     for (auto& c : counts_)
     {
         c.store(0, std::memory_order_relaxed);
     }
     tracked_slot_.reset();
+    tx_data_owner_.reset();
     ready_ = false;
 }
 
 void FapiSlotMessageStorage::reset_for_slot(uint32_t slot_u32)
 {
     clear();
-    tracked_slot_ = slot_u32;
+    tracked_slot_  = slot_u32;
+    tx_data_owner_ = slot_u32;
 }
 
 /**

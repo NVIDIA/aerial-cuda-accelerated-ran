@@ -1,0 +1,46 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+*.pyc
+
+# Compiled extension artifacts
+*.so
+
+# MkDocs / GitLab Pages build output
+/public/
+/site/
+/site-offline/
+/fern/docs.yml
+/fern/generated/
+/fern/.fern/
+/.cache/mkdocs-jupyter/
+/.cache/plugin/privacy/
+python/site/
+
+# Windows "mark of the web" artifacts (created when downloading files under WSL)
+*:Zone.Identifier
+
+# Local scratch (experiments)
+# benchmarks/ is NOT scratch: it is tracked, documented in benchmarks/README.md
+# and imported by tests/test_benchmarks_smoke.py.
+tmp/**
+notes/
+/scripts/
+
+# Superpowers / plans (local dev tooling — not tracked)
+docs/superpowers/
+docs/plans/
+.superpowers/
+
+# Generated artefacts
+*.png
+*.whl
+# …except the rendered tutorial plots, which are committed with the docs.
+!docs/tutorials/**/*.png
+

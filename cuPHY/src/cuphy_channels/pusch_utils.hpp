@@ -315,6 +315,7 @@ inline float betaOffsetCsiMapping(uint32_t betaOffsetCsi)
     constexpr float betaOffsetCsiMap[] = {
         1.125, 1.250, 1.375, 1.625, 1.750, 2.000, 2.250, 2.500, 2.875, 3.125, 3.500, 4.000, 5.000, 6.250, 8.000, 10.000, 12.625, 15.875, 20.000};
     constexpr size_t max = std::extent<decltype(betaOffsetCsiMap)>::value;
+    static_assert(max == CUPHY_BETA_OFFSET_CSI_TABLE_SIZE);
 
     if(betaOffsetCsi >= max)
         throw std::runtime_error("betaOffsetCsi reserved or invalid");
@@ -362,6 +363,7 @@ inline void rate_match_seq_len(PerTbParams& tbPrms, const cuphyPuschUePrm_t& pus
     uint16_t   nCsi2Reports      = uciPrms.nCsi2Reports;
 
     tbPrms.betaOffsetCsi2 = uciPrms.betaOffsetCsi2;
+    tbPrms.nBitsCsi1      = nBitsCsi1;
     tbPrms.codeRate       = codeRate;
 
     const auto pduBitmap     = puschUePrms.pduBitmap;

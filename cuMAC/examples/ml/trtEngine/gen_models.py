@@ -25,8 +25,11 @@ checkpoint per model. Each run first wipes prior artifacts from the output
 directory, then (by default) also pre-exports the cached ``<name>.onnx`` and a
 ready-to-run ``<name>.infConfig.yaml`` next to the checkpoint -- so the model
 benchmarks immediately even where the runtime python lacks the ``onnx`` package
-(e.g. inside the Aerial build container) -- and a single ``model_summary.pdf``
-describing every generated model (layer structure, activation, parameter counts).
+(e.g. inside the Aerial build container) -- a ``<name>.mlp`` file with the same
+network for the cumacAiranInference engines (direct CUDA and TensorRT; see
+``cumacAiranSubcontext/cumacAiranInference/airan_mlp.py``), and a single
+``model_summary.pdf`` describing every generated model (layer structure,
+activation, parameter counts).
 
 The checkpoints are *bit-for-bit compatible* with the bundled ``pt_to_onnx.py``
 exporter that ``trtEngine`` invokes on a ``.pt`` cache miss: each network is the
@@ -49,13 +52,19 @@ Typical usage::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import importlib.util
 import math
 import os
 import subprocess
 import sys
-from typing import Any, Sequence
+import uuid
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, Sequence
+
+if TYPE_CHECKING:  # NumPy comes with the MLP writer and is not needed at run time otherwise
+    import numpy as np
 
 try:
     import torch
@@ -82,10 +91,28 @@ except Exception as exc:  # pragma: no cover
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 # pt_to_onnx.py lives one directory up (examples/ml/pt_to_onnx.py).
 _PT_TO_ONNX = os.path.normpath(os.path.join(_THIS_DIR, os.pardir, "pt_to_onnx.py"))
+# The MLP file writer of the cumacAiranInference module.
+_AIRAN_MLP = os.path.normpath(os.path.join(
+    _THIS_DIR, os.pardir, "cumacAiranSubcontext", "cumacAiranInference", "airan_mlp.py"))
 
 # Artifact patterns this script (and the trtEngine cache it feeds) produce. Used
 # to wipe a previous run's output so each generation starts from a clean slate.
+# MLP files are removed only when the manifest records them (see clean_output_dir).
 _GENERATED_GLOBS = ("*.pt", "*.onnx", "*.engine", "*.trt", "*.plan", "*.infConfig.yaml", "*.pdf")
+# The MLP files this script wrote into an output directory, one file name per line.
+_MLP_MANIFEST = "gen_models_mlp_manifest.txt"
+
+
+def _load_module(path: str, name: str) -> ModuleType:
+    """Import a Python file as a module."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"could not find {os.path.basename(path)} (looked at {path})")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    sys.modules[name] = module  # dataclasses look their module up while it executes
+    spec.loader.exec_module(module)
+    return module
 
 
 def _load_pt_to_onnx_module():
@@ -96,34 +123,225 @@ def _load_pt_to_onnx_module():
     keys/shapes and activation choices always match what the exporter rebuilds,
     even if the architecture there changes.
     """
-    if not os.path.exists(_PT_TO_ONNX):
-        raise FileNotFoundError(
-            f"could not find pt_to_onnx.py next to this script (looked at {_PT_TO_ONNX})"
-        )
-    spec = importlib.util.spec_from_file_location("cumac_pt_to_onnx", _PT_TO_ONNX)
-    module = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(module)
-    return module
+    return _load_module(_PT_TO_ONNX, "cumac_pt_to_onnx")
+
+
+def mlp_layers(model: nn.Module, airan_mlp: ModuleType) -> list[Any]:
+    """The deployable network (``encoder`` then ``actor``) as cumacAiranInference MLP layers.
+
+    Every ``nn.Linear`` opens a layer; a following ``nn.LayerNorm`` and
+    activation belong to it. The observation normalizer clamps its output,
+    which an MLP file cannot express, so a model with one has no MLP file.
+
+    Args:
+        model: The actor module ``build_checkpoint()`` returns.
+        airan_mlp: The loaded ``airan_mlp.py`` module, whose ``MlpLayer`` the
+            layers are and whose ``write_mlp()`` writes them.
+
+    Returns:
+        The ``airan_mlp.MlpLayer`` list, in order.
+
+    Raises:
+        ValueError: The model has an observation normalizer, a Linear layer
+            without bias, a LayerNorm that is not affine or has another
+            epsilon, two activations after one Linear layer, or a module the
+            MLP file cannot express.
+    """
+    if getattr(model, "obs_normalizer", None) is not None:
+        raise ValueError("the observation normalizer cannot be expressed in an MLP file")
+
+    def numpy(tensor: torch.Tensor) -> np.ndarray:
+        return tensor.detach().cpu().float().numpy()
+
+    layers: list[Any] = []
+    for module in [*model.encoder, *model.actor]:
+        if isinstance(module, nn.Linear):
+            if module.bias is None:
+                raise ValueError("a Linear layer without bias")
+            layers.append(airan_mlp.MlpLayer(weight=numpy(module.weight), bias=numpy(module.bias)))
+        elif not layers:
+            raise ValueError(f"{type(module).__name__} before the first Linear layer")
+        elif isinstance(module, nn.LayerNorm):
+            if (layers[-1].gamma is not None or layers[-1].activation != "none"
+                    or not module.elementwise_affine or module.bias is None
+                    or abs(module.eps - airan_mlp.LAYER_NORM_EPS) > 1e-12):
+                raise ValueError(
+                    "a LayerNorm that is not affine, has another epsilon or follows an activation")
+            layers[-1].gamma = numpy(module.weight)
+            layers[-1].beta = numpy(module.bias)
+        elif isinstance(module, (nn.SiLU, nn.ReLU)):
+            if layers[-1].activation != "none":
+                raise ValueError("two activations after one Linear layer")
+            layers[-1].activation = "silu" if isinstance(module, nn.SiLU) else "relu"
+        else:
+            raise ValueError(f"unsupported module {type(module).__name__}")
+    return layers
+
+
+def is_plain_file_name(name: str) -> bool:
+    """Whether ``name`` can name a model's output files as is: printable (no line
+    break or other control character), with no directory part and no surrounding
+    spaces. The manifest records one file name per line, and its reader strips
+    each line."""
+    return (name != "" and name.isprintable() and os.path.basename(name) == name
+            and name == name.strip())
+
+
+def read_mlp_manifest(output_dir: str) -> list[str]:
+    """Return the MLP file names that the manifest of ``output_dir`` records.
+
+    Only plain ``*.mlp`` file names count: an entry with a directory part is
+    ignored, so the manifest can never name a file outside ``output_dir``.
+    """
+    try:
+        with open(os.path.join(output_dir, _MLP_MANIFEST), encoding="utf-8") as f:
+            entries = [line.strip() for line in f]
+    except FileNotFoundError:
+        return []
+    names = [e for e in entries if e.endswith(".mlp") and os.path.basename(e) == e]
+    return list(dict.fromkeys(names))
+
+
+def mlp_write_mode(output_dir: str, file_name: str) -> bool | None:
+    """How this script may write ``file_name`` into ``output_dir``.
+
+    True: replace it, since the manifest records the name and it is not a link.
+    False: the name is not recorded and is free, so create it only while it
+    stays free. None: leave it, since a link or a file the manifest does not
+    record holds the name.
+    """
+    path = os.path.join(output_dir, file_name)
+    if os.path.islink(path):
+        return None
+    if file_name in read_mlp_manifest(output_dir):
+        return True
+    return None if os.path.lexists(path) else False
+
+
+def publish_file(output_dir: str, file_name: str, data: bytes, *, replace: bool) -> bool:
+    """Write ``data`` as ``file_name`` in ``output_dir`` without following a link.
+
+    The bytes go to a new file in ``output_dir`` (created exclusively, so never
+    through a link), which then takes over the name. With ``replace`` it takes
+    the name from whatever holds it (a link of that name is replaced, its target
+    left untouched). Without, the name must still be free: False means another
+    file took it in the meantime, and that file is kept.
+    """
+    tmp = os.path.join(output_dir, f".gen_models.{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        path = os.path.join(output_dir, file_name)
+        if replace:
+            os.replace(tmp, path)
+            return True
+        try:
+            os.link(tmp, path)  # fails when the name is taken
+        except FileExistsError:
+            return False
+        except OSError:  # no hard links on this file system: create the name exclusively
+            try:
+                out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            except FileExistsError:
+                return False
+            try:
+                with os.fdopen(out, "wb") as f:
+                    f.write(data)
+            except BaseException:
+                os.remove(path)  # the incomplete file this call created
+                raise
+        return True
+    finally:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+
+
+def publish_mlp(output_dir: str, file_name: str, data: bytes) -> None:
+    """Publish ``data`` as this script's MLP file ``file_name`` and record it.
+
+    Raises ValueError when the name belongs to someone else (a link, or a file
+    the manifest does not record, also one created meanwhile) and OSError when
+    writing fails. Either way the call leaves no unrecorded file behind: later
+    runs would keep such a file and never regenerate it.
+    """
+    path = os.path.join(output_dir, file_name)
+    replace = mlp_write_mode(output_dir, file_name)
+    if replace is None:
+        raise ValueError(f"{path} is a link or a file gen_models.py did not write")
+    if not publish_file(output_dir, file_name, data, replace=replace):
+        raise ValueError(f"{path} was created by another writer; it is kept")
+    try:
+        write_mlp_manifest(output_dir, [*read_mlp_manifest(output_dir), file_name])
+    except (OSError, ValueError):
+        if not replace:  # a replaced name is recorded already
+            with contextlib.suppress(OSError):
+                os.remove(path)
+        raise
+
+
+def lock_output_dir(output_dir: str) -> int:
+    """Hold an exclusive lock on ``output_dir`` for the rest of the run.
+
+    Concurrent runs on the same directory take turns, so they never race over
+    the manifest or over who publishes a file. Returns the lock's descriptor,
+    which stays open until the process exits.
+    """
+    import fcntl  # POSIX only, like the rest of the toolchain
+
+    fd = os.open(os.path.join(output_dir, ".gen_models.lock"),
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o666)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def write_mlp_manifest(output_dir: str, names: Sequence[str]) -> None:
+    """Record ``names`` as the MLP files this script owns in ``output_dir``;
+    an empty list removes the manifest."""
+    path = os.path.join(output_dir, _MLP_MANIFEST)
+    if not names:
+        if os.path.lexists(path):
+            os.remove(path)
+        return
+    text = "".join(f"{name}\n" for name in dict.fromkeys(names))
+    publish_file(output_dir, _MLP_MANIFEST, text.encode("utf-8"), replace=True)
 
 
 def clean_output_dir(output_dir: str) -> int:
     """Delete previously-generated artifacts (.pt/.onnx/.engine/.infConfig.yaml,
-    plus the trtEngine engine cache) from ``output_dir``.
+    plus the trtEngine engine cache) from ``output_dir``, and the MLP files that
+    the manifest records as written by this script.
 
     Only the known generated file types are removed, so an accidentally shared
-    output directory keeps any unrelated files. Returns the count removed.
+    output directory keeps any unrelated files. An MLP file that the manifest
+    does not record is kept, even when its name matches a configured model (and
+    the run does not overwrite it either; see publish_mlp).
+    A recorded file that cannot be removed stays recorded. Returns the count
+    removed.
     """
     if not os.path.isdir(output_dir):
         return 0
+    paths = [path for pattern in _GENERATED_GLOBS
+             for path in sorted(glob.glob(os.path.join(output_dir, pattern)))]
     removed = 0
-    for pattern in _GENERATED_GLOBS:
-        for path in sorted(glob.glob(os.path.join(output_dir, pattern))):
-            try:
-                os.remove(path)
-                removed += 1
-            except OSError as err:
-                sys.stderr.write(f"WARNING: could not remove {path}: {err}\n")
+    for path in paths:
+        try:
+            os.remove(path)
+            removed += 1
+        except OSError as err:
+            sys.stderr.write(f"WARNING: could not remove {path}: {err}\n")
+    kept: list[str] = []
+    for name in read_mlp_manifest(output_dir):
+        path = os.path.join(output_dir, name)
+        try:
+            os.remove(path)
+            removed += 1
+        except FileNotFoundError:
+            pass
+        except OSError as err:
+            sys.stderr.write(f"WARNING: could not remove {path}: {err}\n")
+            kept.append(name)
+    write_mlp_manifest(output_dir, kept)
     return removed
 
 
@@ -548,6 +766,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Do not write the model_summary.pdf describing the generated models.",
     )
+    parser.add_argument(
+        "--no-mlp",
+        action="store_true",
+        help="Do not write the <name>.mlp file of each model for the cumacAiranInference engines.",
+    )
     return parser.parse_args()
 
 
@@ -572,10 +795,19 @@ def main() -> int:
     emit_inf_config = bool(cfg.get("emit_inf_config", True)) and not args.no_inf_config
     emit_onnx = bool(cfg.get("emit_onnx", True)) and not args.no_onnx
     emit_pdf = bool(cfg.get("emit_pdf", True)) and not args.no_pdf
+    emit_mlp = bool(cfg.get("emit_mlp", True)) and not args.no_mlp
+    airan_mlp = None
+    if emit_mlp:
+        try:
+            airan_mlp = _load_module(_AIRAN_MLP, "cumac_airan_mlp")
+        except (ImportError, FileNotFoundError) as err:  # the writer needs NumPy
+            sys.stderr.write(f"WARNING: no MLP files are written: {err}\n")
+            emit_mlp = False
 
     out_dir_rel = args.output_dir or cfg.get("output_dir", "generatedModels")
     output_dir = out_dir_rel if os.path.isabs(out_dir_rel) else os.path.join(config_dir, out_dir_rel)
     os.makedirs(output_dir, exist_ok=True)
+    lock_output_dir(output_dir)
 
     pt_module = _load_pt_to_onnx_module()
     actor_module_cls = pt_module.ActorLogitsModule
@@ -591,6 +823,7 @@ def main() -> int:
 
     seen_names: set[str] = set()
     summaries: list[dict[str, Any]] = []
+    mlp_runs: list[tuple[str, str]] = []  # (infConfig, MLP file) pairs that this run wrote
     for index, raw in enumerate(models):
         spec = dict(defaults)
         spec.update(raw or {})
@@ -598,6 +831,11 @@ def main() -> int:
         name = spec.get("name")
         if not name:
             sys.stderr.write(f"ERROR: model #{index} is missing 'name'.\n")
+            return 2
+        name = str(name)
+        if not is_plain_file_name(name):
+            sys.stderr.write(f"ERROR: model name {name!r} must be a plain file name (printable, "
+                             "no directory part, no surrounding spaces).\n")
             return 2
         if name in seen_names:
             sys.stderr.write(f"ERROR: duplicate model name '{name}'.\n")
@@ -677,6 +915,20 @@ def main() -> int:
                     f"         at runtime (needs the 'onnx' package in that python).\n"
                 )
 
+        mlp_written = None
+        if emit_mlp:
+            mlp_path = os.path.join(output_dir, f"{name}.mlp")
+            try:
+                if obs_normalize:
+                    raise ValueError(
+                        "the observation normalizer cannot be expressed in an MLP file")
+                data = airan_mlp.to_bytes(mlp_layers(model, airan_mlp))
+                publish_mlp(output_dir, f"{name}.mlp", data)
+                mlp_written = mlp_path
+                print(f"      mlp:        {mlp_path}")
+            except (ValueError, OSError) as err:
+                sys.stderr.write(f"WARNING: no MLP file for '{name}': {err}\n")
+
         if emit_inf_config:
             inf_path = os.path.join(output_dir, f"{name}.infConfig.yaml")
             # Path to the exporter, relative to the emitted config's directory,
@@ -699,6 +951,8 @@ def main() -> int:
                 copy_input_each_iter=bool(spec.get("copy_input_each_iter", False)),
             )
             print(f"      infConfig:  {inf_path}")
+            if mlp_written is not None:
+                mlp_runs.append((inf_path, mlp_written))
         print()
 
     if emit_pdf and summaries:
@@ -715,6 +969,11 @@ def main() -> int:
         first = models[0].get("name")
         print("[gen_models] benchmark one with, e.g.:")
         print(f"    ./trtEngine -c {os.path.join(output_dir, first + '.infConfig.yaml')}")
+    if mlp_runs:  # only a config and an MLP file that this run wrote
+        inf_path, mlp_path = mlp_runs[0]
+        print("[gen_models] or run one on the cumacAiranInference engines "
+              "(-b cuda or -b tensorrt), e.g.:")
+        print(f"    ./cumacAiranSubcontext -c {inf_path} -b cuda -m {mlp_path}")
     return 0
 
 

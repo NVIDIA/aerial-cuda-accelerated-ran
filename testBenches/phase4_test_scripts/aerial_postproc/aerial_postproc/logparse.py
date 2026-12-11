@@ -867,12 +867,12 @@ def build_df_ru_ontime(ru_filename, bytes_to_read=1000000):
 
 
 map_re_ru_aggregate = {
-    (Direction.DOWNLINK, Plane.CONTROL, Statistic.AVERAGE): re.compile('(\d+\:\d+\:\d+\.\d+).*\[RU\].*DL C AVG ON TIME SLOTS %\s+\|\s+(\d+(?:\.\d+)?)%'),
-    (Direction.DOWNLINK, Plane.CONTROL, Statistic.MINIMUM): re.compile('(\d+\:\d+\:\d+\.\d+).*\[RU\].*DL C MIN ON TIME SLOTS %\s+\|\s+(\d+(?:\.\d+)?)%'),
-    (Direction.DOWNLINK, Plane.USER,    Statistic.AVERAGE): re.compile('(\d+\:\d+\:\d+\.\d+).*\[RU\].*DL U AVG ON TIME SLOTS %\s+\|\s+(\d+(?:\.\d+)?)%'),
-    (Direction.DOWNLINK, Plane.USER,    Statistic.MINIMUM): re.compile('(\d+\:\d+\:\d+\.\d+).*\[RU\].*DL U MIN ON TIME SLOTS %\s+\|\s+(\d+(?:\.\d+)?)%'),
-    (Direction.UPLINK,   Plane.CONTROL, Statistic.AVERAGE): re.compile('(\d+\:\d+\:\d+\.\d+).*\[RU\].*UL C AVG ON TIME SLOTS %\s+\|\s+(\d+(?:\.\d+)?)%'),
-    (Direction.UPLINK,   Plane.CONTROL, Statistic.MINIMUM): re.compile('(\d+\:\d+\:\d+\.\d+).*\[RU\].*UL C MIN ON TIME SLOTS %\s+\|\s+(\d+(?:\.\d+)?)%')
+    (Direction.DOWNLINK, Plane.CONTROL, Statistic.AVERAGE): re.compile(r'(\d+\:\d+\:\d+\.\d+).*\[RU\].*DL C AVG ON TIME SLOTS %\s+\|\s+(\d+(?:\.\d+)?)%'),
+    (Direction.DOWNLINK, Plane.CONTROL, Statistic.MINIMUM): re.compile(r'(\d+\:\d+\:\d+\.\d+).*\[RU\].*DL C MIN ON TIME SLOTS %\s+\|\s+(\d+(?:\.\d+)?)%'),
+    (Direction.DOWNLINK, Plane.USER,    Statistic.AVERAGE): re.compile(r'(\d+\:\d+\:\d+\.\d+).*\[RU\].*DL U AVG ON TIME SLOTS %\s+\|\s+(\d+(?:\.\d+)?)%'),
+    (Direction.DOWNLINK, Plane.USER,    Statistic.MINIMUM): re.compile(r'(\d+\:\d+\:\d+\.\d+).*\[RU\].*DL U MIN ON TIME SLOTS %\s+\|\s+(\d+(?:\.\d+)?)%'),
+    (Direction.UPLINK,   Plane.CONTROL, Statistic.AVERAGE): re.compile(r'(\d+\:\d+\:\d+\.\d+).*\[RU\].*UL C AVG ON TIME SLOTS %\s+\|\s+(\d+(?:\.\d+)?)%'),
+    (Direction.UPLINK,   Plane.CONTROL, Statistic.MINIMUM): re.compile(r'(\d+\:\d+\:\d+\.\d+).*\[RU\].*UL C MIN ON TIME SLOTS %\s+\|\s+(\d+(?:\.\d+)?)%')
 }
 
 
@@ -900,7 +900,7 @@ def parse_ru_aggregate_stat(line, direction: Direction, plane: Plane, statistic:
 
 # example
 # 13:05:20.143472 WRN 2516 0 [RU] | AVG ONTIME U Slot 32 %         |     100.00% |
-re_u_avg_ontime         = re.compile('(\d+\:\d+\:\d+\.\d+).*\[RU\].*AVG ONTIME U Slot (\d+) %\s+\|\s+(\d+(?:\.\d+)?)')
+re_u_avg_ontime         = re.compile(r'(\d+\:\d+\:\d+\.\d+).*\[RU\].*AVG ONTIME U Slot (\d+) %\s+\|\s+(\d+(?:\.\d+)?)')
 def parse_ru_aggregate_uplink_average_ontime(line):
     found = re_u_avg_ontime.match(line)
     result = []
@@ -972,7 +972,7 @@ def parse_packet_timing_debug_messages(line,packet_timing_cache):
 
 
 ul_timing_message_re = re.compile(r"(\d+\:\d+\:\d+\.\d+) I.*\[(DRV|FH).SYMBOL_TIMINGS\] SFN (\d+)\.(\d+) Cell (\d+) early\/late ts per sym: (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+)")
-srs_timing_message_re = re.compile("(\d+\:\d+\:\d+\.\d+) I.*\[(DRV|FH).SYMBOL_TIMINGS_SRS\] .*SFN (\d+)\.(\d+) Cell (\d+) early\/late ts per sym: (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+)")
+srs_timing_message_re = re.compile(r"(\d+\:\d+\:\d+\.\d+) I.*\[(DRV|FH).SYMBOL_TIMINGS_SRS\] .*SFN (\d+)\.(\d+) Cell (\d+) early\/late ts per sym: (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+) (\d+):(\d+)")
 def parse_du_symbol_timings(line,mmimo_enable=False,parse_srs=False):
 
     global ul_timing_message_re
@@ -1484,7 +1484,7 @@ def add_pmu_metrics_fields(io_dict,pmu_metrics_str):
     else:
         print("WARNING :: pmu_metrics_type=%i not recognized"%pmu_metrics_type)
 
-ti_re = re.compile('(\d+\:\d+\:\d+\.\d+) INF (?:([a-zA-Z0-9]+)\s*([0-9]+)\s*)?.*\[.*] {TI} <([a-zA-Z0-9 -]+),(\d+),(\d+),(\d+),(\d+)> (<.*> )?(.*)')
+ti_re = re.compile(r'(\d+\:\d+\:\d+\.\d+) INF (?:([a-zA-Z0-9]+)\s*([0-9]+)\s*)?.*\[.*] {TI} <([a-zA-Z0-9 -]+),(\d+),(\d+),(\d+),(\d+)> (<.*> )?(.*)')
 def parse_ti_line(line, subtask_filters=None, enable_pmu_metrics=False, just_full_task=False):
     global ti_re
     found = ti_re.match(line)
@@ -1577,7 +1577,7 @@ def parse_ti_line(line, subtask_filters=None, enable_pmu_metrics=False, just_ful
 
     return result
 
-mti_re = re.compile('(\d+\:\d+\:\d+\.\d+) INF (?:([a-zA-Z0-9]+)\s*([0-9]+)\s*)?.*\[.*] {mTI} <([a-zA-Z0-9 -]+),(\d+),(\d+),(\d+),(\d+)> (<.*> )?(.*)')
+mti_re = re.compile(r'(\d+\:\d+\:\d+\.\d+) INF (?:([a-zA-Z0-9]+)\s*([0-9]+)\s*)?.*\[.*] {mTI} <([a-zA-Z0-9 -]+),(\d+),(\d+),(\d+),(\d+)> (<.*> )?(.*)')
 def parse_mti_line(line, task_filters=None, enable_pmu_metrics=False):
     global mti_re
     found = mti_re.match(line)
@@ -1637,7 +1637,7 @@ def parse_mti_line(line, task_filters=None, enable_pmu_metrics=False):
 
     return result
 
-tick_times_re = re.compile('(\d+\:\d+\:\d+\.\d+) I.*\[L2A.TICK_TIMES\] SFN (\d+)\.(\d+) current_time=(\d+), tick=(\d+)')
+tick_times_re = re.compile(r'(\d+\:\d+\:\d+\.\d+) I.*\[L2A.TICK_TIMES\] SFN (\d+)\.(\d+) current_time=(\d+), tick=(\d+)')
 def parse_tick_times(line):
     global tick_times_re
     found = tick_times_re.match(line)
@@ -1665,7 +1665,7 @@ def parse_tick_times(line):
 
 # example
 # [test_mac]: 02:15:44.200480 WRN 3746 0 [MAC.FAPI] Cell  0 | DL 1469.14 Mbps 1400 Slots | UL  196.70 Mbps
-testmac_throughput_re = re.compile('(\d+\:\d+\:\d+\.\d+) .* \[MAC.FAPI\] Cell\s*(\d+) \| DL (\d+(?:\.\d+)?) Mbps .* \| UL\s*(\d+(?:\.\d+)?) Mbps')
+testmac_throughput_re = re.compile(r'(\d+\:\d+\:\d+\.\d+) .* \[MAC.FAPI\] Cell\s*(\d+) \| DL (\d+(?:\.\d+)?) Mbps .* \| UL\s*(\d+(?:\.\d+)?) Mbps')
 def parse_testmac_observed_throughput_per_second(line):
     found = testmac_throughput_re.match(line)
     result = []
@@ -1684,7 +1684,7 @@ def parse_testmac_observed_throughput_per_second(line):
 
 # example
 # [test_mac]: 02:15:27.898318 WRN 3387 0 [MAC.LP] ExpectedData: Cell=0 DL=1469.138400 UL=196.699200 
-testmac_expected_throughput_re = re.compile('(\d+\:\d+\:\d+\.\d+) .* \[MAC.LP\] ExpectedData: Cell=(\d+) DL=(\d+(?:\.\d+)?) UL=(\d+(?:\.\d+)?)')
+testmac_expected_throughput_re = re.compile(r'(\d+\:\d+\:\d+\.\d+) .* \[MAC.LP\] ExpectedData: Cell=(\d+) DL=(\d+(?:\.\d+)?) UL=(\d+(?:\.\d+)?)')
 def parse_testmac_expected_throughput(line):
     found = testmac_expected_throughput_re.match(line)
     result = []
@@ -1703,7 +1703,7 @@ def parse_testmac_expected_throughput(line):
 
 # example
 # 04:08:32.500537 WRN 2504 0 [RU] Cell  0 DL    0.00 Mbps    0 Slots | UL    0.00 Mbps
-ru_throughput_re = re.compile('(\d+\:\d+\:\d+\.\d+) .* \[RU\] Cell\s*(\d+) DL\s*(\d+(?:\.\d+)?) Mbps.*UL\s*(\d+(?:\.\d+)?) Mbps')
+ru_throughput_re = re.compile(r'(\d+\:\d+\:\d+\.\d+) .* \[RU\] Cell\s*(\d+) DL\s*(\d+(?:\.\d+)?) Mbps.*UL\s*(\d+(?:\.\d+)?) Mbps')
 def parse_ru_observed_throughput_per_second(line):
     found = ru_throughput_re.match(line)
     result = []
@@ -1810,7 +1810,7 @@ last_slot = None
 last_sfn = None
 first_correction_since_reset = True
 
-l2times_re = re.compile('(\d+\:\d+\:\d+\.\d+) I.*\[L2A.PROCESSING_TIMES\] SFN (\d+)\.(\d+) .*l1_slot_ind_tick=(\d+) l2a_start_time=(\d+) l2a_end_time=(\d+) last_fapi_msg_tick=(\d+) l1_enqueue_complete_time=(\d+) UL=(\d+) DL=(\d+) CSIRS=(\d+)')
+l2times_re = re.compile(r'(\d+\:\d+\:\d+\.\d+) I.*\[L2A.PROCESSING_TIMES\] SFN (\d+)\.(\d+) .*l1_slot_ind_tick=(\d+) l2a_start_time=(\d+) l2a_end_time=(\d+) last_fapi_msg_tick=(\d+) l1_enqueue_complete_time=(\d+) UL=(\d+) DL=(\d+) CSIRS=(\d+)')
 
 def reset_l2_slot():
     global last_slot
@@ -1898,7 +1898,7 @@ def parse_l2_times(line):
 
     return result
 
-order_kernel_debug_re = re.compile('(\d+\:\d+\:\d+\.\d+) I.* \{ORDER API DEBUG\} SFN (\d+)\.(\d+) (.*)')
+order_kernel_debug_re = re.compile(r'(\d+\:\d+\:\d+\.\d+) I.* \{ORDER API DEBUG\} SFN (\d+)\.(\d+) (.*)')
 
 def parse_order_kernel_debug(line,closest_t0_timestamp):
     #Note - raises an excpetion if this function detects bad L2A information
@@ -2845,10 +2845,12 @@ def get_num_gpu_comms_prepare_tasks(df_ti):
 #Returns the first t0 found in the ti messages
 def get_ref_t0(phylog,max_duration=0.1,num_proc=1,include_ti_mti_check=False):
     print("Determining reference t0...")
+    # Legacy engine by design: this read establishes ref_t0, which the chunked
+    # engine needs up front, and it stops after max_duration of log.
     p1 = Parsenator(phylog,
                     [parse_ti_line,parse_mti_line],
                     [['t0_timestamp'],['t0_timestamp']],
-                    0,max_duration,num_processes=num_proc)
+                    0,max_duration,num_processes=num_proc,engine='legacy')
     parsed_result = p1.parse()
     df_ti = parsed_result[0]
     df_mti = parsed_result[1]

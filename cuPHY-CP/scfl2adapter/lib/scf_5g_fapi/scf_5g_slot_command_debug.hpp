@@ -18,6 +18,7 @@
 #if !defined(SCF_5G_SLOT_COMMAND_DEBUG_HPP_INCLUDED_)
 #define SCF_5G_SLOT_COMMAND_DEBUG_HPP_INCLUDED_
 
+#include <algorithm>   // std::min (debug loop-bound clamp)
 #include <cstdint>
 
 #include "nvlog.h"
@@ -33,11 +34,11 @@ namespace slot_command_api
 // ---------------------------------------------------------------------------
 
 /**
- * Log PDSCH dynamic parameters from a cell_group_command at debug level.
+ * Log PDSCH dynamic parameters at debug level.
  *
  * Only enabled when @p Channel is one of the three PDSCH channel types
  * (PDSCH_CSIRS, PDSCH, PDSCH_DMRS), which all share the same pdsch_params
- * payload in cell_group_command.
+ * payload layout.
  *
  * Output is gated at debug log level (fmtlog::DBG) and is a compile-time
  * no-op when NVIPC_FMTLOG_ENABLE is not defined.
@@ -45,21 +46,38 @@ namespace slot_command_api
  * The output hierarchy mirrors the cuphy driver layout:
  *   Cell-group summary → per-cell → per-UE-group → per-UE → per-CW → per-UE-group DMRS
  *
+ * @note Currently unused in-tree; kept as a debug dump helper.
+ *       TODO(GT-12130): wire from PDSCH parse/debug path when needed.
+ *
  * @tparam Channel  Must be channel_type::PDSCH_CSIRS, PDSCH, or PDSCH_DMRS.
  * @param[in] sfn   System frame number at the point of logging.
  * @param[in] slot  Slot number at the point of logging.
- * @param[in] cmd   Cell group command whose pdsch field will be printed.
+ * @param[in] p     PDSCH parameters to print. Caller must ensure @p p references
+ *                  fully-populated pdsch_params (as built by the PDSCH parser).
  */
 template<channel_type Channel>
     requires (Channel == channel_type::PDSCH_CSIRS ||
               Channel == channel_type::PDSCH       ||
               Channel == channel_type::PDSCH_DMRS)
 void print_pdsch_params(uint16_t sfn, uint16_t slot,
-                        const cell_group_command& cmd) noexcept
+                        const pdsch_params& p) noexcept
 {
-    if (!cmd.pdsch) { return; }
-    const pdsch_params& p   = *cmd.pdsch;
-    const auto&         grp = p.cell_grp_info;
+    const auto& grp = p.cell_grp_info;
+
+    // Debug-only code prints the raw counters below, but the loops index
+    // fixed-size arrays — clamp each loop bound to its array capacity so a
+    // corrupted counter (e.g. nUeGrps > MAX_PDSCH_UE_GROUPS) cannot read out of
+    // bounds. The summary line still shows the unclamped values for diagnosis.
+    const auto n_cells   = std::min(static_cast<uint16_t>(grp.nCells),
+                                    static_cast<uint16_t>(MAX_CELLS_PER_CELL_GROUP));
+    const auto n_ue_grps = std::min(static_cast<uint16_t>(grp.nUeGrps),
+                                    static_cast<uint16_t>(MAX_PDSCH_UE_GROUPS));
+    const auto n_ues     = std::min(static_cast<uint16_t>(grp.nUes),
+                                    static_cast<uint16_t>(MAX_PDSCH_UE_PER_TTI));
+    const auto n_cws     = std::min(static_cast<uint16_t>(grp.nCws),
+                                    static_cast<uint16_t>(MAX_PDSCH_UE_CW_PER_TTI));
+    const auto n_pm      = std::min(static_cast<uint32_t>(grp.nPrecodingMatrices),
+                                    static_cast<uint32_t>(p.pmw_idx_cache.size()));
 
     NVLOGD_FMT(scf_5g_fapi::detail::k_tag,
                "PDSCH [{}.{}] channel={} nCells={} nUeGrps={} nUes={} nCws={}"
@@ -70,7 +88,7 @@ void print_pdsch_params(uint16_t sfn, uint16_t slot,
                grp.nPrecodingMatrices, p.cell_ue_group_idx_start);
 
     // Per-cell dynamic parameters
-    for (uint16_t c = 0u; c < grp.nCells; ++c)
+    for (uint16_t c = 0u; c < n_cells; ++c)
     {
         const auto& cd         = p.cell_dyn_info[c];
         const auto  carrier_id = (static_cast<std::size_t>(c) < p.cell_index_list.size())
@@ -89,7 +107,7 @@ void print_pdsch_params(uint16_t sfn, uint16_t slot,
     }
 
     // Per-UE-group parameters
-    for (uint16_t g = 0u; g < grp.nUeGrps; ++g)
+    for (uint16_t g = 0u; g < n_ue_grps; ++g)
     {
         const auto& ug = p.ue_grp_info[g];
         NVLOGD_FMT(scf_5g_fapi::detail::k_tag,
@@ -100,7 +118,7 @@ void print_pdsch_params(uint16_t sfn, uint16_t slot,
     }
 
     // Per-UE parameters
-    for (uint16_t u = 0u; u < grp.nUes; ++u)
+    for (uint16_t u = 0u; u < n_ues; ++u)
     {
         const auto& ue = p.ue_info[u];
         NVLOGD_FMT(scf_5g_fapi::detail::k_tag,
@@ -115,7 +133,7 @@ void print_pdsch_params(uint16_t sfn, uint16_t slot,
     }
 
     // Per-codeword parameters
-    for (uint16_t w = 0u; w < grp.nCws; ++w)
+    for (uint16_t w = 0u; w < n_cws; ++w)
     {
         const auto& cw = p.ue_cw_info[w];
         NVLOGD_FMT(scf_5g_fapi::detail::k_tag,
@@ -127,7 +145,7 @@ void print_pdsch_params(uint16_t sfn, uint16_t slot,
     }
 
     // Per-UE-group DMRS parameters
-    for (uint16_t g = 0u; g < grp.nUeGrps; ++g)
+    for (uint16_t g = 0u; g < n_ue_grps; ++g)
     {
         const auto& dm = p.ue_dmrs_info[g];
         NVLOGD_FMT(scf_5g_fapi::detail::k_tag,
@@ -137,7 +155,7 @@ void print_pdsch_params(uint16_t sfn, uint16_t slot,
 
     // Precoding matrix index cache: one line per entry.
     // pmw_idx_cache[m] holds the PMI key (carrier_id<<16 | pm_idx) for pm_info[m].
-    for (uint32_t m = 0u; m < grp.nPrecodingMatrices; ++m)
+    for (uint32_t m = 0u; m < n_pm; ++m)
     {
         const auto  key   = (m < p.pmw_idx_cache.size()) ? p.pmw_idx_cache[m] : 0u;
         const auto  nPorts = (m < p.pm_info.size()) ? p.pm_info[m].nPorts : 0u;

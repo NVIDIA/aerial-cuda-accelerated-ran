@@ -91,6 +91,7 @@ cuphyLdpcCbKernelChoice_t valid_choice()
     choice.traits.shared_mem_bytes                  = 256;
     choice.traits.codewords_per_cta                 = 2;
     choice.traits.kernel_arg_count                  = 2;
+    choice.traits.requires_host_group_index         = 0;
     choice.traits.llr_base_alignment_bytes          = 1;
     choice.traits.bits_base_alignment_bytes         = alignof(uint32_t);
     choice.effective_algo                           = 4;
@@ -897,6 +898,51 @@ TEST(LdpcCbKernelSpi, BuildKernelNodeParamsRoundsX2GridPerSpan)
     EXPECT_EQ(node_params.params.gridDimX, 6U);
 }
 
+TEST(LdpcCbKernelSpi, BuildKernelNodeParamsIndexesEverySpanWhenRequiredByChoice)
+{
+    for (const uint8_t packing : {2, 4, 8, 16})
+    {
+        SCOPED_TRACE(::testing::Message() << "packing=" << +packing);
+        std::array<cuphyLdpcCbBufferSpan_t, 3> spans{valid_span(), valid_span(), valid_span()};
+        spans[0].num_cb = 1;
+        spans[1].num_cb = packing + 1;
+        spans[2].num_cb = 2 * packing;
+        auto subgroup = valid_subgroup(spans.data(), spans.size());
+        cuphyLdpcCbLaunchBatchDesc_t batch{&subgroup, 1, nullptr};
+        auto choice = valid_choice();
+        choice.traits.requires_host_group_index = 1;
+        choice.traits.codewords_per_cta = packing;
+        cuphyLdpcCbKernelLaunchBatch_t launch{&choice, &batch};
+        cuphyLdpcCbKernelNodeParams_t params{};
+        ASSERT_EQ(cuphyLdpcCbBuildKernelNodeParams(&launch, &params), CUPHY_STATUS_SUCCESS);
+        const auto& desc = payload_launch_config(params).decode_desc;
+        EXPECT_EQ(params.params.gridDimX, 5U);
+        for (int i = 0; i < 3; ++i)
+        {
+            EXPECT_EQ(desc.llr_output[i].stride_elements, (i == 0 ? 0 : 2 * i - 1));
+            EXPECT_EQ(desc.llr_output[i].num_codewords, 2 * i + 1);
+            EXPECT_EQ(desc.llr_output[i].addr, nullptr);
+            EXPECT_EQ(desc.tb_output[i].num_codewords, spans[i].num_cb);
+        }
+        EXPECT_EQ(desc.llr_output[3].stride_elements, 5);
+        EXPECT_EQ(desc.llr_output[3].num_codewords, 5);
+    }
+}
+
+TEST(LdpcCbKernelSpi, BuildKernelNodeParamsRejectsSoftOutputWithHostGroupIndex)
+{
+    auto span = valid_span();
+    auto subgroup = valid_subgroup(&span, 1);
+    cuphyLdpcCbLaunchBatchDesc_t batch{&subgroup, 1, nullptr};
+    auto choice = valid_choice();
+    choice.traits.requires_host_group_index = 1;
+    choice.decode_config.flags |= CUPHY_LDPC_DECODE_WRITE_SOFT_OUTPUTS;
+    cuphyLdpcCbKernelLaunchBatch_t launch{&choice, &batch};
+    cuphyLdpcCbKernelNodeParams_t params{};
+
+    EXPECT_EQ(cuphyLdpcCbBuildKernelNodeParams(&launch, &params), CUPHY_STATUS_UNSUPPORTED_CONFIG);
+}
+
 TEST(LdpcCbKernelSpi, BuildKernelNodeParamsRejectsMissingSoftOutputWhenEnabled)
 {
     auto span     = valid_span();
@@ -1137,6 +1183,36 @@ TEST_F(LdpcCbKernelChooserCudaTest, ChooseKernelRejectsInvalidExplicitAlgorithm)
     EXPECT_EQ(cuphyLdpcCbChooseKernel(chooser_, &key, &choice), CUPHY_STATUS_UNSUPPORTED_CONFIG);
 }
 
+TEST_F(LdpcCbKernelChooserCudaTest, ChooseKernelUsesCompatibleBg1LaunchesOnSm120)
+{
+    CUdevice device{};
+    int major = 0;
+    int minor = 0;
+    ASSERT_EQ(cuCtxGetDevice(&device), CUDA_SUCCESS);
+    ASSERT_EQ(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device), CUDA_SUCCESS);
+    ASSERT_EQ(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device), CUDA_SUCCESS);
+    if (major != 12 || minor != 0)
+    {
+        GTEST_SKIP() << "SM120 BG1 decoder selection required";
+    }
+
+    for (const uint8_t incompatible_algo : {103, 204})
+    {
+        SCOPED_TRACE(static_cast<int>(incompatible_algo));
+        auto key = valid_key();
+        key.parity_nodes = incompatible_algo == 103 ? 4 : 46;
+        key.algo = incompatible_algo;
+        cuphyLdpcCbKernelChoice_t choice{};
+        EXPECT_EQ(cuphyLdpcCbChooseKernel(chooser_, &key, &choice), CUPHY_STATUS_UNSUPPORTED_CONFIG);
+
+        key.algo = 0;
+        ASSERT_EQ(cuphyLdpcCbChooseKernel(chooser_, &key, &choice), CUPHY_STATUS_SUCCESS);
+        EXPECT_NE(choice.effective_algo, incompatible_algo);
+        EXPECT_NE(choice.static_kernel_arg, nullptr);
+        EXPECT_EQ(choice.key.algo, 0);
+    }
+}
+
 TEST_F(LdpcCbKernelChooserCudaTest, ChooseKernelReturnsStableChoiceForSameKey)
 {
     const auto key = valid_key();
@@ -1175,8 +1251,10 @@ TEST_F(LdpcCbKernelChooserCudaTest, ChooseKernelReportsSmallZCodewordsPerCta)
     auto key = valid_key();
     key.Zc   = 2;
     key.k    = static_cast<uint16_t>(22 * key.Zc);
+    key.algo = 33;
     cuphyLdpcCbKernelChoice_t choice{};
 
     ASSERT_EQ(cuphyLdpcCbChooseKernel(chooser_, &key, &choice), CUPHY_STATUS_SUCCESS);
     EXPECT_EQ(choice.traits.codewords_per_cta, 16);
+    EXPECT_EQ(choice.traits.requires_host_group_index, 0);
 }

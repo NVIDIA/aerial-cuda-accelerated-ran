@@ -15,6 +15,7 @@
 
 import numpy as np
 import os
+import shlex
 import subprocess
 from .parse_power import parse_power
 
@@ -95,6 +96,8 @@ def run(args, designated, mig, mig_gpu, command, vectors, mode, target, k):
             else:
                 buffer = system.split(args.cfld)[0].strip().split()
                 env = {}
+                if os.environ.get("ENABLE_ML_BFW_MI") == "1":
+                    env["ENABLE_ML_BFW_MI"] = "1"
                 cmd_prefix_tokens = []
 
                 for itm in buffer:
@@ -111,7 +114,7 @@ def run(args, designated, mig, mig_gpu, command, vectors, mode, target, k):
                 ofile = open(stdout, "w")
 
                 try:
-                    mproc = subprocess.Popen(cmd.split(), env=env, stdout=ofile)
+                    mproc = subprocess.Popen(shlex.split(cmd), env=env, stdout=ofile)
                     mproc.wait(100)
                 except subprocess.TimeoutExpired:
                     mproc.kill()

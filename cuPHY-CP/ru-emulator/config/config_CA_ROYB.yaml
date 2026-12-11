@@ -14,7 +14,8 @@
 # limitations under the License.
 
 ---
-aerial_sdk_version: 26-2-cubb
+aerial_sdk_version: 26-3-cubb
+ulpi_profiles_filename: ulpi_profiles.yaml
 ru_emulator:
 
   core_list: [2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21]

@@ -423,11 +423,25 @@ SimulatePhyDriver::~SimulatePhyDriver()
     sem_destroy(&sem);
 
     // Drain any leftover queued tasks so we don't leak SlotTask*.
-    std::lock_guard<std::mutex> lk(queue_mutex);
-    while (!task_queue.empty()) {
-        delete task_queue.front();
-        task_queue.pop();
+    {
+        std::lock_guard<std::mutex> lk(queue_mutex);
+        while (!task_queue.empty()) {
+            delete task_queue.front();
+            task_queue.pop();
+        }
     }
+
+    // Free the fixed-size output buffers allocated in the constructor. Done after
+    // the worker thread has joined so no in-flight task can touch them. Only the
+    // new[]-owned pointers are released; zero_* / pStartOffsets* aliases are not.
+    delete[] puschDataOut.pUciOnPuschOutOffsets;
+    delete[] pucchDataOut.pF0UcisOut;
+    delete[] pucchDataOut.pF1UcisOut;
+    delete[] pucchDataOut.pPucchF2OutOffsets;
+    delete[] pucchDataOut.pPucchF3OutOffsets;
+    delete[] pucchDataOut.pPucchF4OutOffsets;
+    delete[] pucchDataOut.pUciPayloads;
+    delete[] srsDataOut.pSrsReports;
 }
 
 SimulatePhyDriver::SimulatePhyDriver(nv::thread_config* cfg)
@@ -469,6 +483,7 @@ SimulatePhyDriver::SimulatePhyDriver(nv::thread_config* cfg)
     puschDataOut.pStartOffsetsTbPayload = pStartOffsetsTbPayload;
 
     puschDataOut.totNumTbs = 0;
+    puschDataOut.packTbPayloadsToFapi = 0;
 
     // PUCCH output buffers
     pucchDataOut.pF0UcisOut         = new cuphyPucchF0F1UciOut_t[slot_command_api::MAX_PUSCH_UE_PER_TTI];
@@ -494,9 +509,8 @@ int SimulatePhyDriver::set_output_callback(callbacks& cb)
     return 0;
 }
 
-void SimulatePhyDriver::send_uci_indications(slot_indication& si, cell_sub_command& csc)
+void SimulatePhyDriver::send_uci_indications(slot_indication& si, const pucch_params* params)
 {
-    pucch_params* params = csc.params.pucch.get();
     if(params == nullptr)
     {
         return;
@@ -533,7 +547,7 @@ void SimulatePhyDriver::send_uci_indications(slot_indication& si, cell_sub_comma
                 ppUciOut = &pucchOut.pF1UcisOut;
             }
 
-            uci_params_t& uci_v = params->params[fmt];
+            const uci_params_t& uci_v = params->params[fmt];
             if(uci_v.size() > 0)
             {
                 *ppUciOut = pUciOut;
@@ -545,7 +559,7 @@ void SimulatePhyDriver::send_uci_indications(slot_indication& si, cell_sub_comma
 
             for(int nUci = 0; nUci < uci_v.size(); nUci++)
             {
-                cuphyPucchUciPrm_t&     uciPrm = uci_v[nUci];
+                const cuphyPucchUciPrm_t& uciPrm = uci_v[nUci];
                 cuphyPucchF0F1UciOut_t& uci    = *(pUciOut + nUci);
                 uci.SRindication               = uciPrm.srFlag;
                 uci.SRconfidenceLevel          = 1;
@@ -730,6 +744,7 @@ int SimulatePhyDriver::onSlotTask(SlotTask* task)
     }
 
 #if 1
+    bool uci_indications_sent = false;
     for(cell_sub_command& csc : command.cells)
     {
         slot_command_api::slot_indication& si = csc.slot.slot_3gpp;
@@ -772,9 +787,10 @@ int SimulatePhyDriver::onSlotTask(SlotTask* task)
                     ul_cb.prach_cb_fn(ul_cb.prach_cb_context, si, *params, (const unsigned int*)&num_detectedPrmb, (const void*)&prmbIndex_estimates, (const void*)&prmbDelay_estimates, (const void*)&prmbPower_estimates, (const void*)&rssi, (const void*)&ant_rssi, (const void*)&interference);
                 }
 
-                if(channel == channel_type::PUCCH)
+                if(channel == channel_type::PUCCH && !uci_indications_sent)
                 {
-                    send_uci_indications(si, csc);
+                    send_uci_indications(si, command.cell_groups.pucch.get());
+                    uci_indications_sent = true;
                 }
             }
             break;
@@ -833,7 +849,11 @@ int SimulatePhyDriver::onSlotTask(SlotTask* task)
                     // // params->cell_index = 0;
 
                     // ul_cb.uci_cb_fn(si, *params, outParams);
-                    send_uci_indications(si, csc);
+                    if (!uci_indications_sent)
+                    {
+                        send_uci_indications(si, command.cell_groups.pucch.get());
+                        uci_indications_sent = true;
+                    }
                 }
             }
             break;

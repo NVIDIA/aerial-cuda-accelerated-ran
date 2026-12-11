@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -86,7 +86,9 @@ def test_srs_tx(cuda_stream, test_case_number, copy_to_cpu):
         num_tx_ant.append(h5["SrsParams"]["N_ap_SRS"][0])
         srs_configs.append(srs_config)
 
-        ref_tx_buffer = np.array(h5["X_tf"])["re"] + 1j * np.array(h5["X_tf"])["im"]
+        iq_fp16 = np.array(h5["X_tf_fp16"])
+        ref_tx_buffer = (np.array(iq_fp16["re"], dtype=np.float32) +
+                         1j * np.array(iq_fp16["im"], dtype=np.float32))
         ref_tx_buffers.append(ref_tx_buffer)
 
     num_slot_per_frame = h5["SrsParams"]["N_slot_frame"][0]

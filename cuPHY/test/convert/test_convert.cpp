@@ -866,6 +866,7 @@ TEST(Convert, ComplexNumbers) {
     do_convert_test_complex<CUPHY_C_16U, CUPHY_C_16U>(32, 8);
     do_convert_test_complex<CUPHY_C_16F, CUPHY_C_16F>(32, 8);
     do_convert_test_complex<CUPHY_C_16F, CUPHY_C_32F>(32, 8);
+    do_convert_test_complex<CUPHY_C_16F, CUPHY_C_64F>(32, 8);
 
     // 32-bit complex conversions
     do_convert_test_complex<CUPHY_C_32I, CUPHY_C_8I>(32, 8);
@@ -888,6 +889,31 @@ TEST(Convert, ComplexNumbers) {
     do_convert_test_complex<CUPHY_C_64F, CUPHY_C_64F>(32, 8);
     do_convert_test_complex<CUPHY_C_64F, CUPHY_C_32F>(16, 16);  // Additional test with different dimensions
     do_convert_test_complex<CUPHY_C_64F, CUPHY_C_64F>(32, 32);
+}
+
+TEST(Convert, ComplexDoubleToHalfRounding) {
+    // The fourth value is just above a half-precision midpoint. An intermediate
+    // float conversion would round it to that midpoint and produce the wrong half.
+    constexpr double values[] = {0.0, 0.333333333333, 65504.0,
+            1.0004882812500002, 0x1p-24};
+    constexpr int count = sizeof(values) / sizeof(values[0]);
+    cuphy::typed_tensor<CUPHY_C_64F, cuphy::pinned_alloc> source(count, 1);
+    cuphy::typed_tensor<CUPHY_C_16F, cuphy::pinned_alloc> destination(count, 1);
+    cuphy::stream stream(cudaStreamNonBlocking);
+    for (int index = 0; index < count; ++index) {
+        source(index, 0).x = values[index];
+        source(index, 0).y = -values[index];
+    }
+    cuphy::tensor_convert(destination, source, stream.handle());
+    stream.synchronize();
+    for (int index = 0; index < count; ++index) {
+        EXPECT_EQ(__half_as_ushort(destination(index, 0).x),
+                __half_as_ushort(static_cast<__half>(values[index])));
+        EXPECT_EQ(__half_as_ushort(destination(index, 0).y),
+                __half_as_ushort(static_cast<__half>(-values[index])));
+    }
+    EXPECT_FLOAT_EQ(__half2float(destination(3, 0).x), 1.0009765625F);
+    EXPECT_FLOAT_EQ(__half2float(destination(3, 0).y), -1.0009765625F);
 }
 
 // Test invalid conversions between complex and real types

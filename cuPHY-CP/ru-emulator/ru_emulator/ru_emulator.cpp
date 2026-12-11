@@ -71,10 +71,10 @@ void* RU_Emulator::oam_thread_func(void* arg)
     //fapi_handler *_fapi_handler = reinterpret_cast<fapi_handler*>(arg);
 
     CuphyOAM* oam = CuphyOAM::getInstance();
-    while(1)
+    while(!check_force_quit())
     {
         CuphyOAMCellCtrlCmd* cmd;
-        while((cmd = oam->get_cell_ctrl_cmd()) != nullptr)
+        while(!check_force_quit() && (cmd = oam->get_cell_ctrl_cmd()) != nullptr)
         {
             NVLOGI_FMT(TAG,"get_cell_ctrl_cmd==> cell_ctrl_cmd: {}, cell_id: {} ", cmd->cell_ctrl_cmd, cmd->cell_id);
 
@@ -92,22 +92,31 @@ void* RU_Emulator::oam_thread_func(void* arg)
         }
 
         CuphyOAMULUPlaneDropCmd* ul_u_plane_drop_cmd;
-        while((ul_u_plane_drop_cmd = oam->get_ul_u_plane_drop_cmd()) != nullptr)
+        while(!check_force_quit() && (ul_u_plane_drop_cmd = oam->get_ul_u_plane_drop_cmd()) != nullptr)
         {
             NVLOGC_FMT(TAG, "ul_u_plane_drop_cmd ==> cell_id: {}, channel_id: {}, drop_rate: {} %% single_drop: {}, drop_slot: {}, frame_id: {}, subframe_id: {}, slot_id: {}",
                 ul_u_plane_drop_cmd->cell_id, ul_u_plane_drop_cmd->channel_id, ul_u_plane_drop_cmd->drop_rate,
                 ul_u_plane_drop_cmd->single_drop, ul_u_plane_drop_cmd->drop_slot, ul_u_plane_drop_cmd->frame_id, ul_u_plane_drop_cmd->subframe_id, ul_u_plane_drop_cmd->slot_id);
-            if(ul_u_plane_drop_cmd->cell_id >= MAX_CELLS_PER_SLOT)
+            // Do not index ul_pkts_drop_test with out-of-range IDs (OOB / crash).
+            if(ul_u_plane_drop_cmd->cell_id < 0 || ul_u_plane_drop_cmd->cell_id >= MAX_CELLS_PER_SLOT)
             {
-                NVLOGI_FMT(TAG, "Invalid cell id");
+                NVLOGI_FMT(TAG, "Invalid cell id {}; skipping UL drop cmd", ul_u_plane_drop_cmd->cell_id);
+                oam->free_ul_u_plane_drop_cmd(ul_u_plane_drop_cmd);
+                continue;
             }
             if(ul_u_plane_drop_cmd->drop_rate > 50 || ul_u_plane_drop_cmd->drop_rate < 0)
             {
-                NVLOGI_FMT(TAG, "Invalid drop_rate. Valid range: [0~50]");
+                NVLOGI_FMT(TAG, "Invalid drop_rate {}. Valid range: [0~50]; skipping UL drop cmd",
+                           ul_u_plane_drop_cmd->drop_rate);
+                oam->free_ul_u_plane_drop_cmd(ul_u_plane_drop_cmd);
+                continue;
             }
             if(ul_u_plane_drop_cmd->channel_id > 4 || ul_u_plane_drop_cmd->channel_id < 1)
             {
-                NVLOGI_FMT(TAG, "Invalid channel_id. Valid range: [1~4]");
+                NVLOGI_FMT(TAG, "Invalid channel_id {}. Valid range: [1~4]; skipping UL drop cmd",
+                           ul_u_plane_drop_cmd->channel_id);
+                oam->free_ul_u_plane_drop_cmd(ul_u_plane_drop_cmd);
+                continue;
             }
 
             if(ul_u_plane_drop_cmd->drop_rate == 0)
@@ -149,14 +158,14 @@ void* RU_Emulator::oam_thread_func(void* arg)
         }
 
         CuphyOAMSfnSlotSyncCmd* sfn_slot_sync_cmd;
-        while((sfn_slot_sync_cmd = oam->get_sfn_slot_sync_cmd()) != nullptr)
+        while(!check_force_quit() && (sfn_slot_sync_cmd = oam->get_sfn_slot_sync_cmd()) != nullptr)
         {
             NVLOGI_FMT(TAG, "sfn_slot_sync_cmd ==> sync_done from cmd: {}, curr_time: {}", sfn_slot_sync_cmd->sync_done,get_ns());
             oam->free_sfn_slot_sync_cmd(sfn_slot_sync_cmd);
         }
 
         CuphyOAMZeroUplaneRequest* zero_u_plane_request;
-        while((zero_u_plane_request = oam->get_zero_u_plane_request()) != nullptr)
+        while(!check_force_quit() && (zero_u_plane_request = oam->get_zero_u_plane_request()) != nullptr)
         {
             NVLOGC_FMT(TAG, "zero_u_plane_request ==> cell_id: {}, use_cell_mask: {}, cell_mask: {}, channel_id: {}", zero_u_plane_request->cell_id, zero_u_plane_request->use_cell_mask, zero_u_plane_request->cell_mask, zero_u_plane_request->channel_id);
             if(zero_u_plane_request->cell_id >= MAX_CELLS_PER_SLOT)
@@ -217,11 +226,15 @@ void RU_Emulator::oam_init()
 
         oam->init_everything();
 
-        pthread_t thread_id;
-        int ret = pthread_create(&thread_id, NULL, oam_thread_func_wrapper, this);
+        int ret = pthread_create(&oam_thread_id_, NULL, oam_thread_func_wrapper, this);
         if(ret != 0)
         {
             re_dbg("OAM pthread creation error");
+            oam_thread_started_ = false;
+        }
+        else
+        {
+            oam_thread_started_ = true;
         }
     }
 }
@@ -248,6 +261,71 @@ int RU_Emulator::start()
 #ifdef STANDALONE
     pthread_t tid_standalone_core;
 #endif
+
+    // Keep workers joinable and join them before NIC/peer teardown on shutdown.
+    // Detaching previously raced remove_nic()/close() and segfaulted on multi-NIC runs.
+    std::vector<pthread_t> worker_threads;
+    // If start() throws (do_throw) or returns early after register_worker without
+    // joining, signal quit and join remaining workers so they cannot outlive RU_Emulator.
+    // Construct the guard before reserve(): oam_init() may already have started OAM,
+    // and a throwing reserve must still join it on unwind.
+    struct WorkerThreadGuard {
+        std::vector<pthread_t>& threads; //!< Registered joinable worker tids
+        pthread_t& oam_tid;              //!< OAM pthread handle to join on abort
+        bool& oam_started;               //!< Whether OAM pthread was started
+        bool active = true;              //!< False after an explicit join path releases the guard
+        /** Signal quit and join any still-owned workers if start() exits without an explicit join. */
+        ~WorkerThreadGuard()
+        {
+            if(!active)
+            {
+                return;
+            }
+            set_force_quit();
+            for(auto tid : threads)
+            {
+                (void)pthread_join(tid, nullptr);
+            }
+            threads.clear();
+            if(oam_started)
+            {
+                (void)pthread_join(oam_tid, nullptr);
+                oam_started = false;
+            }
+        }
+        /** Disable destructor cleanup after a successful join path. */
+        void release() { active = false; }
+    } worker_guard{worker_threads, oam_thread_id_, oam_thread_started_};
+    // UL + DL proc + DL RX (+ standalone) arrays are each sized MAX_RU_THREADS.
+    // Reserve before any pthread_create so register_worker cannot throw after create.
+    worker_threads.reserve(static_cast<size_t>(MAX_RU_THREADS) * 3U + 1U);
+    auto register_worker = [&](pthread_t tid) { worker_threads.push_back(tid); };
+    auto join_oam_thread = [&]() {
+        if(!oam_thread_started_)
+        {
+            return;
+        }
+        re_cons("Waiting for OAM thread to exit...");
+        int join_ret = pthread_join(oam_thread_id_, nullptr);
+        if(join_ret != 0)
+        {
+            re_warn("OAM pthread_join failed: {}", join_ret);
+        }
+        oam_thread_started_ = false;
+    };
+    auto stop_and_join_workers = [&]() {
+        set_force_quit();
+        for(auto tid : worker_threads)
+        {
+            int join_ret = pthread_join(tid, nullptr);
+            if(join_ret != 0)
+            {
+                re_warn("pthread_join failed: {}", join_ret);
+            }
+        }
+        worker_threads.clear();
+        join_oam_thread();
+    };
 
     int ul_core_index = 0;
 
@@ -313,15 +391,19 @@ int RU_Emulator::start()
             if(ret != 0)
             {
                 re_dbg("pthread creation error");
+                stop_and_join_workers();
+                return -1;
             }
 
             ret = pthread_setaffinity_np(tid_ul_core[ul_thread_count], sizeof(tcpuset), &tcpuset);
             if(ret)
             {
                 re_dbg("pthread set affinity error {}",ret);
+                register_worker(tid_ul_core[ul_thread_count]);
+                stop_and_join_workers();
                 return -1;
             }
-            pthread_detach(tid_ul_core[ul_thread_count]);
+            register_worker(tid_ul_core[ul_thread_count]);
             ++ul_thread_count;
         }
 
@@ -408,14 +490,18 @@ int RU_Emulator::start()
             if(ret != 0)
             {
                 re_dbg("pthread creation error");
+                stop_and_join_workers();
+                return -1;
             }
             ret = pthread_setaffinity_np(tid_ul_core[ul_thread_count], sizeof(tcpuset), &tcpuset);
             if(ret)
             {
                 re_dbg("pthread set affinity error {}",ret);
+                register_worker(tid_ul_core[ul_thread_count]);
+                stop_and_join_workers();
                 return -1;
             }
-            pthread_detach(tid_ul_core[ul_thread_count]);
+            register_worker(tid_ul_core[ul_thread_count]);
             ++ul_thread_count;
         }
     }
@@ -503,14 +589,19 @@ int RU_Emulator::start()
                 if(ret != 0)
                 {
                     re_dbg("pthread creation error");
+                    stop_and_join_workers();
+                    return -1;
                 }
 
                 ret = pthread_setaffinity_np(tid_dl_proc_core[dl_thread_count], sizeof(tcpuset), &tcpuset);
                 if(ret)
                 {
                     re_dbg("pthread set affinity error {}",ret);
+                    register_worker(tid_dl_proc_core[dl_thread_count]);
+                    stop_and_join_workers();
                     return -1;
                 }
+                register_worker(tid_dl_proc_core[dl_thread_count]);
                 CPU_ZERO(&tcpuset);
 
                 CPU_SET(dl_rx_core_list[cid],&tcpuset);
@@ -519,16 +610,19 @@ int RU_Emulator::start()
                 if(ret != 0)
                 {
                     re_dbg("pthread creation error");
+                    stop_and_join_workers();
+                    return -1;
                 }
 
                 ret = pthread_setaffinity_np(tid_dl_rx_core[dl_thread_count], sizeof(tcpuset), &tcpuset);
                 if(ret)
                 {
                     re_dbg("pthread set affinity error {}",ret);
+                    register_worker(tid_dl_rx_core[dl_thread_count]);
+                    stop_and_join_workers();
                     return -1;
                 }
-                pthread_detach(tid_dl_proc_core[dl_thread_count]);
-                pthread_detach(tid_dl_rx_core[dl_thread_count]);
+                register_worker(tid_dl_rx_core[dl_thread_count]);
                 ++dl_thread_count;
             }
         }
@@ -545,15 +639,19 @@ int RU_Emulator::start()
                 if(ret != 0)
                 {
                     re_dbg("pthread creation error");
+                    stop_and_join_workers();
+                    return -1;
                 }
 
                 ret = pthread_setaffinity_np(tid_dl_proc_core[dl_thread_count], sizeof(tcpuset), &tcpuset);
                 if(ret)
                 {
                     re_dbg("pthread set affinity error {}",ret);
+                    register_worker(tid_dl_proc_core[dl_thread_count]);
+                    stop_and_join_workers();
                     return -1;
                 }
-                pthread_detach(tid_dl_proc_core[dl_thread_count]);
+                register_worker(tid_dl_proc_core[dl_thread_count]);
                 ++dl_thread_count;
             }
         }
@@ -580,15 +678,19 @@ int RU_Emulator::start()
             if(ret != 0)
             {
                 re_dbg("pthread creation error");
+                stop_and_join_workers();
+                return -1;
             }
 
             ret = pthread_setaffinity_np(tid_ul_core[ul_thread_count], sizeof(tcpuset), &tcpuset);
             if(ret)
             {
                 re_dbg("pthread set affinity error {}",ret);
+                register_worker(tid_ul_core[ul_thread_count]);
+                stop_and_join_workers();
                 return -1;
             }
-            pthread_detach(tid_ul_core[ul_thread_count]);
+            register_worker(tid_ul_core[ul_thread_count]);
             ++ul_thread_count;
         }
     }
@@ -604,15 +706,19 @@ int RU_Emulator::start()
     if(ret != 0)
     {
         re_dbg("pthread creation error");
+        stop_and_join_workers();
+        return -1;
     }
 
     ret = pthread_setaffinity_np(tid_standalone_core, sizeof(tcpuset), &tcpuset);
     if(ret)
     {
         re_dbg("pthread set affinity error {}",ret);
+        register_worker(tid_standalone_core);
+        stop_and_join_workers();
         return -1;
     }
-    pthread_detach(tid_standalone_core);
+    register_worker(tid_standalone_core);
 #endif
 
     curr_time = get_ns();
@@ -633,18 +739,41 @@ int RU_Emulator::start()
         curr_time = next_time;
         next_time = curr_time + 1 * NS_X_S;
     }
-    for (auto nic : nic_list)
+
+    // Workers may still be in FH RX/TX when force_quit is first seen — join them
+    // before any FH teardown so they stop calling receive/TX on live NICs.
+    re_cons("Waiting for {} worker thread(s) to exit...", worker_threads.size());
+    for(auto tid : worker_threads)
     {
-        aerial_fh::print_stats(nic, true);
-        aerial_fh::remove_nic(nic);
+        int join_ret = pthread_join(tid, nullptr);
+        if(join_ret != 0)
+        {
+            re_warn("pthread_join failed: {}", join_ret);
+        }
     }
-    aerial_fh::close(fronthaul);
-    re_cons("Closed Fronthaul...");
+    worker_threads.clear();
+    // force_quit is already set; oam_thread_func polls it between sleep(2) iterations.
+    join_oam_thread();
+    worker_guard.release();
+
+    for(auto nic : nic_list)
+    {
+        // Basic stats only: extended xstats are unnecessary on SIGINT exit and
+        // keep shutdown on the safer basic path after worker join.
+        aerial_fh::print_stats(nic, false);
+    }
+
+    // Dual-NIC remove_nic()/close() still segfaults in DPDK/DOCA teardown even after
+    // workers have joined (and after remove_peer). ru-emulator is a test harness;
+    // leave peers/NICs/fronthaul for process exit instead of crashing on SIGINT.
+    re_cons("Skipping FH NIC/peer teardown ({} NIC(s)); process exit will reclaim",
+            nic_list.size());
 
     lcore = 0;
 
     re_cons("Done, Bye!");
-    return RE_OK;
+    // SIGINT uses set_force_quit() only; worker/runtime failures use set_force_quit_error().
+    return check_force_quit_error() ? RE_ERR : RE_OK;
 }
 
 void RU_Emulator::print_divider(int num_cells)
@@ -782,6 +911,8 @@ int RU_Emulator::finalize()
 {
     // printf("Finalizing...\n");
     re_cons("Finalizing...");
+    re_cons("C-plane parse rejects (malformed packets dropped): {}",
+            cplane_parse_rejects_.load(std::memory_order_relaxed));
     flush_slot_timing_counters();
     //Assuming only 1 TX queue for the moment
     print_divider(opt_num_cells);
@@ -803,6 +934,25 @@ int RU_Emulator::finalize()
     print_divider(opt_num_cells);
     ul_u_srs_packet_stats.flush_counters(opt_num_cells, ULUPacketCounterType::ULU_SRS);
     print_divider(opt_num_cells);
+    ul_u_ulpia_packet_stats.flush_counters(opt_num_cells, ULUPacketCounterType::ULU_ULPIA);
+    print_divider(opt_num_cells);
+    if(ulpi_a_cfg_.sinr_reporting_enabled)
+    {
+        ul_c_st9_packet_stats.flush_counters(opt_num_cells, ULUPacketCounterType::ULC_TX_ST9);
+        // The table counts sent messages only; the RU warns once for the first miss.
+        re_cons("ULPI-A ST9 messages not sent (no TV SINR, no C-plane flow, or not built/prepared): {}",
+                ulpi_diags_.st9_not_sent.load(std::memory_order_relaxed));
+        print_divider(opt_num_cells);
+    }
+    if(ulpi_a_cfg_.st10_reports.any())
+    {
+        ul_c_st10_packet_stats.flush_counters(opt_num_cells, ULUPacketCounterType::ULC_TX_ST10);
+        re_cons("ULPI-A ST10 messages not sent (no C-plane flow, or not built/prepared): {}; sent with "
+                "invalid values (UE matched no TV PDU): {}",
+                ulpi_diags_.st10_not_sent.load(std::memory_order_relaxed),
+                ulpi_diags_.st10_no_tv_values.load(std::memory_order_relaxed));
+        print_divider(opt_num_cells);
+    }
 
     char buffer[MAX_PRINT_LOG_LENGTH];
     int buffer_index;
@@ -922,6 +1072,7 @@ int RU_Emulator::finalize()
     re_cons("\tdl_u_plane_window_size: {}", oran_timing_info.dl_u_plane_window_size);
     re_cons("\tul_u_plane_tx_offset: {}", oran_timing_info.ul_u_plane_tx_offset);
     re_cons("\tul_u_plane_tx_offset_srs: {}", oran_timing_info.ul_u_plane_tx_offset_srs);
+    re_cons("\tul_u_plane_tx_offset_ulpia: {}", oran_timing_info.ul_u_plane_tx_offset_ulpia);
 
 
     re_cons("Finalizing...");
@@ -1092,6 +1243,23 @@ void RU_Emulator::generate_throughput_log(char* buffer, uint64_t seconds_count)
 
 void RU_Emulator::generate_results_log(struct dl_tv_object& tv_object)
 {
+    if(opt_mlbfw && &tv_object == &bfw_dl_object)
+    {
+        for(int cell = 0; cell < opt_num_cells; ++cell)
+        {
+            const auto summary = mlbf_mi_validators_[cell]->finish();
+            const bool pass = summary.expected > 0 && summary.completed == summary.expected &&
+                summary.failed == 0 && summary.missing == 0 && summary.errors == 0 &&
+                ru::mlbf::passes(summary.worst_loss_pct);
+            const double average_us = summary.completed == 0 ? 0.0 :
+                static_cast<double>(summary.scoring_ns) / static_cast<double>(summary.completed) / 1000.0;
+            re_cons("MLBF_MI_SUMMARY version=1 cell={} reference=uncompressed expected={} completed={} failed={} missing={} errors={} duplicates={} worst_loss_pct={:.9f} mean_scoring_us={:.3f} max_scoring_us={:.3f} mi_evaluations={} cache_hits={} first_slot_us={} last_slot_us={} result={}",
+                    cell, summary.expected, summary.completed, summary.failed, summary.missing, summary.errors,
+                    summary.duplicates, summary.worst_loss_pct, average_us,
+                    static_cast<double>(summary.max_scoring_ns) / 1000.0, summary.mi_evaluations, summary.cache_hits,
+                    summary.first_slot * opt_tti_us, summary.last_slot * opt_tti_us, pass ? "PASS" : "FAIL");
+        }
+    }
     char buffer[MAX_PRINT_LOG_LENGTH];
     int buffer_index;
     if (opt_dlc_tb == RE_DISABLED)

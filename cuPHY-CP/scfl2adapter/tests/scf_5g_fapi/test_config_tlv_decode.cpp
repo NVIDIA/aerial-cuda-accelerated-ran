@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <vector>
 
 using scf_5g_fapi::decode_reconfig_tlvs;
 
@@ -93,7 +94,8 @@ TEST(ConfigTlvDecode, DecodesReconfigSubsetAndDbtFlag)
      .add<uint8_t>(CONFIG_TLV_VENDOR_DIGITAL_BEAM_TABLE_PDU, 0);
 
     nv::cell_update_config out{};
-    const bool dbt_present = decode_reconfig_tlvs(b.msg(), out);
+    std::vector<const scf_fapi_tl_t*> dbt_tlvs;
+    const bool dbt_present = decode_reconfig_tlvs(b.msg(), out, &dbt_tlvs);
 
     EXPECT_EQ(out.carrier_config_.dl_bandwidth, 273);
     EXPECT_EQ(out.carrier_config_.ul_bandwidth, 106);
@@ -106,6 +108,9 @@ TEST(ConfigTlvDecode, DecodesReconfigSubsetAndDbtFlag)
     EXPECT_EQ(out.prach_config_.root_sequence[0].k1,                   2);
     EXPECT_EQ(out.prach_config_.root_sequence[0].zero_conf,            11);
     EXPECT_TRUE(dbt_present);
+    ASSERT_EQ(dbt_tlvs.size(), 1u);
+    ASSERT_NE(dbt_tlvs[0], nullptr);
+    EXPECT_EQ(dbt_tlvs[0]->tag, CONFIG_TLV_VENDOR_DIGITAL_BEAM_TABLE_PDU);
 }
 
 // Absent DBT-PDU TLV -> returns false.
@@ -115,10 +120,39 @@ TEST(ConfigTlvDecode, NoDbtTlvLeavesFlagFalse)
     b.add<uint16_t>(CONFIG_TLV_PHY_CELL_ID, 7);
 
     nv::cell_update_config out{};
-    const bool dbt_present = decode_reconfig_tlvs(b.msg(), out);
+    std::vector<const scf_fapi_tl_t*> dbt_tlvs;
+    const bool dbt_present = decode_reconfig_tlvs(b.msg(), out, &dbt_tlvs);
 
     EXPECT_EQ(out.cell_config_.phy_cell_id, 7);
     EXPECT_FALSE(dbt_present);
+    EXPECT_TRUE(dbt_tlvs.empty());
+}
+
+// Multiple inline DBT-PDU TLVs -> every header is captured, in message order.
+// The initial-CONFIG path appends one payload per TLV; the reconfig capture
+// must see the same multi-PDU shape instead of only the last header.
+TEST(ConfigTlvDecode, MultipleDbtTlvsAllCaptured)
+{
+    ConfigRequestBuilder b;
+    b.add<uint8_t>(CONFIG_TLV_VENDOR_DIGITAL_BEAM_TABLE_PDU, 0x11)
+     .add<uint16_t>(CONFIG_TLV_PHY_CELL_ID, 7)  // interleaved non-DBT TLV
+     .add<uint8_t>(CONFIG_TLV_VENDOR_DIGITAL_BEAM_TABLE_PDU, 0x22)
+     .add<uint8_t>(CONFIG_TLV_VENDOR_DIGITAL_BEAM_TABLE_PDU, 0x33);
+
+    nv::cell_update_config out{};
+    std::vector<const scf_fapi_tl_t*> dbt_tlvs;
+    const bool dbt_present = decode_reconfig_tlvs(b.msg(), out, &dbt_tlvs);
+
+    EXPECT_TRUE(dbt_present);
+    ASSERT_EQ(dbt_tlvs.size(), 3u);
+    for (const auto* tlv : dbt_tlvs) {
+        ASSERT_NE(tlv, nullptr);
+        EXPECT_EQ(tlv->tag, CONFIG_TLV_VENDOR_DIGITAL_BEAM_TABLE_PDU);
+    }
+    // Message order: first payload byte distinguishes the three TLVs.
+    EXPECT_EQ(dbt_tlvs[0]->AsValue<uint8_t>(), 0x11);
+    EXPECT_EQ(dbt_tlvs[1]->AsValue<uint8_t>(), 0x22);
+    EXPECT_EQ(dbt_tlvs[2]->AsValue<uint8_t>(), 0x33);
 }
 
 // Two root-sequence groups: PRACH_ROOT_SEQ_INDEX advances the fd-occasion index
@@ -139,3 +173,45 @@ TEST(ConfigTlvDecode, MultipleRootSequenceGroupsIndexIndependently)
     EXPECT_EQ(out.prach_config_.root_sequence[1].seq_index,            20);
     EXPECT_EQ(out.prach_config_.root_sequence[1].number_root_sequence, 2);
 }
+
+// TLVs outside the reconfigurable subset are ignored. The reconfigurable fields
+// apply whether they come before or after them.
+TEST(ConfigTlvDecode, TddTlvsAreIgnored)
+{
+    ConfigRequestBuilder b;
+    b.add<uint16_t>(CONFIG_TLV_DL_BANDWIDTH, 100)
+     .add<uint8_t>(CONFIG_TLV_TDD_PERIOD, 6)
+     .add<uint8_t>(CONFIG_TLV_SLOT_CONFIG, 0)
+     .add<uint16_t>(CONFIG_TLV_PHY_CELL_ID, 9);
+
+    nv::cell_update_config out{};
+    out.carrier_config_.ul_bandwidth = 106;
+    EXPECT_FALSE(decode_reconfig_tlvs(b.msg(), out));
+    EXPECT_EQ(out.carrier_config_.dl_bandwidth, 100);
+    EXPECT_EQ(out.carrier_config_.ul_bandwidth, 106);
+    EXPECT_EQ(out.cell_config_.phy_cell_id, 9);
+}
+
+namespace {
+
+struct DbtStoreErrorCase {
+    nv::DbtPduError error;
+    scf_fapi_error_codes_t expected;
+};
+
+class DbtStoreErrorCode : public ::testing::TestWithParam<DbtStoreErrorCase> {};
+
+TEST_P(DbtStoreErrorCode, ReportsTheCauseInConfigResponse)
+{
+    EXPECT_EQ(scf_5g_fapi::dbt_store_error_code(GetParam().error), GetParam().expected);
+}
+
+// A malformed DBT PDU is a configuration error; only an unknown beam ID keeps BEAM_ID_OUT_OF_RANGE.
+INSTANTIATE_TEST_SUITE_P(
+    Causes, DbtStoreErrorCode,
+    ::testing::Values(DbtStoreErrorCase{nv::DbtPduError::TooShort, SCF_ERROR_CODE_MSG_INVALID_CONFIG},
+                      DbtStoreErrorCase{nv::DbtPduError::Truncated, SCF_ERROR_CODE_MSG_INVALID_CONFIG},
+                      DbtStoreErrorCase{nv::DbtPduError::BeamIdOutOfRange, SCF_ERROR_CODE_BEAM_ID_OUT_OF_RANGE},
+                      DbtStoreErrorCase{nv::DbtPduError::NoFronthaul, SCF_ERROR_CODE_MSG_UNINSTANTIATED_PHY}));
+
+} // namespace

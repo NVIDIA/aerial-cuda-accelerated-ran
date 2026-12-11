@@ -1,0 +1,128 @@
+{
+  "case_identity": "pusch-performance:7912",
+  "source_revision": "1a26deb20912426e54fdc8609f6808eabc72c711",
+  "configuration": {
+    "case_table_row": {
+      "caseNum": 7912,
+      "frc": "L1T1M00B273",
+      "channel": "TDLA30-10-Low",
+      "requiredSNR": 0.0,
+      "CFO": 0,
+      "delay": 0,
+      "slotIdx": 0,
+      "nAnt": 1
+    },
+    "carrier": {
+      "mu": 1,
+      "N_grid_size_mu": 273,
+      "N_ID_CELL": 41,
+      "Nant_gNB": 4,
+      "Nant_UE": 1,
+      "f_samp": 122880000.0,
+      "T_samp": 8.138020833333334e-09
+    },
+    "pusch": {
+      "pduBitmap": 1,
+      "BWPSize": 273,
+      "BWPStart": 0,
+      "RNTI": 46,
+      "mcsIndex": 0,
+      "mcsTable": 1,
+      "rvIndex": 0,
+      "TransformPrecoding": 1,
+      "dataScramblingId": 41,
+      "nrOfLayers": 1,
+      "portIdx": 0,
+      "DmrsSymbPos": [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
+      "dmrsConfigType": 0,
+      "DmrsScramblingId": 41,
+      "puschIdentity": 0,
+      "SCID": 0,
+      "numDmrsCdmGrpsNoData": 2,
+      "resourceAlloc": 1,
+      "rbStart": 0,
+      "rbSize": 273,
+      "StartSymbolIndex": 0,
+      "NrOfSymbols": 14,
+      "prcdBf": 0,
+      "I_LBRM": 0,
+      "maxLayers": 4,
+      "maxQm": 8,
+      "n_PRB_LBRM": 273,
+      "idxUE": 0,
+      "idxUeg": 0,
+      "alphaScaling": 3,
+      "betaOffsetHarqAck": 0,
+      "betaOffsetCsi1": 0,
+      "betaOffsetCsi2": 0,
+      "groupOrSequenceHopping": 0
+    },
+    "channel": {
+      "type": "TDLA30-10-Low",
+      "SNR": 0.0,
+      "CFO": 0.0,
+      "delay": 0.0,
+      "gain": 1.0,
+      "model_source": "custom"
+    },
+    "simulation": {
+      "N_frame": 1,
+      "N_slot_run": 0,
+      "timeDomainSim": 1,
+      "puschHARQ": {
+        "EnableAutoHARQ": 1,
+        "MinTransmissions": 1,
+        "MaxTransmissions": 4,
+        "rvTable": [0, 2, 3, 1]
+      },
+      "normalize_pusch_tx_power_over_layers": 1,
+      "UL_Rx_power_scaling_dB": 0.0,
+      "fp16AlgoSel": 2,
+      "enable_get_genie_channel_matrix": 1,
+      "alg": {
+        "ChEst_alg_selector": 1,
+        "ChEst_MMSE_w_delay_and_spread_est_opt": 2,
+        "enableIrc": 1,
+        "TdiMode": 1,
+        "enableCfoEstimation": 1,
+        "enableCfoCorrection": 1,
+        "enableToEstimation": 1,
+        "enableToCorrection": 0,
+        "LDPC_maxItr": 10,
+        "LDPC_enableEarlyTerm": 0,
+        "LDPC_flags": 2,
+        "enableRssiMeas": 1,
+        "enableSinrMeas": 1,
+        "enable_get_genie_meas": 1
+      }
+    },
+    "rng": {
+      "family": "threefry",
+      "seed": 7912,
+      "configuration_offset": 69,
+      "ul_phase_offset": 69,
+      "dl_phase_offset": 4677,
+      "first_payload_offset": 9285,
+      "first_noise_seed": 0,
+      "first_noise_offset": 0,
+      "first_noise_uniform_count": 491520
+    }
+  },
+  "metadata": {
+    "test_version": "38.104.v16.4",
+    "configuration_asset": "lls/test/data/testPerformance_pusch_cfg.json",
+    "configuration_asset_sha256": "de04925df6687484169cf2bd957912aba7bed1adbf2f9fe3d379b46b965fdd77",
+    "source_path": "lls/test/testPerformance_pusch.py",
+    "oracle_result": {
+      "frames": 1,
+      "code_blocks": 60,
+      "code_block_errors": 0,
+      "transport_blocks": 20,
+      "transport_block_errors": 0,
+      "timing_error_microseconds": 0.02,
+      "sinr_error_db": 1.05,
+      "post_eq_sinr_error_db": 1.07,
+      "channel_estimation_nmse_db": -11.07
+    }
+  }
+}

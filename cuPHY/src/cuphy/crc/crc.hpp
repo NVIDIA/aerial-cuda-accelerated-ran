@@ -22,8 +22,14 @@
 
 namespace crc
 {
-const uint32_t     WARP_SIZE                      = 32;
-const uint32_t     GLOBAL_BLOCK_SIZE              = 128;
+const uint32_t     WARP_SIZE                        = 32;
+const uint32_t     GLOBAL_BLOCK_SIZE                = 128;
+const uint32_t     PDSCH_TB_THREADS_PER_CTA         = 128;
+const uint32_t     PDSCH_TB_WORDS_PER_THREAD        = 4;
+const uint32_t     PDSCH_ALIGNED_CB_WARPS_PER_BLOCK = 4;
+const uint32_t     PDSCH_ALIGNED_CB_THREADS_PER_CTA = PDSCH_ALIGNED_CB_WARPS_PER_BLOCK * WARP_SIZE;
+static_assert(PDSCH_ALIGNED_CB_THREADS_PER_CTA <= 1024, "PDSCH aligned CRC CTA exceeds the CUDA thread-block limit");
+const uint32_t     PDSCH_GENERAL_CB_THREADS_PER_CTA = 96;
 const uint64_t     MAX_PTABLE_SIZE                = MAX_WORDS_PER_TRANSPORT_BLOCK * 32;
 const uint64_t     MAX_LARGE_RADIX_TABLE_SIZE     = MAX_WORDS_PER_TRANSPORT_BLOCK / 100;
 const uint32_t     G_CRC_24_A                     = 0x01864CFB;

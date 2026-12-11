@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import os
+import shlex
 import numpy as np
 import subprocess
 from .parse_power import parse_power
@@ -108,6 +109,8 @@ def run(args, mig, mig_gpu, command, vectors, mode, target, k, actual):
                 else:
                     buffer = system.split(args.cfld)[0].strip().split()
                     env = {}
+                    if os.environ.get("ENABLE_ML_BFW_MI") == "1":
+                        env["ENABLE_ML_BFW_MI"] = "1"
                     cmd_prefix_tokens = []
 
                     for itm in buffer:
@@ -124,7 +127,7 @@ def run(args, mig, mig_gpu, command, vectors, mode, target, k, actual):
                     ofile = open(stdout, "w")
 
                     try:
-                        mproc = subprocess.Popen(cmd.split(), env=env, stdout=ofile)
+                        mproc = subprocess.Popen(shlex.split(cmd), env=env, stdout=ofile)
                         mproc.wait(600)  # time out for 10 minutes. Note: this incldues setup and run time. It should be increased with higher cell count
                     except subprocess.TimeoutExpired:
                         print("Timeout when running power measurement. Killing subprocess")
@@ -143,10 +146,11 @@ def run(args, mig, mig_gpu, command, vectors, mode, target, k, actual):
                 ifile.close()
                 os.remove("power.txt")
 
-                if mig is None:
-                    os.remove(f"buffer-{str(k).zfill(2)}.txt")
-                else:
-                    os.remove(f"buffer-{mig_gpu}-{str(k).zfill(2)}.txt")
+                if not args.is_save_buffers:
+                    if mig is None:
+                        os.remove(f"buffer-{str(k).zfill(2)}.txt")
+                    else:
+                        os.remove(f"buffer-{mig_gpu}-{str(k).zfill(2)}.txt")
 
                 results = parse_power(lines)
 

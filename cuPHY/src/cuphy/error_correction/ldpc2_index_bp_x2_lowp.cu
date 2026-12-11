@@ -182,34 +182,7 @@ namespace
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc2_BG1_index_bp_x2_lowp()
-// Low-p BG1 kernel (legacy tensor interface): min-sum core, reduced
 // register allocation, targeting 2 CTAs/SM.
-extern "C"
-__global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM_LOWP)
-void ldpc2_BG1_index_bp_x2_lowp(LDPC_kernel_params params, app_loc_t<1>::bg_desc_t bgdesc)
-{
-    extern __shared__ char smem[];
-
-    typedef lowp_kernel_config<ldpc2::LDPC_kernel_params> kernel_config_t;
-
-    kernel_config_t::llr_loader_t::load_sync(smem, params, blockIdx.x);
-
-    kernel_config_t::sched_t sched(smem,
-                                   params,
-                                   bgdesc,
-                                   static_cast<int>(__cvta_generic_to_shared(smem)),
-                                   threadIdx.x);
-    for(int iter = 0; iter < params.max_iterations; ++iter)
-    {
-        sched.do_iteration();
-    }
-
-    ldpc_dec_output_variable_loop(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    if(params.soft_out != nullptr)
-    {
-        ldpc_dec_soft_output(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    }
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc2_BG1_index_bp_x2_lowp_tb()
@@ -285,7 +258,7 @@ void ldpc2_BG1_index_bp_x2_lowp_tb(cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<1
 
 extern "C"
 __global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM_LOWP)
-void ldpc2_BG1_index_bp_x2_lowp_tb_no_accessories(cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<1>::bg_desc_t bgdesc)
+void ldpc2_BG1_index_bp_x2_lowp_tb_core(cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<1>::bg_desc_t bgdesc)
 {
     [[maybe_unused]] constexpr bool ENABLE_ACCESSORY_FEATURES = false;
     extern __shared__ char smem[];
@@ -364,11 +337,10 @@ index_bp_x2_lowp::index_bp_x2_lowp(ldpc::decoder& dec)
     const int MAX_SHMEM = dec.max_shmem_per_block_optin();
 
     typedef std::pair<const void*, int> func_attr_t;
-    std::array<func_attr_t, 3> func_attrs =
+    std::array<func_attr_t, 2> func_attrs =
     {
-        func_attr_t((const void*)ldpc2_BG1_index_bp_x2_lowp,    std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_SHMEM_LOWP)), MAX_SHMEM)),
         func_attr_t((const void*)ldpc2_BG1_index_bp_x2_lowp_tb, std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_SHMEM_LOWP)), MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG1_index_bp_x2_lowp_tb_no_accessories, std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_SHMEM_LOWP)), MAX_SHMEM))
+        func_attr_t((const void*)ldpc2_BG1_index_bp_x2_lowp_tb_core, std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_SHMEM_LOWP)), MAX_SHMEM))
     };
     for(func_attr_t f_a : func_attrs)
     {
@@ -380,56 +352,11 @@ index_bp_x2_lowp::index_bp_x2_lowp(ldpc::decoder& dec)
             throw cuphy_i::cuda_exception(e);
         }
     }
-    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_index_bp_x2_lowp);
     DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_index_bp_x2_lowp_tb);
 }
 
 ////////////////////////////////////////////////////////////////////////
 // index_bp_x2_lowp::decode()
-cuphyStatus_t index_bp_x2_lowp::decode(ldpc::decoder&                     dec,
-                                             LDPC_output_t&                     tDst,
-                                             const_tensor_pair&                 tLLR,
-                                             const cuphy_optional<tensor_pair>& optSoftOutputs,
-                                             const cuphyLDPCDecodeConfigDesc_t& config,
-                                             cudaStream_t                       strm)
-{
-    DEBUG_PRINTF("ldpc2::index_bp_x2_lowp::decode()\n");
-
-    cuphyDataType_t llrType = tLLR.first.get().type();
-    const int       NUM_CW  = tLLR.first.get().layout().dimensions[1];
-    dim3 grdDim(div_round_up(NUM_CW, 2));
-    dim3 blkDim(config.Z);
-
-    LDPC_kernel_params params(config, tLLR, tDst, optSoftOutputs);
-
-    cuphyStatus_t s = CUPHY_STATUS_NOT_SUPPORTED;
-
-    if((llrType == CUPHY_R_16F) &&
-       (config.BG == 1) &&
-       (config.num_parity_nodes <= LOWP_MAX_PARITY_BG1))
-    {
-        const app_loc_t<1>::bg_desc_t* bgdesc = app_loc_t<1>::get_bg_desc(params.Z);
-        if(!bgdesc) return CUPHY_STATUS_INTERNAL_ERROR;
-
-        const uint32_t SHMEM_SIZE = get_shmem_required(config.num_parity_nodes, config.Z);
-
-        DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_index_bp_x2_lowp, blkDim, SHMEM_SIZE);
-        ldpc2_BG1_index_bp_x2_lowp<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params, *bgdesc);
-        s = CUPHY_STATUS_SUCCESS;
-    }
-
-    if(CUPHY_STATUS_SUCCESS != s)
-    {
-        return s;
-    }
-
-#if CUPHY_DEBUG
-    cudaDeviceSynchronize();
-#endif
-    cudaError_t e = cudaGetLastError();
-    DEBUG_PRINTF("CUDA STATUS (%s:%i): %s\n", __FILE__, __LINE__, cudaGetErrorString(e));
-    return (e == cudaSuccess) ? CUPHY_STATUS_SUCCESS : CUPHY_STATUS_INTERNAL_ERROR;
-}
 
 ////////////////////////////////////////////////////////////////////////
 // index_bp_x2_lowp::decode_tb()
@@ -462,23 +389,12 @@ cuphyStatus_t index_bp_x2_lowp::decode_tb(ldpc::decoder&               dec,
         if(bgdesc && (static_cast<int>(SELECTED_SHMEM_SIZE) * 2 <= dec.max_shmem_per_block_optin()))
         {
             DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_index_bp_x2_lowp_tb, blkDim, SHMEM_SIZE);
-            LDPC_LAUNCH_TB_KERNEL_X2(ldpc2_BG1_index_bp_x2_lowp_tb, decodeDesc.config.flags,
+            s = LDPC_LAUNCH_TB_KERNEL_X2(ldpc2_BG1_index_bp_x2_lowp_tb, decodeDesc.config.flags,
                 grdDim, blkDim, TB_SHMEM_SIZE, strm, decodeDesc, *bgdesc);
-            s = CUPHY_STATUS_SUCCESS;
         }
     }
 
-    if(CUPHY_STATUS_SUCCESS != s)
-    {
-        return s;
-    }
-
-#if CUPHY_DEBUG
-    cudaDeviceSynchronize();
-#endif
-    cudaError_t e = cudaGetLastError();
-    DEBUG_PRINTF("CUDA STATUS (%s:%i): %s\n", __FILE__, __LINE__, cudaGetErrorString(e));
-    return (e == cudaSuccess) ? CUPHY_STATUS_SUCCESS : CUPHY_STATUS_INTERNAL_ERROR;
+    return LDPC_DEBUG_SYNC(s);
 }
 
 ////////////////////////////////////////////////////////////////////////

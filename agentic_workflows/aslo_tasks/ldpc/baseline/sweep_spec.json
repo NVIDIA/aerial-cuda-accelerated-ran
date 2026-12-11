@@ -1,0 +1,18 @@
+{
+  "_comment": "Canonical sweep spec for the GH200 (sm90 / Hopper H100) algo-103 task, against the cuPHY tree this task ships in (ACAR 26.3). Single config: BG1 / Z=384 / mb=4, QPSK, fp16 LLRs, punctured, 10 BP iterations, decoded by the EXPLICIT point kernel index 103 (LDPC_ALGO_BG1_Z384_P4_X2, ldpc2::bg1_z384_p4_x2; 'algo': 103 -> -a 103; dispatcher bypassed). Mirrors `cuphy_ex_ldpc -Z 384 -p 4 -g 1 -P -f fp16 -a 103 -n 10`. The forced index pins the scored kernel: in this tree the transport-block dispatcher (choose_band_algo_tb in ldpc.cpp) also picks 103 for this config, but forcing it keeps the scored kernel fixed whatever the dispatcher does, so a candidate cannot score by rerouting the config. Algo 103 is registered for compute capability 8.0, 8.6, 8.9, 9.0, 10.0 and 12.x in ldpc.cpp; its can_decode_config accepts only BG1/Kb22/Z384/p4 fp16. It declares CUPHY_LDPC_ALGO_REQUIRES_PUNCTURED_INPUT, so 'puncture': true (-P) is mandatory -- cuphy_ex_ldpc refuses -a 103 without -P, and the kernel never loads V0/V1. Algo 103 was itself produced by an earlier ASLO run of this task against algo 56; it is the fastest kernel in this tree for this config (ldpc.cpp: ~19% over the general band kernel that also covers it; measured on 26.3 at the operating point: algo 201 70.2 us and algo 62 220.3 us vs 57.4 us), so there is no faster in-tree body to transplant. NO 'modulation' key => QPSK (the benchmark default); NO 'bicm' -- this tree's cuphy_ex_ldpc has no --bicm option and the harness raises if a config sets it; NO 'tb' -- the benchmark has only the transport-block interface ('-b' is deprecated) and the harness raises if a config sets it. 'snr_hint' seeds the calibration bracket near the QPSK cliff for this rate-0.92 config (the ACAR 26.2.0 calibration of algo 103: BLER 0.5 @ 6.673, 0.1 @ 6.861, 1e-2 @ 7.002, 1e-3 @ 7.084, 1e-4 @ 7.166 dB). The whole five-target waterfall spans ~0.5 dB, so calibration steps must be fine (<=0.05 dB) or they will jump the cliff. find_operating_points.py reads this spec (globals + config list, NO snr_grid), calibrates against the pristine baseline on the SAME kernel, and GENERATES eval/configs/sweep.json. Edit here, then re-run baseline/find_operating_points.sh (--freeze to promote) and re-freeze the baseline. w_fill = gpu_num_sm * wave_multiplier is resolved at baseline-freeze time. The quality gate is purely relative (candidate BLER <= baseline BLER * (1 + quality_tolerance) at every gated SNR; BER is recorded, not gated). find_operating_points.py measures with quality_min_block_errors / quality_max_block_cnt / quality_w from this spec and refuses to emit sweep.json unless every gated point's measured BLER * quality_max_block_cnt >= quality_min_block_errors, so each gated baseline point is error-limited. quality_max_block_cnt = 1e7 leaves 2x headroom over the 1e-4 gate; error-limited points stop at quality_min_block_errors, so the cap only lengthens runs for candidates better than ~5e-5 at the deepest point.",
+
+  "operating_bler_target": 0.1,
+  "quality_min_block_errors": 500,
+  "quality_max_block_cnt": 10000000,
+  "quality_w": 384,
+  "timing_num_runs": 100,
+  "wave_multiplier": 8,
+  "quality_tolerance": 0.20,
+
+  "targets": [0.5, 0.1, 0.01, 0.001, 0.0001],
+  "gate_bler_threshold": 0.0001,
+
+  "configs": [
+    {"id": "BG1_Z384_mb4_algo103", "bg": 1, "Z": 384, "mb": 4, "fp16": true, "puncture": true, "num_iter": 10, "algo": 103, "snr_hint": 6.86, "note": "QPSK rate-0.92 BG1 over the TB interface, forced BG1/Z384/p4 point kernel algo103 at 10 BP iterations; the kernel this task improves in place"}
+  ]
+}

@@ -104,6 +104,11 @@ base.add_argument(
     dest="is_mac_combine",
     help="Internal",
 )
+base.add_argument(
+    "--no_mac_constraint",
+    action="store_true",
+    help="Omit constraint lines and legend entries from MAC and MAC2 subplots",
+)
 base.add_argument(    
     "--short_legend",
     action="store_true",
@@ -132,6 +137,13 @@ base.add_argument(
     dest="mac_title",
     default=None,
     help="Custom title for the MAC subplot",
+)
+base.add_argument(
+    "--cuphy_title_suffix",
+    type=str,
+    dest="cuphy_title_suffix",
+    default=None,
+    help="Text appended to every non-MAC (cuPHY) subplot title",
 )
 def _png_path(value: str) -> str:
     if not value.endswith(".png"):
@@ -323,7 +335,7 @@ for kidx, ikey in enumerate(data.keys()):
     mMIMO_pattern = (data[ikey]['testConfig']['pattern'] == "dddsuudddd_mMIMO")
     if not constraints:
         constraints   = data[ikey]['constraints']  # only read constraint from the first cell setting
-    else: # compare if constaints are the same for comparison
+    else: # compare if constraints are the same for comparison
         all_keys = (set(constraints) | set(data[ikey]['constraints'])) - {'MAC'}
         diff = {k: (constraints.get(k), data[ikey]['constraints'].get(k))
                 for k in all_keys if constraints.get(k) != data[ikey]['constraints'].get(k)}
@@ -337,7 +349,7 @@ for kidx, ikey in enumerate(data.keys()):
 
         if trace_type is not None:
             # currently PUSCH1 and PUSCH2 are always separated
-            # PUCC1 and PUCCH2 are separate only in new mMIMO pattern due to different budget
+            # PUCCH1 and PUCCH2 are separate only in new mMIMO pattern due to different budget
             ul_cells = data[ikey][key[kidx]].get("PUSCH1", [])
             
             ul_cells_subslotProc = data[ikey][key[kidx]].get("PUSCH1_SUBSLOT_PROC", [])
@@ -358,7 +370,7 @@ for kidx, ikey in enumerate(data.keys()):
         
             cul_cells2 = data[ikey][key[kidx]].get("PUCCH2", [])
 
-            cul_cells = cul_cells1 + cul_cells2 # compbine PUCCH
+            cul_cells = cul_cells1 + cul_cells2 # combine PUCCH
         else:
             ul_cells = data[ikey][key[kidx]].get("Total", [])
             if len(ul_cells) == 0:
@@ -433,7 +445,7 @@ for kidx, ikey in enumerate(data.keys()):
     
     if usecase != "F01" and len(dlbfw_buffer) > 0:
         
-        if mMIMO_pattern: # no need to combine PDCCH + CSI-RS
+        if mMIMO_pattern: # no need to combine PDSCH + DLBFW
             
             latency_to_cdf(ikey, dl_cells, "PDSCH", channels)
             latency_to_cdf(ikey, dlbfw_buffer, "DLBFW", channels)
@@ -610,6 +622,12 @@ else:
 for idx, key in enumerate(list(channels.keys())):
 
     local_legend = []
+    is_mac_channel = key in (
+        "MAC", "MAC_heavy", "MAC_light", "MAC2", "MAC2_heavy", "MAC2_light"
+    )
+    show_constraint = not is_mac_channel or (
+        not args.no_mac_constraint and key.split("_", 1)[0] in constraints
+    )
 
     plt.subplot(rows, cols, idx + 1)
 
@@ -755,7 +773,7 @@ for idx, key in enumerate(list(channels.keys())):
             plt.title("PDSCH+DLBFW")
         else:
             plt.title(f"{usecase}: PDSCH+DLBFW")
-        plt.vlines(constraints["PDSCh+DLBFW"], 0, 1, color="k")
+        plt.vlines(constraints["PDSCH+DLBFW"], 0, 1, color="k")
 
     elif key == "PDCCH":
         if usecase == "F01":
@@ -831,9 +849,9 @@ for idx, key in enumerate(list(channels.keys())):
 
     elif key == "SRS2":
         if args.is_disable_uc:
-            plt.title("SRS1")
+            plt.title("SRS2")
         else:
-            plt.title(f"{usecase}: SRS1")
+            plt.title(f"{usecase}: SRS2")
         plt.vlines(constraints["SRS2"], 0, 1, color="k")
 
     elif key == "SSB":
@@ -857,7 +875,8 @@ for idx, key in enumerate(list(channels.keys())):
             plt.title("MAC")
         else:
             plt.title(f"{usecase}: MAC")
-        plt.vlines(constraints["MAC"], 0, 1, color="k")
+        if show_constraint:
+            plt.vlines(constraints["MAC"], 0, 1, color="k")
         
     elif key == "MAC_heavy":
         if args.mac_title:
@@ -866,7 +885,8 @@ for idx, key in enumerate(list(channels.keys())):
             plt.title("MAC_heavy")
         else:
             plt.title(f"{usecase}: MAC_heavy")
-        plt.vlines(constraints["MAC"], 0, 1, color="k")
+        if show_constraint:
+            plt.vlines(constraints["MAC"], 0, 1, color="k")
 
     elif key == "MAC_light":
         if args.mac_title:
@@ -875,33 +895,38 @@ for idx, key in enumerate(list(channels.keys())):
             plt.title("MAC_light")
         else:
             plt.title(f"{usecase}: MAC_light")
-        plt.vlines(constraints["MAC"], 0, 1, color="k")
+        if show_constraint:
+            plt.vlines(constraints["MAC"], 0, 1, color="k")
 
     elif key == "MAC2":
         if args.is_disable_uc:
             plt.title("MAC2")
         else:
             plt.title(f"{usecase}: MAC2")
-        plt.vlines(constraints["MAC2"], 0, 1, color="k")
+        if show_constraint:
+            plt.vlines(constraints["MAC2"], 0, 1, color="k")
 
     elif key == "MAC2_heavy":
         if args.is_disable_uc:
             plt.title("MAC2_heavy")
         else:
             plt.title(f"{usecase}: MAC2_heavy")
-        plt.vlines(constraints["MAC2"], 0, 1, color="k")
+        if show_constraint:
+            plt.vlines(constraints["MAC2"], 0, 1, color="k")
 
     elif key == "MAC2_light":
         if args.is_disable_uc:
             plt.title("MAC2_light")
         else:
             plt.title(f"{usecase}: MAC2_light")
-        plt.vlines(constraints["MAC2"], 0, 1, color="k")
+        if show_constraint:
+            plt.vlines(constraints["MAC2"], 0, 1, color="k")
         
     else:
         raise NotImplementedError
 
-    local_legend.append("Constraint")
+    if show_constraint:
+        local_legend.append("Constraint")
     plt.legend(local_legend)
 
     plt.grid(True)
@@ -988,6 +1013,12 @@ if not args.is_short_title and _tc:
             _suffix_parts.append(f"Prio {_prio[_pk]}")
         if _suffix_parts:
             ax.set_title(f"{_title}, {', '.join(_suffix_parts)}", fontsize=10)
+
+if args.cuphy_title_suffix:
+    for ax in fig.get_axes():
+        title = ax.get_title()
+        if title and "MAC" not in title:
+            ax.set_title(f"{title}, {args.cuphy_title_suffix}", fontsize=10)
 
 time = datetime.datetime.now()
 buffer = "_".join([str(time.year), str(time.month).zfill(2), str(time.day).zfill(2)])

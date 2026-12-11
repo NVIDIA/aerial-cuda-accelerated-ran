@@ -47,6 +47,13 @@ emit_onnx: true
 # is present the PDF is skipped with a warning (the other artifacts are fine).
 emit_pdf: true
 
+# Write <name>.mlp next to each .pt: the same network as a multilayer perceptron
+# file for the cumacAiranInference engines (direct CUDA and TensorRT), run with:
+#   ./cumacAiranSubcontext -c <output_dir>/<name>.infConfig.yaml -b cuda -m <output_dir>/<name>.mlp
+# Needs NumPy. Not written for a model with obs_normalize (its clamp has no MLP
+# file equivalent).
+emit_mlp: true
+
 # Defaults applied to every model unless the model entry overrides the key.
 defaults:
   # Fold a (randomized) running-observation normalizer into the saved graph.

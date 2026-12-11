@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -146,7 +146,20 @@ static int convert_pcap(FILE* record_file, FILE* pcap_file, long start, long end
 
     NVLOGI(TAG, "%s: start=0x%lX end=0x%lX", __func__, start, end);
 
-    int32_t max_record_size = sizeof(record_t) + max_msg_size + max_data_size + 4;
+    // max_msg_size and max_data_size can come from untrusted shared memory. Compute the limit in 64 bits
+    // (no overflow, no unsigned wrap-around) and never allow a record larger than the allocated buffer,
+    // whatever the configuration says.
+    const int64_t max_payload_size = MAX_SHMLOG_BUF_SIZE - (int64_t)sizeof(record_t) - (int64_t)sizeof(record->buf_size);
+    int64_t       max_record_calc  = (int64_t)sizeof(record_t) + (int64_t)max_msg_size + (int64_t)max_data_size + 4;
+    if(max_record_calc > MAX_SHMLOG_BUF_SIZE)
+    {
+        max_record_calc = MAX_SHMLOG_BUF_SIZE;
+    }
+    else if(max_record_calc < (int64_t)sizeof(record_t) + 4)
+    {
+        max_record_calc = (int64_t)sizeof(record_t) + 4;
+    }
+    const int32_t max_record_size = (int32_t)max_record_calc;
 
     long pos_forward = start;
     while(pos_forward + sizeof(record_t) < end)
@@ -175,7 +188,7 @@ static int convert_pcap(FILE* record_file, FILE* pcap_file, long start, long end
         }
 
         // Error check
-        if(record->buf_size <= 0 || record->buf_size > max_record_size - sizeof(record_t) - 4)
+        if(record->buf_size <= 0 || (int64_t)record->buf_size > (int64_t)max_record_size - (int64_t)sizeof(record_t) - 4 || (int64_t)record->buf_size > max_payload_size)
         {
             NVLOGI(TAG, "%s: error record: pos_forward=0x%lX record->buf_size=0x%X", __func__, pos_forward, record->buf_size);
             ret = -1;

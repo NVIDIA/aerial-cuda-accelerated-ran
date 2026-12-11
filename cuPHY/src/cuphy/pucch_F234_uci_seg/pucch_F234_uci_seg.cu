@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -41,9 +41,9 @@ __global__ void pucchF234UciSegKernel(pucchF234UciSegDynDescr_t* pDesc)
 
     perUciPrmsF234UciSeg_t PerUciPrms;
     if (isF2UCI) {
-        PerUciPrms = pDesc->F2PerUciPrmsArray[F2UciIdx];
+        PerUciPrms = pDesc->uciPrmsArray[F2UciIdx];
     } else {
-        PerUciPrms = pDesc->F3PerUciPrmsArray[F3UciIdx];
+        PerUciPrms = pDesc->uciPrmsArray[pDesc->nF2MaxUcis + F3UciIdx];
     }
 
     const uint16_t bitLenHarq               = PerUciPrms.bitLenHarq;
@@ -127,7 +127,7 @@ __global__ void pucchF234UciSegKernel(pucchF234UciSegDynDescr_t* pDesc)
     __syncthreads();
 }
 
-pucchF234UciSeg::pucchF234UciSeg()
+pucchF234UciSeg::pucchF234UciSeg(uint16_t nF2MaxUcis, uint16_t nF3MaxUcis) : m_nF2MaxUcis(nF2MaxUcis), m_nF3MaxUcis(nF3MaxUcis)
 {}
 
 void pucchF234UciSeg::kernelSelect(uint16_t                         nF2Ucis,
@@ -159,9 +159,12 @@ kernelNodeParamsDriver.extra                    = nullptr;
 kernelNodeParamsDriver.sharedMemBytes           = 0;
 }
 
-void pucchF234UciSeg::getDescrInfo(size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)
+
+void pucchF234UciSeg::getDescrInfo(uint16_t nF2MaxUcis, uint16_t nF3MaxUcis,
+                                     size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)
 {
-   dynDescrSizeBytes  = sizeof(pucchF234UciSegDynDescr_t);
+   dynDescrSizeBytes  = offsetof(pucchF234UciSegDynDescr_t, uciPrmsArray) +
+                       static_cast<size_t>(nF2MaxUcis + nF3MaxUcis) * sizeof(perUciPrmsF234UciSeg_t);
    dynDescrAlignBytes = alignof(pucchF234UciSegDynDescr_t);
 }
 
@@ -178,41 +181,56 @@ void pucchF234UciSeg::setup(uint16_t                         nF2Ucis,
                             cuphyPucchF234UciSegLaunchCfg_t* pLaunchCfg,
                             cudaStream_t                     strm)
 {
+    if(m_nF2MaxUcis < nF2Ucis)
+    {
+        nF2Ucis = m_nF2MaxUcis;
+    }
+    if(m_nF3MaxUcis < nF3Ucis)
+    {
+        nF3Ucis = m_nF3MaxUcis;
+    }
     pCpuDynDesc->nF2Ucis = nF2Ucis;
     pCpuDynDesc->nF3Ucis = nF3Ucis;
+    pCpuDynDesc->nF2MaxUcis = m_nF2MaxUcis;
 
     pCpuDynDesc->pUciPayloadsGpu = uciPayloadsGpu;
 
     for(int uciIdx = 0; uciIdx < nF2Ucis; ++uciIdx)
     {
-        pCpuDynDesc->F2PerUciPrmsArray[uciIdx].bitLenHarq               = F2UciPrms[uciIdx].bitLenHarq;
-        pCpuDynDesc->F2PerUciPrmsArray[uciIdx].bitLenSr                 = F2UciPrms[uciIdx].bitLenSr;
-        pCpuDynDesc->F2PerUciPrmsArray[uciIdx].bitLenCsiPart1           = F2UciPrms[uciIdx].bitLenCsiPart1;
-        pCpuDynDesc->F2PerUciPrmsArray[uciIdx].uciSeg1PayloadByteOffset = F2OutOffsetsCpu[uciIdx].uciSeg1PayloadByteOffset;
-        pCpuDynDesc->F2PerUciPrmsArray[uciIdx].harqPayloadByteOffset    = F2OutOffsetsCpu[uciIdx].harqPayloadByteOffset;
-        pCpuDynDesc->F2PerUciPrmsArray[uciIdx].srPayloadByteOffset      = F2OutOffsetsCpu[uciIdx].srPayloadByteOffset;
-        pCpuDynDesc->F2PerUciPrmsArray[uciIdx].csi1PayloadByteOffset    = F2OutOffsetsCpu[uciIdx].csi1PayloadByteOffset;
+        pCpuDynDesc->uciPrmsArray[uciIdx].bitLenHarq               = F2UciPrms[uciIdx].bitLenHarq;
+        pCpuDynDesc->uciPrmsArray[uciIdx].bitLenSr                 = F2UciPrms[uciIdx].bitLenSr;
+        pCpuDynDesc->uciPrmsArray[uciIdx].bitLenCsiPart1           = F2UciPrms[uciIdx].bitLenCsiPart1;
+        pCpuDynDesc->uciPrmsArray[uciIdx].uciSeg1PayloadByteOffset = F2OutOffsetsCpu[uciIdx].uciSeg1PayloadByteOffset;
+        pCpuDynDesc->uciPrmsArray[uciIdx].harqPayloadByteOffset    = F2OutOffsetsCpu[uciIdx].harqPayloadByteOffset;
+        pCpuDynDesc->uciPrmsArray[uciIdx].srPayloadByteOffset      = F2OutOffsetsCpu[uciIdx].srPayloadByteOffset;
+        pCpuDynDesc->uciPrmsArray[uciIdx].csi1PayloadByteOffset    = F2OutOffsetsCpu[uciIdx].csi1PayloadByteOffset;
     }
 
     for(int uciIdx = 0; uciIdx < nF3Ucis; ++uciIdx)
     {
-        pCpuDynDesc->F3PerUciPrmsArray[uciIdx].bitLenHarq               = F3UciPrms[uciIdx].bitLenHarq;
-        pCpuDynDesc->F3PerUciPrmsArray[uciIdx].bitLenSr                 = F3UciPrms[uciIdx].bitLenSr;
-        pCpuDynDesc->F3PerUciPrmsArray[uciIdx].bitLenCsiPart1           = F3UciPrms[uciIdx].bitLenCsiPart1;
-        pCpuDynDesc->F3PerUciPrmsArray[uciIdx].uciSeg1PayloadByteOffset = F3OutOffsetsCpu[uciIdx].uciSeg1PayloadByteOffset;
-        pCpuDynDesc->F3PerUciPrmsArray[uciIdx].harqPayloadByteOffset    = F3OutOffsetsCpu[uciIdx].harqPayloadByteOffset;
-        pCpuDynDesc->F3PerUciPrmsArray[uciIdx].srPayloadByteOffset      = F3OutOffsetsCpu[uciIdx].srPayloadByteOffset;
-        pCpuDynDesc->F3PerUciPrmsArray[uciIdx].csi1PayloadByteOffset    = F3OutOffsetsCpu[uciIdx].csi1PayloadByteOffset;
+        const uint16_t dstIdx = m_nF2MaxUcis + uciIdx;
+        pCpuDynDesc->uciPrmsArray[dstIdx].bitLenHarq               = F3UciPrms[uciIdx].bitLenHarq;
+        pCpuDynDesc->uciPrmsArray[dstIdx].bitLenSr                 = F3UciPrms[uciIdx].bitLenSr;
+        pCpuDynDesc->uciPrmsArray[dstIdx].bitLenCsiPart1           = F3UciPrms[uciIdx].bitLenCsiPart1;
+        pCpuDynDesc->uciPrmsArray[dstIdx].uciSeg1PayloadByteOffset = F3OutOffsetsCpu[uciIdx].uciSeg1PayloadByteOffset;
+        pCpuDynDesc->uciPrmsArray[dstIdx].harqPayloadByteOffset    = F3OutOffsetsCpu[uciIdx].harqPayloadByteOffset;
+        pCpuDynDesc->uciPrmsArray[dstIdx].srPayloadByteOffset      = F3OutOffsetsCpu[uciIdx].srPayloadByteOffset;
+        pCpuDynDesc->uciPrmsArray[dstIdx].csi1PayloadByteOffset    = F3OutOffsetsCpu[uciIdx].csi1PayloadByteOffset;
     }
 
     pucchF234UciSegKernelArgs_t& kernelArgs = m_kernelArgs;
 
     kernelArgs.pDynDescr = reinterpret_cast<pucchF234UciSegDynDescr_t*>(pGpuDynDesc);
 
-    // Optional descriptor copy to GPU memory
+    // Optional descriptor copy to GPU memory. Copy the full configured descriptor
+    // (header + F2 capacity + F3 capacity entries) so the F3 partition at
+    // [nF2MaxUcis..nF2MaxUcis+nF3Ucis) is always transferred, even when the
+    // current slot's nF2Ucis is below the configured F2 capacity.
     if(enableCpuToGpuDescrAsyncCpy)
     {
-        cudaMemcpyAsync(&pGpuDynDesc, &pCpuDynDesc, sizeof(pucchF234UciSegDynDescr_t), cudaMemcpyHostToDevice, strm);
+        const size_t descrBytes = offsetof(pucchF234UciSegDynDescr_t, uciPrmsArray) +
+                                 static_cast<size_t>(m_nF2MaxUcis + m_nF3MaxUcis) * sizeof(perUciPrmsF234UciSeg_t);
+        CUDA_CHECK(cudaMemcpyAsync(pGpuDynDesc, pCpuDynDesc, descrBytes, cudaMemcpyHostToDevice, strm));
     }
 
     // select kernel (includes launch geometry). Populate launchCfg.

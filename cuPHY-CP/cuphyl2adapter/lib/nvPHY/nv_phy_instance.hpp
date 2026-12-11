@@ -66,6 +66,11 @@ constexpr bool operator&(FapiSkip a, FapiSkip b) noexcept {
 class SlotMapDl;
 class SlotMapUl;
 
+namespace scf_5g_fapi
+{
+class L1LimitReport;
+}
+
 namespace nv
 {
 class PHY_module;
@@ -341,6 +346,20 @@ public:
                                             scf_fapi_error_codes_t,
                                             uint16_t,
                                             uint16_t) {}
+
+    /**
+     * @brief Send one ERROR.indication for the PDUs of one request that were
+     *        dropped for exceeding an L1 limit.
+     *
+     * @param[in] report Drops of this instance's cell in one request.
+     * @param[in] sfn    SFN of the request.
+     * @param[in] slot   Slot of the request.
+     * @note Default implementation is a no-op for PHY_instance types that do
+     *       not report L1-limit drops.
+     */
+    virtual void send_l1_limit_error_indication([[maybe_unused]] const scf_5g_fapi::L1LimitReport& report,
+                                                [[maybe_unused]] uint16_t sfn,
+                                                [[maybe_unused]] uint16_t slot) noexcept {}
 
     /**
      * @brief Reset PHY state for L2 reconnecting

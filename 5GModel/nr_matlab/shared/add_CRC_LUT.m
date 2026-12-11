@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -79,34 +79,79 @@ z = [z ; zeros(r,1)];
 
 %long division:
 
-if useCrcTable
-    z1 = reshape(z, 8, length(z)/8)';
-    v = 2.^[7:-1:0];
-    z2 = z1 * v';    
-    crc1 = uint32(0);               
-    for i = 1:n/8
-        byt = uint32(z2(i));
-        pos = bitshift(bitxor(crc1, bitshift(byt, r-8)), -(r-8));
-        crc1 = bitxor(mod(bitshift(crc1, 8), 2^r), crcTable(pos+1));
-    end
-    crc1 = dec2bin(crc1, r)-'0';
-    crc = crc1';
+% Pack all complete input bytes in one matrix operation.  CRC state updates
+% remain sequential by definition, but operate once per byte rather than once
+% per bit.  Generate the same 256-entry transition table locally when callers
+% do not provide the precomputed loadTable asset.
+nBytes = floor(n/8);
+if nBytes > 0
+    byteBits = reshape(logical(x(1:8*nBytes)),8,nBytes).';
+    bytes = uint32(double(byteBits) * (2.^(7:-1:0)).');
 else
-    z = logical(z);
-    g1 =logical(g(1+1:1+r)');
-    j = [1:r];
-    for i = 1 : n
-        if z(i)
-            z(i+j) = xor(z(i+j), g1);
+    bytes = zeros(0,1,'uint32');
+end
+if ~useCrcTable
+    crcTable = localCrcTable(g);
+end
+
+crc1 = uint32(0);
+mask = uint32(2^r - 1);
+for i = 1:nBytes
+    topByte = bitshift(crc1,-(r-8));
+    pos = bitxor(topByte,bytes(i));
+    crc1 = bitxor(bitand(bitshift(crc1,8),mask),uint32(crcTable(double(pos)+1)));
+end
+
+% Handle a non-byte-aligned suffix without padding or changing the CRC
+% convention used by the original polynomial long division.
+if 8*nBytes < n
+    polynomial = uint32(sum(double(g(2:end)) .* 2.^(r-1:-1:0)));
+    for i = 8*nBytes + 1 : n
+        feedback = xor(bitget(crc1,r) ~= 0,logical(x(i)));
+        crc1 = bitand(bitshift(crc1,1),mask);
+        if feedback
+            crc1 = bitxor(crc1,polynomial);
         end
     end
-    crc = z(end - r + 1 : end);
 end
+crc = logical(bitget(crc1,r:-1:1)).';
 
 %append crc:
 y = [x ; crc];
 
 %logical case:
 y = logical(y);
+
+end
+
+
+function table = localCrcTable(g)
+
+persistent tables
+r = length(g) - 1;
+key = sprintf('r%d_%s',r,char('0' + g));
+if ~isempty(tables) && isfield(tables,key)
+    table = tables.(key);
+    return;
+end
+
+mask = uint32(2^r - 1);
+polynomial = uint32(sum(double(g(2:end)) .* 2.^(r-1:-1:0)));
+table = zeros(256,1,'uint32');
+for value = 0:255
+    state = bitshift(uint32(value),r-8);
+    for bit = 1:8
+        feedback = bitget(state,r) ~= 0;
+        state = bitand(bitshift(state,1),mask);
+        if feedback
+            state = bitxor(state,polynomial);
+        end
+    end
+    table(value+1) = state;
+end
+if isempty(tables)
+    tables = struct();
+end
+tables.(key) = table;
 
 end

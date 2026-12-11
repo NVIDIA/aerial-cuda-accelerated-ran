@@ -1,0 +1,26 @@
+{
+    "F08 - PDSCH": {
+        "F08-PP-00": "TVnr_DLMIX_9905_PDSCH_gNB_CUPHY_s0p5.h5"
+    },
+    "F08 - PUSCH": {
+        "F08-PP-00": "TVnr_ULMIX_4548_PUSCH_gNB_CUPHY_s0p5.h5"
+    },
+    "F08 - PRACH": {
+        "F08-PP-00": "TVnr_ULMIX_4544_PRACH_gNB_CUPHY_s0p3.h5"
+    },
+    "F08 - PDCCH": {
+        "F08-PP-00": "TVnr_DLMIX_9696_PDCCH_gNB_CUPHY_s0p1.h5"
+    },
+    "F08 - PUCCH": {
+        "F08-PP-00": "TVnr_ULMIX_4566_PUCCH_F1_gNB_CUPHY_s0p18.h5"
+    },
+    "F08 - SSB": {
+        "F08-PP-00": "TVnr_DLMIX_9481_SSB_gNB_CUPHY_s0p1.h5"
+    },
+    "F08 - CSIRS": {
+        "F08-PP-00": "TVnr_DLMIX_10047_CSIRS_gNB_CUPHY_s0p2.h5"
+    },
+    "F08 - MAC": {
+        "F08-PP-00": "TV_cumac_F08-MC-CC-20PC_DL.h5"
+    }
+}

@@ -98,6 +98,7 @@ export RU_SSH_PASS="ru_password"
 
 ```bash
 export SRS_SLOT_LAG=13         # SRS slot lag for combined test (default: 13)
+export GPU_ID=0                # CUDA device for cuBB and cuMAC-CP apps (default: 0)
 export CUMAC_TASK_MASK=0xF     # Fallback task mask; --cumac_task overrides it per run
 export DUMP_SRS_SLOT_NUM=4     # SRS slots to dump in cubb-srs / ue-group (default: 4)
 export SHM_LEVEL=5             # nvlog shared-memory level (unset keeps YAML value)
@@ -153,6 +154,9 @@ Arguments:
                      Overrides CUMAC_TASK_MASK for this run. Default: 0xF.
                      E.g. --cumac_task 0x20
 
+  --gpu_id <index>   CUDA device index for cuBB and cuMAC-CP apps.
+                     Overrides GPU_ID for this run. Default: 0.
+
   -h / --help        Show full help and exit
 ```
 
@@ -172,7 +176,7 @@ Arguments:
 ./run_cumcp_cubb_test.sh "F08_1C_66c_BFP9_STT455000_EH_1P" 300 1 0 --cumac_task 0xF --test other
 ```
 
-`run_sanity.sh` passes `--cumac_task` on each cuMAC-CP command, so different
+`run_cubb_share.sh` passes `--cumac_task` on each cuMAC-CP command, so different
 task masks can be tested in one script without exporting and mutating
 `CUMAC_TASK_MASK` between runs.
 
@@ -186,19 +190,20 @@ task masks can be tested in one script without exporting and mutating
 |----------|-------------|---------|
 | `GNB_SERVER` | gNB / DU server hostname or IP | `dc7-gnb-001` |
 | `RU_SERVER` | RU server hostname or IP | `dc7-ru-001` |
-| `CUBB_HOST` | NFS path — must be identical on all hosts and inside containers | `/home/aerial/nfs` |
+| `CUBB_HOST` | Host-side SDK tree. Use its shared NFS path in shared mode or the corresponding host-local path in non-shared mode. | `/home/aerial/aerial_sdk` |
 | `HOST_CONFIG` | Platform string for `parse_test_config_params.sh` | `CG1_R750` |
 
-Valid `HOST_CONFIG` values: `CG1_R750` · `CG1_CG1` · `GL4_R750` · `SPRK_R750`
+Valid `HOST_CONFIG` values: `CG1_R750` · `CG1_CG1` · `CG1_LOOPBACK` ·
+`GL4_R750` · `SPRK_R750` · `SPRK_CG1` · `MGX1_MGX1`
 
 ### Optional
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `CUBB_SDK` | `/opt/nvidia/cuBB` | `$cuBB_SDK` inside containers — the SDK install path. Always set in both ENG and QA; normally different from `CUBB_HOST` (the NFS data path). |
+| `CUBB_SDK` | `/opt/nvidia/cuBB` | In-container SDK path where the host-side `CUBB_HOST` tree is mounted. |
 | `gNB_RU_Share` | `0` | Set `1` when gNB and RU share the same NFS-mounted SDK (ENG). The orchestrator then skips the redundant RU-side `copy_test_files`/`setup`/`test_config` and the NFS artifact exchange. `0` = separate hosts (RU-side steps run). |
 | `TV_SRC` | *(auto)* | Source directory passed as `--src` to `copy_test_files.sh`. Leave unset for ENG (auto-detected via `get_uuid.sh`). QA: `${CUBB_HOST}/GPU_test_input` |
-| `LOG_BASE` | `$CUBB_HOST/logs` | Parent directory for run logs. QA: `${CUBB_HOST}/Log/Sanity/cuMAC_CP` |
+| `LOG_BASE` | `$CUBB_HOST/logs` | Parent directory for run logs. Non-shared mode requires an explicitly configured path shared by the top-script host and both containers. QA: `${CUBB_HOST}/Log/Sanity/cuMAC_CP` |
 | `CUMAC_BUILD_DIR` | *(auto)* | Build subdirectory under `$CUBB_SDK` containing the `cumac_cp` binary. Auto-detected from `RUN2_CUPHYCONTROLLER_PARAMS`. Override for split-build environments: `export CUMAC_BUILD_DIR=build` |
 | `SSH_USER` | `$USER` | SSH username shared default |
 | `SSH_PASS` | *(unset)* | SSH password shared default — leave unset to use key auth |
@@ -210,7 +215,11 @@ Valid `HOST_CONFIG` values: `CG1_R750` · `CG1_CG1` · `GL4_R750` · `SPRK_R750`
 | `DUMP_SRS_SLOT_NUM` | `4` | SRS slots to dump in `cubb-srs` / `ue-group` |
 | `CUMAC_TASK_MASK` | `0xF` | Fallback cuMAC-CP task bitmask. `--cumac_task` overrides it for one invocation. |
 | `SRS_SLOT_LAG` | `13` | SRS slot lag written to cuMAC-CP YAMLs in `run_cubb_cumcp` |
+| `GPU_ID` | `0` | CUDA device used by cuphycontroller, L2 adapter, testMAC, cuMAC-CP and its TV-generation apps |
 | `RU_READY_TIMEOUT` | `180` | Seconds to wait for RU ready signal |
+| `RU_READY_TIMEOUT_PER_CELL` | `10` | Minimum RU startup allowance per cell; effective timeout is the larger of this value times the cell count and `RU_READY_TIMEOUT` |
+| `RU_STAGE_LOCAL` | `$gNB_RU_Share` | Set `1` to stage the RU TV working set onto local storage before launch; enabled by default for NFS-shared SDKs |
+| `RU_STAGE_DIR` | `/dev/shm/cubb_tv_stage` | Optional RAM/NVMe destination used when RU staging is enabled |
 | `PHY_READY_TIMEOUT` | `120` | Seconds to wait for cuPHYcontroller ready signal |
 | `MAC_READY_TIMEOUT` | `300` | Seconds to wait for testMAC ready signal |
 | `CUMAC_READY_TIMEOUT` | `120` | Seconds to wait for `cumac_receiver: initialized` after cuMAC-CP TV loading |
@@ -231,10 +240,10 @@ Log location: directly in the run directory for `--test cubb`; otherwise
 `cubb/` (no SRS dump) or `cubb_srs_dump/` (with SRS dump).
 
 1. Copies test vectors to gNB and RU containers (`copy_test_files.sh`)
-2. **Builds only if needed** — checks each host for its own (arch-specific) build folder and runs `build_aerial_sdk.sh` on gNB and/or RU only where absent
-3. Restores baseline config files from `config_ori/` (cuphycontroller, ru-emulator, testMAC, cuMAC-CP)
+2. **Builds only if needed** — checks each host for its own (arch-specific) build folder and runs `build_aerial_sdk.sh` on gNB and/or RU only where absent. With an NFS-shared SDK and the same resolved build directory on both hosts (for example `MGX1_MGX1`), it builds once on gNB and reuses that build for RU.
+3. Restores baseline config files from `config_ori/` (cuphycontroller, ru-emulator, testMAC, cuMAC-CP). With `RESTORE_CONFIG_BY_GIT=0`, any missing `config_ori` / `*_ori` baseline is first created once from the current files (existing baselines are never overwritten), so the first run on a container must start from unmodified configs
 4. Runs `setup1_DU.sh` → exports artifacts to NFS → `setup2_RU.sh` → syncs back → `test_config.sh`
-5. Launches **RU → cuPHYcontroller → testMAC** (each waits for ready signal before the next)
+5. For NFS-shared SDKs, stages the RU test-vector working set onto local fast storage, then launches **RU → cuPHYcontroller → testMAC** (each waits for ready signal before the next)
 6. Runs `check_result_cumcp.py --no-fapi` for `duration` seconds
 7. On success: verifies SRS H5 files exist (`/tmp/cubb_srs_buffers_*.h5`) when `DUMP_SRS_SLOT_NUM > 0`
 
@@ -341,6 +350,12 @@ The test case string is invalid for the given `HOST_CONFIG`, or the gNB containe
 **`Symlink $CUBB_SDK/testVectors/cumac does not exist or is empty`**  
 `run_cumcp_sa` has not been run, or `run_cumcp_sa.sh` failed. Check `$LOG_BASE/latest/cumcp_sa/` logs.
 
+**`RU did NOT signal ready within the configured timeout`**
+RU readiness scales with cell count: `max(RU_READY_TIMEOUT, cells × RU_READY_TIMEOUT_PER_CELL)`.
+NFS-shared runs also enable local TV staging by default. Set `RU_STAGE_DIR` to
+local NVMe if `/dev/shm` lacks capacity, or increase either timeout setting if
+unusually large test vectors still need more loading time.
+
 **`cuPHYcontroller did NOT signal ready within 120s`**  
 Increase `PHY_READY_TIMEOUT` or check `cubb_cumcp/screenlog_phy.log`.
 
@@ -354,7 +369,7 @@ Increase `CUMAC_READY_TIMEOUT` or check `cubb_cumcp/screenlog_cum.log`.
 Check `main.log` for the `[CFG ]` lines — confirm `enable_cubb=1` and `srs_slot_lag=13` were applied before launch.
 
 **`restore cuMAC-CP config failed`**  
-Only fatal if `cuMAC-CP/config_ori/` exists in the container. On QA containers without `config_ori`, the restore is silently skipped — this is expected.
+Only fatal if `cuMAC-CP/config_ori/` exists in the container but cannot be copied back. A missing `config_ori` is created from the current `cuMAC-CP/config/*.yaml` before the restore (`backup_config_files` in `config.sh`).
 
 ---
 

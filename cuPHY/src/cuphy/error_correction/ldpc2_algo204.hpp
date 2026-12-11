@@ -24,24 +24,16 @@ namespace ldpc2
 {
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_gmext_x2
-class bg1_z256up_bp_gmext_x2 : public ldpc::decode_algo
+// bg1_z32up_bp_gmext_x2
+class bg1_z32up_bp_gmext_x2 : public ldpc::decode_algo
 {
 public:
     //------------------------------------------------------------------
     // Constructor
-    explicit bg1_z256up_bp_gmext_x2(ldpc::decoder& desc);
+    explicit bg1_z32up_bp_gmext_x2(ldpc::decoder& desc);
     //------------------------------------------------------------------
     // Destructor (releases the smid-sliced ext scratch)
-    virtual ~bg1_z256up_bp_gmext_x2();
-    //------------------------------------------------------------------
-    // decode()
-    virtual cuphyStatus_t decode(ldpc::decoder&                     dec,
-                                 LDPC_output_t&                     tDst,
-                                 const_tensor_pair&                 tLLR,
-                                 const cuphy_optional<tensor_pair>& optSoftOutputs,
-                                 const cuphyLDPCDecodeConfigDesc_t& config,
-                                 cudaStream_t                       strm) override;
+    virtual ~bg1_z32up_bp_gmext_x2();
     //------------------------------------------------------------------
     // decode_tb()
     virtual cuphyStatus_t decode_tb(ldpc::decoder&               dec,
@@ -53,7 +45,14 @@ public:
                                                        const cuphyLDPCDecodeConfigDesc_t& config,
                                                        int                                num_cw) override;
     //------------------------------------------------------------------
-    // can_decode_config()
+    /**
+     * Determine whether this algorithm supports a decode configuration.
+     *
+     * @param[in] dec Decoder instance providing device capability information.
+     * @param[in] config LDPC decode configuration to validate.
+     * @return true when the configuration is supported.
+     * @return false when the configuration is not supported.
+     */
     virtual bool can_decode_config(const ldpc::decoder&               dec,
                                    const cuphyLDPCDecodeConfigDesc_t& config) override;
     //------------------------------------------------------------------
@@ -65,15 +64,14 @@ public:
     // Non-copyable: this is the only decode_algo in the tree that OWNS a
     // device allocation, and the base class does not delete these. A copy
     // would duplicate m_scratch_d and free it twice.
-    bg1_z256up_bp_gmext_x2(const bg1_z256up_bp_gmext_x2&)            = delete;
-    bg1_z256up_bp_gmext_x2& operator=(const bg1_z256up_bp_gmext_x2&) = delete;
+    bg1_z32up_bp_gmext_x2(const bg1_z32up_bp_gmext_x2&)            = delete;
+    bg1_z32up_bp_gmext_x2& operator=(const bg1_z32up_bp_gmext_x2&) = delete;
 
 private:
     //------------------------------------------------------------------
-    // Self-managed device scratch for the smid-sliced deep-ext planes
-    cuphyStatus_t ensure_scratch(size_t bytes);
-    void*  m_scratch_d     = nullptr;
-    size_t m_scratch_bytes = 0;
+    // Constructor-allocated scratch for extension-column APP values from
+    // rows EXT_DEEP_FIRST..45 (default 40..45), indexed by physical SM ID.
+    void* m_scratch_d = nullptr;
 };
 
 } // namespace ldpc2

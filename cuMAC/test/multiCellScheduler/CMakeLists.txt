@@ -34,3 +34,4 @@ target_compile_options(test_multiCellScheduler PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
 )
 add_test(NAME test_multiCellScheduler COMMAND test_multiCellScheduler)
+set_tests_properties(test_multiCellScheduler PROPERTIES LABELS requires-gpu)

@@ -22,6 +22,7 @@ target_compile_options(test_pusch_rssi PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:
                        -lineinfo
                        >)
 add_test(NAME test_pusch_rssi COMMAND test_pusch_rssi)
+cuphy_label_gpu_tests(test_pusch_rssi)
 
 #                        --keep
 

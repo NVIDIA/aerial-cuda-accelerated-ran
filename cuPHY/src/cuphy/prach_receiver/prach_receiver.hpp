@@ -18,25 +18,31 @@
 #if !defined(PRACH_RECEIVER_HPP_INCLUDED_)
 #define PRACH_RECEIVER_HPP_INCLUDED_
 
-// Support IFFT sizes for PRACH. These must be powers of 2 for cuFFTDx implementation. We currently iterate
-// through this array for each occasion to find a match, so if this array grows large then we should change
-// to a hash map or similar to avoid quadratic complexity.
-constexpr static uint32_t PRACH_SUPPORTED_FFT_SIZES[] = { 256, 1024 };
-constexpr static uint32_t PRACH_NUM_SUPPORTED_FFT_SIZES = sizeof(PRACH_SUPPORTED_FFT_SIZES) / sizeof(PRACH_SUPPORTED_FFT_SIZES[0]);
+// Supported IFFT sizes for PRACH. These must be powers of 2 for the cuFFTDx implementation. The
+// fused front-end is instantiated once per size and launched once per size that is actually present
+// in the batch, because a cell's preamble format (and hence Nfft) is fixed by its broadcast
+// prach-ConfigurationIndex and different cells in one slot may differ. Adding a size means adding an
+// instantiation in launch_fused_frontend_size().
+constexpr static uint32_t PRACH_SUPPORTED_FFT_SIZES[] = { 256u, 1024u };
+constexpr static uint32_t PRACH_NUM_SUPPORTED_FFT_SIZES =
+    sizeof(PRACH_SUPPORTED_FFT_SIZES) / sizeof(PRACH_SUPPORTED_FFT_SIZES[0]);
+
 constexpr static uint32_t PRACH_NUM_NON_COHERENT_COMBINING_GROUPS = 1;
+
 constexpr static uint32_t PRACH_MAX_NUM_PREAMBLES = 64;
 
 // enum used as index into graph node container
 enum GraphNodeType
 {
-    ComputePDPNode = 0,
-    SearchPDPNode,
-    MemsetRSSI,
-    ComputeRSSI,
-    MemcpyRSSI,
-    ComputeCorrelationNode,
-    FFTNode                     // FFT node. This is last because FFTNode + i is used to create FFT node for ith occassion
+    SearchPDPNode = 0,          // also finalises RSSI (stage 2) and publishes it to pinned memory
+    RssiPerAntennaNode,         // stage 1: one CTA per (antenna, occasion) power sum
+    FusedFrontendNode           // fused front-end: correlation + IFFT + magnitude + PDP reduction.
+                                // FusedFrontendNode + i is the node for PRACH_SUPPORTED_FFT_SIZES[i],
+                                // so this must stay last in the enum.
 };
+
+constexpr static uint32_t PRACH_NUM_GRAPH_NODES =
+    GraphNodeType::FusedFrontendNode + PRACH_NUM_SUPPORTED_FFT_SIZES;
 
 template<typename Tscalar>
 struct prach_pdp_t 
@@ -53,18 +59,6 @@ struct prach_det_t
     int prmbIdx[CUPHY_PRACH_RX_NUM_PREAMBLE];      // array for detected preamble index
     int loc[CUPHY_PRACH_RX_NUM_PREAMBLE];          // array for detected peak location
     int Ndet;                       // number of detected preambles
-};
-
-using FftKernelHandle = void (*)(cuFloatComplex **d_fft, uint32_t numFfts);
-
-// Metadata needed for batched cuFFTDx kernel launches. This metadata is per FFT size.
-struct FftInfo {
-    cuFloatComplex **data{nullptr};
-    FftKernelHandle kernelPtr{nullptr};
-    dim3 block_dim{0, 0, 0};
-    uint32_t shared_memory_size{0};
-    uint32_t ffts_per_block{0};
-    uint32_t numFfts{0};
 };
 
 #if defined(__cplusplus)
@@ -129,8 +123,6 @@ cuphyStatus_t cuphyPrachCreateGraph(cudaGraph_t* graph, cudaGraphExec_t* graphIn
                                     const PrachInternalDynParamPerOcca* d_dynParam,
                                     const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
                                     const PrachInternalStaticParamPerOcca* h_staticParam,
-                                    cuFloatComplex **h_fftPointers,
-                                    std::array<FftInfo, PRACH_NUM_SUPPORTED_FFT_SIZES> &fftInfo,
                                     uint32_t* num_detectedPrmb_addr,
                                     uint32_t* prmbIndex_estimates_addr,
                                     float* prmbDelay_estimates_addr,
@@ -141,9 +133,6 @@ cuphyStatus_t cuphyPrachCreateGraph(cudaGraph_t* graph, cudaGraphExec_t* graphIn
                                     uint16_t nTotCellOcca,
                                     uint16_t nMaxOccasions,
                                     uint16_t maxAntenna,
-                                    uint max_l_oran_ant,
-                                    uint max_ant_u,
-                                    uint max_nfft,
                                     int max_zoneSizeExt,
                                     std::vector<char>& activeOccasions,
                                     uint cudaDeviceArch);
@@ -156,8 +145,6 @@ cuphyStatus_t cuphyPrachUpdateGraph(cudaGraphExec_t graphInstance, std::vector<c
                                     const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
                                     const PrachInternalDynParamPerOcca* h_dynParam,
                                     const PrachInternalStaticParamPerOcca* h_staticParam,
-                                    cuFloatComplex **h_fftPointers,
-                                    std::array<FftInfo, PRACH_NUM_SUPPORTED_FFT_SIZES> &fftInfo,
                                     uint32_t* num_detectedPrmb_addr,
                                     uint32_t* prmbIndex_estimates_addr,
                                     float* prmbDelay_estimates_addr,
@@ -176,12 +163,10 @@ cuphyStatus_t cuphyPrachUpdateGraph(cudaGraphExec_t graphInstance, std::vector<c
                                     uint16_t& nPrevOccaProc,
                                     uint16_t nOccaProc,
                                     uint16_t maxAntenna,
-                                    uint max_l_oran_ant,
-                                    uint max_ant_u,
-                                    uint max_nfft,
                                     int max_zoneSizeExt,
                                     std::vector<char>& activeOccasions,
-                                    std::vector<char>& prevActiveOccasions);
+                                    std::vector<char>& prevActiveOccasions,
+                                    uint cudaDeviceArch);
 
 /** @brief: Launch CUDA graph with all PRACH receiver kernels that do processing at receive end of PRACH.
  *  @return cuphy status
@@ -195,8 +180,6 @@ cuphyStatus_t cuphyPrachReceiver(const PrachInternalDynParamPerOcca* d_dynParam,
                                 const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
                                 const PrachInternalDynParamPerOcca* h_dynParam,
                                 const PrachInternalStaticParamPerOcca* h_staticParam,
-                                cuFloatComplex **h_fftPointers,
-                                std::array<FftInfo, PRACH_NUM_SUPPORTED_FFT_SIZES> &fftInfo,
                                 uint32_t* num_detectedPrmb_addr,
                                 uint32_t* prmbIndex_estimates_addr,
                                 float* prmbDelay_estimates_addr,
@@ -206,14 +189,39 @@ cuphyStatus_t cuphyPrachReceiver(const PrachInternalDynParamPerOcca* d_dynParam,
                                 float* interference_addr,
                                 uint16_t nOccaProc,
                                 uint16_t maxAntenna,
-                                uint max_l_oran_ant,
-                                uint max_ant_u,
-                                uint max_nfft,
                                 int max_zoneSizeExt,
                                 uint cudaDeviceArch,
                                 cudaStream_t strm);
 
 #if defined(__cplusplus)
 } /* extern "C" */
+
+/** @brief: bytes of prach_workspace_buffer required for one occasion.
+ *
+ *  The single definition of the workspace layout, shared by the allocation in prach_rx.cpp and by
+ *  the unit tests. Keeping the two in one place matters: the layout has changed twice (the FFT
+ *  region went away with the fused front-end, and the RSSI partials region came and went), and each
+ *  time a duplicated copy in the tests had to be found and updated separately.
+ *
+ *  In-memory order is d_pdp, d_det, d_ant_rssi, d_rssiLin (see prach_search_pdp); the terms below
+ *  are a total, so they are not listed in that order. All of it is fp32: the detection math is
+ *  always carried out in fp32, and the fused front-end keeps the transform in registers and shared
+ *  memory, so no FFT region is allocated at all.
+ */
+inline size_t prachWorkspaceBytes(const PrachParams& prm)
+{
+    const size_t pdp_buffer_elements = static_cast<size_t>(CUPHY_PRACH_RX_NUM_PREAMBLE) * prm.N_ant;
+    return (sizeof(float)                                      // d_rssiLin  : linear RSSI, one per occasion
+            + sizeof(float) * prm.N_ant                        // d_ant_rssi : per-antenna RSSI (linear from
+                                                               //              stage 1, dB after stage 2)
+            + pdp_buffer_elements * sizeof(prach_pdp_t<float>) // d_pdp      : PDP, N_ant x CUPHY_PRACH_RX_NUM_PREAMBLE
+            + sizeof(prach_det_t<float>));                     // d_det      : detection results
+}
+
+/** @brief: the same size as the float count prach_workspace_buffer is allocated in. */
+inline size_t prachWorkspaceFloats(const PrachParams& prm)
+{
+    return (prachWorkspaceBytes(prm) + sizeof(float) - 1) / sizeof(float);
+}
 #endif /* defined(__cplusplus) */
 #endif // PRACH_RECEIVER_HPP_INCLUDED_

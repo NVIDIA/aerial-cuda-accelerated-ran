@@ -161,7 +161,9 @@ function run_cumac_cp(){
    # is empty and the cumac_cp binary runs directly; when it is set (e.g.
    # to $cuBB_SDK/cicd-scripts/gdb_bt.sh), the wrapper script + binary are
    # invoked together, matching the pattern used by run2_cuPHYcontroller.sh.
-   export CUDA_DEVICE_MAX_CONNECTIONS=8 && export CUDA_MPS_PIPE_DIRECTORY=/var && export CUDA_MPS_LOG_DIRECTORY=/var && ${USE_SUDO} $GDB_SCRIPT $cuBB_SDK/${BUILD_DIR}/cuMAC-CP/cumac_cp
+   # Must match the MPS daemon started by run2_cuPHYcontroller.sh; otherwise
+   # cumac_cp runs outside MPS and time-slices the GPU with cuphycontroller.
+   export CUDA_DEVICE_MAX_CONNECTIONS=8 && export CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps && export CUDA_MPS_LOG_DIRECTORY=/var/log/nvidia-mps && ${USE_SUDO} $GDB_SCRIPT $cuBB_SDK/${BUILD_DIR}/cuMAC-CP/cumac_cp
 }
 
 function generate_tv(){

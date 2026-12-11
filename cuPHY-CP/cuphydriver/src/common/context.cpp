@@ -22,17 +22,20 @@
 
 #include "context.hpp"
 #include "cuda_driver_utils/cuda_driver_utils.hpp"
+#include "cuda_driver_utils/cuda_graph_utils.hpp"
 #include "nvlog.hpp"
 #include "time.hpp"
 #include "cuphydriver_api.hpp"
 #include "framework_cplane_service.hpp"
+#include "ml_bfw_config_loader.hpp"
 #include "aerial-fh-driver/oran.hpp"
+#include <limits>
 #include <algorithm>
 #include "aerial-fh-driver/pcap_logger.hpp"
 #include "ti_generic.hpp"
 #include <fstream>
-#include <string_view>
 #include "cuphyoam.hpp"
+#include <gsl-lite/gsl-lite.hpp>
 
 void default_err_hndl(const char* msg)
 {
@@ -50,34 +53,28 @@ void default_dbg_hndl(const char* msg)
 }
 
 namespace {
-[[nodiscard]] uint8_t sanitize_cplane_batch_size(uint16_t configured_batch_size, std::string_view key)
+/// Per-slot BFW completion arrays are sized for mu=1; anything else cannot index them.
+[[nodiscard]] bool bfwSlotInRange(int slot) noexcept
 {
-    if (configured_batch_size == 0u || configured_batch_size > MAX_CELLS_PER_SLOT)
-    {
-        NVLOGW_FMT(TAG,
-                   "{}={} out of range [1,{}]; capping to {}",
-                   key,
-                   configured_batch_size,
-                   MAX_CELLS_PER_SLOT,
-                   MAX_CELLS_PER_SLOT);
-        return static_cast<uint8_t>(MAX_CELLS_PER_SLOT);
-    }
-    return static_cast<uint8_t>(configured_batch_size);
+    return (slot >= 0) && (slot < SLOTS_PER_FRAME);
 }
 
-[[nodiscard]] std::size_t compute_max_batches_per_direction(uint8_t sanitized_batch_size)
+[[nodiscard]] std::size_t compute_max_concurrent_cplane_transactions(const context_config& ctx_cfg) noexcept
 {
-    const std::size_t max_cells_per_slot = static_cast<std::size_t>(MAX_CELLS_PER_SLOT);
-    const std::size_t batch_size = static_cast<std::size_t>(sanitized_batch_size);
-    return (max_cells_per_slot + batch_size - 1u) / batch_size;
-}
-
-[[nodiscard]] std::size_t compute_max_concurrent_transactions(
-    uint8_t dl_batch_size,
-    uint8_t ul_batch_size)
-{
-    return compute_max_batches_per_direction(dl_batch_size) +
-           compute_max_batches_per_direction(ul_batch_size);
+    const bool gpu_via_cpu = ctx_cfg.enable_gpu_comm_via_cpu != 0;
+    const bool mMIMO       = ctx_cfg.mMIMO_enable != 0;
+    const int  num_dl      = static_cast<int>(ctx_cfg.dl_cores.size());
+#ifdef ENABLE_FAPI_STORE_REPLAY
+    // Same predicate as dl_cplane_single_worker_mode: one DL worker and mMIMO off.
+    const bool single_dl_worker = (num_dl == 1 && !mMIMO);
+#else
+    const bool single_dl_worker = false;
+#endif
+    const int offset   = gpu_via_cpu ? 2 : 1;
+    const int w_dl_raw = single_dl_worker ? 1 : (num_dl - offset);
+    const int w_dl     = std::max(w_dl_raw, 1);
+    const int w_ul     = std::max(static_cast<int>(ctx_cfg.ul_cores.size()), 1);
+    return static_cast<std::size_t>(w_dl) + static_cast<std::size_t>(w_ul);
 }
 
 } // namespace
@@ -88,21 +85,15 @@ PhyDriverCtx::PhyDriverCtx(const context_config & ctx_cfg, bool minimal) :
     log_inf_fn_(default_inf_hndl),
     log_dbg_fn_(default_dbg_hndl),
     log_lvl(L1_LOG_LVL_ERROR),
-    use_batched_memcpy(ctx_cfg.use_batched_memcpy)
+    use_batched_memcpy(ctx_cfg.use_batched_memcpy),
+    minimal_phydriver(minimal)
 {
+    ml_bfw_config_ = std::make_unique<nv::MlBfwConfig>();
     standalone = ctx_cfg.standalone;
     validation = ctx_cfg.validation;  // Enable validation mode for safer testing
     cplane_disable = ctx_cfg.cplane_disable;
     fapi_to_cplane_direct = ctx_cfg.fapi_to_cplane_direct;
-    cplane_processing_dl_batch_size = sanitize_cplane_batch_size(
-        ctx_cfg.cplane_processing_dl_batch_size,
-        "cplane_processing_dl_batch_size");
-    cplane_processing_ul_batch_size = sanitize_cplane_batch_size(
-        ctx_cfg.cplane_processing_ul_batch_size,
-        "cplane_processing_ul_batch_size");
-    cplane_max_concurrent_transactions = compute_max_concurrent_transactions(
-        cplane_processing_dl_batch_size,
-        cplane_processing_ul_batch_size);
+    cplane_max_concurrent_transactions = compute_max_concurrent_cplane_transactions(ctx_cfg);
     prometheus_cpu_core = ctx_cfg.prometheus_cpu_core;
     data_core = ctx_cfg.data_core; 
     enable_cpu_init_comms     = ctx_cfg.enable_cpu_init_comms;
@@ -129,7 +120,6 @@ PhyDriverCtx::PhyDriverCtx(const context_config & ctx_cfg, bool minimal) :
     // Allocate a null-object copy manager so callers can dispatch to it
     // unconditionally — no null checks on the hot path.
     m_h2dCopyMgr = std::make_unique<PdschH2DCopyManager>(null_object);
-    minimal_phydriver = minimal;
 }
 
 
@@ -140,6 +130,7 @@ PhyDriverCtx::PhyDriverCtx(const context_config& ctx_cfg) :
     log_lvl(L1_LOG_LVL_ERROR),
     use_batched_memcpy(ctx_cfg.use_batched_memcpy)
 {
+    ml_bfw_config_ = std::make_unique<nv::MlBfwConfig>();
     ctx_tot_cpu_regular_memory = 0;
     ctx_tot_cpu_pinned_memory = 0;
     ctx_tot_gpu_regular_memory = 0;
@@ -184,15 +175,7 @@ PhyDriverCtx::PhyDriverCtx(const context_config& ctx_cfg) :
     validation          = ctx_cfg.validation;
     cplane_disable      = ctx_cfg.cplane_disable;
     fapi_to_cplane_direct = ctx_cfg.fapi_to_cplane_direct;
-    cplane_processing_dl_batch_size = sanitize_cplane_batch_size(
-        ctx_cfg.cplane_processing_dl_batch_size,
-        "cplane_processing_dl_batch_size");
-    cplane_processing_ul_batch_size = sanitize_cplane_batch_size(
-        ctx_cfg.cplane_processing_ul_batch_size,
-        "cplane_processing_ul_batch_size");
-    cplane_max_concurrent_transactions = compute_max_concurrent_transactions(
-        cplane_processing_dl_batch_size,
-        cplane_processing_ul_batch_size);
+    cplane_max_concurrent_transactions = compute_max_concurrent_cplane_transactions(ctx_cfg);
     prometheus_cpu_core = ctx_cfg.prometheus_cpu_core;
     start_section_id_prach = ctx_cfg.start_section_id_prach;
     start_section_id_srs   = ctx_cfg.start_section_id_srs;
@@ -214,12 +197,16 @@ PhyDriverCtx::PhyDriverCtx(const context_config& ctx_cfg) :
     mps_sm_gpu_comms    = ctx_cfg.mps_sm_gpu_comms;
 
     pdsch_fallback      = ctx_cfg.pdsch_fallback;
+    pdsch_tb_source = ctx_cfg.pdsch_tb_source;
     cell_group_num      = ctx_cfg.cell_group_num;
     pusch_workCancelMode = ctx_cfg.pusch_workCancelMode;
     enable_pusch_tdi    = ctx_cfg.enable_pusch_tdi;
+    enable_pusch_pack_tb_d2h_to_fapi = ctx_cfg.enable_pusch_pack_tb_d2h_to_fapi;
     enable_pusch_cfo    = ctx_cfg.enable_pusch_cfo;
     enable_pusch_dftsofdm    = ctx_cfg.enable_pusch_dftsofdm;
     enable_pusch_tbsizecheck = ctx_cfg.enable_pusch_tbsizecheck;
+    pusch_tb_d2h_pace_chunk_bytes = ctx_cfg.pusch_tb_d2h_pace_chunk_bytes;
+    pusch_tb_d2h_pace_gap_ns = ctx_cfg.pusch_tb_d2h_pace_gap_ns;
 #ifdef SCF_FAPI_10_04
     pusch_earlyHarqEn   = 1;
 #else
@@ -236,6 +223,7 @@ PhyDriverCtx::PhyDriverCtx(const context_config& ctx_cfg) :
     enable_pusch_sinr   = ctx_cfg.enable_pusch_sinr;
     enable_weighted_average_cfo = ctx_cfg.enable_weighted_average_cfo;
     mPuxchPolarDcdrListSz = ctx_cfg.mPuxchPolarDcdrListSz;
+    m_pucch_cap          = ctx_cfg.pucch_cap;
     mPuschrxChestFactorySettingsFilename = ctx_cfg.mPuschrxChestFactorySettingsFilename;
     notify_ul_harq_buffer_release = ctx_cfg.notify_ul_harq_buffer_release;
 
@@ -252,7 +240,7 @@ PhyDriverCtx::PhyDriverCtx(const context_config& ctx_cfg) :
     enable_ok_tb = ctx_cfg.enable_ok_tb;
     num_ok_tb_slot = ctx_cfg.num_ok_tb_slot;    
     ul_rx_pkt_tracing_level = ctx_cfg.ul_rx_pkt_tracing_level;
-    ul_rx_pkt_tracing_level_srs = ctx_cfg.ul_rx_pkt_tracing_level_srs;
+    ul_rx_pkt_tracing_level_srs   = ctx_cfg.ul_rx_pkt_tracing_level_srs;
     ul_warmup_frame_count = ctx_cfg.ul_warmup_frame_count;
     pmu_metrics = ctx_cfg.pmu_metrics;
     enable_l1_param_sanity_check = ctx_cfg.enable_l1_param_sanity_check;
@@ -280,6 +268,7 @@ PhyDriverCtx::PhyDriverCtx(const context_config& ctx_cfg) :
     
     aggr_obj_non_avail_th  = ctx_cfg.aggr_obj_non_avail_th;
     split_ul_cuda_streams  = ctx_cfg.split_ul_cuda_streams;
+    pusch_stream1_priority = ctx_cfg.pusch_stream1_priority;
     serialize_pucch_pusch  = ctx_cfg.serialize_pucch_pusch;
     sendCPlane_timing_error_th_ns = ctx_cfg.sendCPlane_timing_error_th_ns;
     sendCPlane_ulbfw_backoff_th_ns = ctx_cfg.sendCPlane_ulbfw_backoff_th_ns;
@@ -333,7 +322,8 @@ PhyDriverCtx::PhyDriverCtx(const context_config& ctx_cfg) :
 
     ul_order_timeout_cpu_ns = (ctx_cfg.ul_order_timeout_cpu_ns == 0 ? (ORDER_KERNEL_ENABLE_THRESHOLD * NS_X_MS) : ctx_cfg.ul_order_timeout_cpu_ns);
     ul_order_timeout_gpu_ns = (ctx_cfg.ul_order_timeout_gpu_ns == 0 ? (ORDER_KERNEL_WAIT_TIMEOUT_MS * NS_X_MS) : ctx_cfg.ul_order_timeout_gpu_ns);
-    ul_order_timeout_gpu_srs_ns = (ctx_cfg.ul_order_timeout_gpu_srs_ns == 0 ? (ORDER_KERNEL_WAIT_TIMEOUT_MS * NS_X_MS) : ctx_cfg.ul_order_timeout_gpu_srs_ns);
+    ul_order_timeout_gpu_srs_ns   = (ctx_cfg.ul_order_timeout_gpu_srs_ns   == 0 ? (ORDER_KERNEL_WAIT_TIMEOUT_MS * NS_X_MS) : ctx_cfg.ul_order_timeout_gpu_srs_ns);
+    ul_order_timeout_gpu_ulpia_ns = (ctx_cfg.ul_order_timeout_gpu_ulpia_ns == 0 ? ULPIA_ORDER_KERNEL_WAIT_TIMEOUT_NS : ctx_cfg.ul_order_timeout_gpu_ulpia_ns);
     ul_order_timeout_gpu_log_enable = ctx_cfg.ul_order_timeout_gpu_log_enable;
     ul_order_kernel_mode = ctx_cfg.ul_order_kernel_mode;
     ue_mode = ctx_cfg.ue_mode;
@@ -352,7 +342,8 @@ PhyDriverCtx::PhyDriverCtx(const context_config& ctx_cfg) :
     ul_order_max_rx_pkts    = (ctx_cfg.ul_order_max_rx_pkts == 0 ? (ORDER_KERNEL_MAX_RX_PKTS) : ctx_cfg.ul_order_max_rx_pkts);
     ul_order_rx_pkts_timeout_ns    = (ctx_cfg.ul_order_rx_pkts_timeout_ns == 0 ? (ORDER_KERNEL_RX_PKTS_TIMEOUT_NS) : ctx_cfg.ul_order_rx_pkts_timeout_ns);
     ul_order_timeout_first_pkt_gpu_ns = (uint32_t)(ul_order_timeout_gpu_ns/2);
-    ul_order_timeout_first_pkt_gpu_srs_ns = (uint32_t)(ul_order_timeout_gpu_srs_ns/2);
+    ul_order_timeout_first_pkt_gpu_srs_ns   = ul_order_timeout_gpu_srs_ns/2;
+    ul_order_timeout_first_pkt_gpu_ulpia_ns = (ctx_cfg.ul_order_timeout_first_pkt_gpu_ulpia_ns == 0 ? ULPIA_ORDER_KERNEL_FIRST_PKT_TIMEOUT_NS : ctx_cfg.ul_order_timeout_first_pkt_gpu_ulpia_ns);
     ul_order_timeout_log_interval_ns = ctx_cfg.ul_order_timeout_log_interval_ns;
     enable_tx_notification = ctx_cfg.enable_tx_notification;
 
@@ -487,6 +478,11 @@ PhyDriverCtx::PhyDriverCtx(const context_config& ctx_cfg) :
     }
 
     init_gpu_resources(ctx_cfg);
+}
+
+bool PhyDriverCtx::isMinimalPhyDriver() const
+{
+    return minimal_phydriver;
 }
 
 void PhyDriverCtx::init_gpu_resources(const context_config& ctx_cfg)
@@ -955,6 +951,10 @@ void PhyDriverCtx::init_gpu_resources(const context_config& ctx_cfg)
         ulMpsCtx->setCtx();
         CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&stream_order_srs_pd, CU_STREAM_NON_BLOCKING, -5));
         CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&stream_order_pd, CU_STREAM_NON_BLOCKING, -5));
+        for(auto& ulpia_strm : stream_order_ulpia_pd)
+        {
+            CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&ulpia_strm, CU_STREAM_NON_BLOCKING, -5));
+        }
 
         // Prime device printf allocation in the UL order context before traffic.
         launch_order_kernel_printf_warmup(order_kerns_.order_kernel_printf_warmup, stream_order_pd);
@@ -968,21 +968,34 @@ void PhyDriverCtx::init_gpu_resources(const context_config& ctx_cfg)
                 CUDA_DRIVER_CHECK(cuMemAllocHost((void**)&config_ok_tb[cell_idx],sizeof(ok_tb_config_info_t)));
                 CUDA_DRIVER_CHECK(cuMemAllocHost((void**)&fh_buf_ok_tb_srs[cell_idx],MAX_PKTS_PER_SLOT_OK_TB*getConfigOkTbMaxPacketSize()*MAX_UL_SLOTS_OK_TB));
                 CUDA_DRIVER_CHECK(cuMemAllocHost((void**)&config_ok_tb_srs[cell_idx],sizeof(ok_tb_config_srs_info_t)));
+                CUDA_DRIVER_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&fh_buf_ok_tb_ulpia[cell_idx]),MAX_PKTS_PER_SLOT_OK_TB*getConfigOkTbMaxPacketSize()*MAX_UL_SLOTS_OK_TB));
+                CUDA_DRIVER_CHECK(cuMemAllocHost(reinterpret_cast<void**>(&config_ok_tb_ulpia[cell_idx]),sizeof(ok_tb_config_ulpia_info_t)));
             }
             setConfigOkTbNumSlots(0);
             setConfigOkTbSrsNumSlots(0);
         }
 
         puschMpsCtx->setCtx();
-        CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&aggr_stream_pusch[PHASE1_SPLIT_STREAM1], CU_STREAM_NON_BLOCKING, -2));
+        // CUDA clamps an out-of-range priority without an error, so check the configured value here.
+        int least_stream_priority    = 0;
+        int greatest_stream_priority = 0;
+        CUDA_DRIVER_CHECK(cuCtxGetStreamPriorityRange(&least_stream_priority, &greatest_stream_priority));
+        if((pusch_stream1_priority < greatest_stream_priority) || (pusch_stream1_priority > least_stream_priority))
+        {
+            NVLOGE_FMT(TAG, AERIAL_CONFIG_EVENT, "pusch_stream1_priority {} is outside the CUDA stream priority range [{}, {}]",
+                       pusch_stream1_priority, greatest_stream_priority, least_stream_priority);
+            PHYDRIVER_THROW_EXCEPTIONS(EINVAL, "Invalid pusch_stream1_priority value");
+        }
+        NVLOGC_FMT(TAG, "PUSCH STREAM1 stream priority {}", pusch_stream1_priority);
+        CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&aggr_stream_pusch[PHASE1_SPLIT_STREAM1], CU_STREAM_NON_BLOCKING, pusch_stream1_priority));
         warmupStream(order_kerns_.kernel_order_pusch, warmup_kernel_pusch, aggr_stream_pusch[PHASE1_SPLIT_STREAM1]);
-        CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&aggr_stream_pusch[PHASE2_SPLIT_STREAM1], CU_STREAM_NON_BLOCKING, -2));
+        CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&aggr_stream_pusch[PHASE2_SPLIT_STREAM1], CU_STREAM_NON_BLOCKING, pusch_stream1_priority));
         warmupStream(order_kerns_.kernel_order_pusch, warmup_kernel_pusch, aggr_stream_pusch[PHASE2_SPLIT_STREAM1]);
         if(splitUlCudaStreamsEnabled())
         {
-            CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&aggr_stream_pusch[PHASE1_SPLIT_STREAM2], CU_STREAM_NON_BLOCKING, 0));
+            CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&aggr_stream_pusch[PHASE1_SPLIT_STREAM2], CU_STREAM_NON_BLOCKING, -2));
             warmupStream(order_kerns_.kernel_order_pusch, warmup_kernel_pusch, aggr_stream_pusch[PHASE1_SPLIT_STREAM2]);
-            CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&aggr_stream_pusch[PHASE2_SPLIT_STREAM2], CU_STREAM_NON_BLOCKING, 0));
+            CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&aggr_stream_pusch[PHASE2_SPLIT_STREAM2], CU_STREAM_NON_BLOCKING, -2));
             warmupStream(order_kerns_.kernel_order_pusch, warmup_kernel_pusch, aggr_stream_pusch[PHASE2_SPLIT_STREAM2]);
         }
         aggr_last_pusch = 0;
@@ -1002,6 +1015,7 @@ void PhyDriverCtx::init_gpu_resources(const context_config& ctx_cfg)
             for(int i=0;i<SLOTS_PER_FRAME;i++)
             {
                 CUDA_DRIVER_CHECK(cuEventCreate(&ulbfw_run_completion_event[i], CU_EVENT_DISABLE_TIMING));
+                ulbfw_recorded_sfn[i].store(BFW_SFN_NONE, std::memory_order_relaxed);
             }
         }
 
@@ -1011,7 +1025,7 @@ void PhyDriverCtx::init_gpu_resources(const context_config& ctx_cfg)
 
         if(splitUlCudaStreamsEnabled())
         {
-            CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&aggr_stream_pucch[1], CU_STREAM_NON_BLOCKING, -1));
+            CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&aggr_stream_pucch[1], CU_STREAM_NON_BLOCKING, -3));
             warmupStream(order_kerns_.kernel_order_pucch, warmup_kernel_pucch, aggr_stream_pucch[1]);
         }
         aggr_last_pucch = 0;
@@ -1054,7 +1068,10 @@ void PhyDriverCtx::init_gpu_resources(const context_config& ctx_cfg)
                 pdschMpsCtx,
                 ctx_cfg.use_batched_memcpy,
                 h2d_wait,
-                ctx_cfg.h2d_cpy_th_cfg.enable_h2d_copy_thread);
+                ctx_cfg.h2d_cpy_th_cfg.enable_h2d_copy_thread,
+                ctx_cfg.pdsch_tb_h2d_pace_chunk_bytes,
+                ctx_cfg.pdsch_tb_h2d_pace_gap_ns,
+                ctx_cfg.pdsch_tb_h2d_pace_slot_mask);
         }
 
         pdschMpsCtx->setCtx();
@@ -1081,6 +1098,7 @@ void PhyDriverCtx::init_gpu_resources(const context_config& ctx_cfg)
             for(int i=0;i<SLOTS_PER_FRAME;i++)
             {
                 CUDA_DRIVER_CHECK(cuEventCreate(&dlbfw_run_completion_event[i], CU_EVENT_DISABLE_TIMING));
+                dlbfw_recorded_sfn[i].store(BFW_SFN_NONE, std::memory_order_relaxed);
             }
         }
 
@@ -1090,9 +1108,6 @@ void PhyDriverCtx::init_gpu_resources(const context_config& ctx_cfg)
         aggr_last_pdcch_dl = 0;
         for(int i = 0; i < PHY_PDCCH_DL_AGGR_X_CTX; i++)
             aggr_pdcch_dl_items.push_back(std::unique_ptr<PhyPdcchAggr>(new PhyPdcchAggr((phydriver_handle)this, gpu_device, aggr_stream_pdcch, pdcchMpsCtx, slot_command_api::channel_type::PDCCH_DL)));
-        aggr_last_pdcch_ul = 0;
-        for(int i = 0; i < PHY_PDCCH_UL_AGGR_X_CTX; i++)
-            aggr_pdcch_ul_items.push_back(std::unique_ptr<PhyPdcchAggr>(new PhyPdcchAggr((phydriver_handle)this, gpu_device, aggr_stream_pdcch, pdcchMpsCtx, slot_command_api::channel_type::PDCCH_UL)));
         pbchMpsCtx->setCtx();
         CUDA_DRIVER_CHECK(cuStreamCreateWithPriority(&aggr_stream_pbch, CU_STREAM_NON_BLOCKING, -4));
 
@@ -1135,6 +1150,12 @@ void PhyDriverCtx::init_gpu_resources(const context_config& ctx_cfg)
     {
         PHYDRIVER_THROW_EXCEPTIONS(EINVAL, "Failed to resolve memset_kernel CUfunction handle");
     }
+#if USE_MEMSET_KERNEL_GRAPH
+    build_memset_kernel_graphs();
+#endif
+#if USE_COMPRESSION_KERNEL_GRAPH
+    build_compression_kernel_graphs();
+#endif
     if(!resolve_kernel_wait_eq_handle(&kernel_wait_eq_dl_))
     {
         PHYDRIVER_THROW_EXCEPTIONS(EINVAL, "Failed to resolve kernel_wait_eq CUfunction handle for DL context");
@@ -1291,9 +1312,15 @@ PhyDriverCtx::~PhyDriverCtx()
 
         if(srs_stats.active())
         {
-            srs_stats.flush_counters(cell_group_num,true);
+            srs_stats.flush_counters(cell_group_num, METRICS_SRS_TAG);
         }
         srs_stats.flush_counters_file(cell_group_num, std::string("/tmp/srs_packet_times.txt"));
+
+        if(ulpia_stats.active())
+        {
+            ulpia_stats.flush_counters(cell_group_num, METRICS_ULPIA_TAG);
+        }
+        ulpia_stats.flush_counters_file(cell_group_num, std::string("/tmp/ulpia_packet_times.txt"));
 
         for(int type = 0; type < Packet_Statistics::MAX_DL_PACKET_TYPES; ++type)
         {
@@ -1381,6 +1408,10 @@ PhyDriverCtx::~PhyDriverCtx()
                     outFile.close();
                     CUDA_DRIVER_CHECK_NON_FATAL(cuMemFreeHost(fh_buf_ok_tb_srs[cell_idx]));
                 }
+                // Free ULPI-A OK-TB buffers whenever ok_tb was enabled (not gated by SRS
+                // slot count because the ULPI-A buffers are allocated with enable_ok_tb).
+                CUDA_DRIVER_CHECK_NON_FATAL(cuMemFreeHost(fh_buf_ok_tb_ulpia[cell_idx]));
+                CUDA_DRIVER_CHECK_NON_FATAL(cuMemFreeHost(config_ok_tb_ulpia[cell_idx]));
             }
             if(getConfigOkTbNumSlots() > 0)
             {
@@ -1507,10 +1538,6 @@ PhyDriverCtx::~PhyDriverCtx()
         wip_accum_mf.addMF(aggr_pdcch_dl_items[i]->mf);
         }
         aggr_pdcch_dl_items.clear();
-        for (int i = 0; i < aggr_pdcch_ul_items.size(); i++) {
-        wip_accum_mf.addMF(aggr_pdcch_ul_items[i]->mf);
-        }
-        aggr_pdcch_ul_items.clear();
         for (int i = 0; i < aggr_pbch_items.size(); i++) {
         wip_accum_mf.addMF(aggr_pbch_items[i]->mf);
         }
@@ -1534,6 +1561,10 @@ PhyDriverCtx::~PhyDriverCtx()
                 CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(aggr_stream_dlbfw));
             }
             CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(stream_order_srs_pd));
+            for(auto& ulpia_strm : stream_order_ulpia_pd)
+            {
+                CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(ulpia_strm));
+            }
             CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(aggr_stream_pusch[PHASE1_SPLIT_STREAM1]));
             CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(aggr_stream_pusch[PHASE2_SPLIT_STREAM1]));
             CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(aggr_stream_pucch[0]));
@@ -1730,6 +1761,32 @@ PhyDriverCtx::~PhyDriverCtx()
         } catch(const std::exception& e) {
             printf("EXCEPTION in DL buffer cleanup: %s\n", e.what());
             NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "EXCEPTION in DL buffer cleanup: {}", e.what());
+        }
+
+        for (uint32_t i = 0; i < DL_HELPER_MEMSET_BUFFERS_PER_CTX; ++i) {
+            if (memset_kernel_graph_execs_[i])
+            {
+                CUDA_DRIVER_CHECK_NON_FATAL(cuGraphExecDestroy(memset_kernel_graph_execs_[i]));
+            }
+            if (memset_kernel_graphs_[i])
+            {
+                CUDA_DRIVER_CHECK_NON_FATAL(cuGraphDestroy(memset_kernel_graphs_[i]));
+            }
+        }
+
+        for (CompressionKernelGraphHelper& g : compression_graph_helpers_) {
+            if (g.exec_graph)
+            {
+                CUDA_DRIVER_CHECK_NON_FATAL(cuGraphExecDestroy(g.exec_graph));
+            }
+            if (g.graph)
+            {
+                CUDA_DRIVER_CHECK_NON_FATAL(cuGraphDestroy(g.graph));
+            }
+        }
+        if (compression_graph_placeholder_evt_)
+        {
+            CUDA_DRIVER_CHECK_NON_FATAL(cuEventDestroy(compression_graph_placeholder_evt_));
         }
 
         try {
@@ -1953,12 +2010,9 @@ TaskList* PhyDriverCtx::getTaskListDlVal()
 
 Task* PhyDriverCtx::getNextTask()
 {
-    Task* ts = nullptr;
-
-    ts              = task_item_array[task_item_index]; //.get();
-    task_item_index = (task_item_index + 1) % TASK_ITEM_NUM;
-
-    return ts;
+    const std::size_t idx =
+        static_cast<std::size_t>(task_item_index.fetch_add(1, std::memory_order_relaxed) % TASK_ITEM_NUM);
+    return task_item_array[idx];
 }
 
 /////////////////////////////////////////////////////////////////////
@@ -2047,7 +2101,19 @@ int PhyDriverCtx::setCellPhyByMplane(struct cell_phy_info& cell_pinfo)
     // Check if the phy_cell_id already exists in cell_index_map before setting the phy static parameters
     if(cell_index_map.find(cell_pinfo.phy_stat.phyCellId) != cell_index_map.end())
     {
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "phy_cell_id {} already exists in cell_index_map", cell_pinfo.phy_stat.phyCellId);
+        if(failed_cell_creation_ids.contains(cell_pinfo.phy_stat.phyCellId))
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                       "phy_cell_id {} has a failed creation attempt with live resources; "
+                       "context teardown is required before retry",
+                       cell_pinfo.phy_stat.phyCellId);
+        }
+        else
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                       "phy_cell_id {} already exists in cell_index_map",
+                       cell_pinfo.phy_stat.phyCellId);
+        }
         return -1;
     }
 
@@ -2058,12 +2124,33 @@ int PhyDriverCtx::setCellPhyByMplane(struct cell_phy_info& cell_pinfo)
         return ret;
     }
 
-    if(cell_index_map.insert(std::pair<uint16_t, cell_id_t>(cell_ptr->getPhyId(), cell_ptr->getId())).second == false)
+    const uint16_t phy_cell_id = cell_ptr->getPhyId();
+    if(cell_index_map.insert(std::pair<uint16_t, cell_id_t>(phy_cell_id, cell_ptr->getId())).second == false)
     {
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "phy_cell_id {} already exists in cell_index_map", cell_ptr->getPhyId());
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "phy_cell_id {} already exists in cell_index_map", phy_cell_id);
         return -1;
     }
 
+    bool cell_creation_succeeded = false;
+    bool resource_creation_started = false;
+    auto cell_creation_guard = gsl_lite::finally([&] {
+        if(!cell_creation_succeeded)
+        {
+            // Once creation starts, some Cell or aggregate objects may already
+            // own CUDA resources. Keep the cell and its failure marker
+            // registered until context teardown so a retry cannot recreate them.
+            if(!resource_creation_started)
+            {
+                cell_index_map.erase(phy_cell_id);
+                failed_cell_creation_ids.erase(phy_cell_id);
+            }
+        }
+    });
+
+    // Install the failure marker before any CUDA/channel resource creation so
+    // the scope guard never needs to allocate while unwinding an error path.
+    failed_cell_creation_ids.insert(phy_cell_id);
+    resource_creation_started = true;
     ret = cell_ptr->setGpuItems();
     if(ret)
     {
@@ -2119,7 +2206,13 @@ int PhyDriverCtx::setCellPhyByMplane(struct cell_phy_info& cell_pinfo)
 
         for(int i = 0; i < PHY_DLBFW_AGGR_X_CTX; i++)
         {
-            aggr_dlbfw_items[i]->createPhyObj();
+            ret = aggr_dlbfw_items[i]->createPhyObj();
+            if(ret)
+            {
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                           "DL BFW object creation failed with error {}", ret);
+                return ret;
+            }
             aggr_dlbfw_items[i]->updateMemoryTracker();
             aggr_dlbfw_items[i]->printGpuMemoryFootprint();
             cuphyChannelsAccumMf.addMF(aggr_dlbfw_items[i]->cuphyMf);
@@ -2150,14 +2243,6 @@ int PhyDriverCtx::setCellPhyByMplane(struct cell_phy_info& cell_pinfo)
         cuphyChannelsAccumMf.addMF(aggr_pdcch_dl_items[i]->cuphyMf);
     }
 
-    for(int i = 0; i < PHY_PDCCH_UL_AGGR_X_CTX; i++)
-    {
-        aggr_pdcch_ul_items[i]->createPhyObj();
-        aggr_pdcch_ul_items[i]->updateMemoryTracker();
-        aggr_pdcch_ul_items[i]->printGpuMemoryFootprint();
-        cuphyChannelsAccumMf.addMF(aggr_pdcch_ul_items[i]->cuphyMf);
-    }
-
     for(int i = 0; i < PHY_CSIRS_AGGR_X_CTX; i++)
     {
         aggr_csirs_items[i]->createPhyObj();
@@ -2172,6 +2257,8 @@ int PhyDriverCtx::setCellPhyByMplane(struct cell_phy_info& cell_pinfo)
     wip_accum_mf.printGpuMemoryFootprint();
     wip_accum_mf.printMemoryFootprint();
 
+    cell_creation_succeeded = true;
+    failed_cell_creation_ids.erase(phy_cell_id);
     return 0;
 }
 
@@ -2336,10 +2423,18 @@ int PhyDriverCtx::getCellNum()
     return static_cast<int>(cell_map.size());
 }
 
-int PhyDriverCtx::getCellList(Cell **clist, uint32_t *pcellCount)
+int PhyDriverCtx::getCellList(Cell **clist, uint32_t *pcellCount, size_t capacity)
 {
     for(auto &c : cell_map)
     {
+        if(*pcellCount >= capacity)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                       "{}: {} cells registered exceeds destination capacity {} (MAX_CELLS_PER_SLOT is {}); "
+                       "truncating. Lower cell_group_num or build with a higher cell ceiling.",
+                       __func__, cell_map.size(), capacity, MAX_CELLS_PER_SLOT);
+            return -1;
+        }
         clist[*pcellCount] = c.second.get();
         (*pcellCount)++;
     }
@@ -2348,15 +2443,22 @@ int PhyDriverCtx::getCellList(Cell **clist, uint32_t *pcellCount)
 
 int PhyDriverCtx::getCellIdxList(std::array<uint32_t,MAX_CELLS_PER_SLOT>& cell_idx_list)
 {
-    int cellCount{};
+    size_t cellCount{};
     Cell* cPtr{};
     for(auto &c : cell_map)
     {
+        if(cellCount >= cell_idx_list.size())
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                       "{}: {} cells registered exceeds destination capacity {}; truncating.",
+                       __func__, cell_map.size(), cell_idx_list.size());
+            break;
+        }
         cPtr = c.second.get();
         cell_idx_list[cellCount] = cPtr->getIdx();
         ++cellCount;
     }
-    return cellCount;
+    return static_cast<int>(cellCount);
 }
 
 /////////////////////////////////////////////////////////////////////
@@ -2508,6 +2610,11 @@ cudaStream_t PhyDriverCtx::getUlOrderStreamSrsPd()
     return stream_order_srs_pd;
 }
 
+cudaStream_t PhyDriverCtx::getUlOrderStreamUlpiaPd(uint32_t slot_idx)
+{
+    return stream_order_ulpia_pd[slot_idx % ULPIA_ORDER_STREAM_NUM];
+}
+
 cudaStream_t* PhyDriverCtx::getUlOrderStreamsPusch()
 {
     return aggr_stream_pusch;
@@ -2602,6 +2709,16 @@ void PhyDriverCtx::setConfigOkTbSrsNumSlots(uint32_t num_slots)
 uint8_t* PhyDriverCtx::getFhBufOkTbSrs(uint8_t cell_idx) const
 {
     return fh_buf_ok_tb_srs[cell_idx];
+}
+
+uint8_t* PhyDriverCtx::getFhBufOkTbUlpia(uint8_t cell_idx) const
+{
+    return fh_buf_ok_tb_ulpia[cell_idx];
+}
+
+ok_tb_config_ulpia_info_t* PhyDriverCtx::getOkTbConfigUlpia(uint8_t cell_idx) const
+{
+    return config_ok_tb_ulpia[cell_idx];
 }
 
 uint32_t PhyDriverCtx::getConfigOkTbMaxPacketSize() const
@@ -2889,9 +3006,78 @@ PhyDlBfwAggr* PhyDriverCtx::getNextDlBfwAggr(slot_params_aggr* aggr_slot_params)
 }
 
 //DL BFW
-void PhyDriverCtx::recordDlBFWCompletion(int slot)
+void PhyDriverCtx::recordDlBFWCompletion(const uint16_t sfn, const int slot)
 {
+    if(!bfwSlotInRange(slot))
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "DL BFW completion slot {} out of range for SFN {}", slot, sfn);
+        return;
+    }
+    // Record first, publish after: a visible sfn must imply the record was issued,
+    // otherwise a query could observe the previous frame's completed state.
     CUDA_DRIVER_CHECK(cuEventRecord(dlbfw_run_completion_event[slot], aggr_stream_dlbfw));
+    dlbfw_recorded_sfn[slot].store(sfn, std::memory_order_release);
+}
+
+void PhyDriverCtx::invalidateDlBFWCompletion(int slot)
+{
+    if(bfwSlotInRange(slot))
+    {
+        dlbfw_recorded_sfn[slot].store(BFW_SFN_NONE, std::memory_order_release);
+    }
+}
+
+void PhyDriverCtx::invalidateUlBFWCompletion(int slot)
+{
+    if(bfwSlotInRange(slot))
+    {
+        ulbfw_recorded_sfn[slot].store(BFW_SFN_NONE, std::memory_order_release);
+    }
+}
+
+nv::BfwGateVerdict PhyDriverCtx::waitBFWCompletion(
+    std::array<std::atomic<uint16_t>,SLOTS_PER_FRAME> const& recorded_sfn,
+    std::array<cudaEvent_t,SLOTS_PER_FRAME> const&           events,
+    MpsCtx*                                                  mps_ctx,
+    uint16_t sfn, int slot, t_ns deadline)
+{
+    const bool     in_range = bfwSlotInRange(slot);
+    const uint16_t recorded = in_range ? recorded_sfn[slot].load(std::memory_order_acquire)
+                                       : BFW_SFN_NONE;
+    if(in_range && (recorded == sfn))
+    {
+        mps_ctx->setCtx(); // cuEventQuery needs a current context; the C-plane worker has none.
+    }
+    return nv::bfwCompletionGate(
+               recorded, sfn, slot, static_cast<int>(SLOTS_PER_FRAME),
+               [&events, slot, sfn] {
+                   const CUresult st = cuEventQuery(events[slot]);
+                   if(st == CUDA_SUCCESS)
+                   {
+                       return nv::BfwPollResult::Complete;
+                   }
+                   if(st == CUDA_ERROR_NOT_READY)
+                   {
+                       return nv::BfwPollResult::Pending;
+                   }
+                   // Anything else will not resolve by spinning; report it instead of
+                   // burning the backoff and surfacing a CUDA fault as an overrun.
+                   NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                              "BFW completion query failed for SFN {} slot {}, CUresult {}",
+                              sfn, slot, static_cast<int>(st));
+                   return nv::BfwPollResult::Failed;
+               },
+               [] { return Time::nowNs(); },
+               deadline);
+}
+
+nv::BfwGateVerdict PhyDriverCtx::waitDlBFWCompletion(uint16_t sfn, int slot, t_ns deadline)
+{
+    // Must be the context the completion events were created in, not the generic
+    // DL context; querying an event from another context does not answer.
+    return waitBFWCompletion(dlbfw_recorded_sfn, dlbfw_run_completion_event, dlBfwMpsCtx,
+                             sfn, slot, deadline);
 }
 
 int PhyDriverCtx::queryDlBFWCompletion(int slot)
@@ -2906,9 +3092,24 @@ CUresult PhyDriverCtx::queryDlBFWCompletion_v2(int slot)
 }
 
 //UL BFW
-void PhyDriverCtx::recordUlBFWCompletion(int slot)
+void PhyDriverCtx::recordUlBFWCompletion(const uint16_t sfn, const int slot)
 {
+    if(!bfwSlotInRange(slot))
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "UL BFW completion slot {} out of range for SFN {}", slot, sfn);
+        return;
+    }
     CUDA_DRIVER_CHECK(cuEventRecord(ulbfw_run_completion_event[slot], aggr_stream_ulbfw));
+    ulbfw_recorded_sfn[slot].store(sfn, std::memory_order_release);
+}
+
+nv::BfwGateVerdict PhyDriverCtx::waitUlBFWCompletion(uint16_t sfn, int slot, t_ns deadline)
+{
+    // ulMpsCtx is the UL-order context, a different CUcontext from the one the UL BFW
+    // events were created in (ulBfwMpsCtx == puschMpsCtx).
+    return waitBFWCompletion(ulbfw_recorded_sfn, ulbfw_run_completion_event, ulBfwMpsCtx,
+                             sfn, slot, deadline);
 }
 
 int PhyDriverCtx::queryUlBFWCompletion(int slot)
@@ -2988,52 +3189,6 @@ PhyPdcchAggr* PhyDriverCtx::getNextPdcchDlAggr(slot_params_aggr* aggr_slot_param
         {
             tmp->release();
         }
-    }
-
-    return tmp;
-}
-
-PhyPdcchAggr* PhyDriverCtx::getNextPdcchUlAggr(slot_params_aggr* aggr_slot_params)
-{
-    PhyPdcchAggr* tmp = nullptr;
-    int       cnt = 0;
-
-    if constexpr (PHY_PDCCH_UL_AGGR_X_CTX == 0)
-    {
-        return nullptr;
-    }
-
-    if(aggr_pdcch_ul_items.size() < PHY_PDCCH_UL_AGGR_X_CTX)
-    {
-        return nullptr;
-    }
-
-    aggr_lock_cell_phy_pdcch_ul.lock();
-
-    while(
-        aggr_pdcch_ul_items[aggr_last_pdcch_ul]->reserveCellGroup() != 0 &&
-        cnt < PHY_PDCCH_UL_AGGR_X_CTX)
-    {
-        if constexpr (PHY_PDCCH_UL_AGGR_X_CTX > 0)
-            aggr_last_pdcch_ul = (aggr_last_pdcch_ul + 1) % PHY_PDCCH_UL_AGGR_X_CTX;
-        cnt++;
-    }
-
-    if(cnt < PHY_PDCCH_UL_AGGR_X_CTX)
-    {
-        tmp = aggr_pdcch_ul_items[aggr_last_pdcch_ul].get();
-        //Alreday set to the next one
-        if constexpr (PHY_PDCCH_UL_AGGR_X_CTX > 0)
-            aggr_last_pdcch_ul = (aggr_last_pdcch_ul + 1) % PHY_PDCCH_UL_AGGR_X_CTX;
-    }
-
-    aggr_lock_cell_phy_pdcch_ul.unlock();
-
-    if(tmp)
-    {
-        tmp->setDynAggrParams(aggr_slot_params);
-        if(tmp->getDynParams() == nullptr)
-            tmp->release();
     }
 
     return tmp;
@@ -3411,6 +3566,10 @@ uint32_t PhyDriverCtx::getUlOrderTimeoutGPUSrs() const {
     return ul_order_timeout_gpu_srs_ns;
 }
 
+uint32_t PhyDriverCtx::getUlOrderTimeoutGPUUlpia() const {
+    return ul_order_timeout_gpu_ulpia_ns;
+}
+
 uint32_t PhyDriverCtx::getUlSrsAggr3TaskLaunchOffsetNs() const {
     return ul_srs_aggr3_task_launch_offset_ns;
 }
@@ -3447,14 +3606,6 @@ bool PhyDriverCtx::isFapiToCplaneDirect() const {
     return fapi_to_cplane_direct;
 }
 
-uint8_t PhyDriverCtx::getCplaneProcessingDlBatchSize() const {
-    return cplane_processing_dl_batch_size;
-}
-
-uint8_t PhyDriverCtx::getCplaneProcessingUlBatchSize() const {
-    return cplane_processing_ul_batch_size;
-}
-
 std::size_t PhyDriverCtx::getCplaneMaxConcurrentTransactions() const {
     return cplane_max_concurrent_transactions;
 }
@@ -3465,6 +3616,23 @@ uint32_t PhyDriverCtx::getUlOrderTimeoutFirstPktGPU() const {
 
 uint32_t PhyDriverCtx::getUlOrderTimeoutFirstPktGPUSrs() const {
     return ul_order_timeout_first_pkt_gpu_srs_ns;
+}
+
+uint32_t PhyDriverCtx::getUlOrderTimeoutFirstPktGPUUlpia() const {
+    return ul_order_timeout_first_pkt_gpu_ulpia_ns;
+}
+
+uint64_t PhyDriverCtx::getUlUlpiaOrderKernelLaunchOffsetNs() const {
+    // Earliest launch offset across ULPI-A cells. Seeded with the maximum so a profile value
+    // above 1 ms is honoured; 1 ms only applies when no cell has ULPI-A enabled.
+    constexpr uint64_t DEFAULT_LAUNCH_OFFSET_NS = 1000000U;
+    uint64_t min_offset = std::numeric_limits<uint64_t>::max();
+    for (const auto& kv : cell_map) {
+        if (kv.second && kv.second->isUlpiaEnabled()) {
+            min_offset = std::min(min_offset, kv.second->getUlOrderKernelLaunchUlpiaNs());
+        }
+    }
+    return (min_offset == std::numeric_limits<uint64_t>::max()) ? DEFAULT_LAUNCH_OFFSET_NS : min_offset;
 }
 
 HarqPoolManager * PhyDriverCtx::getHarPoolManager() const {
@@ -3557,6 +3725,10 @@ uint8_t PhyDriverCtx::getPdschFallback() const {
     return pdsch_fallback;
 }
 
+PdschTbSource PhyDriverCtx::getPdschTbSource() const noexcept {
+    return pdsch_tb_source;
+}
+
 MpsCtx* PhyDriverCtx::getUlCtx()
 {
     return ulMpsCtx;
@@ -3597,6 +3769,10 @@ uint8_t PhyDriverCtx::getPuschWorkCancelMode(void) const {
 
 uint8_t PhyDriverCtx::getPuschTdi(void) const {
     return enable_pusch_tdi;
+}
+
+uint8_t PhyDriverCtx::getPuschPackTbD2hToFapi(void) const {
+    return enable_pusch_pack_tb_d2h_to_fapi;
 }
 
 uint8_t PhyDriverCtx::getPuschCfo(void) const {
@@ -3662,6 +3838,14 @@ uint8_t PhyDriverCtx::getPuxchPolarDcdrListSz(void) const {
 
 const std::string& PhyDriverCtx::getPuschrxChestFactorySettingsFilename() const noexcept {
     return mPuschrxChestFactorySettingsFilename;
+}
+
+void PhyDriverCtx::setMlBfwConfig(nv::MlBfwConfig config) {
+    ml_bfw_config_ = std::make_unique<const nv::MlBfwConfig>(std::move(config));
+}
+
+const nv::MlBfwConfig& PhyDriverCtx::getMlBfwConfig() const noexcept {
+    return *ml_bfw_config_;
 }
 
 uint8_t PhyDriverCtx::getNotifyUlHarqBufferRelease(void) const {
@@ -3746,6 +3930,7 @@ uint8_t PhyDriverCtx::getUlRxPktTracingLevelSrs(void) const {
     return ul_rx_pkt_tracing_level_srs;
 }
 
+
 uint32_t PhyDriverCtx::getUlWarmupFrameCount(void) const {
     return ul_warmup_frame_count;
 }
@@ -3760,6 +3945,16 @@ uint8_t PhyDriverCtx::getmMIMO_enable(void) const {
 
 uint16_t PhyDriverCtx::getNicMtu(uint32_t nic_index) const {
     return nic_configs_.at(nic_index).nic_mtu;
+}
+
+std::optional<uint32_t> PhyDriverCtx::findNicIndexByName(const std::string& nic_bus_addr) const
+{
+    for (uint32_t i = 0; i < nic_configs_.size(); ++i) {
+        if (nic_configs_[i].nic_bus_addr == nic_bus_addr) {
+            return i;
+        }
+    }
+    return std::nullopt;
 }
 
 FrameworkCPlaneService* PhyDriverCtx::getFrameworkCPlaneService() {
@@ -3796,6 +3991,7 @@ std::vector<Cell*> PhyDriverCtx::getSortedCells() const {
 uint8_t PhyDriverCtx::get_enable_srs(void) const {
     return enable_srs;
 }
+
 
 uint8_t PhyDriverCtx::get_enable_dl_core_affinity(void) const {
     return enable_dl_core_affinity;
@@ -3894,6 +4090,116 @@ void* PhyDriverCtx::getDlDBuffersAddr(int index)
 {
     //return (CleanupDlBufInfo*)d_dl_buffers_addr.get() + (index % DL_HELPER_MEMSET_BUFFERS_PER_CTX)*PDSCH_MAX_CELLS_PER_CELL_GROUP;
     return (CleanupDlBufInfo*)d_dl_buffers_addr.get() + (index & (DL_HELPER_MEMSET_BUFFERS_PER_CTX - 1))*PDSCH_MAX_CELLS_PER_CELL_GROUP;
+}
+
+void PhyDriverCtx::build_compression_kernel_graphs()
+{
+    // Build DL_COMPRESSION_GRAPHS_PER_CTX compression graphs with the help of CompressionKernelGraphHelper objects also created here.
+    // Each graph has two kernel compression nodes (a BFP_OR_NO_COMPRESSION and a MOD_COMPRESSION kernel), all disabled at instantiation.
+    // Event record nodes for compression start/stop and set ready flags kernel are also in the graph if enabled (common case).
+    CompressionKernelFunctions comp_kerns{};
+    if(!resolve_compression_kernel_handles(comp_kerns))
+    {
+        PHYDRIVER_THROW_EXCEPTIONS(EINVAL, "Failed to resolve compression kernel CUfunction handles for DL compression graphs");
+    }
+    // Kernel arguments of a node must be valid when it is added; they are replaced before every launch, so the placeholder is never read
+    compression_params placeholder_comp_params{};
+    void* placeholder_comp_args[] = {&placeholder_comp_params};
+
+    // For CUDA < 13.4, the graph only contains the compression kernel nodes in green contexts mode
+    // and no event record nodes (an event record node cannot be associated with a green context pre 13.4)
+    // In that case, event record and the kernel_multiple_writes happen via the legacy path (not part of the graph)
+    CUcontext evt_ctx{};  // Assumes DL ctx is current via a preceding setDlCtx() call
+    CUDA_DRIVER_CHECK(cuCtxGetCurrent(&evt_ctx));
+#if CUDA_VERSION >= 13040
+    // Early exit with an error if built with CTK >= 13.4 but running on an older driver (not recommended)
+    int driver_version = 0;
+    CUDA_DRIVER_CHECK(cuDriverGetVersion(&driver_version));
+    if(driver_version < 13040)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "CUDA driver too old: it supports CUDA {}.{}, but this build (CUDA toolkit {}.{}) needs a driver supporting CUDA >= 13.4 for graph event record nodes associated with a context. Upgrade the driver or build with a CUDA < 13.4 toolkit.", driver_version / 1000, (driver_version % 1000) / 10, CUDA_VERSION / 1000, (CUDA_VERSION % 1000) / 10);
+        PHYDRIVER_THROW_EXCEPTIONS(EINVAL, "CUDA driver older than 13.4; compression graph event record nodes unsupported");
+    }
+    const bool has_event_nodes = true;
+#else
+    const bool has_event_nodes = (getUseGreenContexts() == 0);
+#endif
+    CUDA_DRIVER_CHECK(cuEventCreate(&compression_graph_placeholder_evt_, CU_EVENT_DEFAULT));
+
+    // The ready flags write follows the stop event node, so only graphs with event nodes have it
+    CUfunction ready_flags_func = nullptr;
+    if(has_event_nodes && !resolve_kernel_multiple_writes_handle(&ready_flags_func))
+    {
+        PHYDRIVER_THROW_EXCEPTIONS(EINVAL, "Failed to resolve kernel_multiple_writes CUfunction handle for DL compression graphs");
+    }
+    auto evt_params = make_event_record_node_params(compression_graph_placeholder_evt_, evt_ctx);
+
+    // Create DL_COMPRESSION_GRAPHS_PER_CTX compression graph helper objects with their respective compression graphs and executable graphs.
+    for(CompressionKernelGraphHelper& g : compression_graph_helpers_)
+    {
+        g.has_event_nodes = has_event_nodes;
+        g.evt_ctx         = evt_ctx;
+        CUDA_DRIVER_CHECK(cuGraphCreate(&g.graph, 0));
+        if(has_event_nodes)
+        {
+            CUDA_DRIVER_CHECK(cuGraphAddNode(&g.start_evt_node, g.graph, nullptr, nullptr, 0, &evt_params));
+        }
+        for(std::size_t k = 0; k < NUM_COMPRESSION_GRAPH_NODES; ++k)
+        {
+            const CUfunction func = get_compression_graph_node_initial_func(comp_kerns, static_cast<CompressionGraphNode>(k));
+            auto node_params = make_kernel_node_params(func, 1, 1, 1, 1, 1, 1, 0, placeholder_comp_args);
+            // All kernel nodes depend on the start event (if any), unless serialized: then each node follows the previous one.
+            // The node order (CompressionGraphNode) is the launch order of the streams path.
+            const CUgraphNode* deps = has_event_nodes ? &g.start_evt_node : nullptr;
+            std::size_t num_deps    = has_event_nodes ? 1 : 0;
+#if SERIALIZE_COMPRESSION_KERNELS_IN_GRAPH
+            if(k > 0)
+            {
+                deps     = &g.compression_nodes[k - 1];
+                num_deps = 1;
+            }
+#endif
+            CUDA_DRIVER_CHECK(cuGraphAddNode(&g.compression_nodes[k], g.graph, deps, nullptr, num_deps, &node_params));
+        }
+        if(has_event_nodes)
+        {
+#if SERIALIZE_COMPRESSION_KERNELS_IN_GRAPH
+            // The last node follows all the others
+            CUDA_DRIVER_CHECK(cuGraphAddNode(&g.stop_evt_node, g.graph, &g.compression_nodes.back(), nullptr, 1, &evt_params));
+#else
+            CUDA_DRIVER_CHECK(cuGraphAddNode(&g.stop_evt_node, g.graph, g.compression_nodes.data(), nullptr, g.compression_nodes.size(), &evt_params));
+#endif
+            // Updated every slot by set_compression_graph_ready_flags
+            CUDA_DRIVER_CHECK(add_compression_graph_ready_flags_node(&g, ready_flags_func));
+        }
+        CUDA_DRIVER_CHECK(cuGraphInstantiate(&g.exec_graph, g.graph, 0));
+        // Disable the kernel nodes (g.enabled_nodes is 0): the first launch then only enables the kernels it runs
+        for(const CUgraphNode node : g.compression_nodes)
+        {
+            CUDA_DRIVER_CHECK(cuGraphNodeSetEnabled(g.exec_graph, node, 0));
+        }
+    }
+}
+
+void PhyDriverCtx::build_memset_kernel_graphs()
+{
+    // Build DL_HELPER_MEMSET_BUFFERS_PER_CTX graphs; the appropriate
+    // graph is chosen via slot & (DL_HELPER_MEMSET_BUFFERS_PER_CTX - 1).
+    // Each graph contains a single kernel node (memset kernel),
+    // updated before every graph launch via cuGraphExecNodeSetParams.
+    for (uint32_t i = 0; i < DL_HELPER_MEMSET_BUFFERS_PER_CTX; ++i) {
+        void* dl_buf_addr = getDlDBuffersAddr(static_cast<int>(i));
+        std::array<void*, 1> args{{&dl_buf_addr}}; // cuGraphAddNode copies params synchronously; stack lifetime is sufficient
+
+        auto node_params = make_kernel_node_params(memset_kernel_dl_,
+            1, 1, 1, 1024, 1, 1, 0, args.data());
+
+        CUDA_DRIVER_CHECK(cuGraphCreate(&memset_kernel_graphs_[i], 0));
+        CUDA_DRIVER_CHECK(cuGraphAddNode(&memset_kernel_graph_nodes_[i],
+                                         memset_kernel_graphs_[i], nullptr, nullptr, 0, &node_params));
+        CUDA_DRIVER_CHECK(cuGraphInstantiate(&memset_kernel_graph_execs_[i],
+                                             memset_kernel_graphs_[i], 0));
+    }
 }
 
 // updateBatchedMemcpyInfo, performBatchedMemcpy, resetBatchedMemcpyBatches are now
@@ -4031,13 +4337,6 @@ bool PhyDriverCtx::getAggrObjFreeStatus() {
             NVLOGI_FMT(TAG, "L1 Recovery : PDCCH DL[{}] not free", i);
             return false;}
     }
-
-    /*for(int i = 0; i < PHY_PDCCH_UL_AGGR_X_CTX; i++)
-    {
-        if(aggr_pdcch_ul_items[i]->isActive()) {
-            NVLOGD_FMT(TAG, "L1 Recovery : PDCCH not free");
-            return false;}
-    }*/
 
     for(int i = 0; i < PHY_PBCH_AGGR_X_CTX; i++)
     {

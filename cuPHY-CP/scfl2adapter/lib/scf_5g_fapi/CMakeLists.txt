@@ -20,7 +20,6 @@ set(SOURCES scf_5g_fapi.cpp
             scf_5g_fapi_config_decode.cpp
             scf_5g_slot_commands.cpp
             scf_5g_fapi_metrics.cpp
-            scf_5g_fapi_ul_validate.cpp
             scf_5g_fapi_dl_validate.cpp
             scf_5g_slot_commands_common.cpp
             scf_5g_slot_commands_ssb_pbch.cpp
@@ -92,6 +91,31 @@ target_include_directories(scf_5g_fapi_h SYSTEM INTERFACE
 
 target_compile_features(scf_5g_fapi_h INTERFACE cxx_std_20)
 target_link_libraries(scf_5g_fapi_h INTERFACE aerial_common)
+
+# PUSCH FAPI field checks. Kept out of scf_5g_fapi so nvphy can call
+# validate_pusch_pdu from the header-only parser without linking scf_5g_fapi
+# (that target already links nvphy). This library does not link nvphy.
+add_library(scf_5g_fapi_validate STATIC scf_5g_fapi_ul_validate.cpp)
+set_property(TARGET scf_5g_fapi_validate PROPERTY POSITION_INDEPENDENT_CODE ON)
+target_include_directories(scf_5g_fapi_validate PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/../../../cuphyl2adapter/lib/nvPHY)
+target_compile_options(scf_5g_fapi_validate PRIVATE ${AERIAL_ARCH_TUNE_FLAGS} -Wno-unknown-pragmas)
+target_link_libraries(scf_5g_fapi_validate PRIVATE
+    sdk::options
+    sdk::warnings
+    scf::scf_5g_fapi_h)
+# slot_command.hpp, oran.hpp (pulled in by slot_command) and cuphy.h predate
+# sdk::warnings and are not clean under it, so they arrive as SYSTEM headers.
+target_link_system_libraries(scf_5g_fapi_validate PRIVATE
+    slot_command
+    aerial-fh::oran_h
+    cuphy::cuphy_h
+    nvlog_static
+    gsl-lite::gsl-lite)
+# Same shape as scf_5g_ssb_helpers: an implementation archive, not part of
+# either target's public interface. nvphy links it PRIVATE from its own
+# CMakeLists, and only on the store-replay path that instantiates the parser.
+target_link_libraries(scf_5g_fapi PRIVATE scf_5g_fapi_validate)
 
 if(SCF_FAPI_10_04)
     add_library(scf_5g_fapi_uci_config_parser STATIC scf_5g_fapi_uci_config_parser.cpp)

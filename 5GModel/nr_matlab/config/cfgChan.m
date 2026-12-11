@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -36,7 +36,7 @@ Chan.CDL_PCP = [];                      % CDL channel per cluster parameters, on
 Chan.SNR = 40;                      % dB 
 Chan.delay = 0e-6;                  % second
 Chan.CFO = 0;                       % Hz
-Chan.model_source = 'MATLAB5Gtoolbox';    % 'custom', 'MATLAB5Gtoolbox', 'sionna'
+Chan.model_source = 'custom';       % 'custom', 'MATLAB5Gtoolbox', 'sionna'
 if verLessThan('matlab', '9.11')
     Chan.simplifiedDelayProfile = 0;    % not support simplified delay profile
 else

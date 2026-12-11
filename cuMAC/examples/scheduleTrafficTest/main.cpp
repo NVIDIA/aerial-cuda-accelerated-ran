@@ -51,7 +51,7 @@ int main(int argc, char* argv[])
   schedulerParams schedParams;
 
   // Default configs
-  uint8_t DL = 0;  // schedule DL
+  uint8_t DL = 1;  // schedule DL
   schedParams.saveTv = 0;   // Don't save TV
   schedParams.halfPrecision = 0; // Full precision
   schedParams.baseline = 0;
@@ -59,7 +59,6 @@ int main(int argc, char* argv[])
   schedParams.columnMajor = 1;   // Column major
   schedParams.enableHarq = 0;
   schedParams.mcsBaseline = 0;
-  schedParams.direction = DL;  // Data Direction
   schedParams.precodingScheme = prdSchemeConst;
   schedParams.enable_pdsch = true;
   schedParams.periodicLightWt = false;
@@ -99,6 +98,7 @@ int main(int argc, char* argv[])
         return -1;
     }
   }
+  schedParams.direction = DL;  // Data Direction
 
   // Setup NVLOG
   NvlogFmtHelper log;

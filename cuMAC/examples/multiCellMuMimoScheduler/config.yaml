@@ -80,7 +80,10 @@ channel_config:
   # System Level Configuration
   system_level:
     scenario: "UMa"  # Scenario type: UMa (Urban Macro), UMi (Urban Micro), RMa (Rural Macro). TODO: currently only UMa is calibrated, will remove this restriction later
-    isd: 1732.0  # Inter-site distance in meters, only used for RMa scenario (1732 or 5000), ignored for UMa/UMi
+    # ISD in meters: UMA/UMI [200, 500]; RMA [1000, 5000].
+    # -1 or omitted selects defaults: UMA 500, UMI 200, RMA 1732.
+    # Non-nominal values warn (UMA != 500, UMI != 200, RMA not 1732/5000) and are honored.
+    isd: -1.0
     ut_drop_option: 2  # UT drop control: 0: randomly across whole region; 1: same number of UTs in each site; 2: same number of UTs in each sector. If nUt is not divisible by nSector/nSite, the remaining UTs will be assigned to the first nUt % (nSector/nSite) sectors/sites. E.g., nUt=20, nSector=3, sector 0 will have 7 UTs, sector 1 will have 7 UTs, sector 2 will have 6 UTs.
     ut_drop_cells: []  # If given, it must be a subset of activeCellIds. Example: activeCellIds:[0,4,8], ut_drop_cells:[0,8]. [] means use all active cells.
     ut_cell_2d_dist: [-1, -1]  # UT-to-serving-cell 2D distance [min,max] in meters for UE dropping. Use [-1,-1] for default dropping behavior.

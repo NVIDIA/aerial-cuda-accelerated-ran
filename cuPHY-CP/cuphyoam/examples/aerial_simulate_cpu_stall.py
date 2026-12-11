@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -49,7 +49,7 @@ if __name__ == '__main__':
     # Required params
     parser.add_argument("--server_ip", help="OAM server ip address", type=str, default="localhost", required=True)
     parser.add_argument("--thread_id", help="0: l2a msg thread, 1: l2a tick thread, 2: DL worker thread, 3: UL worker thread", type=int, required=True)
-    parser.add_argument("--task_id", help="DL/UL worker thread task IDs DL <0: pdsch 1: control 2: fh_cb 3:compression 4:gpu_comm 5:buf_cleanup 6:DLBfw 7:Cplane> UL 0:pusch/pucch 1:EarlyUciInd 2:prach 3:srs 4:orderKernel 5:Aggr3 6:ULBfw 7:Cplane", type=int, default="-1",required=False)
+    parser.add_argument("--task_id", help="DL/UL worker thread task IDs DL <0: pdsch 1: control 2: fh_cb 3:compression 4:gpu_comm 5:buf_cleanup 6:DLBfw 7:Cplane> UL 0:pusch/pucch 1:EarlyUciInd 2:prach 3:srs 4:orderKernel 5:Aggr3 6:ULBfw 7:Cplane 8:ULPI", type=int, default="-1",required=False)
     parser.add_argument("--usleep_duration", help="Simulated cpu stall duration", type=int, required=True)
 
     args=parser.parse_args()

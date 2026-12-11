@@ -60,6 +60,95 @@ restart_mps() {
     fi
 }
 
+# Write a yq expression back to a YAML file. Deployment configs under
+# /opt/nvidia/cuBB are often root-owned; fall back to sudo the way the
+# RU_MAC edit does.
+write_yaml() {
+    local expr="$1"
+    local file="$2"
+    local tmp
+    tmp=$(mktemp)
+    if ! yq "$expr" "$file" > "$tmp"; then
+        rm -f "$tmp"
+        echo "Error: failed to update $file" >&2
+        return 1
+    fi
+    if [[ -w "$file" ]]; then
+        cp "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+    else
+        sudo cp "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+    fi
+    rm -f "$tmp"
+}
+
+# On MGX ARC Pro the checked-in YAML GPU index is 0, which is the AI GPU.
+# The fronthaul NIC can register memory only on the GPU that shares its
+# PCIe switch (0002:06:00.0, usually index 1). Pick that GPU and rewrite
+# the controller and L2-adapter YAML when they name a different device.
+configure_mgx_gpu() {
+    local cuphy_yaml="$1"
+    local selector="${cuBB_SDK}/testBenches/phase4_test_scripts/select_du_gpu.sh"
+    if [[ ! -f "$selector" ]]; then
+        echo "Error: GPU selector not found: $selector" >&2
+        return 1
+    fi
+    # shellcheck source=testBenches/phase4_test_scripts/select_du_gpu.sh
+    source "$selector"
+
+    # Autoselect from this host. A leftover DU_GPU_INDEX would skip that
+    # and keep whatever a previous run exported.
+    unset DU_GPU_INDEX
+    export CUPHY_HOST_TYPE="_MGX1"
+
+    local nic_bdf
+    nic_bdf=$(yq -r '.cuphydriver_config.nics[0].nic // ""' "$cuphy_yaml")
+    if [[ -n "$nic_bdf" && "$nic_bdf" != "null" ]]; then
+        export DU_PCIE_0="$nic_bdf"
+    else
+        unset DU_PCIE_0
+    fi
+
+    select_du_gpu || return 1
+
+    local -a yaml_gpus=()
+    local gpu_val yaml_mismatch=0
+    while IFS= read -r gpu_val; do
+        [[ -z "$gpu_val" || "$gpu_val" == "null" ]] && continue
+        yaml_gpus+=("$gpu_val")
+        if [[ "$gpu_val" != "$DU_GPU_INDEX" ]]; then
+            yaml_mismatch=1
+        fi
+    done < <(yq -r '.cuphydriver_config.gpus[], .cuphydriver_config.nics[].gpu' "$cuphy_yaml")
+
+    if (( ${#yaml_gpus[@]} == 0 )); then
+        yaml_mismatch=1
+    fi
+
+    if [[ "$yaml_mismatch" -eq 1 ]]; then
+        echo "run_l1: MGX GPU index in $(basename "$cuphy_yaml") is ${yaml_gpus[*]:-unset}; NIC ${nic_bdf:-unknown} uses GPU ${DU_GPU_INDEX}"
+        write_yaml ".cuphydriver_config.gpus = [${DU_GPU_INDEX}] | .cuphydriver_config.nics[].gpu = ${DU_GPU_INDEX}" \
+            "$cuphy_yaml" || return 1
+    else
+        echo "run_l1: MGX GPU index ${DU_GPU_INDEX} already set in $(basename "$cuphy_yaml")"
+    fi
+
+    local l2_name l2_yaml l2_gpu
+    l2_name=$(yq -r '.l2adapter_filename // ""' "$cuphy_yaml")
+    if [[ -z "$l2_name" || "$l2_name" == "null" ]]; then
+        return 0
+    fi
+    l2_yaml="$(dirname "$cuphy_yaml")/${l2_name}"
+    if [[ ! -f "$l2_yaml" ]]; then
+        echo "Error: L2 adapter YAML not found: $l2_yaml" >&2
+        return 1
+    fi
+    l2_gpu=$(yq -r '.transport.shm_config.cuda_device_id // ""' "$l2_yaml")
+    if [[ "$l2_gpu" != "$DU_GPU_INDEX" ]]; then
+        echo "run_l1: L2 adapter CUDA device ${l2_gpu:-unset} -> ${DU_GPU_INDEX} in $(basename "$l2_yaml")"
+        write_yaml ".transport.shm_config.cuda_device_id = ${DU_GPU_INDEX}" "$l2_yaml" || return 1
+    fi
+}
+
 get_platform_name() {
     local _dmi=/sys/devices/virtual/dmi/id
     if [[ ! -r "$_dmi/board_vendor" || ! -r "$_dmi/board_name" || ! -r "$_dmi/board_version" ]]; then
@@ -98,6 +187,11 @@ if [[ -z "$_platform_name" ]]; then
     exit 1
 fi
 
+# 1 when DMI identifies MGX ARC Pro (QuantaEdge EGN77C-2U). The vendor
+# prefix is present on ARC Pro ("Quanta Cloud Technology Inc.-QuantaEdge
+# EGN77C-2U-B0") and absent on some MGX boards, so match the board name
+# anywhere in the string.
+_mgx_arc=0
 case $_platform_name in
     "NVIDIA-P4242-A04")
         export UCX_REG_MT_THRESH=inf
@@ -106,8 +200,10 @@ case $_platform_name in
     "Supermicro-G1SMH-G-1.02")
         config_file=${config_file:-P5G_WNC_GH}
         ;;
-    "QuantaEdge EGN77C-2U-"*)
-        config_file=${config_file:-P5G_WNC_GH}
+    *"QuantaEdge EGN77C-2U"*)
+        echo "Detected MGX ARC Pro: $_platform_name"
+        _mgx_arc=1
+        config_file=${config_file:-P5G_MGX}
         ;;
     *)
         echo "Unknown platform: $_platform_name"
@@ -120,6 +216,10 @@ cuphy_yaml="${cuBB_SDK}/cuPHY-CP/cuphycontroller/config/cuphycontroller_${config
 if [[ ! -f "$cuphy_yaml" ]]; then
     echo "Error: cuphycontroller YAML not found: $cuphy_yaml" >&2
     exit 1
+fi
+
+if [[ "$_mgx_arc" -eq 1 ]]; then
+    configure_mgx_gpu "$cuphy_yaml" || exit 1
 fi
 
 if [[ -n "${RU_MAC:-}" ]]; then
@@ -148,3 +248,4 @@ else
 fi
 
 sudo -E "${l1_bin}" "${config_file}"
+

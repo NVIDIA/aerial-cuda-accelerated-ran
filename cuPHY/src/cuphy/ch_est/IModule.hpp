@@ -18,6 +18,8 @@
 #ifndef CUPHY_CHEST_IMODULE_HPP
 #define CUPHY_CHEST_IMODULE_HPP
 
+#include <exception>
+
 #include <gsl-lite/gsl-lite.hpp>
 
 #include "IGraph_mgr.hpp"
@@ -27,6 +29,18 @@
 #include "cuphy.h"
 
 namespace ch_est {
+
+    /** Initialization failure carrying an exact cuPHY status back to the module factory. */
+    class ModuleInitializationError final : public std::exception {
+    public:
+        explicit ModuleInitializationError(const cuphyStatus_t status) noexcept : m_status(status) {}
+
+        [[nodiscard]] cuphyStatus_t status() const noexcept { return m_status; }
+        [[nodiscard]] const char* what() const noexcept final { return cuphyGetErrorString(m_status); }
+
+    private:
+        cuphyStatus_t m_status;
+    };
 
     /**
      * @brief IKernelBuilder Contains logic to choose a kernel for IModule
@@ -42,6 +56,13 @@ namespace ch_est {
         IKernelBuilder(IKernelBuilder&& kb) = default;
         IKernelBuilder& operator=(const IKernelBuilder& kb) = default;
         IKernelBuilder& operator=(IKernelBuilder&& kb) = default;
+
+        /**
+         * Provide the device SM count, cached once at setup so the per-slot build() path
+         * need not query the CUDA runtime. Builders that do not use it may ignore it.
+         * @param[in] nSm SM count (<= 0 is treated as "unknown")
+         */
+        virtual void setDeviceSmCount(int /*nSm*/) {}
 
         /**
          * @brief Given Static Descriptors of CPU and GPU, assign this information to internal kernel arguments.
@@ -78,6 +99,7 @@ namespace ch_est {
          * @param ppDynDescrsGpu Dynamic descriptor GPU
          * @param pStartKernels pointer to implementation of startKernels.
          * @param launchCfgs array of kernels configs
+         * @param fullSlotPreLaunchIdx selected pre-kernel launch index for full-slot processing
          * @param enableEarlyHarqProc
          * @param enableFrontLoadedDmrsProc
          * @param enableDeviceGraphLaunch
@@ -109,6 +131,7 @@ namespace ch_est {
               gsl_lite::span<uint8_t*>                        ppDynDescrsGpu,
               pusch::IStartKernels*                      pStartKernels,
               gsl_lite::span<cuphyPuschRxChEstLaunchCfgs_t>   launchCfgs,
+              uint32_t&                              fullSlotPreLaunchIdx,
               uint8_t                               enableEarlyHarqProc,
               uint8_t                               enableFrontLoadedDmrsProc,
               uint8_t                               enableDeviceGraphLaunch,

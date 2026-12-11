@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -43,27 +43,55 @@ inline uint32_t fibonacciLFSR1(uint32_t& state, uint32_t n)
     return res;
 }
 // Compute (k * expConst)-th power of initVal modulo polynomial poly
-template <typename uintCRC_t, int uintCRCBitLength>
-uintCRC_t computeModPowK(int k, uintCRC_t poly, uintCRC_t initVal = 1, uint32_t expConst = 8)
+template <typename polyType, int polyBitLength>
+[[nodiscard]] polyType computeModPowK(int k, polyType poly, polyType initVal = 1, uint32_t expConst = 8)
 {
-    int       l           = k;
-    uintCRC_t crc         = initVal;
-    uintCRC_t msbMask     = (1 << (uintCRCBitLength - 1));
-    uintCRC_t allOnesMask = -1;
+    int      l           = k;
+    polyType crc         = initVal;
+    polyType msbMask     = (1 << (polyBitLength - 1));
+    polyType allOnesMask = -1;
 
-    if((sizeof(uintCRC_t) * 8 - uintCRCBitLength) > 0)
-        allOnesMask >>= (sizeof(uintCRC_t) * 8 - uintCRCBitLength - 1);
+    if((sizeof(polyType) * 8 - polyBitLength) > 0)
+    {
+        allOnesMask >>= (sizeof(polyType) * 8 - polyBitLength - 1);
+    }
 
     for(int i = 0; i < l; i++)
     {
         for(int b = 0; b < expConst; b++)
         {
-            uintCRC_t pred = (crc & msbMask) == 0;
+            polyType pred = (crc & msbMask) == 0;
             crc <<= 1;
             crc ^= (poly & (pred + allOnesMask));
         }
     }
     return crc;
+}
+
+// Divides a field element by x, k times, modulo poly (the inverse of
+// computeModPowK's multiply-by-x). Needed to produce the SHIFT8/SHIFT16/
+// SHIFT24 tables in computeAndStorePowers.
+template <typename polyType, int polyBitLength>
+[[nodiscard]] polyType computeModInversePowX(uint32_t k, polyType poly, polyType initVal)
+{
+    const polyType valueMask =
+        static_cast<polyType>((uint64_t{1} << polyBitLength) - 1);
+    const polyType msbMask =
+        static_cast<polyType>(uint64_t{1} << (polyBitLength - 1));
+    polyType value = initVal;
+    for(uint32_t bit = 0; bit < k; ++bit)
+    {
+        if((value & 1) == 0)
+        {
+            value >>= 1;
+        }
+        else
+        {
+            value = static_cast<polyType>(
+                ((value ^ (poly & valueMask)) >> 1) | msbMask);
+        }
+    }
+    return value;
 }
 
 using namespace std;
@@ -109,6 +137,7 @@ void computeAndStorePowers(string       polyName,
                            unsigned int tableSize,
                            bool         invert = true)
 {
+    const uint32_t shiftBits = static_cast<uint32_t>(polyBitLength);
     std::string fname = std::string(LUT_DIR) + "/" + polyName +
                         "_P_LUT.h";
 
@@ -165,6 +194,53 @@ void computeAndStorePowers(string       polyName,
     {
         of << "0x" << std::hex << LUT[j];
         if(j < tableSize - 1) of << ",\n";
+    }
+
+    of << "};\n\n"
+       << "const uint32_t " << polyName << "_X" << std::dec
+       << shiftBits << "_P_LUT_SIZE = " << tableSize << ";\n"
+       << "static __device__ " << polyTypeString << " " << polyName
+       << "_X" << shiftBits << "_P_LUT[" << polyName << "_X"
+       << shiftBits << "_P_LUT_SIZE] = {\n";
+
+    for(uint32_t j = 0; j < tableSize; j++)
+    {
+        const polyType shifted =
+            computeModPowK<polyType, polyBitLength>(1,
+                                                    poly,
+                                                    LUT[j],
+                                                    shiftBits);
+        of << "0x" << std::hex << shifted;
+        if(j < tableSize - 1) of << ",\n";
+    }
+
+    if(polyName == "G_CRC_24_A")
+    {
+        const uint32_t inverseShifts[] = {8, 16, 24};
+        for(uint32_t inverseShift : inverseShifts)
+        {
+            of << "};\n\n"
+               << "const uint32_t " << polyName << "_X" << std::dec
+               << shiftBits << "_SHIFT" << inverseShift
+               << "_P_LUT_SIZE = " << tableSize << ";\n"
+               << "static __device__ " << polyTypeString << " "
+               << polyName << "_X" << shiftBits << "_SHIFT"
+               << inverseShift << "_P_LUT[" << polyName << "_X"
+               << shiftBits << "_SHIFT" << inverseShift
+               << "_P_LUT_SIZE] = {\n";
+
+            for(uint32_t j = 0; j < tableSize; ++j)
+            {
+                const polyType shifted =
+                    computeModPowK<polyType, polyBitLength>(
+                        1, poly, LUT[j], shiftBits);
+                const polyType inverseShifted =
+                    computeModInversePowX<polyType, polyBitLength>(
+                        inverseShift, poly, shifted);
+                of << "0x" << std::hex << inverseShifted;
+                if(j < tableSize - 1) of << ",\n";
+            }
+        }
     }
     of << "};\n"
           "#endif";

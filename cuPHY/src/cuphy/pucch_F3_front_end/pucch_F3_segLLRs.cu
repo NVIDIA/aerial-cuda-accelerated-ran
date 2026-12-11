@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -78,7 +78,7 @@ __global__ void pucchF3SegLLRsKernel(pucchF3SegLLRsDynDescr_t* pDesc)
     const uint16_t subcarrIdx =  threadIdx.x - (threadIdx.x / F3_SEG_LLR_THREAD_PER_UCI) * F3_SEG_LLR_THREAD_PER_UCI;
 
     const uint16_t numUcis = pDesc->numUcis;
-    const uint16_t nSymUci = pDesc->perUciPrmsArray[uciIdx].nSymUci;
+    const uint16_t nSymUci = pDesc->uciEntries[uciIdx].params.nSymUci;
 
     if (uciIdx >= numUcis) {
         return;
@@ -87,13 +87,13 @@ __global__ void pucchF3SegLLRsKernel(pucchF3SegLLRsDynDescr_t* pDesc)
     __shared__ __half descrmLLRSeq1[F3_SEG_LLR_UCI_PER_Block][TEMP_LLR_ARR_MAX_SIZE];
     __shared__ __half descrmLLRSeq2[F3_SEG_LLR_UCI_PER_Block][TEMP_LLR_ARR_MAX_SIZE];
 
-    __half*        pInLLRaddrs   = pDesc->pInLLRaddrs[uciIdx];
-    const uint8_t  nSym          = pDesc->perUciPrmsArray[uciIdx].nSym;
-    const uint8_t  nPucchSymUci  = pDesc->perUciPrmsArray[uciIdx].nSym_data;
-    const uint8_t  nSym_dmrs     = pDesc->perUciPrmsArray[uciIdx].nSym_dmrs;
-    const uint8_t  Qm            = pDesc->perUciPrmsArray[uciIdx].Qm;
-    const uint16_t E_seg1        = pDesc->perUciPrmsArray[uciIdx].E_seg1;
-    const uint16_t E_seg2        = pDesc->perUciPrmsArray[uciIdx].E_seg2;
+    __half*        pInLLRaddrs   = pDesc->uciEntries[uciIdx].pInLLRaddr;
+    const uint8_t  nSym          = pDesc->uciEntries[uciIdx].params.nSym;
+    const uint8_t  nPucchSymUci  = pDesc->uciEntries[uciIdx].params.nSym_data;
+    const uint8_t  nSym_dmrs     = pDesc->uciEntries[uciIdx].params.nSym_dmrs;
+    const uint8_t  Qm            = pDesc->uciEntries[uciIdx].params.Qm;
+    const uint16_t E_seg1        = pDesc->uciEntries[uciIdx].params.E_seg1;
+    const uint16_t E_seg2        = pDesc->uciEntries[uciIdx].params.E_seg2;
 
     if (subcarrIdx < nSymUci) {
 
@@ -397,7 +397,7 @@ __global__ void pucchF3SegLLRsKernel(pucchF3SegLLRsDynDescr_t* pDesc)
     __syncthreads();
 }
 
-pucchF3SegLLRs::pucchF3SegLLRs()
+pucchF3SegLLRs::pucchF3SegLLRs(uint16_t nMaxUcis) : m_nMaxUcis(nMaxUcis)
 {}
 
 void pucchF3SegLLRs::kernelSelect(uint16_t                           nF3Ucis,
@@ -428,9 +428,11 @@ void pucchF3SegLLRs::kernelSelect(uint16_t                           nF3Ucis,
     kernelNodeParamsDriver.sharedMemBytes           = 0;
 }
 
-void pucchF3SegLLRs::getDescrInfo(size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)
+
+void pucchF3SegLLRs::getDescrInfo(uint16_t nMaxUcis, size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)
 {
-   dynDescrSizeBytes  = sizeof(pucchF3SegLLRsDynDescr_t);
+   dynDescrSizeBytes  = offsetof(pucchF3SegLLRsDynDescr_t, uciEntries) +
+                       static_cast<size_t>(nMaxUcis) * sizeof(pucchF3SegLLRsUciEntry_t);
    dynDescrAlignBytes = alignof(pucchF3SegLLRsDynDescr_t);
 }
 
@@ -443,18 +445,22 @@ void pucchF3SegLLRs::setup(uint16_t                             nF3Ucis,
                            cuphyPucchF3SegLLRsLaunchCfg_t*      pLaunchCfg,
                            cudaStream_t                         strm)
 {
+    if(m_nMaxUcis < nF3Ucis)
+    {
+        nF3Ucis = m_nMaxUcis;
+    }
     pCpuDynDesc->numUcis = nF3Ucis;
     
     for(int uciIdx = 0; uciIdx < nF3Ucis; ++uciIdx)
     {
-        pCpuDynDesc->pInLLRaddrs[uciIdx]                = pDescramLLRaddrs[uciIdx];
-        pCpuDynDesc->perUciPrmsArray[uciIdx].nSym       = pF3UciPrms[uciIdx].nSym;
-        pCpuDynDesc->perUciPrmsArray[uciIdx].nSym_data  = 0; // fix me
-        pCpuDynDesc->perUciPrmsArray[uciIdx].nSym_dmrs  = 0; // fix me
-        pCpuDynDesc->perUciPrmsArray[uciIdx].Qm         = pF3UciPrms[uciIdx].pi2Bpsk ? 1 : 2;
-        pCpuDynDesc->perUciPrmsArray[uciIdx].nSymUci    = 12 * pF3UciPrms[uciIdx].prbSize;
-        pCpuDynDesc->perUciPrmsArray[uciIdx].E_seg1     = 0; // fix me
-        pCpuDynDesc->perUciPrmsArray[uciIdx].E_seg2     = 0; // fix me
+        pCpuDynDesc->uciEntries[uciIdx].pInLLRaddr              = pDescramLLRaddrs[uciIdx];
+        pCpuDynDesc->uciEntries[uciIdx].params.nSym       = pF3UciPrms[uciIdx].nSym;
+        pCpuDynDesc->uciEntries[uciIdx].params.nSym_data  = 0; // fix me
+        pCpuDynDesc->uciEntries[uciIdx].params.nSym_dmrs  = 0; // fix me
+        pCpuDynDesc->uciEntries[uciIdx].params.Qm         = pF3UciPrms[uciIdx].pi2Bpsk ? 1 : 2;
+        pCpuDynDesc->uciEntries[uciIdx].params.nSymUci    = 12 * pF3UciPrms[uciIdx].prbSize;
+        pCpuDynDesc->uciEntries[uciIdx].params.E_seg1     = 0; // fix me
+        pCpuDynDesc->uciEntries[uciIdx].params.E_seg2     = 0; // fix me
     }
 
     pucchF3SegLLRsKernelArgs_t& kernelArgs = m_kernelArgs;
@@ -463,7 +469,9 @@ void pucchF3SegLLRs::setup(uint16_t                             nF3Ucis,
     // Optional descriptor copy to GPU memory
    if(enableCpuToGpuDescrAsyncCpy)
    {
-    cudaMemcpyAsync(&pGpuDynDesc, &pCpuDynDesc, sizeof(pucchF3SegLLRsDynDescr_t), cudaMemcpyHostToDevice, strm);
+    const size_t descrBytes = offsetof(pucchF3SegLLRsDynDescr_t, uciEntries) +
+                              static_cast<size_t>(nF3Ucis) * sizeof(pucchF3SegLLRsUciEntry_t);
+    cudaMemcpyAsync(pGpuDynDesc, pCpuDynDesc, descrBytes, cudaMemcpyHostToDevice, strm);
    }
 
    // select kernel (includes launch geometry). Populate launchCfg.

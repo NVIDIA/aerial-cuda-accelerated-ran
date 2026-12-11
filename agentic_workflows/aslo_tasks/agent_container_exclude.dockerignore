@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The ASLO task images take the SDK's own build-context list, the root
+# .dockerignore, and leave out what is listed here. Each task's
+# docker/build_agent_container.sh appends this file to the root list for its
+# build. Later rules win, so these apply whatever the root list allows.
+#
+# .git: the image makes its own single-commit baseline, and .git/config can
+#   hold a credential (such as a token in a remote URL) that must not reach an
+#   image layer.
+# Top-level build* folders: the image builds its own build.perf.* tree.
+# simulators/lls/.venv*: a local Python environment (several GB), not source.
+.git
+build*
+simulators/lls/.venv*

@@ -56,6 +56,7 @@
 #include "nv_phy_config_option.hpp"
 #include "nv_phy_limit_errors.hpp"
 #include "scf_5g_fapi.h"
+#include "slot_command/slot_command_test_layout.hpp"
 
 namespace {
 
@@ -196,7 +197,7 @@ struct FapiDlMsg
 /// (null buffer or zero-PDU message).
 struct NullModuleView
 {
-    mutable slot_command_api::slot_command       slot_cmd_{};
+    mutable slot_command_api::slot_command slot_cmd_{slot_command_api::make_test_slot_command_layout()};
     mutable slot_command_api::cell_sub_command   cell_sub_cmd_{};
     mutable scf_5g_fapi::pm_weight_map_t         pm_map_{};
     mutable nv::phy_config_option                config_opt_{};

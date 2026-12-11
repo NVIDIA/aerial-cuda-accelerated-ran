@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -27,3 +27,4 @@ set_target_properties(blockFP_test PROPERTIES
 
 # Add the test to ctest
 add_test(NAME blockFP_test COMMAND blockFP_test)
+cuphy_label_gpu_tests(blockFP_test)

@@ -56,12 +56,10 @@ functionPattern = {
     dir('shared/genCuPhyChEstCoeffs.m'),
 
     dir('test/testCompGenTV_*.m'),
+    dir('test/genCfgTV_demo.m'),
     dir('test/genLP_POC2.m'),
     dir('test/genPerfPattern.m'),
-    dir('test/testPerformance*.m'),
-    dir('test/genCfgTV_perf_ss.m'),
-    dir('test/genCfgTV_perf_ss_vf.m'),
-    dir('test/genCfgTV_cuphycp.m')
+    dir('test/testPerformance*.m')
 };
 
 display('Creating NRSimulator package with the following 5GModel interfaces:');
@@ -81,7 +79,11 @@ additionalPattern = {
     dir('test/*.xlsx'),
     dir('test/*.yaml'),
     dir('test/*.json'),
-    dir('test/perf_pattern/*.yaml')
+    dir('test/perf_pattern/*.yaml'),
+    % bchDecoder and dciDecode resolve these table paths dynamically from
+    % mfilename, so MATLAB Compiler cannot discover them automatically.
+    dir('ssb/*.mat'),
+    dir('standalone/standalone_polar_encoder/*.mat')
 };
 
 display('Including additional data files in package:');

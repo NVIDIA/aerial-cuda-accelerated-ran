@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,6 +19,7 @@
 #define CUPHY_CH_EST_GRAPH_MGR_HPP
 
 #include <vector>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 
@@ -31,6 +32,20 @@
 #include "IGraph_mgr.hpp"
 
 namespace ch_est {
+
+/**
+ * @brief Node parameters for an empty kernel taking N_PTR_ARGS pointer arguments.
+ *
+ * Used to create secondary-kernel nodes, which must not reuse the primary nodes' placeholder: the
+ * primary placeholder matches the primary kernel's arguments, and switching an instantiated node to
+ * a different argument layout in cuGraphExecKernelNodeSetParams makes some drivers allocate host
+ * memory in the real-time setup path.
+ * @tparam N_PTR_ARGS Number of pointer arguments of the kernel the node will later run.
+ *         Instantiated in ch_est_graph_mgr.cpp for the counts in use.
+ * @return Node parameters; the argument storage they point to is static.
+ */
+template <std::size_t N_PTR_ARGS>
+[[nodiscard]] CUDA_KERNEL_NODE_PARAMS emptyKernelNodeParams();
 
 /**
  * @brief ChestSubSlotNodes for ChestEarlyHarqNodes/ChestFrontDmrsNodes is managing
@@ -123,14 +138,11 @@ public:
     /**
      * @brief Channel Estimate nodes construction
      * @param nMaxChEstHetCfgs Maximum of Channel estimate heterogeneous configs.
-     * @param earlyHarqModeEnabled Early HARQ enable/disable
      * @param chEstAlgo The algorithm used for channel estimate
      */
     ChestNodes(const std::uint32_t nMaxChEstHetCfgs,
-               const bool earlyHarqModeEnabled,
                const cuphyPuschChEstAlgoType_t chEstAlgo) :
             m_nMaxChEstHetCfgs{nMaxChEstHetCfgs},
-            m_earlyHarqModeEnabled{earlyHarqModeEnabled},
             m_chEstAlgo{chEstAlgo},
             m_chEstNodesEnabled(CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST, std::vector<uint8_t>(m_nMaxChEstHetCfgs,
                                                                                        std::numeric_limits<uint8_t>::max())),
@@ -165,12 +177,10 @@ public:
     }
 
     /**
-     * @brief Set boolean of early HARQ
-     * @param earlyHarqModeEnabled true/false
+     * Return the full-slot fused Pre launch index.
+     * @return Mutable reference to the launch index; the returned value must be checked to satisfy [[nodiscard]].
      */
-    void setEarlyHarqModeEnabled(const bool earlyHarqModeEnabled) final {
-        m_earlyHarqModeEnabled = earlyHarqModeEnabled;
-    }
+    [[nodiscard]] uint32_t& fullSlotPreLaunchIdx() noexcept { return m_fullSlotPreLaunchIdx; }
 
     /**
      * @brief Given a graph, add the internal kernel nodes to the graph.
@@ -213,15 +223,9 @@ public:
      */
     void setSecondaryNodeStatus(ChestCudaUtils::DisableAllNodes disableAllNodes, CUgraphExec graphExec) final;
 
-    /**
-     * @brief disable nodes in slot0
-     * @param graphExec CUDA graph exec
-     */
-    void disableNodes0Slot(CUgraphExec graphExec) final;
-
 private:
     std::uint32_t m_nMaxChEstHetCfgs{};
-    bool m_earlyHarqModeEnabled{};
+    uint32_t m_fullSlotPreLaunchIdx{CH_EST_PRE_INVALID_LAUNCH_IDX};
     cuphyPuschChEstAlgoType_t m_chEstAlgo{};
     cuphyPuschRxChEstLaunchCfgs_t m_chEstLaunchCfgs[CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST]{};
     CUgraphNode m_chEstNodes[CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST][CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS]{};
@@ -240,11 +244,9 @@ private:
  */
 class ChannelEstimateGraphMgr final {
 public:
-    // need to pass early-harq mode so ChestNodes can be used
     explicit ChannelEstimateGraphMgr(const std::uint32_t nMaxChEstHetCfgs,
-                                     const bool earlyHarqModeEnabled,
                                      const cuphyPuschChEstAlgoType_t chEstAlgo) :
-            m_chestNodes(nMaxChEstHetCfgs, earlyHarqModeEnabled, chEstAlgo),
+            m_chestNodes(nMaxChEstHetCfgs, chEstAlgo),
             m_chestEarlyHarqNodes(nMaxChEstHetCfgs,
                                   m_chestNodes.chEstFirstLaunchCfgs(),
                                   chEstAlgo),
@@ -257,15 +259,11 @@ public:
     }
 
     /**
-     * @brief Set/toggle true/false of Early HARQ mode.
-     *  Call chain related to the above:
-     *  PuschRx::setup();
-     *    setupCmnPhase1();
-     *    setupCmnPhase2();
-     * @param earlyHarqModeEnabled true/false
+     * Return the full-slot fused Pre launch index.
+     * @return Mutable reference to the launch index; the returned value must be checked to satisfy [[nodiscard]].
      */
-    void setEarlyHarqModeEnabled(const bool earlyHarqModeEnabled) {
-        m_chestNodes.setEarlyHarqModeEnabled(earlyHarqModeEnabled);
+    [[nodiscard]] uint32_t& fullSlotPreLaunchIdx() noexcept {
+        return m_chestNodes.fullSlotPreLaunchIdx();
     }
 
     /**

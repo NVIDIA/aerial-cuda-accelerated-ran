@@ -50,8 +50,8 @@ show_usage() {
   echo "  -h, --help                      Show this help message and exit"
   echo
   echo "Examples:"
-  echo "  # Copy pattern 46 test vectors using default paths:"
-  echo "  $0 46"
+  echo "  # Copy pattern 48 test vectors using default paths:"
+  echo "  $0 48"
   echo
   echo "  # Copy nrSim pattern 90601 test vectors using default paths:"
   echo "  $0 90601"

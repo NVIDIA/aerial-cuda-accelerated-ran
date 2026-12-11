@@ -17,7 +17,7 @@
 
 import argparse
 from aerial_postproc.logparse import parse_phylog_ti_gpu_l2, GH_4TR_DLU_WINDOW_OFFSET1, parse_phylog_tick_times
-from aerial_postproc.logplot import comparison_legend, ccdf_breakout, bar_plot
+from aerial_postproc.logplot import comparison_legend, ccdf_breakout, bar_plot, to_cds
 
 import argparse
 import numpy as np
@@ -33,7 +33,7 @@ from bokeh.layouts import row, column, layout
 
 from fhgen_threshold import calculate_average_quantiles
 
-from aerial_postproc.logplot import whisker_comparison, ccdf_comparison, comparison_legend
+from aerial_postproc.logplot import whisker_comparison, ccdf_comparison, comparison_legend, add_html_titles
 
 def main(args):
     
@@ -70,16 +70,16 @@ def main(args):
     for ii in range(len(df_du_rx_timing_list)):
         #For UL data, all data is ULU (no task field)
         temp_gb = df_du_rx_timing_list[ii].groupby(['t0_timestamp','symbol'])
-        temp_df = df_du_rx_timing_list[ii].assign(start_offset_min=temp_gb.start_offset.transform(min),
-                                                  end_offset_max=temp_gb.end_offset.transform(max))
+        temp_df = df_du_rx_timing_list[ii].assign(start_offset_min=temp_gb.start_offset.transform("min"),
+                                                  end_offset_max=temp_gb.end_offset.transform("max"))
         temp_df = temp_df.assign(duration=temp_df.end_offset_max - temp_df.start_offset_min)
         #Downselect to only fields we care about
         df_du_rx_timing_list[ii] = temp_df[temp_df.cell==0][['t0_timestamp','sfn','slot','symbol','start_offset_min','end_offset_max','duration']]
     for ii in range(len(df_ru_rx_timing_list)):
         #For DL data, make sure we separate tasks
         temp_gb = df_ru_rx_timing_list[ii].groupby(['t0_timestamp','symbol','task'])
-        temp_df = df_ru_rx_timing_list[ii].assign(start_offset_min=temp_gb.start_offset.transform(min),
-                                                  end_offset_max=temp_gb.end_offset.transform(max))
+        temp_df = df_ru_rx_timing_list[ii].assign(start_offset_min=temp_gb.start_offset.transform("min"),
+                                                  end_offset_max=temp_gb.end_offset.transform("max"))
         temp_df = temp_df.assign(duration=temp_df.end_offset_max - temp_df.start_offset_min)
         #Downselect to only fields we care about
         df_ru_rx_timing_list[ii] = temp_df[temp_df.cell==0][['t0_timestamp','sfn','slot','symbol','start_offset_min','end_offset_max','duration','task']]
@@ -151,7 +151,7 @@ def main(args):
                 yy1 = list(mean_df["%s_rx_start_q99.5"%channel_name])
                 yy2 = list(threshold_df["%s_rx_start_q99.5"%channel_name])
                 color = ['green' if yy2[ii] > yy1[ii] else 'red' for ii in range(len(yy1))]
-                source = ColumnDataSource(data=dict(xx=xx, yy1=yy1, yy2=yy2, color=color))
+                source = to_cds(data=dict(xx=xx, yy1=yy1, yy2=yy2, color=color))
                 fig_bar1.vbar(x='xx', bottom='yy1', top='yy2', width=0.9, source=source, color='color')
 
             row_list.append(fig_bar1)
@@ -170,7 +170,7 @@ def main(args):
                 yy1 = list(mean_df["%s_rx_end_q99.5"%channel_name])
                 yy2 = list(threshold_df["%s_rx_end_q99.5"%channel_name])
                 color = ['green' if yy2[ii] > yy1[ii] else 'red' for ii in range(len(yy1))]
-                source = ColumnDataSource(data=dict(xx=xx, yy1=yy1, yy2=yy2, color=color))
+                source = to_cds(data=dict(xx=xx, yy1=yy1, yy2=yy2, color=color))
                 fig_bar2.vbar(x='xx', bottom='yy1', top='yy2', width=0.9, source=source, color='color')
 
             row_list.append(fig_bar2)
@@ -206,14 +206,15 @@ def main(args):
         out_filename = args.out_filename
     else:
         out_filename = "result.html"
+    final_layout = add_html_titles(column(col_list))
     output_file(filename=out_filename, title=os.path.split(__file__)[1])
     print("Writing output to %s"%out_filename)
     if(args.out_filename):
-        save(column(col_list))
+        save(final_layout)
         time4 = time.time()
         print("Saving complete. Saving duration: %.1f"%(time4-time3))
     else:
-        show(column(col_list))
+        show(final_layout)
 
     
     return 0

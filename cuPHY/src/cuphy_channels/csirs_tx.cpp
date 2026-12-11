@@ -16,8 +16,10 @@
  */
 
 #include "csirs_tx.hpp"
+#include "csirs_utils.hpp"
 #include "cuphy_internal.h"
 #include "utils.cuh"
+#include <algorithm>
 
 #define CHECK_CONFIG 1 // runtime check enabled
 
@@ -86,7 +88,10 @@ cuphyStatus_t CUPHYWINAPI cuphySetupCsirsTx(cuphyCsirsTxHndl_t csirsTxHndl, cuph
         pDynPrms->chan_graph = pipeline_ptr->GetGraph();
         pipeline_ptr->dynamic_params = pDynPrms;
         cuphyStatus_t status = pipeline_ptr->expandParameters(pDynPrms, pDynPrms->cuStream);
-        pipeline_ptr->setKernelParams();
+        if(status == CUPHY_STATUS_SUCCESS)
+        {
+            pipeline_ptr->setKernelParams();
+        }
 
         POP_RANGE
         return status;
@@ -373,10 +378,18 @@ cuphyStatus_t CsirsTx::expandParameters(cuphyCsirsDynPrms_t* dyn_params,
     numParams= 0;
     for (int j = 0; j < numCells; j++)
     {
+        const uint32_t cellIndex = dyn_params->pCellParam[j].slotBufferIdx;
+        const uint32_t staticCellIndex = dyn_params->pCellParam[j].cellPrmStatIdx;
+        if(cellIndex >= dyn_params->nCells || staticCellIndex >= static_params->nCells)
+        {
+            const uint32_t staticCellCount = static_params->nCells;
+            NVLOGE_FMT(NVLOG_CSIRS, AERIAL_CUPHY_EVENT,
+                       "{}: cell {} has slotBufferIdx {} (active cells {}) or cellPrmStatIdx {} (static cells {}) out of range",
+                       __FUNCTION__, j, cellIndex, numCells, staticCellIndex, staticCellCount);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
         numParams += dyn_params->pCellParam[j].nRrcParams;
     }
-    updateWorkspaceOffsets(numCells, numParams);
-    updateWorkspacePtrs();
 
     if(numParams > (CUPHY_CSIRS_MAX_NUM_PARAMS * maxCellsPerSlot))
     {
@@ -388,14 +401,31 @@ cuphyStatus_t CsirsTx::expandParameters(cuphyCsirsDynPrms_t* dyn_params,
         NVLOGE_FMT(NVLOG_CSIRS, AERIAL_CUPHY_EVENT, "{}: nPrecodingMatrices ({}) exceeds allocated capacity ({}).", __FUNCTION__, dyn_params->nPrecodingMatrices, CUPHY_CSIRS_MAX_NUM_PARAMS * maxCellsPerSlot);
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
+    updateWorkspaceOffsets(numCells, numParams);
+    updateWorkspacePtrs();
     if(dyn_params->nPrecodingMatrices>0)
     {
         memcpy(h_pmw_params, dyn_params->pPmwParams, sizeof(cuphyPmWOneLayer_t) * dyn_params->nPrecodingMatrices);
     }
 
+    const std::span<const cuphyCsirsRrcDynPrm_t> sourceParams{dyn_params->pRrcDynPrm, numParams};
+    std::span<CsirsParams> remainingDestination{h_params, numParams};
     for (int j = 0; j < numCells; j++)
     {
-        uint16_t cell_index = dyn_params->pCellParam[j].slotBufferIdx; // assumption cell_index in [0, nCells) range.
+        const uint32_t start = dyn_params->pCellParam[j].rrcParamsOffset;
+        const uint32_t count = dyn_params->pCellParam[j].nRrcParams;
+        const auto source = validatedCsirsRrcSpan(sourceParams, start, count);
+        if(!source)
+        {
+            NVLOGE_FMT(NVLOG_CSIRS, AERIAL_CUPHY_EVENT,
+                       "{}: cell {} RRC span (offset {}, count {}) exceeds {} parameters",
+                       __FUNCTION__, j, start, count, numParams);
+            return source.error();
+        }
+        // Summed cell counts size the destination; consecutive slices initialize every entry.
+        auto destination = remainingDestination.first(source->size()).begin();
+        remainingDestination = remainingDestination.subspan(source->size());
+        uint16_t cell_index = dyn_params->pCellParam[j].slotBufferIdx;
         h_cell_tensor_addr[cell_index] = (__half2*)dyn_params->pDataOut->pTDataTx[cell_index].pAddr;
 
 #if 0
@@ -404,127 +434,47 @@ cuphyStatus_t CsirsTx::expandParameters(cuphyCsirsDynPrms_t* dyn_params,
         CUPHY_CHECK(cuphyGetTensorDescriptor(dyn_params->pDataOut->pTDataTx[cell_index].desc, 3, nullptr, &num_dims, dims, nullptr));
         h_cell_tensor_REs[cell_index] = dims[0];
 #else
-        uint16_t static_cell_index = dyn_params->pCellParam[j].cellPrmStatIdx; // should be in [0, nCells) range.
+        uint16_t static_cell_index = dyn_params->pCellParam[j].cellPrmStatIdx;
         h_cell_tensor_REs[cell_index] = static_params->pCellStatPrms[static_cell_index].nPrbDlBwp * CUPHY_N_TONES_PER_PRB;
 #endif
 
-        for(int i = dyn_params->pCellParam[j].rrcParamsOffset; i < dyn_params->pCellParam[j].rrcParamsOffset + dyn_params->pCellParam[j].nRrcParams; ++i)
+        for(const auto& rrc : *source)
         {
-            if(dyn_params->pRrcDynPrm[i].row > CUPHY_CSIRS_SYMBOL_LOCATION_TABLE_LENGTH)
+            const auto derived = deriveCsirsRrcParams(rrc);
+            if(!derived)
             {
-                NVLOGE_FMT(NVLOG_CSIRS, AERIAL_CUPHY_EVENT, "Row in CSI-RS parameter is more than {}.", CUPHY_CSIRS_SYMBOL_LOCATION_TABLE_LENGTH);
+                NVLOGE_FMT(NVLOG_CSIRS, AERIAL_CUPHY_EVENT,
+                           "{}: cell {} RRC parameter {}: {} (row {}, valid rows [1, {}], CDM {}, density {})",
+                           __FUNCTION__, j, &rrc - sourceParams.data(), derived.error(),
+                           rrc.row, CUPHY_CSIRS_SYMBOL_LOCATION_TABLE_LENGTH,
+                           static_cast<unsigned>(rrc.cdmType), rrc.freqDensity);
                 return CUPHY_STATUS_INVALID_ARGUMENT;
             }
 
-            CsirsParams* h_param = &(h_params[i]);
+            CsirsParams* h_param = &*destination++;
             // copy and expand config params to CSIRS params
-            h_param->startRb = dyn_params->pRrcDynPrm[i].startRb;
-            h_param->nRb = dyn_params->pRrcDynPrm[i].nRb;
-            h_param->csiType = dyn_params->pRrcDynPrm[i].csiType;
-            h_param->row = dyn_params->pRrcDynPrm[i].row;
-            h_param->li[0] = dyn_params->pRrcDynPrm[i].symbL0;
-            h_param->li[1] = dyn_params->pRrcDynPrm[i].symbL1;
-            h_param->cdmType = dyn_params->pRrcDynPrm[i].cdmType;
-            h_param->scrambId = dyn_params->pRrcDynPrm[i].scrambId;
-            h_param->idxSlotInFrame = dyn_params->pRrcDynPrm[i].idxSlotInFrame;
-            h_param->beta = dyn_params->pRrcDynPrm[i].beta;
-            h_param->enablePrcdBf = dyn_params->pRrcDynPrm[i].enablePrcdBf;
-            h_param->pmwPrmIdx = dyn_params->pRrcDynPrm[i].pmwPrmIdx;
+            h_param->startRb = rrc.startRb;
+            h_param->nRb = rrc.nRb;
+            h_param->csiType = rrc.csiType;
+            h_param->row = rrc.row;
+            h_param->li[0] = rrc.symbL0;
+            h_param->li[1] = rrc.symbL1;
+            h_param->cdmType = rrc.cdmType;
+            h_param->scrambId = rrc.scrambId;
+            h_param->idxSlotInFrame = rrc.idxSlotInFrame;
+            h_param->beta = derived->beta;
+            h_param->enablePrcdBf = rrc.enablePrcdBf;
+            h_param->pmwPrmIdx = rrc.pmwPrmIdx;
 
             //update cell_index; needed to access the addr. of this cell's output tensor and its number of PRBs (freq. dimension)
             h_param->cell_index = cell_index;
 
-            if ((h_param->csiType == cuphyCsiType_t::TRS) &&  \
-                ((h_param->row != 1) || (dyn_params->pRrcDynPrm[i].freqDensity != 3)))
-            {
-                NVLOGE_FMT(NVLOG_CSIRS, AERIAL_CUPHY_EVENT, "Invalid TRS config. Should have row = 1 and frequency density = 3.");
-                return CUPHY_STATUS_INVALID_ARGUMENT;
-            }
-
-            switch (h_param->cdmType)
-            {
-                case cuphyCdmType_t::NO_CDM:
-                    h_param->seqIndexCount = 1;
-                    break;
-                case cuphyCdmType_t::CDM2_FD:
-                    h_param->seqIndexCount = 2;
-                    break;
-                case cuphyCdmType_t::CDM4_FD2_TD2:
-                    h_param->seqIndexCount = 4;
-                    break;
-                case cuphyCdmType_t::CDM8_FD2_TD4:
-                    h_param->seqIndexCount = 8;
-                    break;
-                default:
-                {
-                    NVLOGE_FMT(NVLOG_CSIRS, AERIAL_CUPHY_EVENT, "Unknown cdmType");
-                    return CUPHY_STATUS_INVALID_ARGUMENT;
-                }
-            }
-
-            h_param->rho = 0.0f;
-            h_param->genEvenRB = 0;
-            switch (dyn_params->pRrcDynPrm[i].freqDensity)
-            {
-                case 0:
-                    h_param->rho = 0.5f;
-                    h_param->genEvenRB = 1;
-                    break;
-                case 1:
-                    h_param->rho = 0.5f;
-                    h_param->genEvenRB = 0;
-                    break;
-                case 2:
-                    h_param->rho = 1;
-                    break;
-                case 3:
-                    h_param->rho = 3;
-                    break;
-                default:
-                {
-                    NVLOGE_FMT(NVLOG_CSIRS, AERIAL_CUPHY_EVENT, "Unknown freqDensity value");
-                    return CUPHY_STATUS_INVALID_ARGUMENT;
-                }
-            }
-
-            uint8_t numPorts = csirsRowDataNumPorts[h_param->row - 1];
-            if(numPorts == 1)
-            {
-                h_param->alpha = h_param->rho;
-            }
-            else
-            {
-                h_param->alpha = 2 * h_param->rho;
-            }
-
-            if(h_param->csiType == cuphyCsiType_t::ZP_CSI_RS)
-            {
-                h_param->beta = 0;
-            }
-
+            h_param->seqIndexCount = derived->seqIndexCount;
+            h_param->genEvenRB = derived->genEvenRB;
+            h_param->rho = derived->rho;
+            h_param->alpha = derived->alpha;
+            std::copy(derived->ki.begin(), derived->ki.end(), h_param->ki);
             h_param->nTxAnt = static_params->pCellStatPrms[static_cell_index].nTxAnt;
-
-            // fill ki
-            uint16_t freqDomain = dyn_params->pRrcDynPrm[i].freqDomain;
-            for(int i = 0; i < CUPHY_CSIRS_MAX_KI_INDEX_LENGTH && freqDomain > 0; ++i)
-            {
-                // rightmost(least significant) bit
-                uint8_t ki = log2((freqDomain & (freqDomain - 1)) ^ freqDomain);
-                switch (h_param->row)
-                {
-                    case 1:
-                    case 2:
-                        h_param->ki[i] = ki;
-                        break;
-                    case 4:
-                        h_param->ki[i] = 4 * ki;
-                        break;
-                    default:
-                        h_param->ki[i] = 2 * ki;
-                }
-
-                freqDomain = freqDomain & (freqDomain - 1);
-            }
         }
     }
 

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -72,6 +72,7 @@
     template <typename Enum>
     [[nodiscard]] inline constexpr std::underlying_type_t<Enum> to_underlying(Enum e) noexcept
     {
+        static_assert(std::is_enum_v<Enum>, "to_underlying requires an enumeration type");
         return static_cast<std::underlying_type_t<Enum>>(e);
     }
 #endif

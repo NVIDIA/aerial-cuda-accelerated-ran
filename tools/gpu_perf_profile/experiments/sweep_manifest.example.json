@@ -1,0 +1,68 @@
+{
+  "config": {
+    "label": "du_gb203_pusch",
+    "_comment_peak_dram_bw_gbps": "Optional. If omitted/null the analyzer auto-derives peak DRAM BW (+ gpu_name/sm_count) from the ncu details page and nsys TARGET_INFO_GPU; set a number to override.",
+    "peak_dram_bw_gbps": null,
+    "deadline_percentile": "p99.9",
+    "slot_budget_us": 500,
+    "nvtx_range": "CUPHY_PHY_CHANNELS",
+    "trim_to_work_window": true,
+    "sweep_json": "<set me>",
+    "nsys_bin": "nsys",
+    "ncu_bin": "ncu"
+  },
+  "load_points": [
+    {
+      "cells": 2,
+      "channel": "PUSCH",
+      "nsys_passes": {
+        "pass1": "runs/du_gb203_pusch/2C/pass1.sqlite",
+        "pass2": "runs/du_gb203_pusch/2C/pass2.sqlite",
+        "pass3": "runs/du_gb203_pusch/2C/pass3.sqlite",
+        "pass4": "runs/du_gb203_pusch/2C/pass4.sqlite"
+      },
+      "ncu": [
+        "runs/du_gb203_pusch/2C/ncu.ncu-rep"
+      ]
+    },
+    {
+      "cells": 4,
+      "channel": "PUSCH",
+      "nsys_passes": {
+        "pass1": "runs/du_gb203_pusch/4C/pass1.sqlite",
+        "pass2": "runs/du_gb203_pusch/4C/pass2.sqlite",
+        "pass3": "runs/du_gb203_pusch/4C/pass3.sqlite",
+        "pass4": "runs/du_gb203_pusch/4C/pass4.sqlite"
+      },
+      "ncu": [
+        "runs/du_gb203_pusch/4C/ncu.ncu-rep"
+      ]
+    },
+    {
+      "cells": 8,
+      "channel": "PUSCH",
+      "nsys_passes": {
+        "pass1": "runs/du_gb203_pusch/8C/pass1.sqlite",
+        "pass2": "runs/du_gb203_pusch/8C/pass2.sqlite",
+        "pass3": "runs/du_gb203_pusch/8C/pass3.sqlite",
+        "pass4": "runs/du_gb203_pusch/8C/pass4.sqlite"
+      },
+      "ncu": [
+        "runs/du_gb203_pusch/8C/ncu.ncu-rep"
+      ]
+    },
+    {
+      "cells": 10,
+      "channel": "PUSCH",
+      "nsys_passes": {
+        "pass1": "runs/du_gb203_pusch/10C/pass1.sqlite",
+        "pass2": "runs/du_gb203_pusch/10C/pass2.sqlite",
+        "pass3": "runs/du_gb203_pusch/10C/pass3.sqlite",
+        "pass4": "runs/du_gb203_pusch/10C/pass4.sqlite"
+      },
+      "ncu": [
+        "runs/du_gb203_pusch/10C/ncu.ncu-rep"
+      ]
+    }
+  ]
+}

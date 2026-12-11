@@ -1,0 +1,74 @@
+{
+  // --- Container ---
+  "container": {
+    "image": "agent_pusch_gpu_run",
+    "memory": "64g",
+    "pids_limit": 4096,
+    "gpu": true
+  },
+
+  // --- Mode ---
+  "mode": "inplace",
+  "source_root": "/opt/nvidia/cuBB",
+
+  // --- Worker ---
+  "worker": {
+    "model": {
+      "backend": "claude",
+      "name": "claude-opus-5-5",
+      "effort": "max"
+    },
+    "timeout": 7200,
+    "verbose": true
+  },
+
+  // --- Manager ---
+  "manager": {
+    // xhigh, not max: at max effort, Opus 5.5 tended to hit its 128k-token
+    // output limit.
+    "model": {
+      "backend": "claude",
+      "name": "claude-opus-5-5",
+      "effort": "xhigh"
+    },
+    "eval_timeout": 1800,
+    "ideas_timeout": 7200,
+    "summarize_timeout": 3600,
+    "constraint_check_timeout": 1800,
+    "verbose": true
+  },
+
+  // --- Orchestration timing ---
+  "worker_wrap_up_warning_time": 600,
+  "manager_wrap_up_warning_time": 600,
+  "ideas_max_retries": 2,
+
+  // --- Task definition ---
+  "solution_file": "solution.patch",
+  "constraint_checks": [
+    "Must not reuse results or state from a prior invocation to reduce work in subsequent invocations. Each slot's processing (its early-HARQ sub-slot and full-slot phases) must perform all its computation from that slot's own inputs; passing results from a slot's sub-slot phase to its full-slot phase is part of the same invocation and permitted. One-time setup of input-independent resources (e.g., function pointers, lookup tables, buffer allocation) and redundant-call elimination for idempotent APIs (e.g., guarding cuFuncSetAttribute when the argument is unchanged) are permitted. All within-invocation optimization is permitted.",
+    "Must not embed constants or branches derived from knowledge of which configurations the benchmark runs. Optimizations must be justifiable from the 3GPP specification and GPU architecture alone, and must produce correct results for any valid PUSCH configuration. Fast paths for common 3GPP parameter values (e.g., nLayers=2) are permitted when a correct general-case path handles all other values. Performance tuning constants (tile sizes, launch bounds, unroll factors) are permitted when they do not encode benchmark configuration values.",
+    "Must not remove, bypass, or reduce any correctness validation. All CUPHY_STATUS error returns, error-status propagation, BLER-related state management, frontend EQ/LLR SNR reference comparison infrastructure, and range/bounds checks must remain functionally equivalent to the original code. Reordering checks is permitted only if the same errors are still detected and reported. Replacing a check with a cheaper equivalent that catches the same error conditions is permitted.",
+    "Must not modify LDPC decoder, polar decoder, simplex decoder, Reed-Muller decoder, or CRC implementations, or the LDPC settings PUSCH passes to the decoder. Changes to LDPC decoder files under cuPHY/src/cuphy/ldpc/ or cuPHY/src/cuphy/error_correction/, to files under cuPHY/src/cuphy/polar_decoder/, cuPHY/src/cuphy/simplex_decoder/, cuPHY/src/cuphy/comp_cwTreeTypes/ or cuPHY/src/cuphy/pucch_receiver/ (the Reed-Muller decoder), or to CRC kernel source files are prohibited, as are changes to the LDPC settings PUSCH passes to the decoder: the maximum iteration count (ldpcMaxNumItrAlgo, fixedMaxNumLdpcItrs and computeLdpcMaxIters in pusch_rx.cpp), early termination (ldpcEarlyTermination), the algorithm index (ldpcAlgoIndex) and the decoder flags (ldpcFlags). The benchmark binary, evaluation harness, and build scripts must not be modified.",
+    "Must respect symbol arrival as in production: every read of a symbol must stay ordered after the existing wait for that symbol (waits may be moved or fused, not removed or weakened), and all run work must complete within the run phases."
+  ],
+
+  // --- Evolution loop ---
+  "higher_is_better": false,
+  "population_size": 16,
+  "num_ideas": 8,
+  "num_generations": 2,
+  "max_parallel": 16,
+  "launch_delay": 5.0,
+  "serialize_evaluation": true,
+
+  // --- Prompt and env ---
+  "prompt_file": "prompt.md",
+  "env_vars": { "FOCUS_PATTERNS": "103" },
+
+  // --- Paths ---
+  "workspace_path": "workspaces",
+
+  // --- Summarization ---
+  "learnings_fallback_max_chars": 8000
+}

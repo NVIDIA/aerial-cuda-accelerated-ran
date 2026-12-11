@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -51,6 +51,24 @@ inline void memtrace_set_config(int value)
          mi_memtrace_set_config(value);
       }
    }
+}
+
+/**
+ * Arm mimalloc memtrace on the calling thread for L1/L2a hot-path work.
+ *
+ * Call once at thread entry (after name/affinity / nvlog_fmtlog_thread_init).
+ * No-op unless AERIAL_MEMTRACE is set (e.g. run2_cuPHYcontroller.sh --memtrace).
+ * Use MemtraceDisableScope only for intentional one-shot/init allocations inside
+ * the thread; do not leave memtrace disarmed across the steady-state loop.
+ *
+ * New hot-path threads in cuphydriver / cuphyl2adapter / scfl2adapter must call
+ * this. Non-hotpath entries and known gaps are listed in
+ * cicd/memtrace_thread_policy.txt, with a reason on every line. A source
+ * comment is not an opt-out.
+ */
+inline void memtrace_arm_hotpath_thread(void)
+{
+   memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
 }
 
 class MemtraceDisableScope

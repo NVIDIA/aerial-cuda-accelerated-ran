@@ -146,6 +146,8 @@ class SrsChannelEstimator(Generic[Array]):
     def __init__(self,
                  *,
                  chest_algo_idx: int = None,
+                 chest_normalization_algo: int = None,
+                 chest_constant_scaler: float = None,
                  enable_delay_offset_correction: int = None,
                  chest_params: dict = None,
                  cuda_stream: Optional[CudaStream] = None) -> None:
@@ -153,6 +155,15 @@ class SrsChannelEstimator(Generic[Array]):
 
         Args:
             chest_algo_idx (int) : ChEst algorithm index. 0: MMSE, 1: RKHS.
+            chest_normalization_algo (int): Normalization of the channel estimates reported
+                to L2. 0: constant scaling by `chest_constant_scaler`, 1: peak value
+                normalization, scaled so that the peak magnitude is 32768. Default: 0.
+            chest_constant_scaler (float): Constant scaling factor applied to the channel
+                estimates reported to L2 when `chest_normalization_algo` is 0. Default: 1.0.
+                Ignored by cuPHY builds with ``ASIM_CUPHY_SRS_OUTPUT_FP32`` enabled (as in the
+                pyAerial build presets), which always use 1.0.
+            enable_delay_offset_correction (int): Enable/disable delay offset correction.
+                Default: 1 (enabled).
             chest_params (dict): Dictionary of channel estimation filters and parameters.
                 Set to None to use defaults.
             cuda_stream (Optional[CudaStream]): CUDA stream. If not given, a new CudaStream is
@@ -166,6 +177,18 @@ class SrsChannelEstimator(Generic[Array]):
             chest_algo_idx = 0
         self.chest_algo_idx = chest_algo_idx
 
+        if chest_normalization_algo is None:
+            chest_normalization_algo = 0
+        if chest_normalization_algo not in (0, 1):
+            raise ValueError(
+                f"Invalid value {chest_normalization_algo} given for chest_normalization_algo!"
+            )
+        self.chest_normalization_algo = chest_normalization_algo
+
+        if chest_constant_scaler is None:
+            chest_constant_scaler = 1.0
+        self.chest_constant_scaler = chest_constant_scaler
+
         if enable_delay_offset_correction is None:
             enable_delay_offset_correction = 1
         self.enable_delay_offset_correction = enable_delay_offset_correction
@@ -177,6 +200,8 @@ class SrsChannelEstimator(Generic[Array]):
             chest_params = srs_chest_params_from_hdf5(CUPHY_CHEST_COEFF_FILE)
 
         self.channel_estimator = pycuphy.SrsChannelEstimator(chest_algo_idx,
+                                                             chest_normalization_algo,
+                                                             chest_constant_scaler,
                                                              enable_delay_offset_correction,
                                                              chest_params,
                                                              self._cuda_stream.handle)

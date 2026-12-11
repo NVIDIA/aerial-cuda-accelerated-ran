@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,5 +16,8 @@
 set(SOURCES cuphy_ex_ch_est.cpp dummy.cu ../common/datasets.cpp)
 add_executable(cuphy_ex_ch_est ${SOURCES})
 target_link_libraries(cuphy_ex_ch_est cuphy_hdf5 cuphy cuphy_channels CLI11::CLI11)
+
+add_executable(cuphy_ex_ml_chest_ls_inject cuphy_ex_ml_chest_ls_inject.cpp dummy.cu ../common/datasets.cpp)
+target_link_libraries(cuphy_ex_ml_chest_ls_inject PRIVATE cuphy_hdf5 cuphy cuphy_channels CLI11::CLI11 sdk::options)
 
 install(FILES CMakeLists.release.txt DESTINATION examples/ch_est RENAME CMakeLists.txt)

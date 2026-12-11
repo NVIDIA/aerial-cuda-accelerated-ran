@@ -24,6 +24,7 @@ from typing import Optional
 from .traffic import traffic_avg, traffic_het
 from .execute import run
 from .properties import auto_het_subs, auto_avg_subs
+from ..gpu_selection import cuda_device_identity
 
 
 def _git_commit_id(short_len: int = 8) -> Optional[str]:
@@ -87,7 +88,7 @@ def run_FDD(args, sms, mig=None):
 
     if not args.is_no_mps:
         if mig is None:
-            system = f"CUDA_VISIBLE_DEVICES={args.gpu} CUDA_MPS_PIPE_DIRECTORY=. CUDA_LOG_DIRECTORY=."
+            system = f"CUDA_VISIBLE_DEVICES={cuda_device_identity(args)} CUDA_MPS_PIPE_DIRECTORY=. CUDA_LOG_DIRECTORY=."
         else:
             os.mkdir(mig_gpu)
 
@@ -106,7 +107,17 @@ def run_FDD(args, sms, mig=None):
                 f"echo quit | {system} nvidia-cuda-mps-control; fi"
             )
 
-        os.system(system)
+        if args.is_test:
+            print(system)
+        else:
+            status = os.system(system)
+            if status != 0 and (
+                not args.is_use_green_contexts or args.is_enable_mps_for_green_contexts
+            ):
+                device = args.gpu if mig is None else mig
+                raise RuntimeError(
+                    f"Failed to start MPS for device {device}: shell status {status}"
+                )
 
     k = args.start
 

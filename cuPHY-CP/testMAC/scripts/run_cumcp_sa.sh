@@ -25,6 +25,7 @@ function usage {
     echo "    -r, --renew: Force regeneration even if test vectors already exist"
     echo "    -t, --task <hex>: cuMAC task bitmask, exported as CUMAC_TASK (default: 0xF)"
     echo "    --gpu_share <n>: GPU-share mode: 0=disabled (default), 1=enabled, 2=enabled with cuBB dumped H5 input"
+    echo "    --gpu_id <n>: CUDA device index for TV generation, cumac_cp and test_mac (default: \$GPU_ID or 0)"
     echo "    --gdb_script <path>: Wrapper script (e.g. gdb_bt.sh) prepended to cumac_cp/test_mac launches."
     echo "                         Pass an empty string to disable wrapping. Default: \$cuBB_SDK/cicd-scripts/gdb_bt.sh if present, else empty."
     echo ""
@@ -54,6 +55,7 @@ LOG_CMD() {
 # Initialize default values
 alloc_type=1
 gpu_share=0
+gpu_id="${GPU_ID:-0}"
 force_renew=0
 task=""
 
@@ -108,6 +110,20 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             ;;
+        --gpu_id=*)
+            gpu_id="${1#*=}"
+            shift
+            ;;
+        --gpu_id)
+            if [[ -n "$2" && "$2" != -* ]]; then
+                gpu_id="$2"
+                shift 2
+            else
+                echo "Error: --gpu_id requires a value"
+                usage
+                exit 1
+            fi
+            ;;
         --gdb_script=*)
             GDB_SCRIPT="${1#*=}"
             shift
@@ -145,7 +161,12 @@ if [[ -z "$duration" || -z "$test_group" || -z "$test_case" ]]; then
     exit 1
 fi
 
-echo "Parameters: duration=$duration, test_group=$test_group, test_case=$test_case, alloc_type=$alloc_type, gpu_share=$gpu_share, force_renew=$force_renew, task=$task, gdb_script='$GDB_SCRIPT'"
+if ! [[ "$gpu_id" =~ ^[0-9]+$ ]]; then
+    echo "Error: --gpu_id must be a non-negative integer, got: $gpu_id"
+    exit 1
+fi
+
+echo "Parameters: duration=$duration, test_group=$test_group, test_case=$test_case, alloc_type=$alloc_type, gpu_share=$gpu_share, gpu_id=$gpu_id, force_renew=$force_renew, task=$task, gdb_script='$GDB_SCRIPT'"
 
 script_start=$(date +%s)
 
@@ -313,7 +334,7 @@ function sed_set_value {
 }
 
 # Check wehther TV exist
-tv_args=("-c" "${cell_num}" "-a" "${alloc_type}" "--gpu_share" "${gpu_share}")
+tv_args=("-c" "${cell_num}" "-a" "${alloc_type}" "--gpu_share" "${gpu_share}" "--gpu_id" "${gpu_id}")
 tv_args+=("-t" "${task_bitmask}")
 if [ "$force_renew" = "1" ]; then
     tv_args+=("-r")
@@ -339,6 +360,10 @@ export ue_grp_tv_yaml="cuMAC/examples/muMimoUeGrpL2Integration/yamlConfigFiles/c
 
 # test_mac_config.yaml
 sed_set_value "test_cumac_config_file" "test_cumac_config.yaml" "${cuBB_SDK}/${mac_cfg_yaml}"
+# shm_config may be an inline {...} map, so replace only the number to keep the closing brace
+sed_cmd="sed -i 's/\(cuda_device_id:[ ]*\)[0-9-]*/\1${gpu_id}/' ${cuBB_SDK}/${mac_cfg_yaml}"
+echo "$sed_cmd" | tee -a $main_log
+eval "$sed_cmd"
 
 # test_cumac_config.yaml
 sed_set_value "cumac_cp_standalone" "1" "${cuBB_SDK}/${test_cumac_yaml}"
@@ -362,6 +387,8 @@ sed_set_value "enable_tv_test" "1" "${cuBB_SDK}/${cumac_cp_yaml}"
 sed_set_value "enable_cubb" "0" "${cuBB_SDK}/${cumac_cp_yaml}"
 sed_set_value "srs_slot_lag" "0" "${cuBB_SDK}/${cumac_cp_yaml}"
 sed_set_value "task_bitmask" "${task_bitmask}" "${cuBB_SDK}/${cumac_cp_yaml}"
+sed_set_value "gpu_id" "${gpu_id}" "${cuBB_SDK}/${cumac_cp_yaml}"
+sed_set_value "cuda_device_id" "${gpu_id}" "${cuBB_SDK}/${cumac_cp_yaml}"
 if [ "${gpu_share}" != "0" ]; then
     sed_set_value "enable_gpu_share" "1" "${cuBB_SDK}/${cumac_cp_yaml}"
 else

@@ -1,0 +1,155 @@
+{
+  "_comment": "Experiment for the cuBB GPU testbench (the DU workload), test case ULPIA / F08 / TDD dddsuudddd, on NVIDIA GB10 (chip GB20B, DGX Spark). O-RAN split ULPIA: the PUSCH receiver front-end (channel estimation, equalization) stays in the O-RU, so the DU GPU runs far less uplink. Everything here that describes the board rather than the test case -- clocks, power, pass configs, build commands, DRAM peak -- is the set validated on this part; what this file adds is the test case. Copy it, edit the copy, and validate it without running anything: python3 -m gpu_perf_profile.capture.run_all --experiment <your file>.json --dry-run",
+  "_platform_comment": "WHAT IS SPECIFIC TO GB10 HERE, so you can tell it apart from what is specific to this example. (1) passes point at the gb20y config set: GB10 is a different chip family from the desktop/workstation GB20x parts and the gb20x configs name counters it does not have. (2) peak_dram_bw_gbps is pinned to 273.0 (256-bit LPDDR5X at 8533 MT/s) rather than read from an NCU report, because the NCU DRAM counters are absent here too -- see _dram_caveat_comment. (3) power is off: nvidia-smi reports N/A for the power limit on this part, so there is nothing to sample. measure.freq and latency_sweep.freq stay at 1610, but nvidia-smi also reports N/A for the max clock here, so that value cannot be checked against the part: read it as the clock requested, not one verified. (4) measure.sudo and ncu.sudo are true because GPU performance counters are restricted to root by default; set the NVreg_RestrictProfilingToAdminUsers module option to 0 and both can go back to false. (5) nsys must be recent enough -- see _nsys_comment.",
+  "_dram_caveat_comment": "DRAM BANDWIDTH ON THIS PLATFORM IS A CHIP-TO-CHIP PROXY, NOT A DRAM COUNTER. GB10 exposes no dram__ counter at all, so the pass configs feed the DRAM rows from the chip-to-chip link traffic to the companion die's LPDDR instead. That undercounts real DRAM traffic by the L2 hit volume, cannot see the CPU side's share of the same LPDDR, counts atomics as writes, and quantizes to 4 KB. The tool detects this, sets dram_is_c2c_proxy=true on every load point, and warns. Read every DRAM number from such a run as a LOWER BOUND, next to the L2 hit rate. methodology_measurement.md sec 4.1 has the detail.",
+  "_sdk_root_comment": "Left empty on purpose: the tool works this out. It walks up from its own location looking for a directory that holds cuPHY, cuPHY-CP and testBenches, which is the checkout this copy of the tool is installed in -- the one you almost always want. Set it, or pass --sdk-root, only to profile a DIFFERENT checkout than the one this file lives in. Do not fill it in with the path that happens to work here: a value set here wins over the detection, so it would send every other machine at a tree that is not theirs. Every {sdk_root} token below expands from whatever is resolved, and a tool checked out on its own -- outside an SDK -- fails with a message telling you to set this.",
+  "sdk_root": null,
+  "chip": "gb20b",
+  "board": "dgxspark",
+  "family": "gb20y",
+  "_identity_comment": "Which GPU this file is for. 'chip' is the die as nsys names it (GB20B, GB203) and picks the counter set; 'board' is the product it is in; 'family' names the nsys_config/ directory the passes come from. The run label is derived from chip and board, and preflight fails when the GPU it finds is a different chip or a different known board.",
+  "cells": [
+    1,
+    2,
+    4,
+    8,
+    12,
+    16,
+    19
+  ],
+  "_cells_comment": "The load axis: one capture set per cell count. Seven points is enough to see the shape and the knee; the tool does not care whether they are contiguous. Start with one or two while you are checking the setup.",
+  "gpu_metrics_device": 0,
+  "nvtx_range": "CUPHY_PHY_CHANNELS",
+  "capture_range": null,
+  "_comment_tdd_pattern": "Slot roles for per-slot metric indexing. Normally read from the measure YAML at capture time; pinned here because that YAML is copied to /dev/shm and is unreadable when re-analysing an older run.",
+  "tdd_pattern": "dddsuudddd",
+  "slot_budget_us": 500,
+  "peak_dram_bw_gbps": 273.0,
+  "deadline_percentile": "p99.9",
+  "driver": "measure",
+  "nsys_bin": "nsys",
+  "ncu_bin": "ncu",
+  "nsys_stats": false,
+  "_sm_allocation_comment": "Per-context SM caps. The adapter turns these into the testbench --target in whatever sub-context order the measure YAML selects, and preflight fails the run if the arity does not match, so do not set measure.target by hand unless you mean to override this. These are RATIOS between channels, not slices of one shared budget: each cap becomes its own subcontext with its own exec-affinity partition, so under MPS the total across subcontexts can exceed the GPU's SM count -- 80 across five subcontexts on this 48-SM part -- and the run is correct. Verified on this part. What matters is that no SINGLE cap exceeds total_sms: the testbench clamps one that does ('SM target (N) capped by maxSmCount') rather than refusing it, and preflight WARNs, because the clamp changes the ratio you measure. PUSCH is cut hard and PDSCH takes the room, because under ULPIA the uplink front-end is not on this GPU. total_sms is the device's real SM count and is read well beyond that check: the analyzer normalizes per-channel SM SOL by it, and cotenant_harness uses it as the denominator for CUDA_MPS_ACTIVE_THREAD_PERCENTAGE -- so leave it set.",
+  "sm_allocation": {
+    "total_sms": 48,
+    "channels": {
+      "PRACH": 8,
+      "PDCCH": 8,
+      "PUCCH": 8,
+      "PDSCH": 46,
+      "PUSCH": 10
+    }
+  },
+  "_yaml_comment": "The testbench config that defines the cell/channel mix. This names the default config that ships with the SDK, so the example resolves in a fresh checkout; point it at your own case config to profile that instead. measure.yaml and latency_sweep.yaml should name the SAME config -- the sweep is what supplies the per-channel deadlines the captures are then judged against, so profiling one mix against another mix's deadlines compares two different things.",
+  "_vectors_comment": "Where the test vectors are read from, and where they are kept. The traffic generator re-opens every vector on the order of a thousand times per cell count, so the directory it reads has to be local: over NFS the file access becomes part of what is being measured. Leaving `vectors` empty hands that choice to the measure YAML, and the _shm configs this experiment names put the working copy on tmpfs (/dev/shm/testVectors). `vectors_source` is the durable copy preflight stages from, which matters because tmpfs does not survive a reboot -- without it the first run after one fails on missing files instead of copying them back. A fresh checkout has no vectors, so this is the one thing you must supply: put them in testVectors/ under the SDK root (.gitignore already excludes *.h5 there), or point this at wherever you keep them. Prefer somewhere you control over a CI share -- those rotate and are garbage-collected, so a run that worked last week stops. Only the vectors the YAML enables are copied, and preflight FAILs, naming them, for any it cannot find.",
+  "measure": {
+    "perf_dir": "{sdk_root}/testBenches/perf",
+    "yaml": "{sdk_root}/testBenches/perf/cubb_gpu_test_config_perf103_ULPIA_shm.yaml",
+    "cuphy": "{sdk_root}/build.scope.native.aarch64/testBenches",
+    "vectors": null,
+    "vectors_source": "{sdk_root}/testVectors",
+    "freq": 1610,
+    "power": null,
+    "slots": 10,
+    "ncu_slots": 10,
+    "delay": 10000,
+    "iterations": 1,
+    "sudo": true
+  },
+  "_ncu_comment": "narrow_precision_tensor adds the FP8/FP4 tensor op-path counters to the per-kernel NCU metric set, on top of the FP16/BF16/TF32/INT8 paths that are always collected. Safe to enable here and nowhere older: all of them resolve on this part (ncu --query-metrics --chip gb20b), and ncu fails the whole launch rather than returning empty for a counter the chip lacks. cuPHY issues no tensor math of its own, so this is aimed at the TensorRT engines -- it is what tells a quantized INT8/FP8 engine apart from an FP16 one in the per-kernel tensor-op totals.",
+  "ncu": {
+    "enabled": true,
+    "driver": "measure",
+    "sudo": true,
+    "narrow_precision_tensor": true
+  },
+  "latency_sweep": {
+    "enabled": true,
+    "driver": "measure",
+    "perf_dir": "{sdk_root}/testBenches/perf",
+    "yaml": "{sdk_root}/testBenches/perf/cubb_gpu_test_config_perf103_ULPIA_shm.yaml",
+    "cuphy": "{sdk_root}/build.native.aarch64/testBenches",
+    "vectors": null,
+    "vectors_source": "{sdk_root}/testVectors",
+    "freq": 1610,
+    "power": null,
+    "start": 1,
+    "cap": 19,
+    "step_size": 1,
+    "slots": 300,
+    "iterations": 1,
+    "result_glob": "*_sweep_graphs_avg_*.json"
+  },
+  "_passes_comment": "The n1x (GB20y / GB20B) equivalents of the gb20x set, ported and validated on this exact host -- see the banner in each config for its per-file validation record. pass1-pass4 are core / L1-L2 / SOL-compute / SOL-memory; pass5/pass6 are the SM-execution-pipe captures (FMA/ALU + XU/Tensor) feeding load_points[].pipes. pass7-pass11 are the CONCURRENT warp-stall-reason captures (all 17 reasons split across 5 PMU-budget passes) feeding concurrent_stalls. Two GB20B-specific notes: the DRAM rows in pass1-pass4 are the C2C proxy (see _dram_caveat_comment), and GB20y has no pcie__ counter so the PCIe rows the gb20x set carries are absent here. Only keys matching a pass name belong in 'passes'.",
+  "passes": {
+    "pass1": "nsys_config/gb20y-pass1-core.config",
+    "pass2": "nsys_config/gb20y-pass2-l1l2.config",
+    "pass3": "nsys_config/gb20y-pass3-sol-compute.config",
+    "pass4": "nsys_config/gb20y-pass4-sol-memory.config",
+    "pass5": "nsys_config/gb20y-pass5-sm-pipes-fma-alu.config",
+    "pass6": "nsys_config/gb20y-pass6-sm-pipes-xu-tensor.config",
+    "pass7": "nsys_config/gb20y-wsr-1of5-scoreboard-lg.config",
+    "pass8": "nsys_config/gb20y-wsr-2of5-throttle-mio-tex-math.config",
+    "pass9": "nsys_config/gb20y-wsr-3of5-barrier-drain-noinst.config",
+    "pass10": "nsys_config/gb20y-wsr-4of5-dispatch-branch-misc.config",
+    "pass11": "nsys_config/gb20y-wsr-5of5-wait-select.config"
+  },
+  "_build_comment": "run_all builds the testbench twice, into two separate directories, so that re-running never reconfigure-thrashes one of them: scope_off (ENABLE_CUPHY_PHY_SCOPE=OFF) for the latency sweep, where the NVTX instrumentation would perturb what is being timed, and scope_on (ENABLE_CUPHY_PHY_SCOPE=ON) for the profiled captures, which need the CUPHY_PHY_CHANNELS range to scope the analysis to. It repoints latency_sweep.cuphy and measure.cuphy at the right one at run time. Set enabled=false, or pass --skip-build, if you manage the builds yourself. The toolchain here compiles natively on the target.",
+  "build": {
+    "enabled": true,
+    "build_script": "{sdk_root}/testBenches/phase4_test_scripts/build_aerial_sdk.sh",
+    "workdir": "{sdk_root}",
+    "build_dir": "{sdk_root}/build.native.aarch64",
+    "scope_off_build_dir": "{sdk_root}/build.native.aarch64",
+    "scope_on_build_dir": "{sdk_root}/build.scope.native.aarch64",
+    "scope_off_cmd": "{sdk_root}/testBenches/phase4_test_scripts/build_aerial_sdk.sh --build_dir {sdk_root}/build.native.aarch64 --targets cubb_gpu_test_bench -- -DCMAKE_TOOLCHAIN_FILE={sdk_root}/cuPHY/cmake/toolchains/native -DCMAKE_BUILD_TYPE=Release -DENABLE_CUMAC=OFF -DENABLE_64C=ON -DENABLE_CUPHY_PHY_SCOPE=OFF",
+    "scope_on_cmd": "{sdk_root}/testBenches/phase4_test_scripts/build_aerial_sdk.sh --build_dir {sdk_root}/build.scope.native.aarch64 --targets cubb_gpu_test_bench -- -DCMAKE_TOOLCHAIN_FILE={sdk_root}/cuPHY/cmake/toolchains/native -DCMAKE_BUILD_TYPE=Release -DENABLE_CUMAC=OFF -DENABLE_64C=ON -DENABLE_CUPHY_PHY_SCOPE=ON",
+    "args": [
+      "--targets",
+      "cubb_gpu_test_bench"
+    ],
+    "source_dirs": [
+      "{sdk_root}/cuPHY",
+      "{sdk_root}/cuPHY-CP",
+      "{sdk_root}/testBenches"
+    ]
+  },
+  "_power_comment": "Disabled: nvidia-smi on GB10 reports N/A for current/max/default power limit, so there is nothing to sample and no budget to compare against. The power axis and the power-vs-frequency load factors will be absent from the report. Re-enable if a later driver exposes NVML power on this part.",
+  "power": {
+    "enabled": false,
+    "interval_ms": 50,
+    "budget_w": null,
+    "freq_exponent": 1.0
+  },
+  "_stall_parity_comment": "Cross-checks the per-channel warp-stall breakdown nsys reports against NCU's, by isolating each channel in its own capture. It costs five extra captures per channel at the peak cell count, so leave it off until the straightforward sweep is working.",
+  "stall_parity": {
+    "enabled": false,
+    "channels": [
+      "PDSCH",
+      "PDCCH",
+      "PUCCH",
+      "PRACH"
+    ],
+    "cells": null,
+    "wsr_passes": null,
+    "channel_overrides": {}
+  },
+  "pc_sampling": {
+    "enabled": false,
+    "build": false,
+    "sampling_period": null,
+    "collection_mode": null,
+    "hw_buf_size": null,
+    "circular_buf_count": null,
+    "circular_buf_record_count": null,
+    "scratch_buf_size": null,
+    "extra_args": null,
+    "workload": null,
+    "slots": null,
+    "_comment": "DISABLED for this workload. CUPTI continuous PC sampling via CUDA_INJECTION64_PATH collects ZERO samples on the cuPHY testbench: cuPHY launches through CUDA's internal/device-graph path, which never surfaces a DRIVER_API or RUNTIME_API launch callback, and under green contexts / MPS the kernels execute on contexts the in-process injector never enters. The live memory-wait signal comes from nsys gpu-metrics instead (memory-contention index and the 3-way execution-regime decomposition); per-reason warp-stall attribution comes from the wsr passes and the NCU isolated pass. See docs/methodology_measurement.md sec 3.2."
+  },
+  "_nsys_comment": "This part has no DRAM of its own to meter, so the gb20y pass configs read DRAM traffic from the chip-to-chip counters (ctc__rx_bytes_data_user / ctc__tx_bytes_data_user) instead. Those counters need Nsight Systems 2026.7 or newer. An older nsys accepts them and returns nothing, so the tool checks the version and drops them from the pass configs rather than collect empty rows: preflight tells you in the 'nsys: C2C DRAM counters' row, and the dashboard's DRAM tab repeats it. Memory traffic then comes from L2 lookup-miss sectors, which is measured but aggregate, with no read/write split. For the split, install 2026.7 or newer and set nsys_bin to it if it is not the one on PATH.",
+  "_test_case_comment": "WHAT MAKES THIS ULPIA CASE DIFFERENT FROM THE OTHER CASE. The split itself lives in the measure YAML, not here: cubb_gpu_test_config_perf103_ULPIA_shm.yaml sets open_ran_functional_split (1), the UL anchor channel (PUCCH, since PUSCH no longer anchors the uplink timeline) and the per-channel deadlines. This file points at that YAML and sizes the SM split to match. measure.yaml and latency_sweep.yaml must name the SAME config -- the sweep supplies the deadlines the captures are judged against.",
+  "_stall_parity_channels_comment": "PUSCH is deliberately absent. Under ULPIA its receiver front-end runs in the O-RU, so the PUSCH sub-context here only executes the FEC-offload delay kernel -- an isolated capture of it profiles test-vector conversion and nothing else, and NCU produces no PUSCH breakdown to compare it against. Restore it only if this file is repointed at 7.2a."
+}

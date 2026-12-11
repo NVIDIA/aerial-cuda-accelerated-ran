@@ -19,6 +19,7 @@
 #define CUPHY_CH_EST_CONFIG_LOADER_HPP
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <gsl-lite/gsl-lite.hpp>
@@ -27,6 +28,25 @@
 #include "trt_engine/trt_engine.hpp"
 
 namespace ch_est {
+
+/**
+ * @brief Channel-estimator implementation selected by a settings file.
+ */
+enum class ChestFactoryKind {
+    kTrtEngine, ///< TensorRT engine-backed channel estimator.
+    kMlBased,      ///< ML-based ChEst CUDA runtime-backed channel estimator.
+    kUnknown,   ///< Missing or unsupported implementation name.
+};
+
+/**
+ * @brief Load only the channel-estimator implementation kind from a YAML file.
+ * @param filename YAML settings file to read
+ * @param factoryKind receives the parsed implementation kind on success
+ * @return CUPHY_STATUS_SUCCESS, or CUPHY_STATUS_INVALID_ARGUMENT on read or parse failure
+ */
+[[nodiscard]]
+cuphyStatus_t loadChestFactoryKind(const std::string& filename, ChestFactoryKind& factoryKind);
+
 /**
  * @brief FileLoader defines an interface to load configuration files for ch_est.
  * Configuration files are used by the channel estimate factory functions to create

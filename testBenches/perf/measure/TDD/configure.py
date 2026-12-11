@@ -16,21 +16,20 @@
 # import numpy as np
 import shlex
 
+from ..gpu_selection import client_device_environment
+
 
 def configure(args, mig, mig_gpu, connections, command, vectors, mode, k, target):
 
     if args.is_no_mps:
-        if args.mig is None:
-            system = f"CUDA_VISIBLE_DEVICES={args.gpu} CUDA_DEVICE_MAX_CONNECTIONS={connections}"
-        else:
-            system = (
-                f"CUDA_VISIBLE_DEVICES={mig} CUDA_DEVICE_MAX_CONNECTIONS={connections}"
-            )
+        system = f"CUDA_DEVICE_MAX_CONNECTIONS={connections}"
     else:
         if args.mig is None:
             system = f"CUDA_MPS_PIPE_DIRECTORY=. CUDA_LOG_DIRECTORY=. CUDA_DEVICE_MAX_CONNECTIONS={connections}"
         else:
             system = f"CUDA_MPS_PIPE_DIRECTORY={mig_gpu} CUDA_LOG_DIRECTORY={mig_gpu} CUDA_DEVICE_MAX_CONNECTIONS={connections}"
+
+    system = f"{client_device_environment(args, mig)} {system}"
 
     if args.pattern == "dddsu":
         if args.prach_tgt is not None:
@@ -122,6 +121,9 @@ def configure(args, mig, mig_gpu, connections, command, vectors, mode, k, target
     if getattr(args, "trt_chest_config", ""):
         system = " ".join([system, f"--E {shlex.quote(args.trt_chest_config)}"])
 
+    if getattr(args, "bfw_ml_config", ""):
+        system = " ".join([system, f"--F {shlex.quote(args.bfw_ml_config)}"])
+
     if not args.is_no_pusch:
         system = " ".join([system, "--U"])
   
@@ -131,8 +133,8 @@ def configure(args, mig, mig_gpu, connections, command, vectors, mode, k, target
     if args.is_enable_nvprof:
         system = " ".join([system, "-v"])
 
-    if args.is_setup_once:
-        system = " ".join([system, "--O"])
+    if getattr(args, "setup_level", None) is not None:
+        system = " ".join([system, f"--setup-level {args.setup_level}"])
 
     if args.is_ref_check:
         system = " ".join([system, "-k --k -b --c PUSCH,PDSCH,PDCCH,PUCCH,SSB,DLBFW,ULBFW,CSIRS,PRACH,SRS"])

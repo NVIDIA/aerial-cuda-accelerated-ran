@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -35,15 +35,15 @@ using json = nlohmann::json;
 /**
  * pullPtpEvents() requires the subscription(s) to be already created.
  * Can use subscribeToEvents() to create the subscription(s).
- * pullEvents() returns 0 only when both system clock and NIC clock are locked. 
- * 
+ * pullEvents() returns kPtpEventsSyncedStatus only when both system clock and NIC clock are locked.
+ *
  */
 int AppUtils::pullEvents(const std::string& PTP_PUBLISHER, const std::string& PTP_NODE_NAME) {
     try {
         const auto& subscriptions = initPTPSubscriptions();
         if (subscriptions.empty()) {
             NVLOGW_FMT(TAG, "Nothing to pull, initPTPSubscriptions() returned empty map.");
-            return 0;
+            return kPtpEventsSyncedStatus;
         }
         for (const auto& [eventType, eventResource] : subscriptions) {
             std::string resourcePath = "cluster/node/" + PTP_NODE_NAME + eventResource;
@@ -110,7 +110,7 @@ int AppUtils::pullEvents(const std::string& PTP_PUBLISHER, const std::string& PT
                 } 
             }
         }
-        return 0; 
+        return kPtpEventsSyncedStatus;
 
     } catch (const std::exception& e) {
         NVLOGE_FMT(TAG, AERIAL_PTP_ERROR_EVENT, "pullEvents() Error: {}", e.what());

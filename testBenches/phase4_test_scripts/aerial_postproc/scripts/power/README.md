@@ -64,6 +64,20 @@ python collect_power.py power_data.csv -d 300 --no-pdu -v
 python collect_power.py power_data.csv -d 600 -p 0.5 --no-pdu
 ```
 
+Use `--gpu_id` to select one GPU by its index, PCI bus address, or UUID:
+
+```bash
+python collect_power.py power_data.csv --gpu_id 1 --no-pdu
+python collect_power.py power_data.csv --gpu_id 00000002:06:00.0 --no-pdu
+python collect_power.py power_data.csv --gpu_id GPU-01234567-89ab-cdef-0123-456789abcdef --no-pdu
+```
+
+Without `--gpu_id`, the collector uses `CUDA_VISIBLE_DEVICES` when it is set.
+Otherwise, it uses PCI address `0002:06:00.0` when `CUPHY_HOST_TYPE=_MGX1`,
+or GPU `0` for other host types. Both GPU queries use the selected identifier.
+If `CUDA_VISIBLE_DEVICES` is empty or lists multiple GPUs, provide `--gpu_id`
+to select the one GPU to measure.
+
 #### PDU Configuration Examples
 
 **Raritan PDU:**
@@ -105,7 +119,7 @@ python collect_power.py power_data.csv -d 300 -c cpu_clocks.csv
 #### Full Command Reference
 
 ```
-usage: collect_power.py [-h] [-c CPU_CLOCK_CSV] [-d DURATION] [-p PERIOD]
+usage: collect_power.py [-h] [--gpu_id GPU_ID] [-c CPU_CLOCK_CSV] [-d DURATION] [-p PERIOD]
                         [-i PDU_IP] [-o PDU_OUTLETS] [-t PDU_TYPE] [-v]
                         [--no-pdu] [--pdu-username PDU_USERNAME]
                         [--pdu-password PDU_PASSWORD]
@@ -115,6 +129,7 @@ Arguments:
   output_csv              Output csv containing raw power measurements
 
 Options:
+  --gpu_id               GPU index, UUID, or PCI bus address to collect
   -c, --cpu_clock_csv     Enable CPU clock collection and write to this csv
   -d, --duration          Duration in seconds to collect power data (default: 350)
   -p, --period            Approximate period between measurements (default: 1)

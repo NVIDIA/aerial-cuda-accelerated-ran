@@ -1,0 +1,55 @@
+{
+  "gpu_num_sm": 132,
+  "w_fill": 1056,
+  "wave_multiplier": 8,
+  "operating_bler_target": 0.1,
+  "timing_num_runs": 100,
+  "configs": {
+    "BG1_Z384_mb4_algo103": {
+      "bg": 1,
+      "Z": 384,
+      "mb": 4,
+      "fp16": true,
+      "puncture": true,
+      "num_iter": 10,
+      "algo": 103,
+      "snr_grid": [
+        6.673,
+        6.861,
+        7.002,
+        7.084,
+        7.166
+      ],
+      "operating_snr_db": 6.861,
+      "baseline_latency_us": 57.5,
+      "baseline_throughput_gbps": 155.13,
+      "curve": [
+        {
+          "snr": 6.673,
+          "ber": 0.00711039,
+          "bler": 0.591146
+        },
+        {
+          "snr": 6.861,
+          "ber": 0.000537437,
+          "bler": 0.100962
+        },
+        {
+          "snr": 7.002,
+          "ber": 2.83314e-05,
+          "bler": 0.00800422
+        },
+        {
+          "snr": 7.084,
+          "ber": 2.74136e-06,
+          "bler": 0.00103917
+        },
+        {
+          "snr": 7.166,
+          "ber": 2.13901e-07,
+          "bler": 0.000106171
+        }
+      ]
+    }
+  }
+}

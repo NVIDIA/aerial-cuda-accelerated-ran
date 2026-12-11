@@ -18,6 +18,13 @@ anything.
   append-only / never-reorder / cap-128 rules that prevent this already live in
   the `e3_agent.hpp` comments at each type definition - read and obey them there
   before editing these types.
+- **Changing an E3 struct here has a second home.** `e3agent-standalone`
+  vendors an E3-only subset of `data_lake.hpp` at
+  `e3agent-standalone/include/e3_types.hpp` and guards it with
+  `e3agent-standalone/scripts/check_drift.py`. When an E3 struct changes in
+  `data_lake.hpp`, sync the vendored copy and register any new struct in
+  `check_drift.py` - the harness is not built by CI, so nothing else will
+  catch the drift.
 
 ## Testing
 

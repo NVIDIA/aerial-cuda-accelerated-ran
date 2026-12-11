@@ -77,6 +77,7 @@ void RU_Emulator::setup_ul_counters(struct ul_tv_object& tv_object)
             tv_object.section_rx_counters[cell_idx][i].store(0);
             tv_object.prb_rx_counters[cell_idx][i].store(0);
             tv_object.prb_rx_counter_frame[cell_idx][i].store(PRB_RX_FRAME_UNSET);
+            tv_object.prb_rx_credited_frame[cell_idx][i].store(PRB_RX_FRAME_UNSET);
         }
     }
 

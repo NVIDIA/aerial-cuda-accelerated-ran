@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -45,33 +45,7 @@ struct c2v_cache_global
     typedef typename c2v_t::app_t app_t;
     static const int BG = BG_;
     //------------------------------------------------------------------
-    template <int CHECK_IDX>
-    __device__
-    void process_row_init(const LDPC_kernel_params& params,
-                          word_t                    (&app)[app_num_words<app_t, BG, CHECK_IDX>::value],
-                          int                       (&app_addr)[row_degree<BG, CHECK_IDX>::value])
-
-    {
-        c2v_.process_row_init<CHECK_IDX, NUM_SMEM_APP_CHECK_NODES>(params, app, app_addr);
-        
-        //c2v_.store_global<CHECK_IDX>(params);
-        c2v_.store_global(params, CHECK_IDX);
-    }
     //------------------------------------------------------------------
-    template <int CHECK_IDX>
-    __device__
-    void process_row(const LDPC_kernel_params& params,
-                     word_t                    (&app)[app_num_words<app_t, BG_, CHECK_IDX>::value],
-                     int                       (&app_addr)[row_degree<BG_, CHECK_IDX>::value])
-    {
-        //c2v_.load_global<CHECK_IDX>(params);
-        c2v_.load_global(params, CHECK_IDX);
-        
-        c2v_.process_row<CHECK_IDX, NUM_SMEM_APP_CHECK_NODES>(params, app, app_addr);
-        
-        //c2v_.store_global<CHECK_IDX>(params);
-        c2v_.store_global(params, CHECK_IDX);
-    }
     //------------------------------------------------------------------
     // Data
     c2v_t c2v_;

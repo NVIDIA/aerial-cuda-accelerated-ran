@@ -21,9 +21,10 @@
 #include <array>
 #include <atomic>
 #include <thread>
+#include <span>
+#include <utility>
 #include "constant.hpp"
 #include "cuphydriver_api.hpp"
-#include "locks.hpp"
 #include "cuphy.hpp"
 
 // CUPHYDRIVER_PDSCH_USE_BATCHED_COPY — compile-time master switch for the
@@ -37,6 +38,20 @@
 // step; no dedicated CMake option exposes this today.
 #ifndef CUPHYDRIVER_PDSCH_USE_BATCHED_COPY
 #define CUPHYDRIVER_PDSCH_USE_BATCHED_COPY 1
+#endif
+
+// CUPHYDRIVER_PDSCH_DEFER_TB_H2D_WAIT — compile-time switch for where
+// PhyPdschAggr::setup() enqueues the PDSCH stream's wait on the batched TB H2D
+// copy complete event:
+//
+//   1 (default): after cuphySetupPdschTx(), so PDSCH GPU setup work can overlap
+//                the batched TB copy.
+//   0:           before cuphySetupPdschTx() (legacy ordering).
+//
+// Override by adding `-DCUPHYDRIVER_PDSCH_DEFER_TB_H2D_WAIT=0` to the compiler
+// flags (e.g. via CMAKE_CXX_FLAGS); no dedicated CMake option exposes this today.
+#ifndef CUPHYDRIVER_PDSCH_DEFER_TB_H2D_WAIT
+#define CUPHYDRIVER_PDSCH_DEFER_TB_H2D_WAIT 1
 #endif
 
 class MpsCtx;
@@ -54,9 +69,10 @@ inline constexpr null_object_t null_object{};
 /**
  * Manages all PDSCH transport-block host-to-device DMA state.
  *
- * Owns the H2D CUDA stream, start/complete events, the batched-memcpy helper,
- * the prepone ring buffer, and the optional dedicated copy thread.  Extracted
- * from PhyDriverCtx so that H2D DMA mechanics are self-contained.
+ * Owns the H2D CUDA stream, start/complete events, slot-keyed batched-memcpy
+ * helpers (TB ring index, @c PDSCH_MAX_GPU_BUFFS), the prepone ring buffer, and
+ * the optional dedicated copy thread.  Extracted from PhyDriverCtx so that H2D
+ * DMA mechanics are self-contained.
  */
 class PdschH2DCopyManager {
 public:
@@ -70,39 +86,35 @@ public:
      * @param[in] useBatchedMemcpy YAML flag for batched memcpy (0 or 1).
      * @param[in] copyWaitThNs     Timeout threshold for H2D event wait (ns).
      * @param[in] threadEnable     Whether to spawn a dedicated copy thread.
+     * @param[in] paceChunkBytes   TB copy pacing: max bytes per chunk (0 disables pacing).
+     * @param[in] paceGapNs        TB copy pacing: GPU gap between chunks in ns (0 disables pacing).
+     * @param[in] paceSlotMask     TB copy pacing: bit k paces slots with slot % 10 == k (0 disables pacing).
      */
     PdschH2DCopyManager(MpsCtx*  mpsCtx,
                         bool     useBatchedMemcpy,
                         uint32_t copyWaitThNs,
-                        bool     threadEnable);
+                        bool     threadEnable,
+                        uint32_t paceChunkBytes = 0,
+                        uint32_t paceGapNs      = 0,
+                        uint16_t paceSlotMask   = 0);
 
     /**
      * Null-Object constructor — does no CUDA work.
      *
      * Every member is left in its default-initialized, benign state: stream
-     * and events are nullptr, the batched-memcpy helper is empty, flags are
+     * and events are nullptr, the batched-memcpy helpers are empty, flags are
      * zero. All accessors therefore return safe defaults and all mutating
      * methods become no-ops. Used by the minimal/test PhyDriverCtx so callers
      * never have to check `getH2DCopyManager() == nullptr`.
      */
-    explicit PdschH2DCopyManager(null_object_t) noexcept
-        : m_mpsCtx{nullptr}
-        , m_useBatchedMemcpy{false}
-        , m_batchedMemcpyHelper{0,
-                                batchedMemcpySrcHint::srcIsHost,
-                                batchedMemcpyDstHint::dstIsDevice,
-                                false}
-        , m_threadEnable{false}
-        , m_copyWaitThNs{0}
-    {
-    }
+    explicit PdschH2DCopyManager(null_object_t) noexcept;
 
     ~PdschH2DCopyManager();
 
     // Rule-of-five: this class owns CUDA stream/event handles and a jthread.
     // None of those are safely copyable or movable, so all four operations
     // are deleted explicitly (silences clang-tidy cppcoreguidelines-special-
-    // member-functions and matches CodeRabbit / Greptile suggestions).
+    // member-functions).
     PdschH2DCopyManager(const PdschH2DCopyManager&)            = delete;
     PdschH2DCopyManager& operator=(const PdschH2DCopyManager&) = delete;
     PdschH2DCopyManager(PdschH2DCopyManager&&)                 = delete;
@@ -116,18 +128,27 @@ public:
     [[nodiscard]] cudaEvent_t  getStartEvent(uint8_t slot) { return m_startEvents[slot % MAX_PDSCH_TB_CPY_CUDA_EVENTS]; }
     [[nodiscard]] cudaEvent_t  getCompleteEvent(uint8_t slot) { return m_completeEvents[slot % MAX_PDSCH_TB_CPY_CUDA_EVENTS]; }
 
-    // ── Batched memcpy ───────────────────────────────────────────
-    void              updateBatchedMemcpyInfo(void* dst, const void* src, std::size_t count);
-    [[nodiscard]] cuphyStatus_t performBatchedMemcpy();
+    // ── Batched memcpy (helper index = slot % PDSCH_MAX_GPU_BUFFS) ──
+    // Same key as FAPI slot_index / Cell::get_pdsch_tb_buffer / the copy-thread
+    // local helpers. Events stay slot % MAX_PDSCH_TB_CPY_CUDA_EVENTS.
+    void              updateBatchedMemcpyInfo(uint8_t slot, void* dst, const void* src, std::size_t count);
+    [[nodiscard]] cuphyStatus_t performBatchedMemcpy(uint8_t slot);
+    /**
+     * Queue and launch one slot's TB copies: updateBatchedMemcpyInfo for every
+     * copy followed by performBatchedMemcpy. When pacing is configured and
+     * slot % 10 is selected by the pacing slot mask, the slot's batched memcpy
+     * helper paces this batch (chunks with a GPU-side gap between them; see
+     * cuphyBatchedMemcpyHelper::configurePacing). Other users of the helper
+     * are never paced.
+     */
+    [[nodiscard]] cuphyStatus_t submitTbCopies(uint8_t slot, std::span<const l1_tb_h2d_copy> copies);
+    void              resetBatchedMemcpyBatches(uint8_t slot);
     void              resetBatchedMemcpyBatches();
     [[nodiscard]] bool getUseBatchedMemcpy() const { return m_useBatchedMemcpy; }
 
-    // ── Split-phase H2D guard ───────────────────────────────────
-    // Synchronization: l1_launch_tb_h2d() stores true with release after
-    // recording the start/complete CUDA events; l1_enqueue_phy_work() loads
-    // with acquire in isBatchLaunchedForSlot() before deciding to skip
-    // double-submit. clearBatchLaunched() stores false with release before
-    // the modulo event slot is reused by a later slot.
+    // ── Split-phase H2D guard ──
+    // Non-STORE_REPLAY: inline enqueue memcpy marks this to skip a second launch
+    // and clears it after consuming. STORE_REPLAY submit does not use this flag.
     void markBatchLaunched(uint8_t slot)
     {
         m_batchLaunched[slot % MAX_PDSCH_TB_CPY_CUDA_EVENTS].store(true, std::memory_order_release);
@@ -146,8 +167,14 @@ public:
     void                                  resetPreponeInfo();
 
     // ── Flags / coordination ─────────────────────────────────────
-    [[nodiscard]] bool     isPreponeEnabled() const { return m_preponeEnabled; }
-    void                   setPreponeEnabled(bool v) { m_preponeEnabled = v; }
+    [[nodiscard]] bool isPreponeEnabled() const
+    {
+        return m_preponeEnabled.load(std::memory_order_relaxed);
+    }
+    void setPreponeEnabled(bool v)
+    {
+        m_preponeEnabled.store(v, std::memory_order_relaxed);
+    }
 
     [[nodiscard]] bool     isThreadEnabled() const { return m_threadEnable; }
     [[nodiscard]] uint32_t getCopyWaitThNs() const { return m_copyWaitThNs; }
@@ -163,8 +190,6 @@ public:
     std::array<std::atomic<int>,  PDSCH_MAX_GPU_BUFFS>& doneCurSlotIdx()   { return m_doneCurSlotIdx; }
     uint8_t& doneCurSlotReadIdx()  { return m_doneCurSlotReadIdx; }
     uint8_t& doneCurSlotWriteIdx() { return m_doneCurSlotWriteIdx; }
-
-    Mutex& preponeMutex() { return m_preponeMutex; }
 
     // ── Copy thread ──────────────────────────────────────────────
     std::jthread& copyThread() { return m_copyThread; }
@@ -184,11 +209,11 @@ private:
     std::array<cudaEvent_t, MAX_PDSCH_TB_CPY_CUDA_EVENTS> m_completeEvents{};
 
     bool                     m_useBatchedMemcpy{false};
-    cuphyBatchedMemcpyHelper m_batchedMemcpyHelper;
+    std::array<cuphyBatchedMemcpyHelper, PDSCH_MAX_GPU_BUFFS> m_batchedMemcpyHelpers;
 
     std::array<h2d_copy_prepone_info_t, (DL_MAX_CELLS_PER_SLOT * PDSCH_MAX_GPU_BUFFS)> m_preponeRing{};
 
-    bool     m_preponeEnabled{false};
+    std::atomic<bool> m_preponeEnabled{false};
     uint8_t  m_numBuffCopy{0};
     bool     m_threadEnable{false};
     uint32_t m_copyWaitThNs{0};
@@ -203,8 +228,34 @@ private:
 
     std::array<std::atomic<bool>, MAX_PDSCH_TB_CPY_CUDA_EVENTS> m_batchLaunched{};
 
-    Mutex             m_preponeMutex{};
+    // Optional TB H2D pacing: chunk size and gap are configured on the batched
+    // memcpy helpers at construction; this mask selects the paced slots (bit k
+    // paces slot % 10 == k) in submitTbCopies. 0 when pacing is not configured.
+    std::uint16_t m_paceSlotMask{0};
+
     std::jthread      m_copyThread{};
+
+    template <std::size_t... I>
+    static std::array<cuphyBatchedMemcpyHelper, sizeof...(I)>
+    makeBatchedMemcpyHelpers(std::size_t max_copies, bool batched, std::index_sequence<I...>)
+    {
+        return {((void)I, cuphyBatchedMemcpyHelper{max_copies,
+                                                   batchedMemcpySrcHint::srcIsHost,
+                                                   batchedMemcpyDstHint::dstIsDevice,
+                                                   batched})...};
+    }
+
+    static std::array<cuphyBatchedMemcpyHelper, PDSCH_MAX_GPU_BUFFS>
+    makeBatchedMemcpyHelpers(std::size_t max_copies, bool batched)
+    {
+        return makeBatchedMemcpyHelpers(max_copies, batched,
+                                        std::make_index_sequence<PDSCH_MAX_GPU_BUFFS>{});
+    }
+
+    [[nodiscard]] cuphyBatchedMemcpyHelper& batchedMemcpyHelper(uint8_t slot)
+    {
+        return m_batchedMemcpyHelpers[slot % PDSCH_MAX_GPU_BUFFS];
+    }
 };
 
 #endif // PDSCH_H2D_COPY_MANAGER_HPP_

@@ -70,6 +70,44 @@ template <int BG> struct num_kernel_nodes;
 template<> struct num_kernel_nodes<1> { static const int value = 26; };
 template<> struct num_kernel_nodes<2> { static const int value = 14; };
 
+// nr_is_lifting(): the standard's own legality rule, Z = a*2^j with
+// a in {2,3,5,7,9,11,13,15} -- so band edges stay derived (OBJECTIVES O4)
+// instead of hand-listed.
+//
+// THIS IS THE ONLY ADMISSIBLE LIFTING TEST. No arithmetic shorthand
+// substitutes for it, in either direction. It is not sufficient: 100 and 132
+// are multiples of 4 in [32, 384] and are not liftings, and 416 and 448 are
+// multiples of 32 and are not liftings. It is not necessary either --
+// Z % 32 == 0 does name exactly the five legal liftings in [256, 384], but
+// that is a property of where the multiples happen to fall in that one
+// window and holds nowhere else.
+//
+// The one arithmetic fact callers may rely on: every lifting >= 32 is a
+// multiple of 4, since a*2^j reaches 32 only from j >= 2. That is what lets
+// bg1_bidiag_carry_ok_zone<> walk a zone in steps of 4.
+// nr_lifting_in_range(): the band decoders' Z gate -- the rule above, plus
+// the decoder's own bounds. The bounds are not redundant with the zone: a
+// build-time Z_MAX override must not admit a lifting the rule still accepts.
+constexpr bool nr_is_lifting(int Z);
+
+constexpr bool nr_lifting_in_range(int Z, int Z_lo, int Z_hi)
+{
+    return (Z >= Z_lo) && (Z <= Z_hi) && nr_is_lifting(Z);
+}
+
+constexpr bool nr_is_lifting(int Z)
+{
+    const int a_vals[8] = {2, 3, 5, 7, 9, 11, 13, 15};
+    for(int i = 0; i < 8; ++i)
+    {
+        for(int z = a_vals[i]; z <= 384; z *= 2)
+        {
+            if(z == Z) { return true; }
+        }
+    }
+    return false;
+}
+
 ////////////////////////////////////////////////////////////////////////
 // set_index
 // Provides the set index for a given lifting size Z

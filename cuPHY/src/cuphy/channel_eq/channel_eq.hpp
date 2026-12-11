@@ -367,6 +367,8 @@ private:
                                   uint16_t nLayers,
                                   uint16_t nUeGrps,
                                   uint8_t  openRanFunctionalSplitOption,
+                                  uint16_t nBSAnts,
+                                  uint8_t  kernelSelOption,
                                   dim3&    gridDim,
                                   dim3&    blockDim);
                                   

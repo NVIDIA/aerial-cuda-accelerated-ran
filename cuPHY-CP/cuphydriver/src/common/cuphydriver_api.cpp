@@ -28,6 +28,7 @@
 #include "cuda_driver_utils/cuda_driver_utils.hpp"
 #include "context.hpp"
 #include "framework_cplane_service.hpp"
+#include "ml_bfw_config_loader.hpp"
 #include "time.hpp"
 #include "task.hpp"
 #include "cell.hpp"
@@ -51,7 +52,11 @@
 #include "ptp_service_status_checking.hpp"
 #include "rhocp_ptp_event_consumer.hpp"
 #include "enum_utils.hpp"
+#include "slot_cell_membership.hpp"
 #include <algorithm>
+#include <cstdlib>
+#include <mutex>
+#include <string_view>
 #include <range/v3/view/enumerate.hpp>
 
 // Verify that the manually duplicated constant in compression_types.hpp stays in sync with
@@ -87,8 +92,24 @@ int l1_init(phydriver_handle* _pdh, const context_config& ctx_cfg)
 
     try
     {
+        // Resolve the master switch before any deployment-file I/O or driver allocation.
+        const char* const sdkRoot = std::getenv("cuBB_SDK");
+        auto mlBfwConfig = nv::selectDlBfwConfig(nv::DlBfwSelectionOptions{
+            .mlbfwMode = ctx_cfg.m_ml_bfw_enable ? nv::MlBfwMode::enabled : nv::MlBfwMode::disabled,
+            .mmimoMode = ctx_cfg.mMIMO_enable == 1 ? nv::MmimoMode::enabled : nv::MmimoMode::disabled,
+            .filename = ctx_cfg.m_ml_bfw_config_filename,
+            .sdkRoot = sdkRoot != nullptr ? sdkRoot : ""});
+        if(!mlBfwConfig)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                       "Invalid ML-BFW configuration '{}': {}",
+                       ctx_cfg.m_ml_bfw_config_filename, mlBfwConfig.error().detail);
+            return EINVAL;
+        }
+
         TI_GENERIC_ADD("PhyDriverCtx construct");
         pdctx = new PhyDriverCtx(ctx_cfg);
+        pdctx->setMlBfwConfig(std::move(*mlBfwConfig));
         TI_GENERIC_ADD("PhyDriverCtx convert");
         *_pdh = StaticConversion<void>(pdctx).get();
 
@@ -345,7 +366,7 @@ int get_num_dlc_tasks(int num_workers,bool commViaCpu, uint8_t mMIMO_enable) {
     //odd -> round up  (num_cells=15 > num_cplane_tasks=8)
     //even -> num_cells == 2*num_cplane_tasks (num_cells=16 > num_cplane_tasks=8)
     // return (num_cells / 2) + (num_cells%2);
-    // For muMIMO case keeping the num dlc tasks to 2 as here total number of DL 
+    // For muMIMO case keeping the num dlc tasks to 2 as here total number of DL
     // cores are set to 4
     if(commViaCpu)
     {
@@ -389,6 +410,7 @@ struct UlAggrPtrs final
     PhyPrachAggr* prach = nullptr;
     PhySrsAggr*   srs   = nullptr;
     PhyUlBfwAggr* ulbfw = nullptr;
+    bool ulpia = false;  ///< True when at least one cell has ULPI-A PUSCH scheduled
 
     /// True when SRS is the only scheduled UL channel.
     [[nodiscard]] bool isSrsOnly() const noexcept
@@ -403,7 +425,6 @@ struct DlAggrPtrs final
 {
     PhyPdschAggr* pdsch    = nullptr;
     PhyPdcchAggr* pdcch_dl = nullptr;
-    PhyPdcchAggr* pdcch_ul = nullptr;
     PhyPbchAggr*  pbch     = nullptr;
     PhyCsiRsAggr* csirs    = nullptr;
     PhyDlBfwAggr* dlbfw    = nullptr;
@@ -411,12 +432,12 @@ struct DlAggrPtrs final
     /// True when DL BFW is the only scheduled DL work.
     [[nodiscard]] bool dlbfwOnly() const noexcept
     {
-        return dlbfw != nullptr && !(pdsch || pdcch_dl || pdcch_ul || pbch || csirs);
+        return dlbfw != nullptr && !(pdsch || pdcch_dl || pbch || csirs);
     }
-    /// True when any control-plane DL channel (PDCCH DL/UL or PBCH) is scheduled.
+    /// True when any control-plane DL channel (PDCCH or PBCH) is scheduled.
     [[nodiscard]] bool hasControl() const noexcept
     {
-        return pdcch_dl || pdcch_ul || pbch;
+        return pdcch_dl || pbch;
     }
 };
 
@@ -515,6 +536,7 @@ void format_indexed_task_name(char (&buf)[N], std::string_view prefix, int idx)
         return true;
     }
 
+
     const t_ns cplane_ts = sc->tick_original + t_ns(Cell::getTtiNsFromMu(MU_SUPPORTED));
     for (int c = 0; c < num_ulc_tasks; c++)
     {
@@ -528,13 +550,35 @@ void format_indexed_task_name(char (&buf)[N], std::string_view prefix, int idx)
     return true;
 }
 
-/// Order-kernel path when OK testbench mode is enabled: single Order Kernel only.
+/// Order-kernel path when OK testbench mode is enabled: one task per active channel.
 [[nodiscard]] bool emit_ul_order_kernel_tb(
-    UlTaskRegistry& b, const uint64_t t0_slot, const UlAggrPtrs& aggr)
+    UlTaskRegistry& b, PhyDriverCtx* const pdctx, const uint64_t t0_slot, const UlAggrPtrs& aggr)
 {
     const t_ns ok_ts = t_ns(t0_slot - UL_TASK1_ORDER_LAUNCH_OFFSET_FROM_T0_NS);
-    return b.addTask(ok_ts, "TaskUL1AggrOrderkernel1",
-                     task_work_function_ul_aggr_1_orderKernel, 0, 1, aggr.isSrsOnly() ? 1 : 0);
+    // Same guard as emit_ul_order_kernel(): on an ULPI-A-only slot the legacy order kernel
+    // has no antenna-domain IQ to collect and would block until its Ta4 timeout, marking the
+    // slot unhealthy before the ULPI-A kernel finishes.
+    const bool ulpia_only = aggr.ulpia && aggr.pucch == nullptr
+                            && aggr.prach == nullptr && aggr.srs == nullptr;
+    if(!ulpia_only)
+    {
+        if(!b.addTask(ok_ts, "TaskUL1AggrOrderkernel1",
+                      task_work_function_ul_aggr_1_orderKernel, 0, 1, aggr.isSrsOnly() ? 1 : 0))
+        {
+            return false;
+        }
+    }
+
+    if(aggr.ulpia)
+    {
+        const t_ns ok_ulpia = t_ns(t0_slot + pdctx->getUlUlpiaOrderKernelLaunchOffsetNs());
+        if(!b.addTask(ok_ulpia, "TaskUL1AggrOrderkernel3",
+                      task_work_function_ul_aggr_ulpia_orderKernel, 0, 3, 0))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 /// Order-kernel path for normal (non-TB) operation: one or two Order Kernel tasks.
@@ -548,30 +592,69 @@ void format_indexed_task_name(char (&buf)[N], std::string_view prefix, int idx)
                                ? t_ns(t0_slot + pdctx->getUlSrsTask1OrderLaunchOffsetNs())
                                : t_ns(t0_slot + UL_TASK1_ORDER_LAUNCH_OFFSET_FROM_T0_NS);
 
+    // ULPI-A order kernel: dedicated kernel on its own Ta4_up window (823-1240 us) and its
+    // own RXQ, so it is always an *additional* task alongside whichever legacy kernels the
+    // slot needs -- including on the SRS paths below, which return early.
+    const auto add_ulpia_order_task = [&]() -> bool {
+        if (!aggr.ulpia)
+        {
+            return true;
+        }
+        const t_ns ok_ulpia = t_ns(t0_slot + pdctx->getUlUlpiaOrderKernelLaunchOffsetNs());
+        return b.addTask(ok_ulpia, "TaskUL1AggrOrderkernel3",
+                         task_work_function_ul_aggr_ulpia_orderKernel, 0, 3 /* OK Task # */, 0);
+    };
+
     if (aggr.srs && (ru_type_for_srs_proc != SINGLE_SECT_MODE))
     {
         if (isSrsOnly)
         {
             // Single SRS only OK
-            return b.addTask(ok_srs, "TaskUL1AggrOrderkernel1",
-                             task_work_function_ul_aggr_1_orderKernel, 0, 1 /* OK Task # */, 1 /* isSRS */);
+            if (!b.addTask(ok_srs, "TaskUL1AggrOrderkernel1",
+                           task_work_function_ul_aggr_1_orderKernel, 0, 1 /* OK Task # */, 1 /* isSRS */))
+            {
+                return false;
+            }
+            return add_ulpia_order_task();
         }
-        // If other channels are present along with SRS, enqueue a non-SRS OK along with SRS OK as two
-        // separate tasks. 
-        if (!b.addTask(ok_nonsrs, "TaskUL1AggrOrderkernel1",
-                       task_work_function_ul_aggr_1_orderKernel, 0, 1 /* OK Task # */, 0 /* isSRS */))
+        // ULPI-A PUSCH has its own order kernel and no antenna-domain IQ. Add the legacy
+        // non-SRS task only when PUCCH, PRACH, or legacy PUSCH also needs it.
+        const bool has_legacy_non_srs = aggr.pucch != nullptr || aggr.prach != nullptr
+                                        || (aggr.pusch != nullptr && !aggr.ulpia);
+        if (has_legacy_non_srs
+            && !b.addTask(ok_nonsrs, "TaskUL1AggrOrderkernel1",
+                          task_work_function_ul_aggr_1_orderKernel, 0, 1 /* OK Task # */, 0 /* isSRS */))
         {
             return false;
         }
-        return b.addTask(ok_srs, "TaskUL1AggrOrderkernel2",
-                         task_work_function_ul_aggr_1_orderKernel, 0, 2 /* OK Task # */, 1 /* isSRS */);
+        if (!b.addTask(ok_srs, "TaskUL1AggrOrderkernel2",
+                       task_work_function_ul_aggr_1_orderKernel, 0, 2 /* OK Task # */, 1 /* isSRS */))
+        {
+            return false;
+        }
+        return add_ulpia_order_task();
     }
-    // Single non-SRS OK (or combined under SINGLE_SECT_MODE)
-    return b.addTask(ok_nonsrs, "TaskUL1AggrOrderkernel1",
-                     task_work_function_ul_aggr_1_orderKernel, 0, 1 /* OK Task # */, isSrsOnly ? 1 : 0);
+    // Single non-SRS OK (or combined under SINGLE_SECT_MODE).
+    // When ULPI-A is enabled PUSCH is always ULPI-A PUSCH and is ordered by the ULPI-A
+    // kernel below, so it drops out of this one; PUCCH and PRACH still need this kernel
+    // and SRS keeps its own. Only when ULPI-A PUSCH is the sole UL channel is there
+    // nothing left for this kernel to collect, and it would otherwise block until its
+    // Ta4 timeout waiting for antenna-domain IQ that the O-RU never sends.
+    const bool ulpia_only = aggr.ulpia && aggr.pucch == nullptr
+                            && aggr.prach == nullptr && aggr.srs == nullptr;
+    if (!ulpia_only)
+    {
+        if (!b.addTask(ok_nonsrs, "TaskUL1AggrOrderkernel1",
+                       task_work_function_ul_aggr_1_orderKernel, 0, 1 /* OK Task # */, isSrsOnly ? 1 : 0))
+        {
+            return false;
+        }
+    }
+
+    return add_ulpia_order_task();
 }
 
-/// Emit the UL channel tasks (non-orderKernel-TB path): PUCCH/PUSCH, UL2, Early-UCI,
+/// Emit the UL channel tasks (non-orderKernel-TB path): PUCCH/PUSCH, UL2,
 /// UL BFW, PRACH, SRS.  @p num_cells == slot_map_ul->getNumCells().
 [[nodiscard]] bool emit_ul_channel_tasks(
     UlTaskRegistry& b, PhyDriverCtx* const pdctx, slot_command_api::slot_command* const sc,
@@ -589,17 +672,6 @@ void format_indexed_task_name(char (&buf)[N], std::string_view prefix, int idx)
     {
         if (!b.addTask(t_ns(t0_slot + UL_TASK2_OFFSET_FROM_T0_NS),
                     "TaskUL2Aggr", task_work_function_ul_aggr_2, 0, num_cells, 0))
-        {
-            return false;
-        }
-    }
-    if (aggr.pusch)
-    {
-        // Early UCI
-        const t_ns early_uci_ts = t_ns(t0_slot + UL_TASK3_EARLY_UCI_IND_TASK_LAUNCH_OFFSET_FROM_T0_NS);
-
-        if (!b.addTask(early_uci_ts, "TaskUL3AggrEarlyUciInd", task_work_function_ul_aggr_3_early_uci_ind,
-                    0, num_cells, 0))
         {
             return false;
         }
@@ -631,6 +703,14 @@ void format_indexed_task_name(char (&buf)[N], std::string_view prefix, int idx)
             ? t_ns(t0_slot + pdctx->getUlSrsTask1OrderLaunchOffsetNs())
             : t_ns(t0_slot + Cell::getTtiNsFromMu(MU_SUPPORTED));
         if (!b.addTask(srs_ts, "TaskUL1AggrSrs", task_work_function_ul_aggr_1_srs, 0, num_cells, 0))
+        {
+            return false;
+        }
+    }
+    if (aggr.ulpia)
+    {
+        const t_ns ulpia_ul1_ts = t_ns(t0_slot + pdctx->getUlUlpiaOrderKernelLaunchOffsetNs());
+        if (!b.addTask(ulpia_ul1_ts, "TaskUL1AggrUlpia", task_work_function_ul_aggr_1_ulpia, 0, num_cells, 0))
         {
             return false;
         }
@@ -709,11 +789,15 @@ void format_indexed_task_name(char (&buf)[N], std::string_view prefix, int idx)
     slot_map_ul->setSlotRefTs(sc->tick_original + t_ns(Cell::getTtiNsFromMu(MU_SUPPORTED)));
 
     const bool skip_ul_cplane = skip_flag(skip_mask, EnqueueSkipMask::SKIP_UL_CPLANE);
-    
-    // In the non-FAPI to CplaneDirect path, the # of ULC tasks are to be recorded in the
-    // newly allocated slot_map. In the FAPI to CplaneDirect path, this is done by 
-    // l1_set_num_ulc_tasks_for_slot
-    if (!pdctx->isFapiToCplaneDirect())
+
+    // In the non-FAPI-to-CplaneDirect path, the ULC task count is set here (legacy).
+    // In the FAPI-to-CplaneDirect path with an active service, l1_set_num_ulc_tasks_for_slot
+    // sets it when the batch fires.
+    // Exception: when isFapiToCplaneDirect but the service is inactive (stub build), the
+    // legacy emit_ul_cplane task IS scheduled (skip_ul_cplane=false).  Must set the count
+    // here so emit_ul_cplane's loop runs the correct number of iterations and waitULCTasksComplete
+    // has a non-zero target.
+    if (!pdctx->isFapiToCplaneDirect() || !skip_ul_cplane)
     {
         slot_map_ul->setNumUlcTasks(get_num_ulc_tasks(pdctx->getNumULWorkers()));
     }
@@ -750,7 +834,7 @@ void format_indexed_task_name(char (&buf)[N], std::string_view prefix, int idx)
         {
             return 1;
         }
-        if (!emit_ul_order_kernel_tb(b, t0_slot, aggr))
+        if (!emit_ul_order_kernel_tb(b, pdctx, t0_slot, aggr))
         {
             return 1;
         }
@@ -797,12 +881,11 @@ void format_indexed_task_name(char (&buf)[N], std::string_view prefix, int idx)
     // Push the emitted (non-virtual) tasks under a single lock; bound by task_index
     // (the fapi_to_cplane_direct path's batch-done contributors are counted but not pushed).
     TaskList* tListUl = pdctx->getTaskListUl();
-    const int ul_pushed = tListUl->push_bulk(
-        std::span<Task* const>{b.task_ptr_list.data(), static_cast<std::size_t>(b.task_index)});
-    if (ul_pushed != b.task_index) [[unlikely]]
+    const auto ul_push = std::span<Task* const>{b.task_ptr_list.data(), static_cast<std::size_t>(b.task_index)};
+    if (!tListUl->push_slot(ul_push)) [[unlikely]]
     {
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "UL push_bulk enqueued {}/{} tasks for Map {}",
-                   ul_pushed, b.task_index, slot_map_ul->getId());
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "UL queue rejected {} slot tasks for Map {}",
+                   ul_push.size(), slot_map_ul->getId());
         POP_RANGE
         return 1;
     }
@@ -814,6 +897,35 @@ void format_indexed_task_name(char (&buf)[N], std::string_view prefix, int idx)
 }
 
 namespace {
+
+[[nodiscard]] inline int dl_cplane_worker_offset(const bool gpu_via_cpu) noexcept
+{
+    return gpu_via_cpu ? 2 : 1;
+}
+
+[[nodiscard]] inline bool dl_cplane_single_worker_mode(
+    [[maybe_unused]] const int num_dl_workers,
+    [[maybe_unused]] const bool gpu_via_cpu,
+    [[maybe_unused]] const bool mMIMO) noexcept
+{
+#ifdef ENABLE_FAPI_STORE_REPLAY
+    // One non-mMIMO DL worker runs every DL role on worker 0.
+    return num_dl_workers == 1 && !mMIMO;
+#else
+    return false;
+#endif
+}
+
+[[nodiscard]] inline int dl_cplane_worker_count(
+    const int num_dl_workers, const bool gpu_via_cpu, const bool mMIMO) noexcept
+{
+    if (dl_cplane_single_worker_mode(num_dl_workers, gpu_via_cpu, mMIMO))
+    {
+        return 1;
+    }
+    const int count = num_dl_workers - dl_cplane_worker_offset(gpu_via_cpu);
+    return count > 0 ? count : 0;
+}
 
 /// DL worker-ID assignment using the same abstraction as the legacy code:
 /// gated by DL core affinity, delegating to PhyDriverCtx::getDLWorkerID.
@@ -830,12 +942,12 @@ namespace {
  * TX / doorbell workers).
  *
  * @param[in] lay  The DL layout for the current slot.
- * @return         @c 1 when @c lay.single_dl_worker is set, otherwise
- *                 @c lay.num_dl_workers - @c lay.dl_worker_offset.
+ * @return         1 in STORE_REPLAY single-worker mode, otherwise
+ *                 @c num_dl_workers minus the TX/doorbell offset, floored at 0.
  */
 [[nodiscard]] inline int dl_channel_worker_count(const DlLayout& lay)
 {
-    return lay.single_dl_worker ? 1 : lay.num_dl_workers - lay.dl_worker_offset;
+    return dl_cplane_worker_count(lay.num_dl_workers, lay.gpu_via_cpu, lay.mMIMO);
 }
 
 /**
@@ -1090,15 +1202,10 @@ void set_dl_wait_counts(
     const bool gpu_dl         = pdctx->gpuCommDlEnabled();
     const int  num_dl_workers = pdctx->getNumDLWorkers();
 
-    // Store/replay supports the non-mMIMO GPU-communication graph on one DL
-    // worker. All DL roles map to worker 0 and the layout retains one real
-    // C-plane contributor rather than modelling a nonexistent second worker.
+    // One non-mMIMO DL worker maps every DL role onto worker 0 and keeps one
+    // real C-plane contributor rather than modelling a nonexistent second worker.
     const bool single_dl_worker =
-#ifdef ENABLE_FAPI_STORE_REPLAY
-        num_dl_workers == 1 && !mMIMO && !gpu_via_cpu;
-#else
-        false;
-#endif
+        dl_cplane_single_worker_mode(num_dl_workers, gpu_via_cpu, mMIMO);
 
     // In the non-FAPI to CplaneDirect path, the # of DLC tasks are to be recorded in the
     // newly allocated slot_map. In the FAPI to CplaneDirect path, this is done by 
@@ -1111,7 +1218,7 @@ void set_dl_wait_counts(
 
     const int num_dlc_tasks = slot_map_dl->getNumDlcTasks();
 
-    const int dl_worker_offset = gpu_via_cpu ? 2 : 1;
+    const int dl_worker_offset = dl_cplane_worker_offset(gpu_via_cpu);
     int dlbfw_core_index;
     if (mMIMO && gpu_via_cpu)
     {
@@ -1137,7 +1244,7 @@ void set_dl_wait_counts(
         return 1;
     }
 
-    if (slot_map_dl->aggrSetPhy(aggr.pdsch, aggr.pdcch_dl, aggr.pdcch_ul, aggr.pbch, aggr.csirs, aggr.dlbfw, current_slot_params_aggr))
+    if (slot_map_dl->aggrSetPhy(aggr.pdsch, aggr.pdcch_dl, aggr.pbch, aggr.csirs, aggr.dlbfw, current_slot_params_aggr))
     {
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "SlotMapDL aggrSetPhy");
         return 1;
@@ -1242,52 +1349,30 @@ void set_dl_wait_counts(
     return 0;
 }
 
-namespace {
-
-/**
- * Resolve the next OrderEntity for the UL slot.
- *
- * Under @c ENABLE_FAPI_STORE_REPLAY, cell ordinals must match SlotMap
- * (@c aggr_cell_list). Otherwise use channel-arrival @p cell_ul_list.
- * The store/replay vs production selection stays inside this helper so
- * @c l1_enqueue_phy_work call sites stay free of @c #ifdef noise.
- *
- * Named to match the legacy @c getNextOrderEntity style in this path.
- *
- * @param[in] pdctx            Driver context used to allocate/lookup the entity.
- * @param[in] slot_map_ul      UL SlotMap; used under store/replay for SlotMap order.
- * @param[in] cell_ul_list     Channel-arrival UL cell phy-id list (non-store/replay).
- * @param[in] cell_ul_list_idx Number of valid entries in @p cell_ul_list.
- * @param[in] existing         Existing OrderEntity for this slot, or nullptr.
- * @param[in] create_new       If true, request a new OrderEntity when needed.
- * @return Pointer to OrderEntity, or nullptr on allocation/lookup failure.
- *         Return value must be checked.
- */
-[[nodiscard]] OrderEntity* getNextUlOrderEntity(PhyDriverCtx* const pdctx,
-                                               [[maybe_unused]] SlotMapUl* const slot_map_ul,
-                                               [[maybe_unused]] int32_t* const cell_ul_list,
-                                               [[maybe_unused]] const uint8_t cell_ul_list_idx,
-                                               OrderEntity* const existing,
-                                               const bool create_new)
-{
 #ifdef ENABLE_FAPI_STORE_REPLAY
-    std::array<int32_t, UL_MAX_CELLS_PER_SLOT> order_cell_list{};
-    const auto order_cell_count =
-        static_cast<uint8_t>(slot_map_ul->aggr_cell_list.size());
-    for (uint8_t order_cell_idx = 0; order_cell_idx < order_cell_count; ++order_cell_idx)
+void l1_release_unused_early_slot_maps(phydriver_handle pdh, SlotMapDl* early_slot_map_dl, SlotMapUl* early_slot_map_ul)
+{
+    PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+    // Same hand-back as l1_enqueue_phy_work's error path: a map whose C-plane batches are
+    // still running is released by the last of them, the others here.
+    if(early_slot_map_dl != nullptr)
     {
-        order_cell_list[order_cell_idx] =
-            slot_map_ul->aggr_cell_list[order_cell_idx]->getPhyId();
+        if(pdctx->getEarlySlotMapDl() == early_slot_map_dl)
+        {
+            pdctx->setEarlySlotMapDl(nullptr);
+        }
+        early_slot_map_dl->releaseAfterCplaneBatches();
     }
-    return pdctx->getNextOrderEntity(
-        order_cell_list.data(), order_cell_count, existing, create_new);
-#else
-    return pdctx->getNextOrderEntity(
-        cell_ul_list, cell_ul_list_idx, existing, create_new);
-#endif
+    if(early_slot_map_ul != nullptr)
+    {
+        if(pdctx->getEarlySlotMapUl() == early_slot_map_ul)
+        {
+            pdctx->setEarlySlotMapUl(nullptr);
+        }
+        early_slot_map_ul->releaseAfterCplaneBatches();
+    }
 }
-
-} // namespace
+#endif // ENABLE_FAPI_STORE_REPLAY
 
 /**
  * @brief Enqueue PHY work for the current slot.
@@ -1337,6 +1422,7 @@ namespace {
     SlotMapDl*                              slot_map_dl = nullptr;
     int                                     tentative = 0, mu = 0, num_cells = 0, first_cell = 0, task_index = 0, max_ul_uc_delay = 0, min_slot_ahead = 100,dl_task_count=0,ul_task_count=0;
     bool pucch_or_pusch_found = false;
+    bool ul_tasks_queued{false}; // A successful enqueue transfers UL slot ownership to the tasks.
     std::array<t_ns, TASK_MAX_PER_SLOT + 1> task_ts_enq;
     t_ns                                    waitns(10 * 1000);
     t_ns                                    t0, t1, t2, t3, t4, t5, t6;
@@ -1347,12 +1433,13 @@ namespace {
     std::array<ULInputBuffer*, PRACH_MAX_OCCASIONS> ulbuf_st3_v = {nullptr};
     int rach_occasion = 0;
     slot_command_api::slot_info& slot {sc->cell_groups.slot};
-    bool order_entity_set=false;
     /*
      * Here we assume L1 supports only homogeneous cells with MU = 1
      */
     ULInputBuffer * ulbuf_st1    = nullptr;
     ULInputBuffer * ulbuf_st2    = nullptr;
+    ULInputBuffer * ulbuf_tx_ulpia = nullptr;
+    ULInputBuffer * ulbuf_reeinv = nullptr;
     ULInputBuffer * ulbuf_pcap_capture    = nullptr;
     ULInputBuffer * ulbuf_pcap_capture_ts  = nullptr;
     DLOutputBuffer* dlbuf        = nullptr;
@@ -1365,7 +1452,6 @@ namespace {
     PhySrsAggr*   aggr_srs_ptr   = nullptr;
     PhyPdschAggr*   aggr_pdsch_ptr = nullptr;
     PhyPdcchAggr*   aggr_pdcch_dl_ptr = nullptr;
-    PhyPdcchAggr*   aggr_pdcch_ul_ptr = nullptr;
     PhyPbchAggr*    aggr_pbch_ptr = nullptr;
     PhyDlBfwAggr*   aggr_dlbfw_ptr=nullptr;
     PhyUlBfwAggr*   aggr_ulbfw_ptr=nullptr;
@@ -1474,7 +1560,7 @@ namespace {
         {
             auto ch = sc->cell_groups.channels[i];
             /* Generic DL items */
-            if(ch == slot_command_api::PDSCH || ch == slot_command_api::PDCCH_DL || ch == slot_command_api::PDCCH_UL || ch == slot_command_api::PBCH || ch == slot_command_api::CSI_RS || (ch == slot_command_api::BFW && current_slot_params_aggr->cgcmd->get_bfw_params()->bfw_cvi_type==slot_command_api::DL_BFW))
+            if(ch == slot_command_api::PDSCH || ch == slot_command_api::PDCCH_DL || ch == slot_command_api::PBCH || ch == slot_command_api::CSI_RS || (ch == slot_command_api::BFW && current_slot_params_aggr->cgcmd->get_bfw_params()->bfw_cvi_type==slot_command_api::DL_BFW))
             {
                 if(slot_map_dl == nullptr)
                 {
@@ -1537,7 +1623,7 @@ namespace {
 #endif
 
                 }
-                else if(ch == slot_command_api::PDCCH_DL || ch == slot_command_api::PDCCH_UL)
+                else if(ch == slot_command_api::PDCCH_DL)
                 {
                     phy_cell_index_list = &(current_slot_params_aggr->cgcmd->pdcch->phy_cell_index_list);
                     cell_index_list = &(current_slot_params_aggr->cgcmd->pdcch->cell_index_list);
@@ -1584,7 +1670,7 @@ namespace {
                             continue;
                         }
 
-                        if(cell_ptr->isActive() == false)
+                        if(!nv::cellRunsThisSlot(cell_ptr->isActive(), dl_from_early, slot_map_dl->aggr_cell_list, cell_ptr))
                         {
                             NVLOGW_FMT(TAG, "Cell {} is not active, can't run anything", cell_ptr->getPhyId());
                             cell_index++;
@@ -1595,12 +1681,19 @@ namespace {
                         mu = cell_ptr->getMu();
 
                         if (dl_from_early) {
+                            bool in_early_map = false;
                             for (int j = 0, n = static_cast<int>(slot_map_dl->aggr_cell_list.size()); j < n; ++j) {
                                 if (slot_map_dl->aggr_cell_list[j] == cell_ptr) {
                                     slot_map_dl->aggr_slot_info[j] =
                                         sc->cells[(*cell_index_list)[cell_index]].params.sym_prb_info.get();
+                                    in_early_map = true;
                                     break;
                                 }
+                            }
+                            if (!in_early_map) {
+                                NVLOGW_FMT(TAG, "SFN {}.{} Map {} Cell {} is in the DL slot command but not in the early C-plane slot map; no DL output buffer is bound for it",
+                                           static_cast<unsigned>(sc->cell_groups.slot.slot_3gpp.sfn_), static_cast<unsigned>(sc->cell_groups.slot.slot_3gpp.slot_),
+                                           slot_map_dl->getId(), cell_ptr->getPhyId());
                             }
                         } else {
                             dlbuf = cell_ptr->getNextDlBuffer();
@@ -1734,7 +1827,7 @@ namespace {
                             ru_type_found = true;
                         }
 
-                        if(cell_ptr->isActive() == false)
+                        if(!nv::cellRunsThisSlot(cell_ptr->isActive(), ul_from_early, slot_map_ul->aggr_cell_list, cell_ptr))
                         {
                             NVLOGW_FMT(TAG, "Cell {} is not active, can't run anything", cell_ptr->getPhyId());
                             cell_index++;
@@ -1983,26 +2076,89 @@ namespace {
                             ulbuf_pcap_capture = cell_ptr->getUlBufferPcap();
                             ulbuf_pcap_capture_ts = cell_ptr->getUlBufferPcapTs();
                         }
+                        ulbuf_tx_ulpia = nullptr;
+                        ulbuf_reeinv = nullptr;
+                        if(current_slot_params_aggr->cgcmd->pusch &&
+                           cell_ptr->get_ulpi_flags() == ULPI_FLAGS_ENABLED)
+                        {
+                            auto const& pusch_cells = current_slot_params_aggr->cgcmd->pusch->phy_cell_index_list;
+                            if(std::find(pusch_cells.begin(), pusch_cells.end(), static_cast<int>(cell_phy_id)) != pusch_cells.end())
+                            {
+                                ulbuf_tx_ulpia = cell_ptr->getNextUlBufferTxUlpia();
+                                if(ulbuf_tx_ulpia == nullptr)
+                                {
+                                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "SFN {}.{} No available UL input buffers tx_ulpia for cell {}", sc->cell_groups.slot.slot_3gpp.sfn_, sc->cell_groups.slot.slot_3gpp.slot_, cell_ptr->getPhyId());
+                                    isUlDlBufAvail=false;
+                                    goto cleanup_err;
+                                }
+                                else
+                                {
+                                    NVLOGI_FMT(TAG, "SFN {}.{} Map {} Cell {} with MU {} ULBuffer TxUlpia {} at {} ch = PUSCH", static_cast<unsigned>(sc->cell_groups.slot.slot_3gpp.sfn_), static_cast<unsigned>(sc->cell_groups.slot.slot_3gpp.slot_), slot_map_ul->getId(), cell_ptr->getPhyId(), mu, ulbuf_tx_ulpia->getId(), Time::nowNs().count());
+                                }
+                                ulbuf_reeinv = cell_ptr->getNextUlBufferReeInv();
+                                if(ulbuf_reeinv == nullptr)
+                                {
+                                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "SFN {}.{} No available UL input buffers reeinv for cell {}", sc->cell_groups.slot.slot_3gpp.sfn_, sc->cell_groups.slot.slot_3gpp.slot_, cell_ptr->getPhyId());
+                                    isUlDlBufAvail=false;
+                                    goto cleanup_err;
+                                }
+                                else
+                                {
+                                    NVLOGI_FMT(TAG, "SFN {}.{} Map {} Cell {} with MU {} ULBuffer ReeInv {} at {} ch = PUSCH", static_cast<unsigned>(sc->cell_groups.slot.slot_3gpp.sfn_), static_cast<unsigned>(sc->cell_groups.slot.slot_3gpp.slot_), slot_map_ul->getId(), cell_ptr->getPhyId(), mu, ulbuf_reeinv->getId(), Time::nowNs().count());
+                                }
+                            }
+                        }
                         if (ul_from_early) {
+                            bool in_early_map = false;
                             for (int j = 0, n = static_cast<int>(slot_map_ul->aggr_cell_list.size()); j < n; ++j) {
                                 if (slot_map_ul->aggr_cell_list[j] == cell_ptr) {
+                                    in_early_map = true;
                                     slot_map_ul->aggr_slot_info[j] =
                                         sc->cells[(*cell_index_list)[cell_index]].params.sym_prb_info.get();
                                     slot_map_ul->aggr_ulbuf_st1[j] = ulbuf_st1;
                                     slot_map_ul->aggr_ulbuf_st2[j] = ulbuf_st2;
+                                    slot_map_ul->aggr_ulbuf_tx_ulpia[j] = ulbuf_tx_ulpia;
+                                    slot_map_ul->aggr_ulbuf_reeinv[j] = ulbuf_reeinv;
                                     slot_map_ul->aggr_ulbuf_pcap_capture[j] = ulbuf_pcap_capture;
                                     slot_map_ul->aggr_ulbuf_pcap_capture_ts[j] = ulbuf_pcap_capture_ts;
                                     slot_map_ul->num_prach_occa[j] = rach_occasion;
                                     for (int ro = 0; ro < rach_occasion; ++ro) {
                                         slot_map_ul->aggr_ulbuf_st3.push_back(ulbuf_st3_v[ro]);
                                     }
+                                    ulbuf_st1 = nullptr;
+                                    ulbuf_tx_ulpia = nullptr;
+                                    ulbuf_reeinv = nullptr;
                                     break;
                                 }
                             }
+                            if (!in_early_map) {
+                                NVLOGW_FMT(TAG, "SFN {}.{} Map {} Cell {} is in the UL slot command but not in the early C-plane slot map; no UL input buffer is bound for it",
+                                           static_cast<unsigned>(sc->cell_groups.slot.slot_3gpp.sfn_), static_cast<unsigned>(sc->cell_groups.slot.slot_3gpp.slot_),
+                                           slot_map_ul->getId(), cell_ptr->getPhyId());
+                                // Nothing owns these leases: return them now, or the next cell's
+                                // pointers overwrite them and cleanup_err never sees them.
+                                if(ulbuf_st1 != nullptr)       { ulbuf_st1->release();       ulbuf_st1       = nullptr; }
+                                if(ulbuf_st2 != nullptr)       { ulbuf_st2->release();       ulbuf_st2       = nullptr; }
+                                if(ulbuf_tx_ulpia != nullptr)  { ulbuf_tx_ulpia->release();  ulbuf_tx_ulpia  = nullptr; }
+                                if(ulbuf_reeinv != nullptr)    { ulbuf_reeinv->release();    ulbuf_reeinv    = nullptr; }
+                                for(int ro = 0; ro < rach_occasion; ++ro)
+                                {
+                                    if(ulbuf_st3_v[ro] != nullptr)
+                                    {
+                                        ulbuf_st3_v[ro]->release();
+                                        ulbuf_st3_v[ro] = nullptr;
+                                    }
+                                }
+                                rach_occasion = 0;
+                            }
                         } else if (slot_map_ul->aggrSetCells(cell_ptr, &sc->cells[(*cell_index_list)[cell_index]].params,
-                                                    ulbuf_st1,ulbuf_st2,ulbuf_st3_v, rach_occasion, ulbuf_pcap_capture, ulbuf_pcap_capture_ts)) {
+                                                    ulbuf_st1,ulbuf_st2,ulbuf_st3_v, rach_occasion, ulbuf_pcap_capture, ulbuf_pcap_capture_ts, ulbuf_tx_ulpia, ulbuf_reeinv)) {
                             NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "SlotMap UL can't set another cell");
                             goto cleanup_err;
+                        } else {
+                            ulbuf_st1 = nullptr;
+                            ulbuf_tx_ulpia = nullptr;
+                            ulbuf_reeinv = nullptr;
                         }
 
 
@@ -2012,36 +2168,6 @@ namespace {
                         cell_ul_list[cell_ul_list_idx] = cell_phy_id;
                         cell_ul_list_idx++;
                         cell_index++;
-                    }
-                    //Single order kernel entity per slot
-                    if(!order_entity_set)
-                    {
-                        oentity_ptr = getNextUlOrderEntity(
-                            pdctx, slot_map_ul, &cell_ul_list[0], cell_ul_list_idx,
-                            nullptr, true);
-                        if(oentity_ptr == nullptr)
-                        {
-                            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "No available Order Kernel object for SFN {}.{} Map {} ", sc->cell_groups.slot.slot_3gpp.sfn_, sc->cell_groups.slot.slot_3gpp.slot_, slot_map_ul->getId());
-                            isOKobjAvail=false;
-                            goto cleanup_err;
-                        }
-                        else
-                        {
-                            NVLOGI_FMT(TAG, "SFN {}.{} Map {} Oentity {} at {} for ch({})", sc->cell_groups.slot.slot_3gpp.sfn_, sc->cell_groups.slot.slot_3gpp.slot_, slot_map_ul->getId(),oentity_ptr->getId(), Time::nowNs().count(),(int)ch);
-                            slot_map_ul->aggrSetOrderEntity(oentity_ptr);
-                            order_entity_set=true;
-                        }
-                    }
-                    else
-                    {
-                        oentity_ptr = getNextUlOrderEntity(
-                            pdctx, slot_map_ul, &cell_ul_list[0], cell_ul_list_idx,
-                            slot_map_ul->aggrGetOrderEntity(), false);
-                        if(oentity_ptr!=slot_map_ul->aggrGetOrderEntity())
-                        {
-                            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Order entity cannot be different for the same slot");
-                            goto cleanup_err;
-                        }
                     }
                 }
             }
@@ -2087,7 +2213,6 @@ namespace {
                             sc->cell_groups.slot.slot_3gpp.sfn_, sc->cell_groups.slot.slot_3gpp.slot_, slot_map_ul->getId(),
                             mu, aggr_pusch_ptr->getId(), Time::nowNs().count()
                         );
-                ul_task_count+=1; //Early UCI IND Task
             }
 
             if(ch == slot_command_api::PUCCH)
@@ -2182,16 +2307,19 @@ namespace {
                             mu, aggr_pdsch_ptr->getId(), Time::nowNs().count()
                         );
                 dl_task_count++;
-                // When prepone TB H2D is enabled and the dedicated H2D copy thread is off, this
-                // block runs the same sequence as l1_launch_tb_h2d (setCtx, start event,
-                // performBatchedMemcpy, reset batches, complete event) on the slot-command path.
-                //
-                // isBatchLaunchedForSlot() is true when l1_launch_tb_h2d (split-phase path)
-                // already executed the memcpy and recorded events for this slot — skip to
-                // avoid double-submitting the DMA and overwriting the events.
+                // Non-STORE_REPLAY: when prepone TB H2D is enabled and the dedicated
+                // copy thread is off, this block inlines H2D (setCtx, start event,
+                // performBatchedMemcpy, reset batches, complete event).
+                // STORE_REPLAY: L2A PDSCH aggr already submitted; skip this inline
+                // memcpy. The launched flag is not used on that path.
+#ifndef ENABLE_FAPI_STORE_REPLAY
                 {
                     auto* h2dMgr = pdctx->getH2DCopyManager();
                     const uint8_t slot = sc->cell_groups.slot.slot_3gpp.slot_;
+                    // FAPI fill uses slot % PDSCH_MAX_GPU_BUFFS (see scf_5g_fapi_phy
+                    // slot_index). Launch must use that same ring index so copies
+                    // accumulated on the msg thread land in this helper.
+                    const uint8_t h2d_idx = static_cast<uint8_t>(slot % PDSCH_MAX_GPU_BUFFS);
                     if(h2dMgr->isPreponeEnabled() && !h2dMgr->isBatchLaunchedForSlot(slot))
                     {
                         if(!h2dMgr->isThreadEnabled())
@@ -2200,23 +2328,23 @@ namespace {
 
                             CUDA_CHECK(cudaEventRecord(h2dMgr->getStartEvent(slot), h2dMgr->getStream()));
 
-                            cuphyStatus_t batched_memcpy_status = h2dMgr->performBatchedMemcpy();
-                            h2dMgr->resetBatchedMemcpyBatches();
+                            cuphyStatus_t batched_memcpy_status = h2dMgr->performBatchedMemcpy(h2d_idx);
+                            h2dMgr->resetBatchedMemcpyBatches(h2d_idx);
 
+                            // Record unconditionally, as l1_submit_tb_h2d does. Complete events
+                            // are reused across slots (slot % MAX_PDSCH_TB_CPY_CUDA_EVENTS), so
+                            // skipping the record on failure would leave an earlier slot's
+                            // already-signaled event, which PDSCH's cuStreamWaitEvent would
+                            // observe instead of this slot's (partially) submitted copies.
+                            // Trade-off: on a failed copy PDSCH still runs on stale/partial TB
+                            // data (wasted work, no crash) to keep forward progress; the
+                            // failure is only logged.
+                            CUDA_CHECK(cudaEventRecord(h2dMgr->getCompleteEvent(slot), h2dMgr->getStream()));
                             if (batched_memcpy_status != CUPHY_STATUS_SUCCESS) [[unlikely]]
                             {
-                                // Do NOT record the complete event — a downstream
-                                // cudaStreamWaitEvent would otherwise proceed even
-                                // though the DMA failed (silent data corruption).
-                                // Matches l1_launch_tb_h2d's failure handling.
                                 NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                                           "l1_enqueue_phy_work inline H2D: performBatchedMemcpy failed st={} slot={} - "
-                                           "complete event NOT recorded; PDSCH will time out",
+                                           "l1_enqueue_phy_work inline H2D: performBatchedMemcpy failed st={} slot={}",
                                            static_cast<int>(batched_memcpy_status), slot);
-                            }
-                            else
-                            {
-                                CUDA_CHECK(cudaEventRecord(h2dMgr->getCompleteEvent(slot), h2dMgr->getStream()));
                             }
                         }
                         else
@@ -2229,6 +2357,7 @@ namespace {
                         h2dMgr->clearBatchLaunched(slot);
                     }
                 }
+#endif
             }
             else if(ch == slot_command_api::PDCCH_DL)
             {
@@ -2244,21 +2373,13 @@ namespace {
                             sc->cell_groups.slot.slot_3gpp.sfn_, sc->cell_groups.slot.slot_3gpp.slot_, slot_map_dl->getId(),
                             mu, aggr_pdcch_dl_ptr->getId(), Time::nowNs().count()
                         );
-            }
-            else if(ch == slot_command_api::PDCCH_UL)
-            {
-                aggr_pdcch_ul_ptr = pdctx->getNextPdcchUlAggr(current_slot_params_aggr);
-                if(aggr_pdcch_ul_ptr == nullptr)
+                // Copied rather than read through the pointer later: the error
+                // sites that need it run after the control task, and the parse
+                // storage sits on a ring that recycles on its own schedule.
+                if(const auto* pdcch_dyn = aggr_pdcch_dl_ptr->getDynParams(); pdcch_dyn != nullptr)
                 {
-                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "SFN {}.{} No available Aggr PDCCH UL objects", sc->cell_groups.slot.slot_3gpp.sfn_, sc->cell_groups.slot.slot_3gpp.slot_);
-                    isAggrObjAvail=false;
-                    goto cleanup_err;
+                    slot_map_dl->had_ul_dci = pdcch_dyn->had_ul_dci;
                 }
-                else
-                    NVLOGI_FMT(TAG, "SFN {}.{} Map {} with MU {} got Aggr PDCCH UL obj {:x} at {}",
-                            sc->cell_groups.slot.slot_3gpp.sfn_, sc->cell_groups.slot.slot_3gpp.slot_, slot_map_dl->getId(),
-                            mu, aggr_pdcch_ul_ptr->getId(), Time::nowNs().count()
-                        );
             }
             else if(ch == slot_command_api::PBCH)
             {
@@ -2293,8 +2414,65 @@ namespace {
 
         }
 
-        if (aggr_pdcch_dl_ptr || aggr_pdcch_ul_ptr || aggr_pbch_ptr || aggr_csirs_ptr) {
+        // A PDCCH group left with no CORESET is unregistered by L2A, so the PDCCH_DL arm
+        // above never ran. Read had_ul_dci from the group itself, so the error sites of the
+        // PDSCH, SSB and CSI-RS tasks still blame UL_DCI.request for a slot whose UL_DCI
+        // PDUs were all rejected. Not get_pdcch_params(): it registers the channel.
+        if (slot_map_dl != nullptr && aggr_pdcch_dl_ptr == nullptr && sc->cell_groups.pdcch != nullptr)
+        {
+            slot_map_dl->had_ul_dci = sc->cell_groups.pdcch->had_ul_dci;
+        }
+
+        if (aggr_pdcch_dl_ptr || aggr_pbch_ptr || aggr_csirs_ptr) {
             dl_task_count++;
+        }
+    }
+
+    if(slot_map_ul != nullptr)
+    {
+        slot_map_ul->aggr_order_cell_count = 0;
+        slot_map_ul->aggr_order_src_idx.fill(0);
+        slot_map_ul->aggr_src_to_ord.fill(-1);
+
+        std::array<int32_t, UL_MAX_CELLS_PER_SLOT> order_cell_ids{};
+        const std::size_t slot_cell_count = std::min(
+            slot_map_ul->aggr_cell_list.size(), order_cell_ids.size());
+
+        // Match aggrSetCells: reserve only cells with ST1, ST2, or PRACH work.
+        for(std::size_t src = 0; src < slot_cell_count; ++src)
+        {
+            Cell* const cell = slot_map_ul->aggr_cell_list[src];
+            const bool has_st1 = src < slot_map_ul->aggr_ulbuf_st1.size() &&
+                                 slot_map_ul->aggr_ulbuf_st1[src] != nullptr;
+            const bool has_st2 = src < slot_map_ul->aggr_ulbuf_st2.size() &&
+                                 slot_map_ul->aggr_ulbuf_st2[src] != nullptr;
+            const bool has_prach = src < slot_map_ul->num_prach_occa.size() &&
+                                   slot_map_ul->num_prach_occa[src] != 0;
+            if(cell == nullptr || (!has_st1 && !has_st2 && !has_prach))
+            {
+                continue;
+            }
+
+            const uint8_t ord = slot_map_ul->aggr_order_cell_count++;
+            slot_map_ul->aggr_order_src_idx[ord] = static_cast<uint8_t>(src);
+            slot_map_ul->aggr_src_to_ord[src] = static_cast<int8_t>(ord);
+            order_cell_ids[ord] = static_cast<int32_t>(cell->getPhyId());
+        }
+
+        if(slot_map_ul->aggr_order_cell_count != 0)
+        {
+            oentity_ptr = pdctx->getNextOrderEntity(
+                order_cell_ids.data(), slot_map_ul->aggr_order_cell_count, nullptr, true);
+            if(oentity_ptr == nullptr)
+            {
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                           "No available Order Kernel object for SFN {}.{} Map {}",
+                           sc->cell_groups.slot.slot_3gpp.sfn_,
+                           sc->cell_groups.slot.slot_3gpp.slot_, slot_map_ul->getId());
+                isOKobjAvail = false;
+                goto cleanup_err;
+            }
+            slot_map_ul->aggrSetOrderEntity(oentity_ptr);
         }
     }
 
@@ -2304,18 +2482,20 @@ namespace {
 
     if(slot_map_ul != nullptr)
     {
-        const UlAggrPtrs ul_aggr{aggr_pusch_ptr, aggr_pucch_ptr, aggr_prach_ptr, aggr_srs_ptr, aggr_ulbfw_ptr};
+        UlAggrPtrs ul_aggr{aggr_pusch_ptr, aggr_pucch_ptr, aggr_prach_ptr, aggr_srs_ptr, aggr_ulbfw_ptr};
+        ul_aggr.ulpia = (ul_aggr.pusch != nullptr) && ul_aggr.pusch->isUlpiaSplit();
         if(enqueue_ul_tasks(pdctx, slot_map_ul, sc, t0_slot, skip_mask,
                             en_orderKernel_tb, ru_type_for_srs_proc,
                             ul_aggr, current_slot_params_aggr, ul_task_count) != 0)
         {
             goto cleanup_err;
         }
+        ul_tasks_queued = true;
     }
 
     if(slot_map_dl != nullptr)
     {
-        const DlAggrPtrs dl_aggr{aggr_pdsch_ptr, aggr_pdcch_dl_ptr, aggr_pdcch_ul_ptr, aggr_pbch_ptr, aggr_csirs_ptr, aggr_dlbfw_ptr};
+        const DlAggrPtrs dl_aggr{aggr_pdsch_ptr, aggr_pdcch_dl_ptr, aggr_pbch_ptr, aggr_csirs_ptr, aggr_dlbfw_ptr};
         if(enqueue_dl_tasks(pdctx, slot_map_dl, sc, t0_slot, skip_mask, dl_from_early,
                             dl_aggr, current_slot_params_aggr, dl_task_count) != 0)
         {
@@ -2347,23 +2527,102 @@ namespace {
 cleanup_err:
     // NVSLOGE(TAG, AERIAL_CUPHYDRV_API_EVENT) << "Exit error";
 
-    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "[ENQ_ERR] SFN {}.{} cleanup_err: slot_map_ul_id={} slot_map_dl_id={} aggr_pusch={} aggr_pucch={} aggr_prach={} aggr_srs={} aggr_pdsch={} aggr_ulbfw={} isAggrObjAvail={} isUlDlBufAvail={} isOKobjAvail={}",
+    // Every leasable aggregator is reported, in the same order it is released below:
+    // this log is what a post-mortem reads, so a pointer missing here hides the leak
+    // a second time.
+    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "[ENQ_ERR] SFN {}.{} cleanup_err: slot_map_ul_id={} slot_map_dl_id={} aggr_pusch={} aggr_pucch={} aggr_prach={} aggr_srs={} aggr_pdsch={} aggr_pdcch_dl={} aggr_pbch={} aggr_csirs={} aggr_dlbfw={} aggr_ulbfw={} isAggrObjAvail={} isUlDlBufAvail={} isOKobjAvail={}",
                sc->cell_groups.slot.slot_3gpp.sfn_, sc->cell_groups.slot.slot_3gpp.slot_,
                slot_map_ul ? slot_map_ul->getId() : -1,
                slot_map_dl ? slot_map_dl->getId() : -1,
                aggr_pusch_ptr != nullptr, aggr_pucch_ptr != nullptr, aggr_prach_ptr != nullptr,
-               aggr_srs_ptr != nullptr, aggr_pdsch_ptr != nullptr, aggr_ulbfw_ptr != nullptr,
+               aggr_srs_ptr != nullptr, aggr_pdsch_ptr != nullptr,
+               aggr_pdcch_dl_ptr != nullptr,
+               aggr_pbch_ptr != nullptr, aggr_csirs_ptr != nullptr,
+               aggr_dlbfw_ptr != nullptr, aggr_ulbfw_ptr != nullptr,
                isAggrObjAvail, isUlDlBufAvail, isOKobjAvail);
 
     pdctx->getFhProxy()->updateDynamicBeamIdOffset();
 
-    if(slot_map_ul) slot_map_ul->release(UL_MAX_CELLS_PER_SLOT,false);
-    if(oentity_ptr) oentity_ptr->release();
-    if(slot_map_dl) slot_map_dl->release(DL_MAX_CELLS_PER_SLOT);
+    // aggrSetPhy() hands every lease of a direction to its slot map, and the map's release()
+    // returns them: drop the local copies so no aggregator goes back to its pool twice.
+    if(slot_map_ul != nullptr && slot_map_ul->ownsPhyAggr())
+    {
+        aggr_pusch_ptr = nullptr;
+        aggr_pucch_ptr = nullptr;
+        aggr_prach_ptr = nullptr;
+        aggr_srs_ptr   = nullptr;
+        aggr_ulbfw_ptr = nullptr;
+    }
+    if(slot_map_dl != nullptr && slot_map_dl->ownsPhyAggr())
+    {
+        aggr_pdsch_ptr    = nullptr;
+        aggr_pdcch_dl_ptr = nullptr;
+        aggr_pbch_ptr     = nullptr;
+        aggr_csirs_ptr    = nullptr;
+        aggr_dlbfw_ptr    = nullptr;
+    }
+
+    // Early C-plane maps can still have batches running against them: hand them back so
+    // the last batch releases them. A bound early map this slot never got to take is
+    // handed back too, or it would stay reserved for good.
+    {
+        SlotMapUl* early_ul = ul_from_early ? slot_map_ul : nullptr;
+        SlotMapDl* early_dl = dl_from_early ? slot_map_dl : nullptr;
+#ifdef ENABLE_FAPI_STORE_REPLAY
+        if(use_bound_early_maps)
+        {
+            early_ul = ul_from_early ? bound_early_slot_map_ul : nullptr;
+            early_dl = dl_from_early ? bound_early_slot_map_dl : nullptr;
+        }
+#endif
+        if(ul_tasks_queued)
+        {
+            // Queued tasks still own this map. Its slot-end task releases it after abort.
+            slot_map_ul->abortTasks();
+        }
+        else
+        {
+            if(early_ul != nullptr)
+            {
+                // Detach the order entity before the map's deferred release.
+                if(oentity_ptr != nullptr && early_ul->aggrGetOrderEntity() == oentity_ptr)
+                {
+                    early_ul->aggrSetOrderEntity(nullptr);
+                    // No slot map cells to cover: 0 reads just the entity's own cells.
+                    oentity_ptr->cleanup(oentity_ptr->readRxCounts(0));
+                }
+                early_ul->releaseAfterCplaneBatches();
+            }
+            if(slot_map_ul != nullptr && slot_map_ul != early_ul)
+            {
+                slot_map_ul->release(UL_MAX_CELLS_PER_SLOT,false);
+            }
+            if(oentity_ptr != nullptr)
+            {
+                oentity_ptr->release();
+            }
+        }
+        if(early_dl != nullptr)
+        {
+            early_dl->releaseAfterCplaneBatches();
+        }
+        if(slot_map_dl != nullptr && slot_map_dl != early_dl)
+        {
+            slot_map_dl->release(DL_MAX_CELLS_PER_SLOT);
+        }
+    }
     if(dlbuf) dlbuf->release();
     if(current_slot_params) delete current_slot_params;
 
     if(ulbuf_st1) ulbuf_st1->release();
+    if(ulbuf_tx_ulpia != nullptr)
+    {
+        ulbuf_tx_ulpia->release();
+    }
+    if(ulbuf_reeinv != nullptr)
+    {
+        ulbuf_reeinv->release();
+    }
     // if(ulbuf_st3_v.size() > 0)
     // {
     //     for(auto& p : ulbuf_st3_v)
@@ -2382,6 +2641,16 @@ cleanup_err:
     if(aggr_prach_ptr) aggr_prach_ptr->release();
     if(aggr_srs_ptr)   aggr_srs_ptr->release();
     if(aggr_pdsch_ptr) aggr_pdsch_ptr->release();
+    // Leased in the same channel loop as the five above, and equally stranded if we
+    // return before aggrSetPhy hands ownership to the slot map. Without these, a
+    // failure after the first control-channel lease leaks one pool object per slot:
+    // the pool is ten deep and successive lease failures escalate to L1 recovery,
+    // so the leak feeds the very threshold built to detect it.
+    if(aggr_pdcch_dl_ptr) aggr_pdcch_dl_ptr->release();
+    if(aggr_pbch_ptr)     aggr_pbch_ptr->release();
+    if(aggr_csirs_ptr)    aggr_csirs_ptr->release();
+    if(aggr_dlbfw_ptr)    aggr_dlbfw_ptr->release();
+    if(aggr_ulbfw_ptr)    aggr_ulbfw_ptr->release();
 
     /*Error handling for Non-availability of DL or UL Aggr Object OR DL or UL Buffers OR Order kernel object for this slot*/
     if(!isAggrObjAvail || !isUlDlBufAvail || !isOKobjAvail){
@@ -2392,12 +2661,16 @@ cleanup_err:
                 if(errorInfoDl->nonAvailCount>pdctx->getAggr_obj_non_avail_th()) //Greater than Yaml configured threshold, Declare fatal error and exit
                 {
                     NVLOGE_FMT(TAG,AERIAL_CUPHYDRV_API_EVENT,"[DL] Successive Non-availability of Aggregated DL objects OR DL Buffers reached Threshold {}, Exiting!!!",pdctx->getAggr_obj_non_avail_th());
-                    ENTER_L1_RECOVERY()
+                    ENTER_L1_RECOVERY_CAUSE(TAG, "DL_OBJ_UNAVAILABLE SFN {}.{} Map {} non_avail_slots={} threshold={} aggr_obj_avail={} buf_avail={}",
+                                            static_cast<unsigned>(sc->cell_groups.slot.slot_3gpp.sfn_),
+                                            static_cast<unsigned>(sc->cell_groups.slot.slot_3gpp.slot_),
+                                            slot_map_dl->getId(), errorInfoDl->nonAvailCount, pdctx->getAggr_obj_non_avail_th(),
+                                            isAggrObjAvail, isUlDlBufAvail);
                 }
             }
             errorInfoDl->prevSlotNonAvail=true;
             NVLOGD_FMT(TAG,"[DL] Aggr Objects OR DL Buffers Non-available prevSlotNonAvail {},nonAvailCount {} isAggrObjAvail {} isUlDlBufAvail {}",errorInfoDl->prevSlotNonAvail,errorInfoDl->nonAvailCount,isAggrObjAvail,isUlDlBufAvail);
-            return -2;//Change error code to -2 s.t L2A can handle this error case differently
+            return L1_ENQUEUE_ERR_OBJ_UNAVAILABLE;
         }
         if(slot_map_ul!=nullptr)
         {
@@ -2406,16 +2679,20 @@ cleanup_err:
                 if(errorInfoUl->nonAvailCount>pdctx->getAggr_obj_non_avail_th()) //Greater than Yaml configured threshold, Declare fatal error and exit
                 {
                     NVLOGE_FMT(TAG,AERIAL_CUPHYDRV_API_EVENT,"[UL] Successive Non-availability of Aggregated UL objects OR UL Buffers OR Order Kernel Objects reached Threshold {}, Exiting!!!",pdctx->getAggr_obj_non_avail_th());
-                    ENTER_L1_RECOVERY()
+                    ENTER_L1_RECOVERY_CAUSE(TAG, "UL_OBJ_UNAVAILABLE SFN {}.{} Map {} non_avail_slots={} threshold={} aggr_obj_avail={} buf_avail={} order_kernel_avail={}",
+                                            static_cast<unsigned>(sc->cell_groups.slot.slot_3gpp.sfn_),
+                                            static_cast<unsigned>(sc->cell_groups.slot.slot_3gpp.slot_),
+                                            slot_map_ul->getId(), errorInfoUl->nonAvailCount, pdctx->getAggr_obj_non_avail_th(),
+                                            isAggrObjAvail, isUlDlBufAvail, isOKobjAvail);
                 }
             }
             errorInfoUl->prevSlotNonAvail=true;
             NVLOGD_FMT(TAG,"[UL] Aggr Objects OR UL Buffers OR Order Kernel Objects Non-available prevSlotNonAvail {},nonAvailCount {} isAggrObjAvail {} isUlDlBufAvail {} isOKobjAvail {}",errorInfoUl->prevSlotNonAvail,errorInfoUl->nonAvailCount,isAggrObjAvail,isUlDlBufAvail,isOKobjAvail);
-            return -2;//Change error code to -2 s.t L2A can handle this error case differently
+            return L1_ENQUEUE_ERR_OBJ_UNAVAILABLE;
         }
     }
 
-    return -1;
+    return ul_tasks_queued ? L1_ENQUEUE_ERR_UL_QUEUED : -1;
 }
 
 
@@ -2442,40 +2719,66 @@ struct TaskListLockGuard final
     TaskListLockGuard& operator=(TaskListLockGuard&&)      = delete;
 };
 
-void l1_push_task_dl(phydriver_handle pdh, Task* task)
+bool l1_push_task_dl(phydriver_handle pdh, Task* task)
 {
+    if (task == nullptr)
+    {
+        NVLOGW_FMT(TAG, "l1_push_task_dl: null task dropped");
+        return false;
+    }
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
     if (pdctx == nullptr)
     {
-        NVLOGW_FMT(TAG, "l1_push_task_dl: null pdctx; task dropped");
-        return;
+        NVLOGW_FMT(TAG, "l1_push_task_dl: null pdctx; task '{}' dropped", task->getName());
+        return false;
     }
     TaskList* tList = pdctx->getTaskListDl();
     if (tList == nullptr)
     {
-        NVLOGW_FMT(TAG, "l1_push_task_dl: null tList; task dropped");
-        return;
+        NVLOGW_FMT(TAG, "l1_push_task_dl: null tList; task '{}' dropped", task->getName());
+        return false;
     }
     TaskListLockGuard guard(tList);
-    tList->push(task);
+    const int rc = tList->push(task);
+    if (rc != 0)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "l1_push_task_dl: push FAILED for task '{}' wid={} ts_ns={}",
+                   task->getName(), task->getDesiredWID(), task->getTsExec().count());
+        return false;
+    }
+    return true;
 }
 
-void l1_push_task_ul(phydriver_handle pdh, Task* task)
+bool l1_push_task_ul(phydriver_handle pdh, Task* task)
 {
+    if (task == nullptr)
+    {
+        NVLOGW_FMT(TAG, "l1_push_task_ul: null task dropped");
+        return false;
+    }
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
     if (pdctx == nullptr)
     {
-        NVLOGW_FMT(TAG, "l1_push_task_ul: null pdctx; task dropped");
-        return;
+        NVLOGW_FMT(TAG, "l1_push_task_ul: null pdctx; task '{}' dropped", task->getName());
+        return false;
     }
     TaskList* tList = pdctx->getTaskListUl();
     if (tList == nullptr)
     {
-        NVLOGW_FMT(TAG, "l1_push_task_ul: null tList; task dropped");
-        return;
+        NVLOGW_FMT(TAG, "l1_push_task_ul: null tList; task '{}' dropped", task->getName());
+        return false;
     }
     TaskListLockGuard guard(tList);
-    tList->push(task);
+    const int rc = tList->push(task);
+    if (rc != 0)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "l1_push_task_ul: push FAILED for task '{}' wid={} ts_ns={}",
+                   task->getName(), task->getDesiredWID(), task->getTsExec().count());
+        return false;
+    }
+    return true;
 }
 
 void l1_push_task_generic([[maybe_unused]] phydriver_handle pdh, Task* task, TaskList* tlist)
@@ -2579,6 +2882,54 @@ worker_id l1_get_ul_worker_id(phydriver_handle pdh, int worker_index)
     return pdctx->getULWorkerID(worker_index);
 }
 
+int l1_get_dl_cplane_worker_count(phydriver_handle pdh)
+{
+    PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+    if (pdctx == nullptr)
+    {
+        return 0;
+    }
+    const bool gpu_via_cpu = pdctx->gpuCommEnabledViaCpu();
+    const bool mMIMO       = pdctx->getmMIMO_enable() != 0;
+    return dl_cplane_worker_count(pdctx->getNumDLWorkers(), gpu_via_cpu, mMIMO);
+}
+
+worker_id l1_get_dl_cplane_worker_id(phydriver_handle pdh, int worker_index)
+{
+    PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+    if (pdctx == nullptr)
+    {
+        return INVALID_WORKER_ID;
+    }
+    const bool affinity_on = pdctx->get_enable_dl_core_affinity() != 0;
+    const int  w           = l1_get_dl_cplane_worker_count(pdh);
+    if (!affinity_on || worker_index < 0 || worker_index >= w)
+    {
+        return INVALID_WORKER_ID;
+    }
+    return pdctx->getDLWorkerID(worker_index);
+}
+
+bool l1_dl_core_affinity_enabled(phydriver_handle pdh)
+{
+    PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+    if (pdctx == nullptr)
+    {
+        return false;
+    }
+    return pdctx->get_enable_dl_core_affinity() != 0;
+}
+
+int l1_get_ul_cplane_worker_count(phydriver_handle pdh)
+{
+    PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+    if (pdctx == nullptr)
+    {
+        return 0;
+    }
+    return pdctx->getNumULWorkers();
+}
+
 uint8_t l1_get_cpu_task_tracing_mode(phydriver_handle pdh)
 {
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
@@ -2626,7 +2977,14 @@ PMUDeltaSummarizer* l1_get_worker_pmu(Worker* worker)
         // add an l1_return_task() API to recycle the slot immediately.
         return false;
     }
-    l1_push_task_dl(pdh, task);
+    if (!l1_push_task_dl(pdh, task))
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "l1_push_new_dl_task: queue push failed for '{}' "
+                   "(first_cell={}, num_cells={}, wid={}, ts_ns={})",
+                   name, first_cell, num_cells, desired_wid, ts_exec_ns);
+        return false;
+    }
     return true;
 }
 
@@ -2661,7 +3019,14 @@ PMUDeltaSummarizer* l1_get_worker_pmu(Worker* worker)
         // add an l1_return_task() API to recycle the slot immediately.
         return false;
     }
-    l1_push_task_ul(pdh, task);
+    if (!l1_push_task_ul(pdh, task))
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "l1_push_new_ul_task: queue push failed for '{}' "
+                   "(first_cell={}, num_cells={}, wid={}, ts_ns={})",
+                   name, first_cell, num_cells, desired_wid, ts_exec_ns);
+        return false;
+    }
     return true;
 }
 
@@ -2752,6 +3117,10 @@ int l1_cell_start(phydriver_handle pdh, uint16_t cell_id)
         return -1;
     }
 
+    if (auto* svc = pdctx->getFrameworkCPlaneService(); svc != nullptr)
+    {
+        svc->on_cell_start(*c);
+    }
     c->start();
     AppConfig::getInstance().cellActivated(c->getMplaneId());
     return 0;
@@ -2874,6 +3243,233 @@ int l1_cell_update_cell_config(phydriver_handle pdh, uint16_t mplane_id, uint16_
     return 0;
 }
 
+namespace
+{
+/**
+ * Arm a store-replay C-plane replacement after a cell field changes.
+ *
+ * A cell that is not installed yet reads the updated Cell record on its first
+ * install, so this returns success when the generator shell is not active.
+ *
+ * @param[in] pdh   Driver handle.
+ * @param[in] pdctx Driver context.
+ * @param[in] cell  Cell whose installed generator must be replaced.
+ * @param[in] field Updated field name, used only in the failure log.
+ * @return 0 when the replace is armed or the shell is not active yet.
+ *         The l1_arm_cplane_replace status otherwise.
+ */
+[[nodiscard]] int arm_cplane_replace(phydriver_handle pdh, PhyDriverCtx* pdctx, Cell* cell, std::string_view field)
+{
+    if (pdctx == nullptr || cell == nullptr)
+    {
+        return 0;
+    }
+    auto* svc = pdctx->getFrameworkCPlaneService();
+    if (svc == nullptr || !svc->is_active())
+    {
+        return 0;
+    }
+    const int arm_ret = l1_arm_cplane_replace(pdh, static_cast<uint16_t>(cell->getIdx()));
+    if (arm_ret != 0)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+            "{}: {} updated for cell {} but C-plane replace was not armed",
+            __func__, field, cell->getIdx());
+    }
+    return arm_ret;
+}
+
+/**
+ * Apply a destination MAC/VLAN update to the peer and arm the C-plane replace.
+ *
+ * Both steps run together so the installed generator cannot keep a stale MAC/VLAN.
+ * A non-zero result after the peer update succeeded means the new values are
+ * applied but not replayed; repeating the call re-applies and re-arms.
+ *
+ * @param[in] pdh      Driver handle.
+ * @param[in] pdctx    Driver context.
+ * @param[in] cell     Cell to update.
+ * @param[in] dst_mac  Destination MAC address string.
+ * @param[in] vlan_tci VLAN tag control information.
+ * @return 0 on success, the failing step's status otherwise.
+ */
+[[nodiscard]] int update_peer_and_arm_cplane_replace(phydriver_handle pdh, PhyDriverCtx* pdctx, Cell* cell,
+                                                     const std::string& dst_mac, const uint16_t vlan_tci)
+{
+    const int update_ret = cell->updateCellConfig(dst_mac, vlan_tci);
+    if (update_ret != 0) [[unlikely]]
+    {
+        return update_ret;
+    }
+    return arm_cplane_replace(pdh, pdctx, cell, "dst_mac/vlan_tci");
+}
+
+/**
+ * Format a MAC address as six lowercase, zero-padded hex octets.
+ *
+ * Canonical form used by fapi_to_cplane_direct OAM guards that compare a
+ * decoded request string against Cell::src_eth_addr (e.g. "48:b0:2d:a6:28:5a").
+ *
+ * @param[in] mac Six-byte MAC address.
+ * @return Colon-separated lowercase hex string ("xx:xx:xx:xx:xx:xx").
+ */
+[[nodiscard]] std::string format_mac_bytes(const std::array<uint8_t, 6>& mac)
+{
+    return fmt::format("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                       mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+[[nodiscard]] int update_src_mac_and_arm_cplane_replace(phydriver_handle pdh, PhyDriverCtx* pdctx, Cell* cell,
+                                                        const std::string& src_mac)
+{
+    // Under fapi_to_cplane_direct, the selected peer's create-time SA is the
+    // source of truth. Allow only a no-op / sync to that effective MAC (e.g.
+    // Cell still holds zero while the peer already bound the NIC MAC).
+    if (pdctx != nullptr && pdctx->isFapiToCplaneDirect())
+    {
+        const auto effective = cell->getEffectivePeerSrcMac();
+        if (!effective.has_value())
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                "{}: cannot resolve effective peer SA for cell {} on NIC {}",
+                __func__, cell->getIdx(), cell->getNicName());
+            return -1;
+        }
+        const auto effective_str = format_mac_bytes(*effective);
+        if (src_mac != effective_str)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                "{}: SRC_MAC-only update {} rejected under fapi_to_cplane_direct "
+                "(effective peer SA {}); use o-du-mac-address with a NIC change",
+                __func__, src_mac, effective_str);
+            return -1;
+        }
+        if (format_mac_bytes(cell->getSrcEthAddr()) == effective_str)
+        {
+            return 0;
+        }
+        const int sync_ret = cell->updateSrcMacConfig(effective_str);
+        if (sync_ret != 0) [[unlikely]]
+        {
+            return sync_ret;
+        }
+        return arm_cplane_replace(pdh, pdctx, cell, CELL_PARAM_SRC_MAC_ADDR);
+    }
+    const int update_ret = cell->updateSrcMacConfig(src_mac);
+    if (update_ret != 0) [[unlikely]]
+    {
+        return update_ret;
+    }
+    return arm_cplane_replace(pdh, pdctx, cell, CELL_PARAM_SRC_MAC_ADDR);
+}
+
+[[nodiscard]] std::string decode_mac_attr(uint64_t mac)
+{
+    std::string out;
+    for(int i = 0; i < 6; i++)
+    {
+        out = (out.size() > 0 ? ":" : "") + out;
+        std::ostringstream ss;
+        ss << std::setfill('0') << std::setw(2) << std::hex << (mac & 0xFF);
+        out = ss.str() + out;
+        mac >>= 8;
+    }
+    return out;
+}
+
+[[nodiscard]] std::string decode_pcie_attr(uint64_t address)
+{
+    const uint32_t domain = (address >> 20) & 0xFFFF;
+    const uint32_t bus = (address >> 12) & 0xFF;
+    const uint32_t device = (address >> 4) & 0xFF;
+    const uint32_t function = address & 0xF;
+    std::stringstream ss;
+    ss << std::hex << std::setw(4) << std::setfill('0') << domain << ":"
+       << std::setw(2) << std::setfill('0') << bus << ":"
+       << std::setw(2) << std::setfill('0') << device << "."
+       << std::setw(1) << std::setfill('0') << function;
+    return ss.str();
+}
+
+// o-du-mac-address emits NIC + SRC_MAC together. Under fapi_to_cplane_direct,
+// peers/flows are pre-built per NIC at create. The destination peer's
+// create-time SA is the one effective source MAC: validate the request against
+// it, sync Cell::src_eth_addr to it, and arm C-plane replace. This preserves
+// custom-source A→B→A (peer A still holds the custom SA) and allows a
+// zero-configured Cell to adopt the NIC physical MAC as a no-op sync.
+[[nodiscard]] int apply_odu_mac_migration(phydriver_handle pdh, PhyDriverCtx* pdctx, Cell* cell,
+                                          const std::string& pcie_address, const std::string& src_mac)
+{
+    const auto previous_nic = cell->getNicName();
+    const auto previous_src = format_mac_bytes(cell->getSrcEthAddr());
+    const int nic_ret = cell->setNicName(pcie_address);
+    if (nic_ret != 0)
+    {
+        return nic_ret;
+    }
+
+    if (pdctx != nullptr && pdctx->isFapiToCplaneDirect())
+    {
+        const auto effective = cell->getEffectivePeerSrcMac();
+        if (!effective.has_value())
+        {
+            (void)cell->setNicName(previous_nic);
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                "{}: cannot resolve effective peer SA for cell {} on NIC {}",
+                __func__, cell->getIdx(), cell->getNicName());
+            return -1;
+        }
+        const auto effective_str = format_mac_bytes(*effective);
+        if (src_mac != effective_str)
+        {
+            (void)cell->setNicName(previous_nic);
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                "{}: o-du-mac {} rejected under fapi_to_cplane_direct "
+                "(destination peer effective SA {})",
+                __func__, src_mac, effective_str);
+            return -1;
+        }
+
+        const bool nic_changed = (cell->getNicName() != previous_nic);
+        const bool sa_changed = (previous_src != effective_str);
+        if (!nic_changed && !sa_changed)
+        {
+            return 0;
+        }
+
+        const int src_ret = cell->updateSrcMacConfig(effective_str);
+        if (src_ret != 0)
+        {
+            (void)cell->setNicName(previous_nic);
+            return src_ret;
+        }
+        const int arm_ret = arm_cplane_replace(pdh, pdctx, cell, "o-du-mac-address");
+        if (arm_ret != 0)
+        {
+            (void)cell->updateSrcMacConfig(previous_src);
+            (void)cell->setNicName(previous_nic);
+            return arm_ret;
+        }
+        return 0;
+    }
+
+    const int src_ret = cell->updateSrcMacConfig(src_mac);
+    if (src_ret != 0)
+    {
+        (void)cell->setNicName(previous_nic);
+        return src_ret;
+    }
+    const int arm_ret = arm_cplane_replace(pdh, pdctx, cell, "o-du-mac-address");
+    if (arm_ret != 0)
+    {
+        (void)cell->updateSrcMacConfig(previous_src);
+        (void)cell->setNicName(previous_nic);
+        return arm_ret;
+    }
+    return 0;
+}
+} // namespace
+
 int l1_cell_update_cell_config(phydriver_handle pdh, uint16_t mplane_id, std::string dst_mac, uint16_t vlan_tci)
 {
     try
@@ -2893,7 +3489,11 @@ int l1_cell_update_cell_config(phydriver_handle pdh, uint16_t mplane_id, std::st
         }
 
         NVLOGC_FMT(TAG, "Update cell: mplane_id={} dst_mac={} vlan_tci=0x{:X}", mplane_id, dst_mac.c_str(), vlan_tci);
-        c->updateCellConfig(dst_mac, vlan_tci);
+        const int update_ret = update_peer_and_arm_cplane_replace(pdh, pdctx, c, dst_mac, vlan_tci);
+        if (update_ret != 0)
+        {
+            return update_ret;
+        }
     }
     PHYDRIVER_CATCH_EXCEPTIONS();
 
@@ -2984,14 +3584,15 @@ void* ptp_svc_monitoring_func(void* arg)
             std::array<uint32_t, MAX_CELLS_PER_SLOT> cell_idx_list = {};
             const auto                               cell_count    = pdctx->getCellIdxList(cell_idx_list);
             auto                                     error_code    = new_ptp_status ? SCF_ERROR_CODE_PTP_SVC_ERROR : SCF_ERROR_CODE_PTP_SYNCED;
-            if(pdctx->getDlCb(dl_cb))
+            /* The callback may not be registered yet (this thread starts in
+             * l1_initialize, before l1_set_output_callback). Defer the status
+             * update until the indication is actually sent so the initial
+             * transition is not lost. */
+            if(pdctx->getDlCb(dl_cb) && cell_count > 0 && dl_cb.l1_exit_error_fn)
             {
-                if(cell_count > 0)
-                {
-                    dl_cb.l1_exit_error_fn(SCF_FAPI_ERROR_INDICATION, error_code, cell_idx_list, cell_count);
-                }
+                dl_cb.l1_exit_error_fn(SCF_FAPI_ERROR_INDICATION, error_code, cell_idx_list, cell_count);
+                ptp_status = new_ptp_status;
             }
-            ptp_status = new_ptp_status;
         }
 
         time_t link_down_ts = static_cast<time_t>(-1);
@@ -3000,12 +3601,12 @@ void* ptp_svc_monitoring_func(void* arg)
         const bool new_down = (link_down_ts != static_cast<time_t>(-1) && link_down_ts > last_reported_link_down_ts);
         const bool new_up = (link_up_ts != static_cast<time_t>(-1) && link_up_ts > last_reported_link_up_ts);
         if (new_down || new_up) {
-            if (new_down) last_reported_link_down_ts = link_down_ts;
-            if (new_up) last_reported_link_up_ts = link_up_ts;
-
             slot_command_api::dl_slot_callbacks dl_cb{};
             std::array<uint32_t, MAX_CELLS_PER_SLOT> cell_idx_list = {};
             const auto cell_count = pdctx->getCellIdxList(cell_idx_list);
+            /* This thread starts in l1_init, before l1_set_output_callback.
+             * Record each flap only after its indication is sent, so a poll
+             * that runs too early still reports it later. */
             if (pdctx->getDlCb(dl_cb) && cell_count > 0 && dl_cb.l1_exit_error_fn) {
                 if (new_down && new_up) {
                     /* Ordering is best-effort when link_down_ts == link_up_ts (syslog has 1s granularity). */
@@ -3026,6 +3627,12 @@ void* ptp_svc_monitoring_func(void* arg)
                 } else if (new_up) {
                     dl_cb.l1_exit_error_fn(SCF_FAPI_ERROR_INDICATION, SCF_ERROR_CODE_FH_PORT_UP, cell_idx_list, cell_count);
                     NVLOGI_FMT(TAG, "FH port link up indication (0x9A)");
+                }
+                if (new_down) {
+                    last_reported_link_down_ts = link_down_ts;
+                }
+                if (new_up) {
+                    last_reported_link_up_ts = link_up_ts;
                 }
             }
         }
@@ -3073,7 +3680,7 @@ void* rhocp_ptp_events_monitoring_func(void* arg)
     // Starting from RHOCP v4.18, pull also requires the consumer server to be running, otherwise subscription will be deleted. 
     // svr->stop();
 
-    int ptp_status = 0;
+    int ptp_status = AppUtils::kPtpEventsSyncedStatus;
 
     while (1) {
         int new_ptp_status = AppUtils::pullEvents(rhocp_ptp_publisher, rhocp_ptp_node_name);
@@ -3084,19 +3691,22 @@ void* rhocp_ptp_events_monitoring_func(void* arg)
             slot_command_api::dl_slot_callbacks      dl_cb{};
             std::array<uint32_t, MAX_CELLS_PER_SLOT> cell_idx_list = {};
             const auto                               cell_count    = pdctx->getCellIdxList(cell_idx_list);
-            auto                                     error_code    = new_ptp_status ? SCF_ERROR_CODE_RHOCP_PTP_EVENTS_ERROR : SCF_ERROR_CODE_RHOCP_PTP_EVENTS_SYNCED;
-            if(pdctx->getDlCb(dl_cb))
+            const bool                               synced        = (new_ptp_status == AppUtils::kPtpEventsSyncedStatus);
+            auto                                     error_code    = synced ? SCF_ERROR_CODE_RHOCP_PTP_EVENTS_SYNCED : SCF_ERROR_CODE_RHOCP_PTP_EVENTS_ERROR;
+            /* The callback may not be registered yet (this thread starts in
+             * l1_initialize, before l1_set_output_callback). Defer the status
+             * update until the indication is actually sent so the initial
+             * transition is not lost. */
+            if(pdctx->getDlCb(dl_cb) && cell_count > 0 && dl_cb.l1_exit_error_fn)
             {
-                if(cell_count > 0)
-                {
-                    dl_cb.l1_exit_error_fn(SCF_FAPI_ERROR_INDICATION, error_code, cell_idx_list, cell_count);
-                    if (new_ptp_status == 0)
-                        NVLOGW_FMT(TAG, "RHOCP PTP events status backed to normal. Sending indication SCF_ERROR_CODE_RHOCP_PTP_EVENTS_SYNCED code=0x{:X}", +error_code);   
-                    else
-                        NVLOGW_FMT(TAG, "RHOCP PTP events ERROR detected. Sending indication SCF_ERROR_CODE_RHOCP_PTP_EVENTS_ERROR code=0x{:X}", +error_code);
+                dl_cb.l1_exit_error_fn(SCF_FAPI_ERROR_INDICATION, error_code, cell_idx_list, cell_count);
+                if (synced) {
+                    NVLOGW_FMT(TAG, "RHOCP PTP events status backed to normal. Sending indication SCF_ERROR_CODE_RHOCP_PTP_EVENTS_SYNCED code=0x{:X}", +error_code);
+                } else {
+                    NVLOGW_FMT(TAG, "RHOCP PTP events ERROR detected. Sending indication SCF_ERROR_CODE_RHOCP_PTP_EVENTS_ERROR code=0x{:X}", +error_code);
                 }
+                ptp_status = new_ptp_status;
             }
-            ptp_status = new_ptp_status;
         }
         std::this_thread::sleep_for(std::chrono::seconds(2));
     }
@@ -3192,10 +3802,13 @@ int l1_cell_update_cell_config(phydriver_handle pdh, uint16_t mplane_id, std::un
         NVLOGC_FMT(TAG, "Cell active, cannot update eAxCIDs!");
         return -1;
     }
-    else
+
+    if (auto* svc = pdctx->getFrameworkCPlaneService();
+        svc != nullptr && svc->preview_eaxc_update(pdctx, c, eaxcids_ch_map) != 0)
     {
-        c->updateeAxCIds(eaxcids_ch_map);
+        return -1;
     }
+    c->updateeAxCIds(eaxcids_ch_map);
     return 0;
 }
 
@@ -3218,7 +3831,9 @@ int l1_cell_update_cell_config(phydriver_handle pdh, uint16_t mplane_id, std::un
         std::unordered_set<std::string> del;
         for(auto& p : attrs)
         {
+            // o-du-mac-address emits NIC + SRC_MAC for FAPI-to-C-plane direct.
             if(strcmp(p.first.c_str(), CELL_PARAM_NIC) == 0) continue;
+            if(strcmp(p.first.c_str(), CELL_PARAM_SRC_MAC_ADDR) == 0) continue;
             NVLOGC_FMT(TAG, "Cell active, skip updating '{}' ", p.first);
             res[p.first] = -1;
             del.insert(p.first);
@@ -3307,14 +3922,41 @@ int l1_cell_update_cell_config(phydriver_handle pdh, uint16_t mplane_id, std::un
         attrs.erase(CELL_PARAM_UL_BIT_WIDTH);
     }
 
+    // Do not erase NIC/SRC_MAC from attrs: a 0xFF broadcast reuses the same map
+    // for every cell. Track paired handling locally and skip those keys below.
+    const bool applied_odu_mac_pair =
+        attrs.find(CELL_PARAM_NIC) != attrs.end() &&
+        attrs.find(CELL_PARAM_SRC_MAC_ADDR) != attrs.end();
+    if(applied_odu_mac_pair)
+    {
+        const std::string pcie_address = decode_pcie_attr(static_cast<uint64_t>(attrs[CELL_PARAM_NIC]));
+        const std::string src_mac = decode_mac_attr(static_cast<uint64_t>(attrs[CELL_PARAM_SRC_MAC_ADDR]));
+        NVLOGC_FMT(TAG, "nic updated to {} ", pcie_address.c_str());
+        NVLOGC_FMT(TAG, "src_mac updated to {} ", src_mac.c_str());
+        const int mig_ret = apply_odu_mac_migration(pdh, pdctx, c, pcie_address, src_mac);
+        if(mig_ret != 0)
+        {
+            res[CELL_PARAM_NIC] = mig_ret;
+            res[CELL_PARAM_SRC_MAC_ADDR] = mig_ret;
+        }
+    }
+
     for(auto& p : attrs)
     {
         if(strcmp(p.first.c_str(), CELL_PARAM_UL_GAIN_CALIBRATION) == 0 || strcmp(p.first.c_str(), CELL_PARAM_LOWER_GUARD_BW) == 0)
         {
             continue;
         }
+        // Paired o-du-mac already applied; skip so a broadcast map stays intact.
+        if(applied_odu_mac_pair &&
+           (strcmp(p.first.c_str(), CELL_PARAM_NIC) == 0 ||
+            strcmp(p.first.c_str(), CELL_PARAM_SRC_MAC_ADDR) == 0))
+        {
+            continue;
+        }
 
         if(strcmp(p.first.c_str(), CELL_PARAM_NIC) != 0 && strcmp(p.first.c_str(), CELL_PARAM_DST_MAC_ADDR) != 0
+        && strcmp(p.first.c_str(), CELL_PARAM_SRC_MAC_ADDR) != 0
         && strcmp(p.first.c_str(), CELL_PARAM_VLAN_ID) != 0 && strcmp(p.first.c_str(), CELL_PARAM_PCP) != 0)
         {
             NVLOGC_FMT(TAG, "{} updated to {:.0f} ", p.first.c_str(), p.second);
@@ -3326,16 +3968,7 @@ int l1_cell_update_cell_config(phydriver_handle pdh, uint16_t mplane_id, std::un
             {
                 NVLOGC_FMT(TAG, "No vlan_id/pcp provided, skip update mac ... ");
             }
-            uint64_t mac = p.second;
-            std::string dst_mac;
-            for(int i = 0; i < 6; i++)
-            {
-                dst_mac = (dst_mac.size() > 0 ? ":" : "") + dst_mac;
-                std::ostringstream ss;
-                ss << std::setfill('0') << std::setw(2) << std::hex << (mac & 0xFF);
-                dst_mac = ss.str() + dst_mac;
-                mac >>= 8;
-            }
+            const std::string dst_mac = decode_mac_attr(static_cast<uint64_t>(p.second));
             uint32_t vlan_id = attrs[CELL_PARAM_VLAN_ID];
             uint32_t pcp = attrs[CELL_PARAM_PCP];
             uint32_t vlan_tci = (pcp << 13) | vlan_id;
@@ -3343,7 +3976,24 @@ int l1_cell_update_cell_config(phydriver_handle pdh, uint16_t mplane_id, std::un
             NVLOGC_FMT(TAG, "vlan_id updated to {} ", vlan_id);
             NVLOGC_FMT(TAG, "pcp updated to {} ", pcp);
             //NVLOGC_FMT(TAG, "dst_mac={} vlan_tci=0x{:X}", dst_mac.c_str(), vlan_tci);
-            c->updateCellConfig(dst_mac, vlan_tci);
+            const int attr_ret = update_peer_and_arm_cplane_replace(pdh, pdctx, c, dst_mac, static_cast<uint16_t>(vlan_tci));
+            if (attr_ret != 0)
+            {
+                res[p.first] = attr_ret;
+                res[CELL_PARAM_VLAN_ID] = attr_ret;
+                res[CELL_PARAM_PCP] = attr_ret;
+            }
+        }
+
+        if(strcmp(p.first.c_str(), CELL_PARAM_SRC_MAC_ADDR) == 0)
+        {
+            const std::string src_mac = decode_mac_attr(static_cast<uint64_t>(p.second));
+            NVLOGC_FMT(TAG, "src_mac updated to {} ", src_mac.c_str());
+            const int attr_ret = update_src_mac_and_arm_cplane_replace(pdh, pdctx, c, src_mac);
+            if (attr_ret != 0)
+            {
+                res[p.first] = attr_ret;
+            }
         }
 
         if(strcmp(p.first.c_str(), CELL_PARAM_RU_TYPE) == 0)
@@ -3392,7 +4042,19 @@ int l1_cell_update_cell_config(phydriver_handle pdh, uint16_t mplane_id, std::un
         }
         else if(strcmp(p.first.c_str(), CELL_PARAM_SECTION_3_TIME_OFFSET) == 0)
         {
-            c->setSection3TimeOffset(p.second);
+            const auto updated = static_cast<uint16_t>(p.second);
+            if (c->getSection3TimeOffset() != updated)
+            {
+                const auto previous = c->getSection3TimeOffset();
+                c->setSection3TimeOffset(updated);
+                const int arm_ret = arm_cplane_replace(pdh, pdctx, c, CELL_PARAM_SECTION_3_TIME_OFFSET);
+                if (arm_ret != 0) [[unlikely]]
+                {
+                    // Restore so the guard above lets an OAM retry arm again.
+                    c->setSection3TimeOffset(previous);
+                    res[p.first] = arm_ret;
+                }
+            }
         }
         else if(strcmp(p.first.c_str(), CELL_PARAM_FH_DISTANCE_RANGE) == 0)
         {
@@ -3404,24 +4066,57 @@ int l1_cell_update_cell_config(phydriver_handle pdh, uint16_t mplane_id, std::un
         }
         else if(strcmp(p.first.c_str(), CELL_PARAM_NIC) == 0)
         {
-            uint64_t address = p.second;
-            uint32_t domain = (address >> 20) & 0xFFFF;
-            uint32_t bus = (address >> 12) & 0xFF;
-            uint32_t device = (address >> 4) & 0xFF;
-            uint32_t function = address & 0xF;
-
-            std::stringstream ss;
-            ss << std::hex << std::setw(4) << std::setfill('0') << domain << ":"
-               << std::setw(2) << std::setfill('0') << bus << ":"
-               << std::setw(2) << std::setfill('0') << device << "."
-               << std::setw(1) << std::setfill('0') << function;
-
-            std::string pcie_address = ss.str();
+            const std::string pcie_address = decode_pcie_attr(static_cast<uint64_t>(p.second));
             NVLOGC_FMT(TAG, "nic updated to {} ", pcie_address.c_str());
+            const auto previous_nic = c->getNicName();
+            const auto previous_src = format_mac_bytes(c->getSrcEthAddr());
             auto ret = c->setNicName(pcie_address);
             if(ret != 0)
             {
                 res[p.first] = ret;
+            }
+            else if(c->getNicName() != previous_nic)
+            {
+                // Under fapi_to_cplane_direct, sync Cell SA to the destination
+                // peer's create-time SA so generator and U-plane stay aligned.
+                if(pdctx->isFapiToCplaneDirect())
+                {
+                    const auto effective = c->getEffectivePeerSrcMac();
+                    if(!effective.has_value())
+                    {
+                        (void)c->setNicName(previous_nic);
+                        res[p.first] = -1;
+                    }
+                    else
+                    {
+                        const auto effective_str = format_mac_bytes(*effective);
+                        const int src_ret = c->updateSrcMacConfig(effective_str);
+                        if(src_ret != 0)
+                        {
+                            (void)c->setNicName(previous_nic);
+                            res[p.first] = src_ret;
+                        }
+                        else
+                        {
+                            const int arm_ret = arm_cplane_replace(pdh, pdctx, c, CELL_PARAM_NIC);
+                            if(arm_ret != 0)
+                            {
+                                (void)c->updateSrcMacConfig(previous_src);
+                                (void)c->setNicName(previous_nic);
+                                res[p.first] = arm_ret;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    const int arm_ret = arm_cplane_replace(pdh, pdctx, c, CELL_PARAM_NIC);
+                    if(arm_ret != 0)
+                    {
+                        (void)c->setNicName(previous_nic);
+                        res[p.first] = arm_ret;
+                    }
+                }
             }
         }
     }
@@ -3700,9 +4395,35 @@ bool l1_deAllocSrsChesBuffPool(phydriver_handle pdh, uint16_t phyCellId)
 void l1_copy_TB_to_gpu_buf(phydriver_handle pdh, uint16_t phy_cell_id, uint8_t * tb_buff, uint8_t ** gpu_buff_ref, uint32_t tb_len, uint8_t slot_index)
 {
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+    if(pdctx == nullptr)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "l1_copy_TB_to_gpu_buf: StaticConversion yielded null");
+        return;
+    }
+    // L2StagedGpuData (NVIPC GPU_DATA): pdsch_tb_buffer was not allocated.
+    if(pdctx->getPdschTbSource() == PdschTbSource::L2StagedGpuData)
+    {
+        *gpu_buff_ref = tb_buff;
+        return;
+    }
     auto* mgr = pdctx->getH2DCopyManager();
     Cell* c = pdctx->getCellByPhyId(phy_cell_id);
-    (*gpu_buff_ref) = (uint8_t *)c->get_pdsch_tb_buffer(slot_index);
+    if (c == nullptr)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "l1_copy_TB_to_gpu_buf: cell not found cell_id={}", phy_cell_id);
+        return;
+    }
+    const auto gpu_opt = c->get_pdsch_tb_buffer(slot_index);
+    if (!gpu_opt)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "l1_copy_TB_to_gpu_buf: no pdsch_tb_buffer cell_id={} slot_index={}",
+                   phy_cell_id, slot_index);
+        return;
+    }
+    (*gpu_buff_ref) = reinterpret_cast<uint8_t*>(*gpu_opt);
     mgr->setPreponeEnabled(true);
     NVLOGI_FMT(TAG, "l1_copy_TB_to_gpu_buf pdh={} cell_id={} tb_buff={} gpu_buff_ref={} tb_len={} slot_index={}",(void*)pdh,phy_cell_id,(void*)tb_buff,(void*)gpu_buff_ref,tb_len,slot_index);
     mgr->setCtx();
@@ -3782,11 +4503,29 @@ void l1_copy_TB_to_gpu_buf_thread_func(phydriver_handle pdh, std::stop_token st)
                 }
                 active_batch_sfn[si] = static_cast<int32_t>(h2d_cpy_info.sfn);
 
-                batched_memcpy_helper[h2d_cpy_info.slot_index].updateMemcpy((uint32_t*)c->get_pdsch_tb_buffer(h2d_cpy_info.slot_index),
-                                                   h2d_cpy_info.tb_buff,
-                                                   h2d_cpy_info.tb_len,
-                                                   cudaMemcpyHostToDevice,
-                                                   h2d_copy_stream);
+                if (c == nullptr)
+                {
+                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                               "{}: cell not found cell_id={}; dropping H2D entry",
+                               __func__, h2d_cpy_info.phy_cell_id);
+                    mgr->readIdx() = (mgr->readIdx() + 1) % (DL_MAX_CELLS_PER_SLOT * PDSCH_MAX_GPU_BUFFS);
+                    continue;
+                }
+                const auto gpu_opt = c->get_pdsch_tb_buffer(h2d_cpy_info.slot_index);
+                if (!gpu_opt)
+                {
+                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                               "{}: no pdsch_tb_buffer cell_id={} slot_index={}; dropping H2D entry",
+                               __func__, h2d_cpy_info.phy_cell_id, h2d_cpy_info.slot_index);
+                    mgr->readIdx() = (mgr->readIdx() + 1) % (DL_MAX_CELLS_PER_SLOT * PDSCH_MAX_GPU_BUFFS);
+                    continue;
+                }
+                batched_memcpy_helper[h2d_cpy_info.slot_index].updateMemcpy(
+                    reinterpret_cast<uint32_t*>(*gpu_opt),
+                    h2d_cpy_info.tb_buff,
+                    h2d_cpy_info.tb_len,
+                    cudaMemcpyHostToDevice,
+                    h2d_copy_stream);
 
                 mgr->readIdx() = (mgr->readIdx() + 1) % (DL_MAX_CELLS_PER_SLOT * PDSCH_MAX_GPU_BUFFS);
                 NVLOGD_FMT(TAG, "l1_copy_TB_to_gpu_buf_thread_func cell_id={},h2d_read_idx={},h2d_write_idx={}", h2d_cpy_info.phy_cell_id,(int)h2d_ri,(int)h2d_wi);
@@ -3811,8 +4550,7 @@ void l1_copy_TB_to_gpu_buf_thread_func(phydriver_handle pdh, std::stop_token st)
                     if (launch_status != CUPHY_STATUS_SUCCESS) [[unlikely]]
                     {
                         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                                   "{}: launchBatchedMemcpy failed st={} slot={} - "
-                                   "complete event NOT recorded; PDSCH will time out",
+                                   "{}: launchBatchedMemcpy failed st={} slot={}",
                                    __func__, static_cast<int>(launch_status), slot_index);
                     }
                     batched_memcpy_helper[slot_index].reset();
@@ -3820,15 +4558,15 @@ void l1_copy_TB_to_gpu_buf_thread_func(phydriver_handle pdh, std::stop_token st)
                 active_batch_sfn[slot_index] = -1;
 
                 NVLOGD_FMT(TAG, "l1_copy_TB_to_gpu_buf_thread_func triggering cudaEventRecord h2d_read_idx={},h2d_write_idx={}",(int)h2d_ri,(int)h2d_wi);
-                // Only record complete event on launch success — otherwise a
-                // downstream cudaStreamWaitEvent would proceed even though the
-                // DMA never completed, producing silent data corruption. The
-                // flag below is still set so the consumer's spin exits and
-                // PDSCH fails fast with a clear "TB never arrived" symptom.
-                if (launch_status == CUPHY_STATUS_SUCCESS) [[likely]]
-                {
-                    CUDA_CHECK(cudaEventRecord(mgr->getCompleteEvent(h2d_done_slot_idx), mgr->getStream()));
-                }
+                // Record unconditionally, as l1_submit_tb_h2d does. Complete events
+                // are reused across slots (slot % MAX_PDSCH_TB_CPY_CUDA_EVENTS), so
+                // skipping the record on failure would leave an earlier slot's
+                // already-signaled event, which PDSCH's cuStreamWaitEvent would
+                // observe instead of this slot's (partially) submitted copies.
+                // Trade-off: on a failed launch PDSCH still runs on stale/partial TB
+                // data (wasted work, no crash) to keep forward progress; the
+                // failure is only logged.
+                CUDA_CHECK(cudaEventRecord(mgr->getCompleteEvent(h2d_done_slot_idx), mgr->getStream()));
                 // Release: synchronizes-with the acquire-load in
                 // waitH2dCopyCudaEventRec (phypdsch_aggr.cpp). The consumer
                 // then issues cudaStreamWaitEvent on the just-recorded
@@ -3848,8 +4586,20 @@ void l1_copy_TB_to_gpu_buf_thread_func(phydriver_handle pdh, std::stop_token st)
 
 void l1_copy_TB_to_gpu_buf_thread_offload(phydriver_handle pdh, uint16_t phy_cell_id, uint8_t * tb_buff, uint8_t ** gpu_buff_ref, uint32_t tb_len, uint8_t slot_index, uint16_t sfn)
 {
-    h2d_copy_prepone_info_t h2d_cpy_info;
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+    if(pdctx == nullptr)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "l1_copy_TB_to_gpu_buf_thread_offload: StaticConversion yielded null");
+        return;
+    }
+    // L2StagedGpuData (NVIPC GPU_DATA): skip H2D into unallocated pdsch_tb_buffer.
+    if(pdctx->getPdschTbSource() == PdschTbSource::L2StagedGpuData)
+    {
+        *gpu_buff_ref = tb_buff;
+        return;
+    }
+    h2d_copy_prepone_info_t h2d_cpy_info;
     auto* mgr = pdctx->getH2DCopyManager();
     h2d_cpy_info.pdh=pdh;
     h2d_cpy_info.phy_cell_id=phy_cell_id;
@@ -3859,12 +4609,27 @@ void l1_copy_TB_to_gpu_buf_thread_offload(phydriver_handle pdh, uint16_t phy_cel
     h2d_cpy_info.slot_index=slot_index;
     h2d_cpy_info.sfn=sfn;
     Cell* c = pdctx->getCellByPhyId(phy_cell_id);
-    (*gpu_buff_ref) = (uint8_t *)c->get_pdsch_tb_buffer(slot_index);
+    if (c == nullptr)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "l1_copy_TB_to_gpu_buf_thread_offload: cell not found cell_id={}", phy_cell_id);
+        return;
+    }
+    const auto gpu_opt = c->get_pdsch_tb_buffer(slot_index);
+    if (!gpu_opt)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "l1_copy_TB_to_gpu_buf_thread_offload: no pdsch_tb_buffer cell_id={} slot_index={}",
+                   phy_cell_id, slot_index);
+        return;
+    }
+    (*gpu_buff_ref) = reinterpret_cast<uint8_t*>(*gpu_opt);
     mgr->setPreponeEnabled(true);
     NVLOGD_FMT(TAG, "l1_copy_TB_to_gpu_buf_thread_offload pdh={} cell_id={} tb_buff={} gpu_buff_ref={} tb_len={} slot_index={} h2d_copy_thread_enable={}",(void*)pdh,phy_cell_id,(void*)tb_buff,(void*)gpu_buff_ref,tb_len,slot_index,mgr->isThreadEnabled());
     if(!mgr->isThreadEnabled())
     {
-        mgr->updateBatchedMemcpyInfo((uint32_t*)c->get_pdsch_tb_buffer(h2d_cpy_info.slot_index),
+        mgr->updateBatchedMemcpyInfo(slot_index,
+                                reinterpret_cast<uint32_t*>(*gpu_opt),
                                 h2d_cpy_info.tb_buff,
                                 h2d_cpy_info.tb_len);
     }
@@ -3903,7 +4668,6 @@ int l1_stage_tb_h2d(const phydriver_handle pdh,
                    reinterpret_cast<uintptr_t>(gpu_buf_out), len);
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
-    auto* mgr = pdctx->getH2DCopyManager();
     Cell* c = pdctx->getCellByPhyId(phy_cell_id);
     if (c == nullptr)
     {
@@ -3911,56 +4675,78 @@ int l1_stage_tb_h2d(const phydriver_handle pdh,
                    "l1_stage_tb_h2d: cell not found cell_id={}", phy_cell_id);
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
-    void* const gpu = c->get_pdsch_tb_buffer(slot_index);
-    if (gpu == nullptr)
+    const auto gpu_opt = c->get_pdsch_tb_buffer(slot_index);
+    if (!gpu_opt)
     {
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                   "l1_stage_tb_h2d: null GPU buffer cell_id={} slot_index={}", phy_cell_id, slot_index);
+                   "l1_stage_tb_h2d: no pdsch_tb_buffer cell_id={} slot_index={} "
+                   "(pdsch_tb_source L2StagedGpuData or alloc failed)",
+                   phy_cell_id, slot_index);
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
-    *gpu_buf_out = static_cast<uint8_t*>(gpu);
-    mgr->setPreponeEnabled(true);
-    mgr->updateBatchedMemcpyInfo(aerial::casts::assume_cast<uint32_t>(gpu),
-                                 shm_src,
-                                 static_cast<std::size_t>(len));
+    // CPU-only: do not fill the batched-memcpy helper. DriverH2D copies are
+    // packed on the L2A PDSCH worker and submitted via l1_submit_tb_h2d.
+    const CUdeviceptr gpu = *gpu_opt;
+    *gpu_buf_out = reinterpret_cast<uint8_t*>(gpu);
     NVLOGD_FMT(TAG,
                "l1_stage_tb_h2d: OK cell_id={} len={} slot_index={} gpu=0x{:x}",
-               phy_cell_id, len, slot_index, reinterpret_cast<uintptr_t>(gpu));
+               phy_cell_id, len, slot_index, static_cast<uintptr_t>(gpu));
     return CUPHY_STATUS_SUCCESS;
 }
 
-int l1_launch_tb_h2d(const phydriver_handle pdh, const uint16_t slot_in_frame)
+int l1_submit_tb_h2d(const phydriver_handle        pdh,
+                     const uint16_t                sfn,
+                     const uint8_t                 slot,
+                     const std::span<const l1_tb_h2d_copy> copies)
 {
+    if(copies.empty())
+    {
+        return static_cast<int>(CUPHY_STATUS_SUCCESS);
+    }
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
-    if (pdctx == nullptr)
+    if(pdctx == nullptr)
     {
         return static_cast<int>(CUPHY_STATUS_INVALID_ARGUMENT);
     }
+    if(copies.size() > static_cast<std::size_t>(DL_MAX_CELLS_PER_SLOT))
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "l1_submit_tb_h2d: copies={} exceeds DL_MAX_CELLS_PER_SLOT={}",
+                   copies.size(), DL_MAX_CELLS_PER_SLOT);
+        return static_cast<int>(CUPHY_STATUS_INVALID_ARGUMENT);
+    }
+
     auto* mgr = pdctx->getH2DCopyManager();
-    const uint8_t ev_slot = static_cast<uint8_t>(slot_in_frame);
-    mgr->setCtx();
-    CUDA_CHECK(cudaEventRecord(mgr->getStartEvent(ev_slot), mgr->getStream()));
-    cuphyStatus_t const st = mgr->performBatchedMemcpy();
-    mgr->resetBatchedMemcpyBatches();
-    if (st != CUPHY_STATUS_SUCCESS)
+
+    {
+        const MemtraceDisableScope md{}; // CUDA driver TLS on first cuCtxSetCurrent
+        mgr->setCtx();
+    }
+    CUDA_DRIVER_CHECK(cuEventRecord(mgr->getStartEvent(slot), mgr->getStream()));
+    cuphyStatus_t const st = mgr->submitTbCopies(slot, copies);
+    mgr->resetBatchedMemcpyBatches(slot);
+    // Record the complete event unconditionally after performBatchedMemcpy
+    // returns. The event's contract is "fires after whatever was submitted on
+    // mgr->getStream() has completed" — record-on-success only would leave the
+    // event stale from a prior slot at this ring index. A failed batched memcpy
+    // may still have submitted some copies before failing; recording here
+    // ensures setup's cuStreamWaitEvent and DL2's cuEventQuery observe this
+    // slot's work, not a prior occupant's already-signaled event.
+    CUDA_DRIVER_CHECK(cuEventRecord(mgr->getCompleteEvent(slot), mgr->getStream()));
+    mgr->setPreponeEnabled(true);
+    // Same release as l1_launch_tb_h2d / the copy thread: setup's
+    // waitH2dCopyCudaEventRec acquire-loads this when enable_h2d_copy_thread is on.
+    const uint8_t buf_slot = static_cast<uint8_t>(slot % PDSCH_MAX_GPU_BUFFS);
+    mgr->cudaEventRecDone()[buf_slot].store(true, std::memory_order_release);
+    if(st != CUPHY_STATUS_SUCCESS)
     {
         NVLOGE_FMT(TAG,
                    AERIAL_CUPHYDRV_API_EVENT,
-                   "l1_launch_tb_h2d: performBatchedMemcpy failed st={} slot={} - "
-                   "TB H2D complete event NOT recorded; PDSCH will time out",
+                   "l1_submit_tb_h2d: performBatchedMemcpy failed st={} sfn={} slot={}",
                    static_cast<int>(st),
-                   ev_slot);
-        return static_cast<int>(st);
+                   sfn,
+                   slot);
     }
-    CUDA_CHECK(cudaEventRecord(mgr->getCompleteEvent(ev_slot), mgr->getStream()));
-    // The buffer-ring index is semantically independent from SLOTS_PER_FRAME
-    // even though both happen to be 20 today, so wrap explicitly to match
-    // what the copy-thread path at L3570 does.
-    const uint8_t buf_slot = ev_slot % PDSCH_MAX_GPU_BUFFS;
-    // Release: synchronizes-with the acquire-load in waitH2dCopyCudaEventRec
-    // (phypdsch_aggr.cpp). Mirrors the copy-thread path; required on Grace.
-    mgr->cudaEventRecDone()[buf_slot].store(true, std::memory_order_release);
-    mgr->markBatchLaunched(buf_slot);
     return static_cast<int>(st);
 }
 
@@ -3973,6 +4759,25 @@ bool l1_get_h2d_copy_thread_enable(const phydriver_handle pdh)
     }
     auto* mgr = pdctx->getH2DCopyManager();
     return mgr->isThreadEnabled();
+}
+
+PdschTbSource l1_pdsch_tb_source(const phydriver_handle pdh)
+{
+    if (pdh == nullptr)
+    {
+        // Null is not a successful DriverH2D read — log so L2A does not silently H2D.
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "l1_pdsch_tb_source: null phydriver_handle; returning DriverH2D");
+        return PdschTbSource::DriverH2D;
+    }
+    PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+    if (pdctx == nullptr)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "l1_pdsch_tb_source: StaticConversion yielded null; returning DriverH2D");
+        return PdschTbSource::DriverH2D;
+    }
+    return pdctx->getPdschTbSource();
 }
 
 int l1_cv_mem_bank_update(phydriver_handle pdh,uint32_t cell_id,uint16_t rnti,uint16_t buffer_idx,uint16_t reportType,uint16_t startPrbGrp,uint32_t srsPrbGrpSize ,uint16_t numPrgs,
@@ -4081,9 +4886,7 @@ int l1_cv_mem_bank_get_buffer_state(phydriver_handle pdh,uint32_t cell_id, uint1
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: CV Memory Bank does not exist", __func__);
         return -1;
     }
-    *srs_chest_buff_state = cv->getSrsChestBufferState(cell_id, buffer_idx);
-    return 0;
-    
+    return cv->getSrsChestBufferState(cell_id, buffer_idx, *srs_chest_buff_state);
 }
 
 int l1_cv_mem_bank_update_buffer_usage(phydriver_handle pdh,uint32_t cell_id, uint16_t rnti, uint16_t buffer_idx, uint32_t usage)
@@ -4150,6 +4953,29 @@ int l1_get_cell_group_num(phydriver_handle pdh, uint8_t *cell_group_num)
     return 0;
 }
 
+int l1_get_pucch_capacity(phydriver_handle pdh,
+                          uint16_t* p_max_f0_uci_grps,
+                          uint16_t* p_max_f1_uci_grps,
+                          uint16_t* p_max_f2_ucis,
+                          uint16_t* p_max_f3_ucis,
+                          uint16_t* p_max_f4_ucis)
+{
+    if (pdh == nullptr || p_max_f0_uci_grps == nullptr || p_max_f1_uci_grps == nullptr
+        || p_max_f2_ucis == nullptr || p_max_f3_ucis == nullptr || p_max_f4_ucis == nullptr)
+    {
+        return -1;
+    }
+
+    PhyDriverCtx* pdctx =  StaticConversion<PhyDriverCtx>(pdh).get();
+    const auto& cap = pdctx->getPucchCapacity();
+    *p_max_f0_uci_grps = cap.nMaxF0UciGrps;
+    *p_max_f1_uci_grps = cap.nMaxF1UciGrps;
+    *p_max_f2_ucis     = cap.nMaxF2Ucis;
+    *p_max_f3_ucis     = cap.nMaxF3Ucis;
+    *p_max_f4_ucis     = cap.nMaxF4Ucis;
+    return 0;
+}
+
 int l1_get_ch_segment_proc_enable_info(phydriver_handle pdh, uint8_t* ch_seg_proc_enable)
 {
     PhyDriverCtx* pdctx =  StaticConversion<PhyDriverCtx>(pdh).get();
@@ -4181,15 +5007,16 @@ void l1_reset_recovery_slots(phydriver_handle pdh)
     pdctx->resetL1RecoverySlots();
 }
 
-int l1_storeDBTPduInFH(phydriver_handle pdh, uint16_t cell_id, void* data_buf)
+tl::expected<void, nv::DbtPduFault> l1_storeDBTPduInFH(phydriver_handle pdh, uint16_t cell_id, std::span<const uint8_t> dbt_pdu)
 {
     PhyDriverCtx* pdctx =  StaticConversion<PhyDriverCtx>(pdh).get();
     FhProxy * fhproxy = pdctx->getFhProxy();
     if (fhproxy == nullptr)
     {
-        return -1;
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: cell_id {} has no fronthaul proxy; DBT PDU not stored", __func__, cell_id);
+        return tl::unexpected(nv::DbtPduFault{nv::DbtPduError::NoFronthaul, 0});
     }
-    return fhproxy->storeDBTPdu(cell_id, data_buf);
+    return fhproxy->storeDBTPdu(cell_id, dbt_pdu);
 }
 
 int l1_resetDBTStorageInFH(phydriver_handle pdh, uint16_t cell_id)
@@ -4416,18 +5243,6 @@ uint8_t l1_get_enable_weighted_average_cfo(phydriver_handle pdh)
     return pdctx->getEnableWeightedAverageCfo();
 }
 
-uint8_t l1_get_cplane_processing_dl_batch_size(phydriver_handle pdh)
-{
-    auto* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
-    return pdctx->getCplaneProcessingDlBatchSize();
-}
-
-uint8_t l1_get_cplane_processing_ul_batch_size(phydriver_handle pdh)
-{
-    auto* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
-    return pdctx->getCplaneProcessingUlBatchSize();
-}
-
 bool l1_get_split_ul_cuda_streams(phydriver_handle pdh)
 {
     auto* pdctx =  StaticConversion<PhyDriverCtx>(pdh).get();
@@ -4450,6 +5265,90 @@ bool l1_get_dl_tx_notification(phydriver_handle pdh)
     if (!svc) return 0;
     return svc->init(pdctx, pdctx->getSortedCells(), bf_enabled, precoding_enabled);
 }
+
+[[nodiscard]] int l1_install_cplane_cell(phydriver_handle pdh,
+                                         uint16_t cell_id,
+                                         bool bf_enabled,
+                                         bool precoding_enabled)
+{
+    try {
+        if (!pdh) {
+            return 0;
+        }
+        auto* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+        auto* svc = pdctx->getFrameworkCPlaneService();
+        if (!svc) {
+            return 0;
+        }
+        Cell* const cell{pdctx->getCellByIdx(cell_id)};
+        if (cell == nullptr) {
+            return -1;
+        }
+        return svc->install_cell(pdctx, cell, CplaneBeamformingFlags{
+                .bf_enabled = bf_enabled,
+                .precoding_enabled = precoding_enabled});
+    }
+    PHYDRIVER_CATCH_EXCEPTIONS();
+}
+
+[[nodiscard]] int l1_arm_cplane_replace(phydriver_handle pdh, uint16_t cell_id)
+{
+    try {
+        if (!pdh) {
+            return 0;
+        }
+        auto* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+        auto* svc = pdctx->getFrameworkCPlaneService();
+        if (!svc) {
+            return 0;
+        }
+        Cell* const cell{pdctx->getCellByIdx(cell_id)};
+        if (cell == nullptr) {
+            return -1;
+        }
+        return svc->arm_replace(cell);
+    }
+    PHYDRIVER_CATCH_EXCEPTIONS();
+}
+
+[[nodiscard]] int l1_try_reinstall_cplane_cell(phydriver_handle pdh, uint16_t cell_id)
+{
+    try {
+        if (!pdh) {
+            return 0;
+        }
+        auto* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+        auto* svc = pdctx->getFrameworkCPlaneService();
+        if (!svc) {
+            return 0;
+        }
+        Cell* const cell{pdctx->getCellByIdx(cell_id)};
+        if (cell == nullptr) {
+            return -1;
+        }
+        return static_cast<int>(svc->try_reinstall_cell(pdctx, cell));
+    }
+    PHYDRIVER_CATCH_EXCEPTIONS();
+}
+
+[[nodiscard]] std::uint64_t l1_cplane_replace_pending(phydriver_handle pdh) noexcept
+{
+    if (pdh == nullptr) {
+        return 0ULL;
+    }
+    // static_cast, not StaticConversion: get() throws, and this load runs from
+    // noexcept snapshot_active_cell_state.
+    auto* pdctx = static_cast<PhyDriverCtx*>(pdh);
+    auto* svc = pdctx->getFrameworkCPlaneService();
+    if (svc == nullptr) {
+        return 0ULL;
+    }
+    return svc->replace_pending();
+}
+
+static_assert(static_cast<int>(CplaneReplaceResult::Committed) == 0);
+static_assert(static_cast<int>(CplaneReplaceResult::Busy) == L1_CPLANE_REPLACE_BUSY);
+static_assert(static_cast<int>(CplaneReplaceResult::Failed) == -1);
 
 [[nodiscard]] int l1_recordDirectBfwCviRecord(const phydriver_handle pdh,
                                               const uint16_t cell_id,
@@ -4530,7 +5429,9 @@ void l1_signal_dl_cplane_batch_done(void* slot_map_dl_ptr,
     // skipped in the fapi_to_cplane_direct path (SKIP_DL_GPU_COMM_PREPARE / split-TX routing).
     slot_map->incDLCDone();
     slot_map->incUplanePrepDone();
-    slot_map->addSlotEndTask();
+    // Keep addSlotEndTask last: after a failed enqueue its count decides who releases the map.
+    const int end_after = slot_map->addSlotEndTask();
+    slot_map->onCplaneBatchDone(end_after);
 }
 
 void l1_signal_ul_cplane_batch_done(void* slot_map_ul_ptr,
@@ -4554,10 +5455,12 @@ void l1_signal_ul_cplane_batch_done(void* slot_map_ul_ptr,
     //
     // Signals emitted per call:
     //   - addULCTasksComplete  — consumed by waitULCTasksComplete(getNumUlcTasks()) in
-    //                            Order Kernel, PUCCH+PUSCH, Early UCI Ind, UL3 task bodies.
+    //                            Order Kernel, PUCCH+PUSCH, and UL3 task bodies.
     //   - addSlotEndTask       — consumed by UL3's waitSlotEndTask(ul_task_count).
     slot_map->addULCTasksComplete();
-    slot_map->addSlotEndTask();
+    // Keep addSlotEndTask last: after a failed enqueue its count decides who releases the map.
+    const int end_after = slot_map->addSlotEndTask();
+    slot_map->onCplaneBatchDone(end_after);
 }
 
 // ---------------------------------------------------------------------------
@@ -4622,13 +5525,13 @@ void l1_handle_dl_cplane_batch_error(void* slot_map_dl_ptr,
         std::array<uint32_t, DL_MAX_CELLS_PER_SLOT> err_arr{};
         const auto copy_n = std::min(err_cell_ids.size(), static_cast<std::size_t>(DL_MAX_CELLS_PER_SLOT));
         std::copy_n(err_cell_ids.begin(), copy_n, err_arr.begin());
-        // fapi_to_cplane_direct C-plane batch fires from SLOT.resp arrival, BEFORE the legacy
-        // DL aggregation populates slot_map->aggr_pdcch_ul / aggr_dlbfw. Those
-        // pointers are guaranteed null at this point, so the legacy three-branch
-        // selection (task_function_dl_aggr.cpp:1158-1168) cannot be faithfully
-        // mirrored here. Collapse to DL_TTI_REQUEST: the fapi_to_cplane_direct batch is always
-        // entered from a DL_TTI flow, and the cell-id list + error code carry the
-        // actionable information for L2.
+        // fapi_to_cplane_direct C-plane batch fires from SLOT.resp arrival, BEFORE
+        // l1_enqueue_phy_work leases the PDCCH aggregator and copies had_ul_dci
+        // onto the slot map. That flag is therefore still false here whatever the
+        // slot carries, so the message-id selection the other error sites make
+        // cannot be faithfully mirrored. Collapse to DL_TTI_REQUEST: the
+        // fapi_to_cplane_direct batch is always entered from a DL_TTI flow, and
+        // the cell-id list + error code carry the actionable information for L2.
         const uint16_t msg_id = static_cast<uint16_t>(SCF_FAPI_DL_TTI_REQUEST);
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
                    "Calling dl_tx_error_fn ({} failed cells, slot_map_id={}, msg_id={:#x})",
@@ -4649,6 +5552,7 @@ void l1_set_num_dlc_tasks_for_slot(void* slot_map_dl_ptr, int count)
         return;
     }
     slot_map->setNumDlcTasks(count);
+    slot_map->setCplaneBatchesFired(count);
 }
 
 void l1_set_num_ulc_tasks_for_slot(void* slot_map_ul_ptr, int count)
@@ -4658,6 +5562,7 @@ void l1_set_num_ulc_tasks_for_slot(void* slot_map_ul_ptr, int count)
         return;
     }
     slot_map->setNumUlcTasks(count);
+    slot_map->setCplaneBatchesFired(count);
 }
 
 [[nodiscard]] EarlyCplaneSlotMaps l1_setup_early_cplane_slot_maps(
@@ -4744,6 +5649,8 @@ void l1_set_num_ulc_tasks_for_slot(void* slot_map_ul_ptr, int count)
             uint32_t ul_count = static_cast<uint32_t>(sm->aggr_cell_list.size());
             sm->aggr_ulbuf_st1.resize(ul_count, nullptr);
             sm->aggr_ulbuf_st2.resize(ul_count, nullptr);
+            sm->aggr_ulbuf_tx_ulpia.resize(ul_count, nullptr);
+            sm->aggr_ulbuf_reeinv.resize(ul_count, nullptr);
             sm->aggr_ulbuf_pcap_capture.resize(ul_count, nullptr);
             sm->aggr_ulbuf_pcap_capture_ts.resize(ul_count, nullptr);
             sm->num_prach_occa.resize(ul_count, 0);

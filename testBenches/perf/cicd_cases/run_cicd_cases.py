@@ -138,14 +138,20 @@ nsys_slots="@@NSYS_SLOTS@@"
 nsys_delay="@@NSYS_DELAY@@"
 nsys_iterations="@@NSYS_ITERATIONS@@"
 
+gpu="@@GPU@@"
 dry_run=0
 do_build=0
+skip_unsupported_gpu=0
+write_results=0
+optimized_yaml=""
+case_db="$SCRIPT_DIR/cicd_cases.json"
 output_root="$SCRIPT_DIR/runs"
 run_id="$(date +%Y%m%d_%H%M%S)"
+completed_runs_file=""
 
 usage() {
   cat <<USAGE
-Usage: $(basename "$0") [--dry-run] [--build] [--slots N] [--output-root DIR] [--run-id NAME]
+Usage: $(basename "$0") [--dry-run] [--build] [--write-results] [--slots N] [--gpu N] [--output-root DIR] [--run-id NAME]
 
 Runs CICD case $case_id ($case_name):
   1. 2C functionality ref_check
@@ -154,6 +160,9 @@ Runs CICD case $case_id ($case_name):
   4. nsys trace for each latency-confirmation swept cell
 
 Options:
+  --write-results   Save SM allocation and confirmed capacity after the full workflow
+  --case-db PATH    Database to update (default: cicd_cases.json next to this script)
+  --gpu N          Select GPU index (default: $gpu)
   --slots N          Override confirm_cell_capacity.py slots
 USAGE
 }
@@ -176,6 +185,24 @@ while [[ $# -gt 0 ]]; do
       do_build=1
       shift
       ;;
+    --skip-unsupported-gpu)
+      skip_unsupported_gpu=1
+      shift
+      ;;
+    --write-results|--write-sm-result)
+      write_results=1
+      shift
+      ;;
+    --case-db)
+      require_value "$@"
+      case_db="$2"
+      shift 2
+      ;;
+    --gpu)
+      require_value "$@"
+      gpu="$2"
+      shift 2
+      ;;
     --slots)
       require_value "$@"
       confirm_slots="$2"
@@ -184,6 +211,11 @@ while [[ $# -gt 0 ]]; do
     --output-root)
       require_value "$@"
       output_root="$2"
+      shift 2
+      ;;
+    --completed-runs-file)
+      require_value "$@"
+      completed_runs_file="$2"
       shift 2
       ;;
     --run-id)
@@ -203,7 +235,20 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-RUN_DIR="$output_root/$case_id/$run_id"
+if [[ ! "$gpu" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: --gpu must be a non-negative integer" >&2
+  exit 2
+fi
+
+if [[ "$case_db" != /* ]]; then
+  case_db="$PWD/$case_db"
+fi
+
+if [[ -n "$completed_runs_file" && "$completed_runs_file" != /* ]]; then
+  completed_runs_file="$PWD/$completed_runs_file"
+fi
+
+RUN_DIR=""
 
 # set -euo pipefail aborts on the first failing command; several steps capture
 # their output into variables (visible only in $RUN_DIR/*.log), so without this
@@ -211,15 +256,35 @@ RUN_DIR="$output_root/$case_id/$run_id"
 trap 'rc=$?; echo "ERROR: wrapper aborted (exit $rc) at line $LINENO: $BASH_COMMAND" >&2; echo "       check the step logs under ${RUN_DIR:-<run dir not created yet>}/" >&2' ERR
 
 detected_gpu=""
-if command -v nvidia-smi >/dev/null 2>&1; then
-  detected_gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
+if ! detected_gpu=$(python3 - "$PERF_DIR" "$gpu" <<'PYEOF'
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from measure.gpu_selection import query_gpu
+
+try:
+    _, name = query_gpu(int(sys.argv[2]))
+except (OSError, subprocess.CalledProcessError, RuntimeError, ValueError) as error:
+    if not os.environ.get("AERIAL_GPU_TAG"):
+        print(f"ERROR: {error}", file=sys.stderr)
+    raise SystemExit(2)
+print(name)
+PYEOF
+); then
+  if [[ -z "${AERIAL_GPU_TAG:-}" ]]; then
+    exit 2
+  fi
+  detected_gpu=""
 fi
-case "$detected_gpu" in
-  *"failed because it couldn't communicate"*) detected_gpu="" ;;
-esac
 detected_gpu_tag=""
 case "$detected_gpu" in
   *GH200*|*"H200"*) detected_gpu_tag="GH200" ;;
+  "NVIDIA L4") detected_gpu_tag="L4" ;;
+  *GB10*) detected_gpu_tag="GB10" ;;
+  *"RTX 5080"*) detected_gpu_tag="RTX_5080" ;;
+  *"RTX PRO 6000"*) detected_gpu_tag="RTX_PRO_6000" ;;
   *"RTX PRO 4500"*|*GB203*) detected_gpu_tag="RTX_PRO_4500" ;;
   "") detected_gpu_tag="UNKNOWN" ;;
   *) detected_gpu_tag="OTHER" ;;
@@ -238,6 +303,9 @@ case "$detected_gpu_tag" in
 @@FALLBACK_BRANCH@@
     ;;
 esac
+
+# Use the selected profile frequency, after GPU detection and profile selection.
+RUN_DIR="$output_root/$case_id/${gpu_freq}MHz/$run_id"
 
 # measure.py appends "_gc" to its output prefix when the case YAML enables
 # green contexts; the generator bakes the matching suffix in here.
@@ -365,6 +433,7 @@ copy_if_exists() {
 echo "Case              : $case_id"
 echo "Name              : $case_name"
 echo "Delta             : $case_delta"
+echo "GPU index         : $gpu"
 echo "Detected GPU      : ${detected_gpu:-N/A} (tag: $detected_gpu_tag)"
 echo "Supported GPUs    : $supported_gpus"
 echo "Enable cuMAC      : $enable_cumac"
@@ -424,6 +493,7 @@ PYEOF
     yaml_file="$gc_yaml"
     log "green-context temp yaml: $yaml_file"
   fi
+  optimized_yaml="$gc_yaml"
 fi
 
 build_dir="$SDK_ROOT/build.$(uname -m)"
@@ -558,18 +628,18 @@ fi
 
 banner "Step 1: ${function_cells}C functionality ref_check"
 run_logged "$RUN_DIR/function_${function_cells}c.log" \
-  python3 measure.py --yaml "$yaml_file" --target $smAllocation \
+  python3 measure.py --gpu "$gpu" --yaml "$yaml_file" --target $smAllocation \
   --freq "$gpu_freq" --power "$gpu_power" --start "$function_cells" --cap "$function_cells" \
   --slots "$function_slots" --enable_ref_check
 
 banner "Step 2: confirm latency cell capacity"
 confirm_script=$(find_confirm_script)
 if [[ "$dry_run" == "1" ]]; then
-  log python3 "$confirm_script" --yaml "$yaml_file" --sm $smAllocation --start "$expected_capacity" \
+  log python3 "$confirm_script" --gpu "$gpu" --yaml "$yaml_file" --sm $smAllocation --start "$expected_capacity" \
     --freq "$gpu_freq" --power "$gpu_power" --slots "$confirm_slots" --output-dir "$RUN_DIR"
   cell_capacity="$expected_capacity"
 else
-  confirm_output=$(cd "$SDK_ROOT" && python3 "$confirm_script" \
+  confirm_output=$(cd "$SDK_ROOT" && python3 "$confirm_script" --gpu "$gpu" \
     --yaml "$yaml_file" --sm $smAllocation --start "$expected_capacity" \
     --freq "$gpu_freq" --power "$gpu_power" --slots "$confirm_slots" \
     --output-dir "$RUN_DIR" 2>&1 | tee "$RUN_DIR/latency_confirm.log")
@@ -604,7 +674,7 @@ fi
 
 banner "Step 3: power sweep ${power_start}..${cell_capacity}C"
 run_logged "$RUN_DIR/power_sweep.log" \
-  python3 measure.py --yaml "$yaml_file" --target $smAllocation \
+  python3 measure.py --gpu "$gpu" --yaml "$yaml_file" --target $smAllocation \
   --freq "$gpu_freq" --power "$gpu_power" --start "$power_start" --cap "$cell_capacity" \
   --slots "$power_slots" --delay 0 --iterations "$power_iterations" --measure_power
 
@@ -616,7 +686,7 @@ for ((cell=power_start; cell<=cell_capacity; cell++)); do
   cell_key="${cell}+0"
   log "python3 power.py --filenames $power_json --cells $cell_key"
   if [[ "$dry_run" == "0" ]]; then
-    power_out=$(python3 power.py --filenames "$power_json" --cells "$cell_key" 2>&1) || true
+    power_out=$(python3 power.py --filenames "$power_json" --cells "$cell_key" 2>&1)
     echo "[${cell}C] $power_out" | tee -a "$power_summary"
     copy_if_exists "$PERF_DIR/power.png" "$RUN_DIR/power_${cell}C.png"
   fi
@@ -641,19 +711,21 @@ banner "Step 4: nsys trace at confirmed cell capacity ${cell_capacity}C"
 nsys_cell="$cell_capacity"
 if [[ "$dry_run" == "1" ]]; then
   run_logged "$RUN_DIR/nsys_${nsys_cell}C.log" \
-    python3 measure.py --yaml "$yaml_file" --target $smAllocation \
+    python3 measure.py --gpu "$gpu" --yaml "$yaml_file" --target $smAllocation \
     --freq "$gpu_freq" --power "$gpu_power" --start "$nsys_cell" --cap "$nsys_cell" \
     --slots "$nsys_slots" --delay "$nsys_delay" --iterations "$nsys_iterations" \
-    --debug --debug_mode nsys --enable_nvprof
+    --debug --debug_mode nsys --enable_nvprof --enable_sqlite --enable_gpu_metric \
+    --gpu_metrics_frequency 50000
 else
   before_list=$(mktemp)
   after_list=$(mktemp)
   find "$PERF_DIR" -maxdepth 1 -name '*.nsys-rep' -print | sort > "$before_list"
   run_logged "$RUN_DIR/nsys_${nsys_cell}C.log" \
-    python3 measure.py --yaml "$yaml_file" --target $smAllocation \
+    python3 measure.py --gpu "$gpu" --yaml "$yaml_file" --target $smAllocation \
     --freq "$gpu_freq" --power "$gpu_power" --start "$nsys_cell" --cap "$nsys_cell" \
     --slots "$nsys_slots" --delay "$nsys_delay" --iterations "$nsys_iterations" \
-    --debug --debug_mode nsys --enable_nvprof
+    --debug --debug_mode nsys --enable_nvprof --enable_sqlite --enable_gpu_metric \
+    --gpu_metrics_frequency 50000
   find "$PERF_DIR" -maxdepth 1 -name '*.nsys-rep' -print | sort > "$after_list"
   new_rep=$(comm -13 "$before_list" "$after_list" | tail -1 || true)
   if [[ -z "$new_rep" ]]; then
@@ -679,6 +751,7 @@ case: $case_id
 name: $case_name
 delta: $case_delta
 yaml: $yaml_file
+gpu: $gpu
 freq_mhz: $gpu_freq
 power_w: $gpu_power
 sm_allocation: $smAllocation
@@ -687,6 +760,77 @@ confirmed_capacity: $cell_capacity
 latency_swept_cells: $latency_swept_cells
 output_dir: $RUN_DIR
 RESULTS
+  # Report is a convenience artifact; never fail the run on it
+  python3 "$SCRIPT_DIR/generate_html_report.py" "$RUN_DIR" \
+    || echo "WARNING: report.html generation failed"
+  if [[ -n "${CUBB_CAPACITY_PAGES_ROOT:-}" && -f "$RUN_DIR/report.html" ]]; then
+    pages_args=("$SCRIPT_DIR/publish_html_report.py" "$RUN_DIR" --pages-root "$CUBB_CAPACITY_PAGES_ROOT")
+    if [[ "${CUBB_CAPACITY_PAGES_PUSH:-}" == "1" ]]; then
+      pages_args+=(--push)
+    fi
+    python3 "${pages_args[@]}" || echo "WARNING: cubb-capacity-pages publish failed"
+  fi
+fi
+
+if [[ "$write_results" == "1" ]]; then
+  if [[ "$config_source" != "exact" ]]; then
+    echo "ERROR: refusing to write SM results from fallback GPU profile $matched_gpu_tag" >&2
+    exit 2
+  fi
+  if [[ "$dry_run" == "1" ]]; then
+    log "[dry-run] would update $case_db for $case_id/$matched_gpu_tag/${gpu_freq}MHz"
+  else
+    python3 - "$case_db" "$case_id" "$matched_gpu_tag" "$gpu_freq" \
+      "$smAllocation" "$optimized_yaml" "$cell_capacity" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+database_path = Path(sys.argv[1])
+case_id, gpu_tag, frequency = sys.argv[2], sys.argv[3], int(sys.argv[4])
+sm = [int(value) for value in sys.argv[5].split()]
+optimized_yaml = Path(sys.argv[6]) if sys.argv[6] else None
+confirmed_capacity = int(sys.argv[7])
+if confirmed_capacity <= 0:
+    raise SystemExit("confirmed cell capacity must be positive")
+database = json.loads(database_path.read_text(encoding="utf-8"))
+case = next((item for item in database["cases"] if str(item["case_id"]) == case_id), None)
+if case is None:
+    raise SystemExit(f"case {case_id} not found in {database_path}")
+gpu_config = case["gpu_configs"].get(gpu_tag)
+if gpu_config is None:
+    raise SystemExit(f"case {case_id} has no {gpu_tag} profile")
+if int(gpu_config["freq_mhz"]) == frequency:
+    profile = gpu_config
+else:
+    profile = gpu_config.get("alt_freqs", {}).get(str(frequency))
+    if profile is None:
+        raise SystemExit(f"case {case_id}/{gpu_tag} has no {frequency} MHz profile")
+profile["sm_allocation"] = sm
+profile["expected_cell_capacity"] = confirmed_capacity
+if optimized_yaml is not None:
+    import yaml
+    try:
+        green_context_sm_alloc = yaml.safe_load(
+            optimized_yaml.read_text(encoding="utf-8")
+        ).get("green_context_sm_alloc")
+    except (OSError, AttributeError, yaml.YAMLError) as error:
+        raise SystemExit(f"could not read optimized Green Context YAML: {error}") from error
+    if not isinstance(green_context_sm_alloc, dict):
+        raise SystemExit("optimized Green Context YAML lacks green_context_sm_alloc")
+    profile["green_context_sm_alloc"] = green_context_sm_alloc
+temporary = database_path.with_suffix(database_path.suffix + ".tmp")
+temporary.write_text(json.dumps(database, indent=2) + "\n", encoding="utf-8")
+temporary.replace(database_path)
+PY
+    log "Updated $case_db: $case_id/$matched_gpu_tag/${gpu_freq}MHz SM=$smAllocation capacity=$cell_capacity"
+  fi
+fi
+
+# Report only successful full workflows from this invocation. NUL separators
+# preserve output paths containing spaces or newlines.
+if [[ "$dry_run" != "1" && -n "$completed_runs_file" ]]; then
+  printf '%s\0' "$RUN_DIR" >> "$completed_runs_file"
 fi
 
 echo
@@ -698,6 +842,9 @@ echo "  SM allocation  : $smAllocation"
 echo "  Confirmed      : ${cell_capacity}C"
 echo "  Latency cells  : $latency_swept_cells"
 echo "  Output         : $RUN_DIR"
+if [[ -f "$RUN_DIR/report.html" ]]; then
+  echo "  HTML report    : $RUN_DIR/report.html"
+fi
 echo "======================================================================"
 echo "Done."
 '''
@@ -810,6 +957,7 @@ def case_to_runner_case(defaults: dict[str, Any], case: dict[str, Any]) -> list[
     if not yaml_path.is_file():
         raise FileNotFoundError(f"case {case_id} YAML not found: {yaml_path}")
     yaml_path, _ = _rewrite_yaml_for_arch(yaml_path)
+    yaml_config = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
 
     entries: list[dict[str, Any]] = []
     for gpu_tag, cfg in case_gpu_configs(case).items():
@@ -833,7 +981,7 @@ def case_to_runner_case(defaults: dict[str, Any], case: dict[str, Any]) -> list[
             "nsys_slots": int(get("nsys_slots", 10)),
             "nsys_delay": int(get("nsys_delay", 10000)),
             "nsys_iterations": int(get("nsys_iterations", 1)),
-            "setup_once": bool(get("setup_once", True)),
+            "setup_level": yaml_config.get("config", {}).get("setup_level"),
             "nsys_extra_args": list(get("nsys_extra_args", [])),
         })
     return entries
@@ -1011,9 +1159,21 @@ def render_fallback_branch(
     base_cfg = cfgs.get(fallback_gpu)
     if base_cfg is None:
         return "\n".join([
-            f'    echo "ERROR: case $case_id has no gpu_configs entry for detected GPU '
-            f"'$detected_gpu' (tag $detected_gpu_tag), and no '{fallback_gpu}' fallback.\" >&2",
+            '    if [[ "$skip_unsupported_gpu" == "1" ]]; then',
+            (
+                '      echo "SKIP: case $case_id does not support detected GPU '
+                "'$detected_gpu' (tag $detected_gpu_tag).\" >&2"
+            ),
+            '      echo "      Supported GPUs: $supported_gpus" >&2',
+            '      echo "      Add a gpu_configs entry before enabling this case on that GPU; see the CICD cases README." >&2',
+            "      exit 0",
+            "    fi",
+            (
+                '    echo "UNSUPPORTED: case $case_id has no gpu_configs entry for detected GPU '
+                "'$detected_gpu' (tag $detected_gpu_tag).\" >&2"
+            ),
             '    echo "       Supported GPUs: $supported_gpus" >&2',
+            '    echo "       Add a gpu_configs entry before running this case; see the CICD cases README." >&2',
             "    exit 1",
         ])
     cfg = _frequency_config(base_cfg, freq_mhz)
@@ -1054,6 +1214,7 @@ def write_offline_script(
     *,
     slots_override: int | None = None,
     freq_mhz: int | None = None,
+    gpu: int = 0,
 ) -> Path:
     """Write a standalone offline script for one case.
 
@@ -1063,6 +1224,7 @@ def write_offline_script(
         slots_override (int | None): Optional confirm-slot override.
         freq_mhz (int | None): Alternate GPU frequency profile to select, or
             None for the default profile.
+        gpu (int): Default GPU index for generated scripts.
 
     Returns:
         Path: Path to the generated executable shell script.
@@ -1103,6 +1265,7 @@ def write_offline_script(
         "@@YAML_FILE@@": yaml_rel,
         "@@USECASE@@": str(get("usecase", "F08")),
         "@@GC_SUFFIX@@": "_gc" if get("use_green_contexts", False) else "",
+        "@@GPU@@": str(gpu),
         "@@SUPPORTED_GPUS@@": supported,
         "@@ENABLE_CUMAC@@": "ON" if enable_cumac else "OFF",
         "@@ENABLE_CUMAC_AIRAN@@": "ON" if enable_cumac_airan else "OFF",
@@ -1134,6 +1297,7 @@ def write_selected_offline_scripts(
     slots_override: int | None = None,
     include_disabled: bool = False,
     freq_mhz: int | None = None,
+    gpu: int = 0,
 ) -> list[Path]:
     """Write offline scripts for selected cases.
 
@@ -1145,6 +1309,7 @@ def write_selected_offline_scripts(
             ``enabled: false``. An explicit case ID is always selected.
         freq_mhz (int | None): Alternate GPU frequency profile to select, or
             None for the default profile.
+        gpu (int): Default GPU index for generated scripts.
 
     Returns:
         list[Path]: Paths to generated shell scripts.
@@ -1175,7 +1340,7 @@ def write_selected_offline_scripts(
                       "cicd_cases.json; selecting it anyway because it was requested explicitly")
     return [
         write_offline_script(
-            case, defaults, slots_override=slots_override, freq_mhz=freq_mhz
+            case, defaults, slots_override=slots_override, freq_mhz=freq_mhz, gpu=gpu
         )
         for case in selected
     ]
@@ -1289,18 +1454,29 @@ def invoke_runner(args: argparse.Namespace, database: dict[str, Any]) -> int:
         slots_override=slots_override,
         include_disabled=include_disabled,
         freq_mhz=getattr(args, "freq_mhz", None),
+        gpu=args.gpu,
     )
-    script_args: list[str] = []
+    script_args: list[str] = ["--gpu", str(args.gpu)]
     if getattr(args, "build", False):
         script_args.append("--build")
     if getattr(args, "dry_run", False):
         script_args.append("--dry-run")
+    if args.case == "all":
+        script_args.append("--skip-unsupported-gpu")
+    if getattr(args, "write_results", False):
+        script_args.append("--write-results")
+    script_args.extend(["--case-db", str(Path(args.db).resolve())])
     if slots_override is not None:
         script_args.extend(["--slots", str(slots_override)])
     if args.output_root:
         script_args.extend(["--output-root", str(Path(args.output_root).resolve())])
     if args.run_id:
         script_args.extend(["--run-id", args.run_id])
+    completed_runs_file = getattr(args, "completed_runs_file", None)
+    if completed_runs_file:
+        manifest = Path(completed_runs_file).resolve()
+        manifest.write_bytes(b"")
+        script_args.extend(["--completed-runs-file", str(manifest)])
     if getattr(args, "resume", False):
         print("WARNING: --resume is not supported by generated standalone scripts; ignoring")
     if getattr(args, "strict_expected", False):
@@ -1593,6 +1769,7 @@ def prepare_cumac_onnx(
         "--no-clean",
         "--no-inf-config",
         "--no-pdf",
+        "--no-mlp",
     ]
     action = "overwriting" if target.is_file() else "generating"
     if dry_run:
@@ -1608,6 +1785,14 @@ def prepare_cumac_onnx(
     if previous_mtime_ns is not None and target.stat().st_mtime_ns == previous_mtime_ns:
         raise RuntimeError(f"cuMAC model generator did not refresh {target}")
     return target
+
+
+def nonnegative_int(value: str) -> int:
+    """Parse a non-negative GPU index."""
+    index = int(value)
+    if index < 0:
+        raise argparse.ArgumentTypeError("GPU index must be non-negative")
+    return index
 
 
 def add_run_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
@@ -1629,7 +1814,18 @@ def add_run_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool = F
     """
     default = argparse.SUPPRESS if suppress_defaults else None
     bool_default = argparse.SUPPRESS if suppress_defaults else False
+    parser.add_argument(
+        "--write-results", "--write-sm-result", action="store_true", default=bool_default,
+        dest="write_results",
+        help="After a successful full workflow, save the SM allocation and confirmed "
+             "cell capacity to cicd_cases.json",
+    )
     parser.add_argument("--case", default=default, help="Case id, or all")
+    parser.add_argument(
+        "--gpu", type=nonnegative_int,
+        default=argparse.SUPPRESS if suppress_defaults else 0,
+        help="GPU index to use (default: 0)",
+    )
     parser.add_argument(
         "--sdk-root",
         default=argparse.SUPPRESS if suppress_defaults else str(PROJECT_ROOT),
@@ -1637,6 +1833,10 @@ def add_run_args(parser: argparse.ArgumentParser, *, suppress_defaults: bool = F
     )
     parser.add_argument("--output-root", default=default, help="Default: cicd_cases/runs")
     parser.add_argument("--run-id", default=default, help="Run id directory name")
+    parser.add_argument(
+        "--completed-runs-file", default=default,
+        help="Write NUL-separated completed run directory paths for this invocation",
+    )
     parser.add_argument(
         "--slots",
         type=int,
@@ -1718,6 +1918,8 @@ def parse_args() -> argparse.Namespace:
     sub.add_parser("list", help="List CICD cases from cicd_cases.json")
     sub.add_parser("manifest", help="Write a resolved case manifest JSON and exit")
     p_scripts = sub.add_parser("scripts", help="Generate offline per-case shell scripts")
+    p_scripts.add_argument("--gpu", type=nonnegative_int, default=argparse.SUPPRESS,
+                           help="Default GPU index for generated scripts (default: 0)")
     p_scripts.add_argument("--case", default="all", help="Case id, or all")
     p_scripts.add_argument(
         "--slots",
@@ -1776,6 +1978,7 @@ def main() -> None:
         for script in write_selected_offline_scripts(
             database,
             args.case,
+            gpu=args.gpu,
             slots_override=args.slots,
             include_disabled=getattr(args, "include_disabled", False),
         ):
@@ -1786,6 +1989,7 @@ def main() -> None:
         for script in write_selected_offline_scripts(
             database,
             args.case,
+            gpu=args.gpu,
             slots_override=getattr(args, "slots", None),
             include_disabled=getattr(args, "include_disabled", False),
         ):

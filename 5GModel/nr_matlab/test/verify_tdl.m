@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -90,6 +90,10 @@ end
 % read TDL config parameters
 tdlCfg = h5read(tvFileName,'/tdlCfg');
 delayProfile = char(tdlCfg.delayProfile);
+if ismember(delayProfile, 'DE')
+    error('verify_tdl:UnsupportedProfile', ...
+        'TDL-D/E verification is not supported by this MATLAB script. Use verify_tdl.py instead.');
+end
 delaySpread = double(tdlCfg.delaySpread);
 nCell = double(tdlCfg.nCell);
 nUe = double(tdlCfg.nUe);
@@ -373,8 +377,9 @@ for cellIdx = 1 : nCell
                             if(sigLenPerAnt > 0)
                                 temp_rxSigOut = filter(timeChan_ref, 1, temp_sigIn);
                                 temp_rxSigOut = temp_rxSigOut(N_padding+1:end);
-                                temp_rxSigOut = circshift(temp_rxSigOut, delay_samp); % add delay
-                                rxTimeIdx = sigLenPerAnt*(rxIdx-1)+batchSampleIdx;
+                                % Shift across the complete signal, preserving batch CIR ownership.
+                                rxSampleIdx = mod(batchSampleIdx - 1 + delay_samp, sigLenPerAnt) + 1;
+                                rxTimeIdx = sigLenPerAnt*(rxIdx-1)+rxSampleIdx;
                                 rxSigOut_ref(rxTimeIdx) = rxSigOut_ref(rxTimeIdx) + temp_rxSigOut;
                             end
                         end

@@ -1,0 +1,37 @@
+{
+  "schema": "lls.public-api.v2",
+  "preferred": {
+    "scenario_authoring": "aerial_lls",
+    "detailed_authoring": "aerial_lls.authoring",
+    "execution": "aerial_lls.execution",
+    "observation": "aerial_lls.observation"
+  },
+  "compatibility": {
+    "module": "aerial_lls.compatibility",
+    "legacy_facade": "aerial_lls.sim",
+    "removal_policy": "Retain through the first compatibility release after all callers migrate; add deprecation warnings only in the following release."
+  },
+  "root_exports": [
+    "Carrier",
+    "Grid",
+    "Scenario",
+    "Pusch",
+    "Prach",
+    "Pucch",
+    "Srs",
+    "Ssb",
+    "Pdcch",
+    "Pdsch",
+    "Csirs",
+    "Bfw",
+    "AwgnRadioLink",
+    "TdlRadioLink",
+    "CdlRadioLink",
+    "Cell",
+    "Gnb",
+    "Du",
+    "RadioUnit",
+    "Ue"
+  ],
+  "runtime_only": ["BatchAxes", "ExecutionPolicy"]
+}

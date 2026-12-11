@@ -88,7 +88,9 @@ size_t HarqPool::getSize() const {
 }
 
 size_t HarqPool::countElements() const {
-    return sizePool - ((int)aerial_fh::ring_free_count(hb_ring));
+    // totRingElems is the empty ring's usable capacity, not its configured
+    // size. DPDK reserves one entry unless exact-size mode is requested.
+    return static_cast<size_t>(totRingElems) - aerial_fh::ring_free_count(hb_ring);
 }
 
 size_t HarqPool::getGpuMemSize() const {
@@ -408,7 +410,6 @@ int HarqPoolManager::bucketFindBuffer(HarqBuffer ** hb_ptr, uint32_t rnti, uint3
 
 int HarqPoolManager::bucketAllocateBuffer(HarqBuffer ** hb_ptr, size_t buf_size, uint32_t rnti, uint32_t harq_pid, uint8_t* ndi, uint64_t cell_id, bool is_bundled_pdu, uint8_t pusch_aggr_factor, uint16_t sfn, uint16_t slot) {
     HarqPool * hb_pool = nullptr;
-    t_ns now = Time::nowNs();
     PhyDriverCtx * pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
     if(buf_size == 0)
         return EINVAL;
@@ -421,22 +422,23 @@ int HarqPoolManager::bucketAllocateBuffer(HarqBuffer ** hb_ptr, size_t buf_size,
         }
 
         // FIXME: in_use is not locked, caller need to make sure there's no multi-thread competition.
-        if(
-            (*hb_ptr) != nullptr                                                &&
-            (*hb_ptr)->isInUse() == false                                       &&
-            (
-                (*hb_ptr)->getTxCount() >= (*hb_ptr)->getMaxTxCount()                    /* ||
-                (now - (*hb_ptr)->getTimestampLastUsed()).count() > MAX_HARQB_NS_BUCKET*/
-            )
-        )
+        // An in-use buffer still has outstanding users (refAdd at allocate, refSub in
+        // callback or cleanup). Age is not a completion signal: refReset + release here
+        // returns the object to the pool, and a delayed callback then clears in_use on
+        // whatever allocation reused it. Leave it until those users finish.
+        if((*hb_ptr) != nullptr)
         {
-            NVLOGD_FMT(TAG, "Release expired buffer: {} SFN {}.{} rnti {} hPID {} ndi {} cell_id {}",
-                    reinterpret_cast<void*>(*hb_ptr), (*hb_ptr)->getSfn(), (*hb_ptr)->getSlot(), (*hb_ptr)->getRnti(), (*hb_ptr)->getHarqPid(),*ndi, (*hb_ptr)->getCellId());
-            bucketReleaseBuffer((*hb_ptr));
-            (*hb_ptr) = nullptr;
+            if((*hb_ptr)->isInUse() == false &&
+               (*hb_ptr)->getTxCount() >= (*hb_ptr)->getMaxTxCount())
+            {
+                NVLOGD_FMT(TAG, "Release expired buffer: {} SFN {}.{} rnti {} hPID {} ndi {} cell_id {}",
+                        reinterpret_cast<void*>(*hb_ptr), (*hb_ptr)->getSfn(), (*hb_ptr)->getSlot(), (*hb_ptr)->getRnti(), (*hb_ptr)->getHarqPid(),*ndi, (*hb_ptr)->getCellId());
+                bucketReleaseBuffer((*hb_ptr));
+                (*hb_ptr) = nullptr;
+                continue;
+            }
         }
-        else
-            break;
+        break;
     }
 
     if((*hb_ptr) == nullptr)

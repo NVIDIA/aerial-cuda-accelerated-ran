@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -1359,6 +1359,9 @@ CFG = {...
   6742    2  1      1  [0 10]   50   1    2	4  0    0       0    0   [1 0]  [0 0] [1 0]  1   0       0           0; % Negative SR w/ HARQ
   6743    2  [0 8] [1 3] [0 10]	50	[1 3] 2	4  0    0       0    0   [1 1]  [0 1] [1 0]  1   0       0           0; % Negative SR w/ HARQ
 
+% PF3 mixed PRB-size residual filtering: all supported allocations
+  6744   16 11      3   [0:16:240] 0 [1:16] 0 14  0    0       0    0    0      0     0    1   0       0           0;
+
 
 % perf
 % TC# N_UE Nb format f0 f1 Nf t0 Nt cs0 tOCCidx frqH grpH SRFlag posSR DTX thr slotIdx pi/2-BPSK addDmrsPos
@@ -1433,7 +1436,7 @@ parfor n = 1:NallTest
     caseNum = CFG{idxSet, 1};
     slotIdx = CFG{idxSet, 18};
     if ismember(caseNum, TcToTest)  && (mod(caseNum, subSetMod(2)) == subSetMod(1))
-        rng(caseNum);
+        rng(caseNum, 'threefry');
         SysPar = initSysPar(testAlloc);
         SysPar.SimCtrl.relNum = relNum;        
         SysPar.SimCtrl.N_frame = 1;
@@ -1443,6 +1446,8 @@ parfor n = 1:NallTest
         if genTV
             nTV = nTV + 1;
             SysPar.SimCtrl.genTV.enable = 1;
+            SysPar.SimCtrl.genTV.enableUE = 1;
+            SysPar.SimCtrl.genTV.genYamlCfg = 0;
             SysPar.SimCtrl.genTV.slotIdx = slotIdx;
             SysPar.SimCtrl.genTV.forceSlotIdxFlag = 1; 
             SysPar.SimCtrl.genTV.TVname = sprintf('TVnr_%04d', caseNum);
@@ -1591,7 +1596,7 @@ parfor n = 1:NallTest
                         SysPar.carrier.mu = 0;
                     end
                     SysPar.carrier.N_grid_size_mu = 78;
-                case {6507, 6520, 6533, 6546, 6559, 6567, 6575, 6583, 6648:6651} % 40 MHz   
+                case {6507, 6520, 6533, 6546, 6559, 6567, 6575, 6583, 6648, 6649, 6650, 6651} % 40 MHz
                     if ismember(caseNum, [6559, 6567, 6575, 6583])
                         SysPar.carrier.mu = 0;
                     end
@@ -1898,12 +1903,6 @@ parfor n = 1:NallTest
         % update Nre_max which is used to calculate beta value in BFP
         SysPar.SimCtrl.oranComp.Nre_max = SysPar.carrier.N_grid_size_mu*12;
         
-        % save SysPar into Cfg_<TC#>.yaml config file
-        if SysPar.SimCtrl.genTV.genYamlCfg
-            fileName = sprintf('Cfg_%04d.yaml', caseNum);
-            WriteYaml(fileName, SysPar);
-        end
-        
         if SysPar.SimCtrl.genTV.enable && SysPar.SimCtrl.genTV.launchPattern
             if ~ismember(caseNum, disabled_TC)
                 LPFileName = 'launch_pattern_nrSim';
@@ -1912,6 +1911,15 @@ parfor n = 1:NallTest
             end
             slotIdx =  SysPar.SimCtrl.genTV.slotIdx;
             genSingleSlotLPFile(LPFileName, caseNum, slotIdx);
+        end
+
+        % save final SysPar passed to nrSimulator into Cfg_<TC#>.yaml
+        if SysPar.SimCtrl.genTV.genYamlCfg
+            fileName = sprintf('Cfg_%04d.yaml', caseNum);
+            tvDirName = 'GPU_test_input';
+            [status,msg] = mkdir(tvDirName);
+            fileName = [tvDirName filesep fileName];
+            WriteYaml(fileName, SysPar);
         end
         
         [SysPar, UE, gNB] = nrSimulator(SysPar);        

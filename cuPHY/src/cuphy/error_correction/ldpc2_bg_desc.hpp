@@ -710,6 +710,28 @@ extern const BG1_adj_desc_t BG1_adj_desc_Z320_16;
 extern const BG1_adj_desc_t BG1_adj_desc_Z352_16;
 extern const BG1_adj_desc_t BG1_adj_desc_Z384_16;
 
+extern const BG1_adj_desc_t BG1_adj_desc_Z2_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z3_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z4_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z5_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z6_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z7_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z8_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z9_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z10_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z11_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z12_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z13_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z14_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z15_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z16_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z18_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z20_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z22_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z24_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z26_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z28_32;
+extern const BG1_adj_desc_t BG1_adj_desc_Z30_32;
 extern const BG1_adj_desc_t BG1_adj_desc_Z32_32;
 extern const BG1_adj_desc_t BG1_adj_desc_Z36_32;
 extern const BG1_adj_desc_t BG1_adj_desc_Z40_32;
@@ -822,6 +844,28 @@ extern const BG2_adj_desc_t BG2_adj_desc_Z320_16;
 extern const BG2_adj_desc_t BG2_adj_desc_Z352_16;
 extern const BG2_adj_desc_t BG2_adj_desc_Z384_16;
 
+extern const BG2_adj_desc_t BG2_adj_desc_Z2_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z3_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z4_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z5_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z6_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z7_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z8_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z9_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z10_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z11_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z12_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z13_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z14_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z15_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z16_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z18_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z20_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z22_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z24_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z26_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z28_32;
+extern const BG2_adj_desc_t BG2_adj_desc_Z30_32;
 extern const BG2_adj_desc_t BG2_adj_desc_Z32_32;
 extern const BG2_adj_desc_t BG2_adj_desc_Z36_32;
 extern const BG2_adj_desc_t BG2_adj_desc_Z40_32;
@@ -1168,6 +1212,75 @@ const BG_adj_desc<2>* get_adj_BG_desc_small<__half, 2>(int Z)
     case 26:  bgd = &BG2_adj_desc_Z26_16;  break;
     case 28:  bgd = &BG2_adj_desc_Z28_16;  break;
     case 30:  bgd = &BG2_adj_desc_Z30_16;  break;
+    }
+    return bgd;
+}
+
+// x2 (__half2, 4-byte elements) below Z=32. The tables these return were
+// generated only for Z >= 32 until the 210-series needed them; see the
+// Z_temp assignment for ldpc2_bg_adj_desc_32.cpp in util/ldpc/ldpc_generator.py.
+template <>
+inline
+const BG_adj_desc<1>* get_adj_BG_desc_small<__half2, 1>(int Z)
+{
+    const BG1_adj_desc_t* bgd = nullptr;
+    switch(Z)
+    {
+    case 2  : bgd = &BG1_adj_desc_Z2_32;   break;
+    case 3  : bgd = &BG1_adj_desc_Z3_32;   break;
+    case 4  : bgd = &BG1_adj_desc_Z4_32;   break;
+    case 5  : bgd = &BG1_adj_desc_Z5_32;   break;
+    case 6  : bgd = &BG1_adj_desc_Z6_32;   break;
+    case 7  : bgd = &BG1_adj_desc_Z7_32;   break;
+    case 8  : bgd = &BG1_adj_desc_Z8_32;   break;
+    case 9  : bgd = &BG1_adj_desc_Z9_32;   break;
+    case 10 : bgd = &BG1_adj_desc_Z10_32;  break;
+    case 11 : bgd = &BG1_adj_desc_Z11_32;  break;
+    case 12 : bgd = &BG1_adj_desc_Z12_32;  break;
+    case 13 : bgd = &BG1_adj_desc_Z13_32;  break;
+    case 14 : bgd = &BG1_adj_desc_Z14_32;  break;
+    case 15 : bgd = &BG1_adj_desc_Z15_32;  break;
+    case 16 : bgd = &BG1_adj_desc_Z16_32;  break;
+    case 18 : bgd = &BG1_adj_desc_Z18_32;  break;
+    case 20 : bgd = &BG1_adj_desc_Z20_32;  break;
+    case 22 : bgd = &BG1_adj_desc_Z22_32;  break;
+    case 24 : bgd = &BG1_adj_desc_Z24_32;  break;
+    case 26 : bgd = &BG1_adj_desc_Z26_32;  break;
+    case 28 : bgd = &BG1_adj_desc_Z28_32;  break;
+    case 30 : bgd = &BG1_adj_desc_Z30_32;  break;
+    }
+    return bgd;
+}
+
+template <>
+inline
+const BG_adj_desc<2>* get_adj_BG_desc_small<__half2, 2>(int Z)
+{
+    const BG2_adj_desc_t* bgd = nullptr;
+    switch(Z)
+    {
+    case 2  : bgd = &BG2_adj_desc_Z2_32;   break;
+    case 3  : bgd = &BG2_adj_desc_Z3_32;   break;
+    case 4  : bgd = &BG2_adj_desc_Z4_32;   break;
+    case 5  : bgd = &BG2_adj_desc_Z5_32;   break;
+    case 6  : bgd = &BG2_adj_desc_Z6_32;   break;
+    case 7  : bgd = &BG2_adj_desc_Z7_32;   break;
+    case 8  : bgd = &BG2_adj_desc_Z8_32;   break;
+    case 9  : bgd = &BG2_adj_desc_Z9_32;   break;
+    case 10 : bgd = &BG2_adj_desc_Z10_32;  break;
+    case 11 : bgd = &BG2_adj_desc_Z11_32;  break;
+    case 12 : bgd = &BG2_adj_desc_Z12_32;  break;
+    case 13 : bgd = &BG2_adj_desc_Z13_32;  break;
+    case 14 : bgd = &BG2_adj_desc_Z14_32;  break;
+    case 15 : bgd = &BG2_adj_desc_Z15_32;  break;
+    case 16 : bgd = &BG2_adj_desc_Z16_32;  break;
+    case 18 : bgd = &BG2_adj_desc_Z18_32;  break;
+    case 20 : bgd = &BG2_adj_desc_Z20_32;  break;
+    case 22 : bgd = &BG2_adj_desc_Z22_32;  break;
+    case 24 : bgd = &BG2_adj_desc_Z24_32;  break;
+    case 26 : bgd = &BG2_adj_desc_Z26_32;  break;
+    case 28 : bgd = &BG2_adj_desc_Z28_32;  break;
+    case 30 : bgd = &BG2_adj_desc_Z30_32;  break;
     }
     return bgd;
 }

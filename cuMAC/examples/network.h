@@ -121,7 +121,7 @@ namespace cumac {
     uint16_t*  getCellID();
     uint16_t*  getInterfCellID();
     int16_t*   getGpuAllocSol();
-    uint32_t   getAllocBytes(int ueIdx);
+    uint32_t*  getGpuBufferSize(); // host buffer of the GPU scheduler path; nullptr without traffic generation
 
     // copy computed SVD precoders from GPU mem to CPU mem for CPU version single cell PF scheduler
     void copyPrdMatGpu2Cpu(cudaStream_t strm);
@@ -242,6 +242,7 @@ namespace cumac {
     std::unique_ptr<int8_t []> newDataActUe = nullptr; 
     std::unique_ptr<int8_t []> tbErrLast = nullptr; // per-UE indicator for TB decoding error of the last transmission: 0 - decoded correctly, 1 - decoding error, -1 - not scheduled for the last time slot
     std::unique_ptr<int8_t []> tbErrLastActUe = nullptr; // per-active UE indicator for TB decoding error of the last transmission
+    std::unique_ptr<uint32_t []> bufferSize = nullptr; // per-active UE buffer depth in bytes of the GPU scheduler path, copied to cellGrpUeStatusGpu->bufferSize in setupAPI
     std::unique_ptr<uint16_t []> prioWeightActUe = nullptr;
     std::unique_ptr<uint16_t []> cellId = nullptr; // IDs of coordinated cells
     std::unique_ptr<uint16_t []> interfCellId = nullptr;
@@ -314,7 +315,7 @@ namespace cumac {
     uint8_t ueAntPattern;
     std::vector<float> vDirection;
     float       W;
-    float       slotDuration;
+    double      slotDuration;
     float       sigma;
     float       sigmaSqrd;
     float       Pt_Rbg;
@@ -342,6 +343,8 @@ namespace cumac {
     // private functions
     void updateDataRatePdschCpu(int slotIdx); // to be modified
     void updateDataRatePdschGpu(int slotIdx); // to be modified
+    // drains the bits of a tbsBits-bit TB that active UE actUeIdx can fill from bufferBytes (one buffer per scheduler path) and returns them
+    uint32_t schedBitsFromBuffer(uint32_t* bufferBytes, uint32_t tbsBits, uint16_t actUeIdx);
 
     void popHfrToPerUeBuffer();
     // PDSCH parameters

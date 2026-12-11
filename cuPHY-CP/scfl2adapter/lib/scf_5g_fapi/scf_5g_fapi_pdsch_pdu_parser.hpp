@@ -34,6 +34,7 @@
 #include "scf_5g_fapi_pdsch_ue_grouping.hpp"
 #include "scf_5g_fapi_pdsch_fh_fill.hpp"
 #include "scf_5g_fapi_errors.hpp"
+#include "scf_5g_fapi_l1_limits.hpp"
 #include "scf_5g_fapi_lbrm.hpp"
 #include "scf_5g_fapi_tags.hpp"
 #include "scf_5g_fapi.h"
@@ -78,6 +79,13 @@ struct UeGroupContext
  */
 using UeGroupResult = tl::expected<UeGroupContext, UeGroupErrorCode>;
 
+// PDSCH admission is a header quota without a per-PDU bound, so it admits the
+// first PDSCH PDUs of each message: a rejected PDU is never followed by an
+// admitted one in its message, and every admitted PDU keeps the running TB
+// offset it would have without drops.
+static_assert(PdschL1Limit::ENFORCEMENT == Enforcement::HeaderQuota && !detail::HasPerPduBound<PdschL1Limit>,
+              "PDSCH admission must admit a prefix of each message's PDSCH PDUs");
+
 /**
  * Parses a single PDSCH PDU from a DL_TTI.request message.
  *
@@ -118,6 +126,15 @@ public:
      * @param[in] msg_cell_id Logical cell id from the DL_TTI message header.
      */
     void setup_cell(const scf_fapi_dl_tti_req_t& req, uint32_t msg_cell_id) noexcept;
+
+    /**
+     * Sets the L1-limit admission of the next message's PDSCH PDUs. A rejected
+     * PDU is dropped before any cell state is read or written, so the PDUs of a
+     * message without setup_cell() can still be dispatched to be rejected.
+     *
+     * @param[in] admission  Admission for the message's PDSCH PDUs.
+     */
+    void set_l1_admission(const L1Admission<PdschL1Limit>& admission) noexcept { l1_admission_ = admission; }
 
     void set_stats_batch(DlPdschStatsBatch* batch) noexcept
     {
@@ -166,6 +183,7 @@ private:
     DlPdschStatsBatch* stats_batch_{}; //!< Non-owning batch set by DLSlotProcessor for one process() call.
     std::uint32_t stats_cell_id_{}; //!< Current message cell id for DL throughput/slot counters.
     bool stats_message_active_{}; //!< True only while DLSlotProcessor is dispatching a PDSCH message.
+    L1Admission<PdschL1Limit> l1_admission_; //!< Disabled until set for a message.
 
     // ------------------------------------------------------------------
     // Compile-time constants
@@ -266,10 +284,10 @@ private:
      * G::matches().  On a miss, allocates a new group and calls G::init_new_group()
      * to populate its PRB fields (RA-Type 0 or RA-Type 1 depending on the PDU).
      *
-     * Also maintains @c params.ue_grp_idx_bfw_id_map (P2 from the design plan):
-     *   - Existing group: reads @c ue_grp_idx_bfw_id_map[grp_idx] into @c bfw_idx.
-     *   - New group: reads @c nue_grps_per_cell[local_cell_ordinal] into @c bfw_idx,
-     *     writes the map entry, then increments @c nue_grps_per_cell.
+     * Also maintains the BFW-slot invariant (P2 from the design plan):
+     *   - New group: @c register_new_ue_group(local_cell_idx, grp_idx) assigns the
+     *     slot and bumps @c nUeGrps / @c nue_grps_per_cell.
+     *   - Existing group: @c bfw_slot_for_group(grp_idx) looks up the stored slot.
      *
      * @note setup_beamforming() may roll back nUes and nUeGrps on a later
      *       check_bf_pc_params() failure.
@@ -302,21 +320,29 @@ private:
      * Roll back all state written by setup_ue_and_codeword_indices() and
      * setup_ue_group() for the current (last) UE, keeping pdsch_params consistent.
      *
-     * Called by setup_beamforming() when check_bf_pc_params() fails.
+     * Called by setup_beamforming() when check_bf_pc_params() fails or the
+     * SU-MIMO PM path rejects numPRGs != 1.
      *
      * @param[in,out] params  Active pdsch_params to roll back.
      * @param[in]     pdu     PDU whose codewords drove the writes being undone.
+     * @throws gsl::fail_fast when a @c gsl_Expects contract fails (via the
+     *         @c nUes > 0 guard, the @c pUeGrpPrm guard, or
+     *         @c pdsch_params::unregister_codeword() below). Callers on the
+     *         noexcept slot path (@c setup_beamforming()) will std::terminate
+     *         on that throw — intended, matching
+     *         @ref slot_command_api::pdsch_params::register_new_ue_group.
      */
     void rollback_ue(slot_command_api::pdsch_params& params,
-                     const pdu_t&                    pdu) noexcept;
+                     const pdu_t&                    pdu);
 
     /**
      * Fill beamforming and BFW-coefficient parameters when bf/mmimo enabled,
      * then populate fh_params (or skip via NullFhCallable when direct mode is on).
      *
      * Calls rollback_ue() and returns tl::unexpected(BfParamsInvalid) when
-     * check_bf_pc_params() fails, so parse() can skip setup_power_control()
-     * and avoid corrupting the previous UE's beta values.
+     * check_bf_pc_params() fails, or when the SU-MIMO PM path is entered with
+     * numPRGs != 1, so parse() can skip setup_power_control() and avoid
+     * corrupting the previous UE's beta values.
      *
      * After BF/PC validation succeeds, dispatches FH population at the call
      * site between the real fill lambda and @c NullFhCallable based on
@@ -330,8 +356,8 @@ private:
      * @param[in]     tail    Pre-computed PDU tail from derive_pdu_tail().
      * @param[in]     ue_grp  UE-group context from setup_ue_group() (drives fh_params fill).
      * @return empty expected on success; tl::unexpected(SlotParseError) with
-     *         Code::BfParamsInvalid if check_bf_pc_params() failed and state
-     *         was rolled back.
+     *         Code::BfParamsInvalid if BF/PC or SU-MIMO numPRGs validation
+     *         failed and state was rolled back.
      *         Return value must be checked.
      *
      * @note parse() checks this return value: on failure it returns false and
@@ -403,6 +429,7 @@ bool PdschPduParser<V, G>::parse(uint16_t sfn,
                                uint16_t slot,
                                const pdu_t& pdu) noexcept
 {
+    if (l1_admission_.enabled() && l1_admission_.admit(pdu) == Admission::Rejected) [[unlikely]] { return true; }
     if (!cell_setup_valid_) [[unlikely]] { return false; }
 
     // view_->slot_command() calls slot_detail() → getMPlaneConfig(), which can
@@ -413,10 +440,12 @@ bool PdschPduParser<V, G>::parse(uint16_t sfn,
         auto* params = view_->slot_command().cell_groups.get_pdsch_params();
         if (!params) [[unlikely]] { return false; }
 
-        if (params->cell_grp_info.nUes >= static_cast<uint16_t>(slot_command_api::MAX_PDSCH_UE_PER_TTI)) [[unlikely]] {
+        // The same ceiling as the L1 admission and the legacy count, which never exceeds the
+        // slot command's PDSCH UE arrays that nUes indexes.
+        if (params->cell_grp_info.nUes >= static_cast<uint16_t>(PdschL1Limit::CAPACITY)) [[unlikely]] {
             NVLOGE_FMT(detail::k_tag, AERIAL_L2ADAPTER_EVENT,
-                       "PdschPduParser: sfn={} slot={} nUes={} >= MAX_PDSCH_UE_PER_TTI={}; dropping PDU",
-                       sfn, slot, params->cell_grp_info.nUes, slot_command_api::MAX_PDSCH_UE_PER_TTI);
+                       "PdschPduParser: sfn={} slot={} nUes={} >= PDSCH L1 capacity={}; dropping PDU",
+                       sfn, slot, params->cell_grp_info.nUes, PdschL1Limit::CAPACITY);
             return false;
         }
         if (static_cast<uint32_t>(params->cell_grp_info.nCws) + static_cast<uint32_t>(pdu.num_codewords)
@@ -439,8 +468,7 @@ bool PdschPduParser<V, G>::parse(uint16_t sfn,
                        sfn, slot,
                        wise_enum::to_string(ue_grp_result.error()));
             for (uint8_t cw = 0u; cw < pdu.num_codewords && params->cell_grp_info.nCws > 0u; ++cw) {
-                cw_byte_offset_ -= params->ue_cw_info[params->cell_grp_info.nCws - 1u].tbSize;
-                --params->cell_grp_info.nCws;
+                params->unregister_codeword(cw_byte_offset_);
             }
             return false;
         }
@@ -524,10 +552,10 @@ std::uint64_t PdschPduParser<V, G>::setup_ue_and_codeword_indices(
         ue_cw.maxQm          = lbrm::compute_max_qm(p_cw->mcs_table);
         ue_cw.n_PRB_LBRM     = lbrm::compute_n_prb_lbrm(pdu.bwp.bwp_size);
 
-        params.ue_cw_index_info[params.cell_grp_info.nCws] = params.cell_grp_info.nCws;
         cw_byte_offset_ += ue_cw.tbSize;
         tb_bytes += ue_cw.tbSize;
-        ++params.cell_grp_info.nCws;
+        // pdsch_params owns the ue_cw_index_info[nCws] = nCws / nCws-advance invariant.
+        params.register_codeword();
         cw_ptr += sizeof(scf_fapi_pdsch_codeword_t);
     }
 
@@ -607,10 +635,10 @@ UeGroupResult PdschPduParser<V, G>::setup_ue_group(
 
     auto& ue_grp = params.ue_grp_info[grp_idx];
 
-    if (ue_grp.nUes >= static_cast<uint16_t>(slot_command_api::MAX_PDSCH_UE_PER_TTI)) [[unlikely]] {
+    if (ue_grp.nUes >= static_cast<uint16_t>(slot_command_api::MAX_PDSCH_UES_PER_GROUP)) [[unlikely]] {
         NVLOGE_FMT(detail::k_tag, AERIAL_L2ADAPTER_EVENT,
-                   "PdschPduParser: rnti=0x{:04X} grp_idx={} nUes={} >= MAX_PDSCH_UE_PER_TTI={}; dropping UE from group",
-                   pdu.rnti, grp_idx, ue_grp.nUes, slot_command_api::MAX_PDSCH_UE_PER_TTI);
+                   "PdschPduParser: rnti=0x{:04X} grp_idx={} nUes={} >= MAX_PDSCH_UES_PER_GROUP={}; dropping UE from group",
+                   pdu.rnti, grp_idx, ue_grp.nUes, slot_command_api::MAX_PDSCH_UES_PER_GROUP);
         return tl::make_unexpected(UeGroupErrorCode::UeGroupAtCapacity);
     }
 
@@ -623,18 +651,14 @@ UeGroupResult PdschPduParser<V, G>::setup_ue_group(
     auto& ue_dmrs              = params.ue_dmrs_info[grp_idx];
     ue_dmrs.nDmrsCdmGrpsNoData = end.num_dmrs_cdm_grps_no_data;
 
-    // P2 — Maintain ue_grp_idx_bfw_id_map:
-    //   Existing group: read map entry into bfw_idx.
-    //   New group:      bfw_idx = nue_grps_per_cell[local_cell_idx]; write map entry,
-    //                   then increment nue_grps_per_cell.
-    // Mirrors legacy scf_5g_slot_commands_pdsch_csirs.cpp L310-317.
+    // P2 — Maintain the ue_grp_idx_bfw_id_map / nue_grps_per_cell / nUeGrps
+    // invariant. register_new_ue_group() assigns and returns the BFW slot for a
+    // new group; bfw_slot_for_group() looks up an existing group's slot.
     uint32_t bfw_idx{};
+    gsl_Expects(std::in_range<uint16_t>(grp_idx));
+    const auto grp_idx32 = static_cast<uint32_t>(grp_idx);
     if (is_new_grp) {
-        bfw_idx = params.nue_grps_per_cell[local_cell_idx];
-        params.ue_grp_idx_bfw_id_map[grp_idx] = bfw_idx;
-
-        ++params.cell_grp_info.nUeGrps;
-        ++params.nue_grps_per_cell[local_cell_idx];
+        bfw_idx = params.register_new_ue_group(local_cell_idx, grp_idx32);
 
         // Read end@5 before G::init_new_group() reads end@14+ (ascending offset order).
         ue_grp.dmrsSymLocBmsk = end.dl_dmrs_sym_pos;               // end@5
@@ -653,7 +677,7 @@ UeGroupResult PdschPduParser<V, G>::setup_ue_group(
                    pdu.rnti, grp_idx, local_cell_idx, bfw_idx,
                    params.cell_grp_info.nUeGrps);
     } else {
-        bfw_idx = params.ue_grp_idx_bfw_id_map[grp_idx];
+        bfw_idx = params.bfw_slot_for_group(grp_idx32);
         NVLOGD_FMT(detail::k_tag,
                    "setup_ue_group: reuse group rnti=0x{:04X} grp_idx={} bfw_idx={}",
                    pdu.rnti, grp_idx, bfw_idx);
@@ -681,9 +705,19 @@ void PdschPduParser<V, G>::setup_dmrs(
 template<DlModuleView V, UeGroupingPolicy G>
 void PdschPduParser<V, G>::rollback_ue(
     slot_command_api::pdsch_params& params,
-    const pdu_t&                    pdu) noexcept
+    const pdu_t&                    pdu)
 {
+    // rollback_ue() runs only after setup_ue_group() succeeded, which increments
+    // nUes before returning (the setup_ue_group failure path uses the inline
+    // codeword rollback in parse() and never reaches here). Enforce that
+    // invariant before the index below so a future refactor that breaks it
+    // fails fast rather than underflowing nUes - 1u into an out-of-bounds read.
+    gsl_Expects(params.cell_grp_info.nUes > 0u);
     auto& ue     = params.ue_info[params.cell_grp_info.nUes - 1u];
+    // ue.pUeGrpPrm is set by the same setup_ue_group() success path. Enforce
+    // that invariant at the dereference so a future refactor that breaks it
+    // fails fast on a null back-pointer, rather than dereferencing one.
+    gsl_Expects(ue.pUeGrpPrm != nullptr);
     auto& ue_grp = *ue.pUeGrpPrm;
 
     // Snapshot the carrier id for the current cell BEFORE any nCells mutation
@@ -703,8 +737,7 @@ void PdschPduParser<V, G>::rollback_ue(
 
     for (uint8_t cw = 0u; cw < pdu.num_codewords; ++cw) {
         if (params.cell_grp_info.nCws == 0u) [[unlikely]] { break; }
-        cw_byte_offset_ -= params.ue_cw_info[params.cell_grp_info.nCws - 1u].tbSize;
-        --params.cell_grp_info.nCws;
+        params.unregister_codeword(cw_byte_offset_);
     }
 
     if (was_new_grp) {
@@ -762,8 +795,22 @@ SlotParseResult PdschPduParser<V, G>::setup_beamforming(
     {
         NVLOGE_FMT(detail::k_tag, AERIAL_L2ADAPTER_EVENT,
                    "PdschPduParser: check_bf_pc_params failed: "
-                   "numPRGs={} digBFInterfaces={} mmimo_enabled={}",
-                   num_prgs, dig_bf_ifaces, mmimo);
+                   "sfn={} slot={} numPRGs={} digBFInterfaces={} mmimo_enabled={}",
+                   sfn, slot, num_prgs, dig_bf_ifaces, mmimo);
+        rollback_ue(params, pdu);
+        return tl::unexpected(SlotParseError{
+            SlotParseError::Code::BfParamsInvalid, sfn, slot});
+    }
+
+    // SU-MIMO PM path assumes numPRGs == 1 (i+offset indexing in apply_pm_weights).
+    // check_bf_pc_params() only enforces an upper bound, so reject other counts here
+    // before mutating pBufferType/enablePrcdBf — do not gsl_Expects inside the
+    // noexcept apply_pm_weights().
+    if (view_->pm_enabled() && !mmimo && num_prgs != 1U) [[unlikely]] {
+        NVLOGE_FMT(detail::k_tag, AERIAL_L2ADAPTER_EVENT,
+                   "PdschPduParser: SU-MIMO PM path requires numPRGs==1, got {} "
+                   "(sfn={} slot={} digBFInterfaces={})",
+                   num_prgs, sfn, slot, dig_bf_ifaces);
         rollback_ue(params, pdu);
         return tl::unexpected(SlotParseError{
             SlotParseError::Code::BfParamsInvalid, sfn, slot});
@@ -776,7 +823,7 @@ SlotParseResult PdschPduParser<V, G>::setup_beamforming(
 
     // Fill precoding-matrix weights when digital precoding is active and
     // MU-MIMO is disabled (mirrors update_cell_command lines 496–499 with
-    // explicit !mmimo guard).
+    // explicit !mmimo guard). numPRGs==1 already enforced above for this path.
     if (view_->pm_enabled() && !mmimo) {
         apply_pm_weights(params, pm_bf);
     }
@@ -806,6 +853,8 @@ void PdschPduParser<V, G>::apply_pm_weights(
     const auto k_cell_index = view_->carrier_id(msg_cell_id_);
     uint16_t offset = 0u;
 
+    // Precondition: setup_beamforming() rejects num_prgs != 1 before calling this
+    // (SU-MIMO single-PRG indexing). Loop retained for structural clarity.
     for (uint16_t i = 0u; i < pm_bf.num_prgs; ++i) {
         const uint16_t pm_idx = pm_bf.pm_idx_and_beam_idx[i + offset];
 
@@ -834,8 +883,13 @@ void PdschPduParser<V, G>::apply_pm_weights(
                 continue;
             }
 
-            const uint16_t layers = pmw_it->second.layers;
-            const uint16_t ports  = pmw_it->second.ports;
+            // Bind the mapped entry (and its nested weights) to locals so the rest of
+            // this block reads one hop deep instead of chaining pmw_it->second.weights.*
+            const auto& pmw     = pmw_it->second;
+            const auto& weights = pmw.weights;
+
+            const uint16_t layers = pmw.layers;
+            const uint16_t ports  = pmw.ports;
 
             if (layers == 0u || ports == 0u) [[unlikely]] {
                 NVLOGW_FMT(detail::k_tag,
@@ -860,11 +914,11 @@ void PdschPduParser<V, G>::apply_pm_weights(
                 continue;
             }
 
-            if (pmw_it->second.weights.nPorts != static_cast<uint8_t>(ports)) [[unlikely]] {
+            if (weights.nPorts != static_cast<uint8_t>(ports)) [[unlikely]] {
                 NVLOGW_FMT(detail::k_tag,
                            "apply_pm_weights: pmi=0x{:08x} weights.nPorts={} != "
                            "ports={} — inconsistent, skipping entry",
-                           pmi, pmw_it->second.weights.nPorts, ports);
+                           pmi, weights.nPorts, ports);
                 ue.enablePrcdBf = 0u;
                 continue;
             }
@@ -881,9 +935,9 @@ void PdschPduParser<V, G>::apply_pm_weights(
             auto& slot   = list[cell_grp.nPrecodingMatrices];
             matrix_index = static_cast<uint16_t>(cell_grp.nPrecodingMatrices);
             cache.push_back(pmi);
-            slot.nPorts  = pmw_it->second.weights.nPorts;
+            slot.nPorts  = weights.nPorts;
             std::ranges::copy(
-                std::span{pmw_it->second.weights.matrix, n},
+                std::span{weights.matrix, n},
                 slot.matrix);
             ++cell_grp.nPrecodingMatrices;
         }

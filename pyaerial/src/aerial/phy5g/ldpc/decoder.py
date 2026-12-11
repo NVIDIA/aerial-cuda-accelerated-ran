@@ -26,6 +26,7 @@ from aerial.util.cuda import CudaStream
 from aerial.phy5g.api import Array
 from aerial.phy5g.config import PuschConfig
 from aerial.phy5g.ldpc.util import get_code_block_size
+from aerial.phy5g.ldpc.util import get_pusch_rate_match_lengths
 
 
 class LdpcDecoder(Generic[Array]):
@@ -112,14 +113,7 @@ class LdpcDecoder(Generic[Array]):
                 code_rates += [ue_config.code_rate / 10240.
                                for ue_config in pusch_config.ue_configs]
                 redundancy_versions += [ue_config.rv for ue_config in pusch_config.ue_configs]
-                num_data_sym = (np.array(pusch_config.dmrs_syms[
-                    pusch_config.start_sym:pusch_config.start_sym + pusch_config.num_symbols
-                ]) == 0).sum()
-                num_ues = len(pusch_config.ue_configs)
-                rate_match_lengths += [
-                    num_data_sym * pusch_config.ue_configs[ue].mod_order * pusch_config.num_prbs *
-                    12 * pusch_config.ue_configs[ue].layers for ue in range(num_ues)
-                ]
+                rate_match_lengths += get_pusch_rate_match_lengths(pusch_config)
         # Make sure all parameters are given in this case.
         else:
             if tb_sizes is None:

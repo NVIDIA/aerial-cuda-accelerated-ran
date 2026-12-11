@@ -28,6 +28,14 @@
 #include "gpu_comm.hpp"
 #include "aerial-fh-driver/pcap_logger.hpp"
 
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+#include "doca_flow_ecpri_flex.hpp"
+#include "doca_flow_obj.hpp"
+#include "doca_rx_flow_rule.hpp"
+#include <algorithm>
+#include <cstring>
+#endif
+
 // TODO FIXME remove when DOCA warnings are fixed
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -36,7 +44,7 @@
 
 namespace aerial_fh
 {
-Peer::Peer(Nic* nic, PeerInfo const* info,std::vector<uint16_t>& eAxC_list_ul,std::vector<uint16_t>& eAxC_list_srs,std::vector<uint16_t>& eAxC_list_dl) :
+Peer::Peer(Nic* nic, PeerInfo const* info, std::vector<uint16_t>& eAxC_list_ul, std::vector<uint16_t>& eAxC_list_srs, const std::vector<uint16_t>& eAxC_list_ulpia, std::vector<uint16_t>& eAxC_list_dl) :
     nic_{nic},
     metrics_{this, info->id},
     info_{*info},
@@ -71,7 +79,8 @@ Peer::Peer(Nic* nic, PeerInfo const* info,std::vector<uint16_t>& eAxC_list_ul,st
     if((!(get_fronthaul()->get_info().cuda_device_ids.empty())) && (info_.rx_mode != RxApiMode::UEMODE && info_.rx_mode != RxApiMode::TXONLY))
         doca_gpu_sem_create();
 
-    create_rx_rules(eAxC_list_ul,eAxC_list_srs,eAxC_list_dl);
+    eAxC_list_ulpia_ = eAxC_list_ulpia;  // save for update() re-install
+    create_rx_rules(eAxC_list_ul, eAxC_list_srs, eAxC_list_ulpia, eAxC_list_dl);
     gpu_comm_create_up_slot_list();
     create_cplane_sections_cache();
 }
@@ -85,6 +94,14 @@ Peer::~Peer()
     free_nic_resources();
     //cudaFreeHost(up_symbol_info_gpu_); //FIXME error checking?
     free(cplane_sections_info_list_);
+    cplane_sections_info_list_ = nullptr;
+
+    // gpu_comm_create_up_slot_list() is a no-op when cuda_device < 0 (e.g. ru-emulator).
+    // Skip CUDA frees so we do not cuMemFree* uninitialized / null pointers.
+    if(nic_->get_info().cuda_device < 0)
+    {
+        return;
+    }
 
     auto logFreeError = [](const char* desc, void* ptr, CUresult res) {
         if(res != CUDA_SUCCESS)
@@ -94,36 +111,54 @@ Peer::~Peer()
             NVLOGE_FMT(TAG, AERIAL_DPDK_API_EVENT, "Failed to free {} @{}: {} ({})", desc, ptr, res, errStr ? errStr : "unknown");
         }
     };
+    auto freeHost = [&](const char* desc, void* ptr) {
+        if(ptr != nullptr)
+        {
+            logFreeError(desc, ptr, cuMemFreeHost(ptr));
+        }
+    };
+    auto freeDevice = [&](const char* desc, void* ptr) {
+        if(ptr != nullptr)
+        {
+            logFreeError(desc, ptr, cuMemFree(reinterpret_cast<CUdeviceptr>(ptr)));
+        }
+    };
 
-    logFreeError("h_up_slot_info_", h_up_slot_info_, cuMemFreeHost(h_up_slot_info_));
-    logFreeError("d_up_slot_info_", d_up_slot_info_, cuMemFree(reinterpret_cast<CUdeviceptr>(d_up_slot_info_)));
-    logFreeError("d_flow_pkt_hdr_index_", d_flow_pkt_hdr_index_, cuMemFree(reinterpret_cast<CUdeviceptr>(d_flow_pkt_hdr_index_)));
-    logFreeError("d_flow_sym_pkt_hdr_index_", d_flow_sym_pkt_hdr_index_, cuMemFree(reinterpret_cast<CUdeviceptr>(d_flow_sym_pkt_hdr_index_)));
-    logFreeError("d_block_count_", d_block_count_, cuMemFree(reinterpret_cast<CUdeviceptr>(d_block_count_)));
-    logFreeError("d_ecpri_seq_id_", d_ecpri_seq_id_, cuMemFree(reinterpret_cast<CUdeviceptr>(d_ecpri_seq_id_)));
+    freeHost("h_up_slot_info_", h_up_slot_info_);
+    freeDevice("d_up_slot_info_", d_up_slot_info_);
+    freeDevice("d_flow_pkt_hdr_index_", d_flow_pkt_hdr_index_);
+    freeDevice("d_flow_sym_pkt_hdr_index_", d_flow_sym_pkt_hdr_index_);
+    freeDevice("d_block_count_", d_block_count_);
+    freeDevice("d_ecpri_seq_id_", d_ecpri_seq_id_);
     // Drain setup H2D before freeing destinations. cuStreamDestroy is non-blocking and
     // would otherwise leave in-flight template / hdr-size copies racing the frees.
     sync_setup_stream();
-    logFreeError("d_hdr_template_", d_hdr_template_, cuMemFree(reinterpret_cast<CUdeviceptr>(d_hdr_template_)));
-    logFreeError("d_flow_hdr_size_info_", d_flow_hdr_size_info_, cuMemFree(reinterpret_cast<CUdeviceptr>(d_flow_hdr_size_info_)));
+    freeDevice("d_hdr_template_", d_hdr_template_);
+    freeDevice("d_flow_hdr_size_info_", d_flow_hdr_size_info_);
     if(setup_stream_ != nullptr)
     {
         logFreeError("setup_stream_", reinterpret_cast<void*>(setup_stream_), cuStreamDestroy(setup_stream_));
         setup_stream_ = nullptr;
     }
-    if(info_.ud_comp_info.method == aerial_fh::UserDataCompressionMethod::MODULATION_COMPRESSION)
+    if(info_.ud_comp_info.method == aerial_fh::UserDataCompressionMethod::MODULATION_COMPRESSION
+       && partial_up_slot_info_ != nullptr)
     {
         for(int up_slot_idx = 0; up_slot_idx < kPeerSlotsInfo; ++up_slot_idx)
         {
             auto& message_info = partial_up_slot_info_[up_slot_idx].message_info;
             for(int msg_idx = 0; msg_idx < kPeerSymbolsInfo; ++msg_idx)
             {
-                logFreeError("mod_comp_params", message_info[msg_idx].mod_comp_params, cuMemFreeHost(message_info[msg_idx].mod_comp_params));
+                freeHost("mod_comp_params", message_info[msg_idx].mod_comp_params);
             }
         }
     }
-    logFreeError("partial_up_slot_info_", partial_up_slot_info_, cuMemFreeHost(partial_up_slot_info_));
-    logFreeError("h_flow_hdr_size_info_", h_flow_hdr_size_info_, cuMemFreeHost(h_flow_hdr_size_info_));
+    freeHost("partial_up_slot_info_", partial_up_slot_info_);
+    freeHost("h_flow_hdr_size_info_", h_flow_hdr_size_info_);
+    if(up_tx_request_ != nullptr)
+    {
+        free_memory(up_tx_request_);
+        up_tx_request_ = nullptr;
+    }
 }
 
 void Peer::update_max_num_prbs_per_symbol(uint16_t max_num_prbs_per_symbol)
@@ -154,8 +189,8 @@ void Peer::update(MacAddr dst_mac_addr,std::vector<uint16_t>& eAxC_list_ul,std::
         dst_mac_addr.bytes[4],dst_mac_addr.bytes[5]);
     info_.dst_mac_addr = dst_mac_addr;
     rx_flow_rules_.clear();
-    std::vector<uint16_t> eAxC_list_dl_dummy; //only used for UE Mode
-    create_rx_rules(eAxC_list_ul,eAxC_list_srs,eAxC_list_dl_dummy);
+    std::vector<uint16_t> eAxC_list_dl_dummy;
+    create_rx_rules(eAxC_list_ul, eAxC_list_srs, eAxC_list_ulpia_, eAxC_list_dl_dummy);
 }
 
 void Peer::update(MacAddr dst_mac_addr, uint16_t vlan_tci,std::vector<uint16_t>& eAxC_list_ul,std::vector<uint16_t>& eAxC_list_srs)
@@ -169,8 +204,8 @@ void Peer::update(MacAddr dst_mac_addr, uint16_t vlan_tci,std::vector<uint16_t>&
     info_.dst_mac_addr = dst_mac_addr;
     info_.vlan.tci = vlan_tci;
     rx_flow_rules_.clear();
-    std::vector<uint16_t> eAxC_list_dl_dummy; //only used for UE Mode
-    create_rx_rules(eAxC_list_ul,eAxC_list_srs,eAxC_list_dl_dummy);
+    std::vector<uint16_t> eAxC_list_dl_dummy;
+    create_rx_rules(eAxC_list_ul, eAxC_list_srs, eAxC_list_ulpia_, eAxC_list_dl_dummy);
 }
 
 void Peer::validate_input()
@@ -289,6 +324,17 @@ void Peer::request_nic_resources()
                         nic_name, rxqSrs_->get_id());
                 }
             }
+            if(info_.enable_ulpia)
+            {
+                if(!(get_fronthaul()->get_info().cuda_device_ids.empty()))
+                {
+                    rxqUlpia_ = queue_manager.assign_rxq();
+                    NVLOGD_FMT(TAG, "Peer {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} is using NIC {} RXQ #{} for ULPI-A",
+                        info_.dst_mac_addr.bytes[0],info_.dst_mac_addr.bytes[1],info_.dst_mac_addr.bytes[2],
+                        info_.dst_mac_addr.bytes[3],info_.dst_mac_addr.bytes[4],info_.dst_mac_addr.bytes[5],
+                        nic_name, rxqUlpia_->get_id());
+                }
+            }
         }
         else if(info_.rx_mode == RxApiMode::HYBRID)
         {
@@ -304,6 +350,14 @@ void Peer::request_nic_resources()
                 info_.dst_mac_addr.bytes[0],info_.dst_mac_addr.bytes[1],info_.dst_mac_addr.bytes[2],
                     info_.dst_mac_addr.bytes[3],info_.dst_mac_addr.bytes[4],info_.dst_mac_addr.bytes[5],
                     nic_name, rxqSrs_->get_id());
+            }
+            if(info_.enable_ulpia)
+            {
+                rxqUlpia_ = queue_manager.assign_rxq();
+                NVLOGD_FMT(TAG, "Peer {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} is using NIC {} RXQ #{} for ULPI-A",
+                    info_.dst_mac_addr.bytes[0],info_.dst_mac_addr.bytes[1],info_.dst_mac_addr.bytes[2],
+                    info_.dst_mac_addr.bytes[3],info_.dst_mac_addr.bytes[4],info_.dst_mac_addr.bytes[5],
+                    nic_name, rxqUlpia_->get_id());
             }
         }
         else if(info_.rx_mode == RxApiMode::UEMODE)
@@ -384,12 +438,53 @@ void Peer::free_nic_resources()
             rxqSrs_->get_id(), nic_name);
         queue_manager.reclaim(rxqSrs_);
     }
+    if(rxqUlpia_)
+    {
+        NVLOGD_FMT(TAG, "Peer {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} is returning RXQ #{} to NIC {}" ,
+            info_.dst_mac_addr.bytes[0],info_.dst_mac_addr.bytes[1],info_.dst_mac_addr.bytes[2],
+            info_.dst_mac_addr.bytes[3],info_.dst_mac_addr.bytes[4],info_.dst_mac_addr.bytes[5],
+            rxqUlpia_->get_id(), nic_name);
+        queue_manager.reclaim(rxqUlpia_);
+    }
 }
 
 void Peer::create_cplane_sections_cache()
 {
-    cplane_sections_info_list_     = (slot_command_api::cplane_sections_info_t*)malloc(kPrbSplitInfo * sizeof(slot_command_api::cplane_sections_info_t));
+    static constexpr auto ELEM_SIZE   = sizeof(slot_command_api::cplane_sections_info_t);
+    static constexpr auto CACHE_BYTES = static_cast<size_t>(kPrbSplitInfo) * ELEM_SIZE;
+    static constexpr auto CACHE_MB    = CACHE_BYTES / (1024.0 * 1024.0);
+
+    // On the FAPI-to-C-plane-direct path the C-plane is produced by
+    // FrameworkCPlaneService, and SKIP_DL_CPLANE / SKIP_UL_CPLANE make
+    // prepare_cplane_message_mmimo*() - the only writers of this cache -
+    // unreachable. Allocating it there costs 3344 MiB per cell of mlocked,
+    // pre-faulted host memory that is never read or written (~65 GiB at 20 cells).
+    // The flag travels with the Peer via PeerInfo, populated in
+    // FhProxy::registerPeer() from PhyDriverCtx::isFapiToCplaneDirect().
+    // Pointer and counter are already null/0 from their NSDMIs.
+    if(info_.fapi_to_cplane_direct)
+    {
+        NVLOGC_FMT(TAG, "Peer {} cplane_sections_cache: skipped on fapi_to_cplane_direct, saved {:.2f}MB",
+            info_.id, CACHE_MB);
+        return;
+    }
+
+    cplane_sections_info_list_     = static_cast<slot_command_api::cplane_sections_info_t*>(malloc(CACHE_BYTES));
     cplane_sections_info_list_cnt_ = 0;
+
+    // Fail loudly. Leaving this unchecked would make a failed allocation
+    // indistinguishable from the intentional skip above: the cell would run on
+    // with no C-plane while send_cplane_mmimo() blamed fapi_to_cplane_direct for it.
+    // Throwing keeps nullptr meaning exactly one thing - "skipped by config".
+    if(cplane_sections_info_list_ == nullptr) [[unlikely]]
+    {
+        THROW_FH(ENOMEM, StringBuilder() << "Peer " << info_.id << " failed to allocate "
+                 << CACHE_BYTES << " B (" << kPrbSplitInfo << " x " << ELEM_SIZE
+                 << ") for the C-plane sections cache");
+    }
+
+    NVLOGC_FMT(TAG, "Peer {} cplane_sections_cache: {}B*{}={}B={:.2f}MB",
+        info_.id, ELEM_SIZE, kPrbSplitInfo, CACHE_BYTES, CACHE_MB);
 }
 
 void Peer::gpu_comm_create_up_slot_list()
@@ -448,7 +543,55 @@ void Peer::gpu_comm_create_up_slot_list()
     // Dedicated non-blocking stream for flow-setup H2D. CU_STREAM_PER_THREAD is not
     // valid against the FH driver's CUDA contexts (CUDA_ERROR_INVALID_HANDLE).
     CUDA_DRIVER_CHECK_NON_FATAL(cuStreamCreate(&setup_stream_, CU_STREAM_NON_BLOCKING));
-    CUDA_DRIVER_CHECK_NON_FATAL(cuMemAllocHost(reinterpret_cast<void**>(&partial_up_slot_info_), sizeof(PartialUplaneSlotInfo_t) * kPeerSlotsInfo));
+    // CUDA_DRIVER_CHECK_NON_FATAL only logs; keep a known null and fail loudly if
+    // alloc fails so we never memset/use an indeterminate pointer.
+    partial_up_slot_info_ = nullptr;
+    {
+        const CUresult partial_alloc =
+            cuMemAllocHost(reinterpret_cast<void**>(&partial_up_slot_info_),
+                           sizeof(PartialUplaneSlotInfo_t) * kPeerSlotsInfo);
+        if(partial_alloc != CUDA_SUCCESS)
+        {
+            partial_up_slot_info_ = nullptr;
+            // ~Peer is not called when the Peer constructor unwinds — free every
+            // allocation already made in this function before throwing.
+            auto freeHost = [](auto*& ptr) {
+                if(ptr != nullptr)
+                {
+                    (void)cuMemFreeHost(ptr);
+                    ptr = nullptr;
+                }
+            };
+            auto freeDevice = [](auto*& ptr) {
+                if(ptr != nullptr)
+                {
+                    (void)cuMemFree(reinterpret_cast<CUdeviceptr>(ptr));
+                    ptr = nullptr;
+                }
+            };
+            freeHost(h_up_slot_info_);
+            freeDevice(d_up_slot_info_);
+            freeDevice(d_flow_pkt_hdr_index_);
+            freeDevice(d_flow_sym_pkt_hdr_index_);
+            freeDevice(d_block_count_);
+            freeDevice(d_ecpri_seq_id_);
+            freeDevice(d_hdr_template_);
+            freeDevice(d_flow_hdr_size_info_);
+            freeHost(h_flow_hdr_size_info_);
+            if(setup_stream_ != nullptr)
+            {
+                (void)cuStreamDestroy(setup_stream_);
+                setup_stream_ = nullptr;
+            }
+            THROW_FH(ENOMEM,
+                     StringBuilder() << "Peer " << info_.id
+                                     << " failed to allocate partial_up_slot_info_ ("
+                                     << static_cast<unsigned>(partial_alloc) << ")");
+        }
+    }
+    // cuMemAllocHost does not run C++ default initializers; zero so mod_comp_params
+    // (and other pointers) are null for every compression mode before use.
+    memset(partial_up_slot_info_, 0, sizeof(PartialUplaneSlotInfo_t) * kPeerSlotsInfo);
     cpu_pinned_size += sizeof(PartialUplaneSlotInfo_t) * kPeerSlotsInfo;
 
     if(info_.ud_comp_info.method == aerial_fh::UserDataCompressionMethod::MODULATION_COMPRESSION)
@@ -458,6 +601,9 @@ void Peer::gpu_comm_create_up_slot_list()
             auto& message_info = partial_up_slot_info_[up_slot_idx].message_info;
             for(int msg_idx = 0; msg_idx < kPeerSymbolsInfo; ++msg_idx)
             {
+                // CUDA_DRIVER_CHECK_NON_FATAL only logs; leave a known null if alloc fails
+                // so Peer::~Peer freeHost("mod_comp_params") never sees an indeterminate ptr.
+                message_info[msg_idx].mod_comp_params = nullptr;
                 CUDA_DRIVER_CHECK_NON_FATAL(cuMemAllocHost(reinterpret_cast<void**>(&(message_info[msg_idx].mod_comp_params)), sizeof(ModCompPartialSectionInfoPerMessagePerSymbol_t)));
                 cpu_pinned_size += sizeof(ModCompPartialSectionInfoPerMessagePerSymbol_t);
             }
@@ -510,7 +656,7 @@ uint32_t Peer::gpu_comm_get_next_up_slot_idx()
     return cnt;
 }
 
-void Peer::create_rx_rules(const std::vector<uint16_t>& eAxC_list_ul, const std::vector<uint16_t>& eAxC_list_srs, const std::vector<uint16_t>& eAxC_list_dl)
+void Peer::create_rx_rules(const std::vector<uint16_t>& eAxC_list_ul, const std::vector<uint16_t>& eAxC_list_srs, const std::vector<uint16_t>& eAxC_list_ulpia, const std::vector<uint16_t>& eAxC_list_dl)
 {
     if(info_.rx_mode == RxApiMode::PEER)
     {
@@ -520,7 +666,7 @@ void Peer::create_rx_rules(const std::vector<uint16_t>& eAxC_list_ul, const std:
         }
         else
         {
-            create_rx_rule(eAxC_list_ul,eAxC_list_srs);
+            create_rx_rule(eAxC_list_ul, eAxC_list_srs, eAxC_list_ulpia);
         }
     }
     else if(info_.rx_mode == RxApiMode::HYBRID)
@@ -546,6 +692,13 @@ void Peer::doca_gpu_sem_create()
         reinterpret_cast<void*>(rxq_->get_doca_rx_items()->sem_gpu),
         reinterpret_cast<void*>(rxq_->get_doca_rx_items()->sem_cpu));
 
+    if (info_.enable_ulpia) {
+        ret = doca_create_semaphore(rxqUlpia_->get_doca_rx_items(), rxq_->get_doca_rx_items()->gpu_dev, MAX_SEM_ITEMS, DOCA_GPU_MEM_TYPE_GPU, DOCA_GPU_MEM_TYPE_CPU_GPU, sizeof(struct doca_order_sem_info));
+        if(ret != DOCA_SUCCESS)
+        {
+            THROW_FH(ret, StringBuilder() << "ULPI-A doca_create_semaphore failed");
+        }
+    }
     if (info_.enable_srs) {
         ret = doca_create_semaphore(rxqSrs_->get_doca_rx_items(), rxq_->get_doca_rx_items()->gpu_dev, MAX_SEM_ITEMS, DOCA_GPU_MEM_TYPE_GPU, DOCA_GPU_MEM_TYPE_CPU_GPU, sizeof(struct doca_order_sem_info));
         if (ret != DOCA_SUCCESS)
@@ -563,8 +716,184 @@ void Peer::doca_gpu_sem_create()
     }
 }
 
-void Peer::create_rx_rule(const std::vector<uint16_t>& eAxC_list_ul,const std::vector<uint16_t>& eAxC_list_srs)
+void Peer::create_rx_rule(const std::vector<uint16_t>& eAxC_list_ul, const std::vector<uint16_t>& eAxC_list_srs, const std::vector<uint16_t>& eAxC_list_ulpia)
 {
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+    auto       port_id = nic_->get_port_id();
+    auto*      ddev    = nic_->get_doca_dev();
+    auto       name    = nic_->get_name();
+    Fronthaul* fh      = nic_->get_fronthaul();
+
+    DocaFlowMatchSpec spec{};
+    spec.match_dst_mac = true;
+    spec.match_src_mac = true;
+    std::memcpy(spec.dst_mac, info_.src_mac_addr.bytes, 6);
+    std::memcpy(spec.src_mac, info_.dst_mac_addr.bytes, 6);
+    spec.outer_ethertype = RTE_ETHER_TYPE_VLAN;
+    spec.has_vlan        = true;
+    spec.vlan_tci        = info_.vlan.tci;
+
+    NVLOGI_FMT(TAG, "Setting up RX DOCA Flow rules for Peer #{} of NIC {}: "\
+            "[Destination MAC: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}] "\
+            "[Source MAC: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}] "\
+            "[VLAN TCI: 0x{:04x}] [Outer Ethertype: 0x{:04x}]",
+                info_.id, name,
+                spec.dst_mac[0],spec.dst_mac[1],spec.dst_mac[2],
+                spec.dst_mac[3],spec.dst_mac[4],spec.dst_mac[5],
+                spec.src_mac[0],spec.src_mac[1],spec.src_mac[2],
+                spec.src_mac[3],spec.src_mac[4],spec.src_mac[5],
+                spec.vlan_tci, spec.outer_ethertype);
+
+    if(!(fh->get_info().cuda_device_ids.empty()))
+    {
+        const uint16_t ul_queue = rxq_->get_doca_flow_queue_id();
+        for(auto eAxC : eAxC_list_ul)
+        {
+            DocaFlowMatchSpec per_entry = spec;
+            per_entry.match_ecpri    = true;
+            per_entry.ecpri_msg_type = RTE_ECPRI_MSG_TYPE_IQ_DATA;
+            per_entry.ecpri_pc_id    = eAxC;
+
+            DocaFlowFwdSpec fwd{};
+            fwd.action    = DocaFlowAction::FORWARD_TO_QUEUE;
+            fwd.queue_idx = ul_queue;
+
+            auto rule = doca_flow_obj_create_rule(
+                port_id, ddev, per_entry, fwd,
+                StringBuilder() << "fh_rx_ul_peer" << info_.id << "_eaxc" << eAxC);
+            rx_flow_rules_.emplace_back(std::make_unique<DocaRxFlowRule>(std::move(rule)));
+        }
+
+        if(info_.enable_srs)
+        {
+            const uint16_t srs_queue = rxqSrs_->get_doca_flow_queue_id();
+            for(auto eAxC : eAxC_list_srs)
+            {
+                DocaFlowMatchSpec per_entry = spec;
+                per_entry.match_ecpri    = true;
+                per_entry.ecpri_msg_type = RTE_ECPRI_MSG_TYPE_IQ_DATA;
+                per_entry.ecpri_pc_id    = eAxC;
+
+                DocaFlowFwdSpec fwd{};
+                fwd.action    = DocaFlowAction::FORWARD_TO_QUEUE;
+                fwd.queue_idx = srs_queue;
+
+                auto rule = doca_flow_obj_create_rule(
+                    port_id, ddev, per_entry, fwd,
+                    StringBuilder() << "fh_rx_srs_peer" << info_.id << "_eaxc" << eAxC);
+                rx_flow_rules_.emplace_back(std::make_unique<DocaRxFlowRule>(std::move(rule)));
+            }
+        }
+
+        // ULPI-A: the equalized U-plane on the ULPI-A eAxCs goes to the ULPI-A queue, as on the
+        // rte_flow path.
+        if(info_.enable_ulpia)
+        {
+            const uint16_t ulpia_queue = rxqUlpia_->get_doca_flow_queue_id();
+            for(auto eAxC : eAxC_list_ulpia)
+            {
+                DocaFlowMatchSpec per_entry = spec;
+                per_entry.match_ecpri    = true;
+                per_entry.ecpri_msg_type = RTE_ECPRI_MSG_TYPE_IQ_DATA;
+                per_entry.ecpri_pc_id    = eAxC;
+
+                DocaFlowFwdSpec fwd{};
+                fwd.action    = DocaFlowAction::FORWARD_TO_QUEUE;
+                fwd.queue_idx = ulpia_queue;
+
+                auto rule = doca_flow_obj_create_rule(
+                    port_id, ddev, per_entry, fwd,
+                    StringBuilder() << "fh_rx_ulpia_peer" << info_.id << "_eaxc" << eAxC);
+                rx_flow_rules_.emplace_back(std::make_unique<DocaRxFlowRule>(std::move(rule)));
+
+                // ST9 and ST10 from the O-RU come on the same eAxC as real-time control messages,
+                // with the eAxC in the RTC ID.
+                if(info_.enable_ulpia_cplane_rx)
+                {
+                    DocaFlowMatchSpec rtc_entry = per_entry;
+                    rtc_entry.ecpri_msg_type    = RTE_ECPRI_MSG_TYPE_RTC_CTRL;
+
+                    auto rtc_rule = doca_flow_obj_create_rule(
+                        port_id, ddev, rtc_entry, fwd,
+                        StringBuilder() << "fh_rx_ulpia_rtc_peer" << info_.id << "_eaxc" << eAxC);
+                    rx_flow_rules_.emplace_back(std::make_unique<DocaRxFlowRule>(std::move(rtc_rule)));
+                }
+            }
+
+            // Without the per-eAxC eCPRI match these rules match the same traffic as the UL rules
+            // and forward it to another queue, so UL or ULPI-A packets reach the wrong queue. The
+            // first rule on the port binds the eCPRI parse graph, so check after the rules exist.
+            if(!eAxC_list_ulpia.empty() && !doca_flow_ecpri_flex_is_active_on_device(ddev))
+            {
+                THROW_FH(ENOTSUP, StringBuilder() << "Peer " << info_.id << ": ULPI-A needs the per-eAxC eCPRI match "
+                                                  << "on the DOCA Flow path, but the eCPRI parse graph is not active on NIC "
+                                                  << name);
+            }
+        }
+    }
+    else
+    {
+        // CPU RXQ (fh_generator RU, no GPU). Legacy rte_flow installed one
+        // MAC+VLAN catch-all and software-demuxed C-plane vs U-plane. The
+        // BASIC root pipe marks eth.type / msg_type / pc_id changeable, and
+        // basic_add_entry has no per-entry mask, so leaving those fields at
+        // zero exact-matches ethertype 0 / msg_type 0 / pc_id 0. Real RTC
+        // C-plane (0xAEFE, msg_type 0x02) misses and is dropped (isolated,
+        // fwd_miss=null), so the peer never transmits UL U-plane.
+        // Install IQ + RTC rules for every known eAxC onto the same CPU RXQ.
+        NVLOGI_FMT(TAG, "RxQ address from Peer(2) :{}", (void*)rxq_);
+
+        std::vector<uint16_t> eaxc_list;
+        eaxc_list.reserve(eAxC_list_ul.size() + eAxC_list_srs.size());
+        auto append_unique = [&eaxc_list](const std::vector<uint16_t>& src) {
+            for(auto eAxC : src)
+            {
+                if(std::find(eaxc_list.begin(), eaxc_list.end(), eAxC) == eaxc_list.end())
+                {
+                    eaxc_list.push_back(eAxC);
+                }
+            }
+        };
+        append_unique(eAxC_list_ul);
+        append_unique(eAxC_list_srs);
+
+        if(eaxc_list.empty())
+        {
+            NVLOGW_FMT(TAG,
+                       "Peer {} CPU RX DOCA rules skipped: empty eAxC list. "
+                       "C-plane and U-plane will not be steered to RXQ {}.",
+                       info_.id, rxq_->get_doca_flow_queue_id());
+            return;
+        }
+
+        const uint16_t queue = rxq_->get_doca_flow_queue_id();
+        const uint8_t msg_types[] = {
+            RTE_ECPRI_MSG_TYPE_IQ_DATA,
+            RTE_ECPRI_MSG_TYPE_RTC_CTRL,
+        };
+        for(auto eAxC : eaxc_list)
+        {
+            for(auto msg_type : msg_types)
+            {
+                DocaFlowMatchSpec per_entry = spec;
+                per_entry.match_ecpri    = true;
+                per_entry.ecpri_msg_type = msg_type;
+                per_entry.ecpri_pc_id    = eAxC;
+
+                DocaFlowFwdSpec fwd{};
+                fwd.action    = DocaFlowAction::FORWARD_TO_QUEUE;
+                fwd.queue_idx = queue;
+
+                auto rule = doca_flow_obj_create_rule(
+                    port_id, ddev, per_entry, fwd,
+                    StringBuilder() << "fh_rx_cpu_peer" << info_.id
+                                    << "_eaxc" << eAxC
+                                    << "_mt" << static_cast<unsigned>(msg_type));
+                rx_flow_rules_.emplace_back(std::make_unique<DocaRxFlowRule>(std::move(rule)));
+            }
+        }
+    }
+#else  // !AERIAL_FH_USE_DOCA_FLOW
     auto port_id = nic_->get_port_id();
     auto name    = nic_->get_name();
     Fronthaul* fh=nic_->get_fronthaul();
@@ -700,6 +1029,64 @@ void Peer::create_rx_rule(const std::vector<uint16_t>& eAxC_list_ul,const std::v
                 rx_flow_rules_.emplace_back(new RxFlowRule(port_id, flow));
             }
         }
+        if(info_.enable_ulpia)
+        {
+            queue.index = rxqUlpia_->get_doca_rx_items()->dpdk_queue_idx;
+            rte_flow_action actions[]{
+                {.type = RTE_FLOW_ACTION_TYPE_QUEUE, .conf = &queue},
+                {.type = RTE_FLOW_ACTION_TYPE_END}};
+            // Steer one eCPRI message type on one ULPI-A eAxC into the ULPI-A queue. For real-time
+            // control the eAxC is in the RTC ID, at the PC ID offset. When the NIC has no eCPRI
+            // parser and allow_fallback is set, the rule matches MAC + VLAN only, which takes every
+            // message type; it returns false then.
+            const auto install_ulpia_rule = [&](uint8_t ecpri_msg_type, uint16_t eAxC, bool allow_fallback) -> bool
+            {
+                memset(&ecpri_spec, 0, sizeof(ecpri_spec));
+                memset(&ecpri_mask, 0, sizeof(ecpri_mask));
+                ecpri_spec.hdr.common.type = ecpri_msg_type;
+                ecpri_mask.hdr.common.type = 0xFF;
+                ecpri_spec.hdr.type0.pc_id = rte_cpu_to_be_16((uint16_t)eAxC);
+                ecpri_mask.hdr.type0.pc_id = 0xFFFF;
+                ecpri_spec.hdr.common.u32 = rte_cpu_to_be_32(ecpri_spec.hdr.common.u32);
+                ecpri_mask.hdr.common.u32 = rte_cpu_to_be_32(ecpri_mask.hdr.common.u32);
+                rte_flow_item patterns[]{
+                    {.type = RTE_FLOW_ITEM_TYPE_ETH,   .spec = &eth_spec,   .last = nullptr, .mask = &eth_mask},
+                    {.type = RTE_FLOW_ITEM_TYPE_VLAN,  .spec = &vlan_spec,  .last = nullptr, .mask = &vlan_mask},
+                    {.type = RTE_FLOW_ITEM_TYPE_ECPRI, .spec = &ecpri_spec, .last = nullptr, .mask = &ecpri_mask},
+                    {.type = RTE_FLOW_ITEM_TYPE_END}};
+                auto ret = rte_flow_validate(port_id, &attr, patterns, actions, &err);
+                if(ret)
+                {
+                    THROW_FH(ret, StringBuilder() << "Failed to validate ULPI-A flow rule (eCPRI type " << +ecpri_msg_type << ") for Peer #" << info_.id << " on NIC " << name << ": " << err.message);
+                }
+                bool  ecpri_parsed = true;
+                auto* flow         = rte_flow_create(port_id, &attr, patterns, actions, &err);
+                if(!flow && allow_fallback && std::string(err.message).find("eCPRI") != std::string::npos)
+                {
+                    NVLOGW_FMT(TAG, "eCPRI parser not supported on NIC {}, retrying without eCPRI", name.c_str());
+                    patterns[2]  = {.type = RTE_FLOW_ITEM_TYPE_END};
+                    flow         = rte_flow_create(port_id, &attr, patterns, actions, &err);
+                    ecpri_parsed = false;
+                }
+                if(!flow)
+                {
+                    THROW_FH(EINVAL, StringBuilder() << "Failed to create ULPI-A flow rule (eCPRI type " << +ecpri_msg_type << ") for Peer #" << info_.id << " on NIC " << name << ": " << err.message);
+                }
+                rx_flow_rules_.emplace_back(new RxFlowRule(port_id, flow));
+                return ecpri_parsed;
+            };
+            for(auto eAxC : eAxC_list_ulpia)
+            {
+                const bool ecpri_parsed = install_ulpia_rule(RTE_ECPRI_MSG_TYPE_IQ_DATA, eAxC, true);
+                // ST9 and ST10 from the O-RU come on the same eAxC as real-time control messages.
+                // Without an eCPRI parser the rule above already takes them. This rule has no
+                // fallback: a MAC + VLAN rule here would also take the traffic of the other eAxCs.
+                if(info_.enable_ulpia_cplane_rx && ecpri_parsed)
+                {
+                    install_ulpia_rule(RTE_ECPRI_MSG_TYPE_RTC_CTRL, eAxC, false);
+                }
+            }
+        }
     }
     else
     {
@@ -728,10 +1115,103 @@ void Peer::create_rx_rule(const std::vector<uint16_t>& eAxC_list_ul,const std::v
 
         rx_flow_rules_.emplace_back(new RxFlowRule(port_id, flow));
     }
+#endif // AERIAL_FH_USE_DOCA_FLOW
 }
 
 void Peer::create_rx_rule_for_cplane(const std::vector<uint16_t>& eAxC_list_ul,const std::vector<uint16_t>& eAxC_list_srs, const std::vector<uint16_t>& eAxC_list_dl)
 {
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+    auto  port_id = nic_->get_port_id();
+    auto* ddev    = nic_->get_doca_dev();
+    auto  name    = nic_->get_name();
+
+    DocaFlowMatchSpec base{};
+    base.match_dst_mac = true;
+    base.match_src_mac = true;
+    std::memcpy(base.dst_mac, info_.src_mac_addr.bytes, 6);
+    std::memcpy(base.src_mac, info_.dst_mac_addr.bytes, 6);
+    base.outer_ethertype = RTE_ETHER_TYPE_VLAN;
+    base.has_vlan        = true;
+    base.vlan_tci        = info_.vlan.tci;
+
+    auto install = [&](uint16_t queue_idx, const std::vector<uint16_t>& eaxc_list, const char* kind) {
+        for(auto eAxC : eaxc_list)
+        {
+            DocaFlowMatchSpec spec = base;
+            spec.match_ecpri    = true;
+            spec.ecpri_msg_type = RTE_ECPRI_MSG_TYPE_RTC_CTRL;
+            spec.ecpri_pc_id    = eAxC;
+
+            DocaFlowFwdSpec fwd{};
+            fwd.action    = DocaFlowAction::FORWARD_TO_QUEUE;
+            fwd.queue_idx = queue_idx;
+
+            try
+            {
+                auto rule = doca_flow_obj_create_rule(
+                    port_id, ddev, spec, fwd,
+                    StringBuilder() << "fh_cp_" << kind << "_peer" << info_.id << "_eaxc" << eAxC);
+                rx_flow_rules_.emplace_back(std::make_unique<DocaRxFlowRule>(std::move(rule)));
+            }
+            catch(const std::exception& e)
+            {
+                THROW_FH(EINVAL, StringBuilder() << "Failed to create C-plane DOCA flow rule for Peer "
+                                                 << info_.dst_mac_addr << " on NIC " << name << ": " << e.what());
+            }
+        }
+    };
+
+    // One RTC rule per known eAxC → peer RXQ. Cannot wildcard pc_id on the
+    // BASIC root pipe (basic_add_entry has no per-entry match_mask).
+    // Include UL + DL. UL must not have been cleared by the caller: DL-only
+    // filtered lists often omit eaxcs that still need C-plane steering (same
+    // eaxc used for UL and DL).
+    std::vector<uint16_t> eaxc_list;
+    eaxc_list.reserve(eAxC_list_ul.size() + eAxC_list_dl.size());
+    auto append_unique = [&eaxc_list](const std::vector<uint16_t>& src) {
+        for(auto eAxC : src)
+        {
+            if(std::find(eaxc_list.begin(), eaxc_list.end(), eAxC) == eaxc_list.end())
+            {
+                eaxc_list.push_back(eAxC);
+            }
+        }
+    };
+    append_unique(eAxC_list_ul);
+    append_unique(eAxC_list_dl);
+
+    if(eaxc_list.empty() && eAxC_list_srs.empty())
+    {
+        NVLOGW_FMT(TAG,
+                   "Peer {} HYBRID C-plane DOCA rules skipped: empty eAxC list "
+                   "(ul={}, dl={}, srs={}). C-plane traffic will not be steered "
+                   "to RXQ {}.",
+                   info_.id, eAxC_list_ul.size(), eAxC_list_dl.size(),
+                   eAxC_list_srs.size(), rxq_->get_doca_flow_queue_id());
+        return;
+    }
+
+    if(!eaxc_list.empty())
+    {
+        install(rxq_->get_doca_flow_queue_id(), eaxc_list, "non_srs_ul_and_dl");
+    }
+
+    if(info_.enable_srs)
+    {
+        install(rxqSrs_->get_doca_flow_queue_id(), eAxC_list_srs, "srs");
+    }
+    else if(!eAxC_list_srs.empty())
+    {
+        // Legacy rte_flow HYBRID C-plane used a single RTC catch-all (no
+        // pc_id) to rxq_ when enable_srs==false, so SRS C-plane still reached
+        // the shared C-plane RXQ and was demuxed in software. BASIC-pipe
+        // entries cannot wildcard pc_id, so without explicit per-eAxC rules
+        // the SRS C-plane is dropped in HW (isolated mode, fwd_miss=null)
+        // and the peer never sends SRS U-plane.
+        install(rxq_->get_doca_flow_queue_id(), eAxC_list_srs, "srs_shared_rxq");
+    }
+
+#else  // !AERIAL_FH_USE_DOCA_FLOW
     auto port_id = nic_->get_port_id();
     auto name    = nic_->get_name();
 
@@ -927,10 +1407,54 @@ void Peer::create_rx_rule_for_cplane(const std::vector<uint16_t>& eAxC_list_ul,c
             }
         }
     }
+#endif // AERIAL_FH_USE_DOCA_FLOW
 }
 
 void Peer::create_rx_rule_for_dl_uplane(const std::vector<uint16_t>& eAxC_list_dl)
 {
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+    (void) eAxC_list_dl;
+    auto  port_id = nic_->get_port_id();
+    auto* ddev    = nic_->get_doca_dev();
+    auto  name    = nic_->get_name();
+
+    DocaFlowMatchSpec spec{};
+    spec.match_dst_mac = true;
+    spec.match_src_mac = true;
+    std::memcpy(spec.dst_mac, info_.src_mac_addr.bytes, 6);
+    std::memcpy(spec.src_mac, info_.dst_mac_addr.bytes, 6);
+    spec.outer_ethertype = RTE_ETHER_TYPE_VLAN;
+    spec.has_vlan        = true;
+    spec.vlan_tci        = info_.vlan.tci;
+
+    NVLOGI_FMT(TAG, "Setting up U-plane RX DOCA Flow rule for Peer #{} of NIC {}: "\
+            "[Destination MAC: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}] "\
+            "[Source MAC: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}] "\
+            "[VLAN TCI: 0x{:04x}] [Outer Ethertype: 0x{:04x}]",
+                info_.id, name,
+                spec.dst_mac[0], spec.dst_mac[1], spec.dst_mac[2],
+                spec.dst_mac[3], spec.dst_mac[4], spec.dst_mac[5],
+                spec.src_mac[0], spec.src_mac[1], spec.src_mac[2],
+                spec.src_mac[3], spec.src_mac[4], spec.src_mac[5],
+                spec.vlan_tci, spec.outer_ethertype);
+
+    DocaFlowFwdSpec fwd{};
+    fwd.action    = DocaFlowAction::FORWARD_TO_QUEUE;
+    fwd.queue_idx = rxq_->get_doca_flow_queue_id();
+
+    try
+    {
+        auto rule = doca_flow_obj_create_rule(
+            port_id, ddev, spec, fwd,
+            StringBuilder() << "fh_dl_up_peer" << info_.id);
+        rx_flow_rules_.emplace_back(std::make_unique<DocaRxFlowRule>(std::move(rule)));
+    }
+    catch(const std::exception& e)
+    {
+        THROW_FH(EINVAL, StringBuilder() << "Failed to create U-plane DOCA flow rule for Peer "
+                                         << info_.dst_mac_addr << " on NIC " << name << ": " << e.what());
+    }
+#else  // !AERIAL_FH_USE_DOCA_FLOW
     auto port_id = nic_->get_port_id();
     auto name    = nic_->get_name();
 
@@ -1008,10 +1532,64 @@ void Peer::create_rx_rule_for_dl_uplane(const std::vector<uint16_t>& eAxC_list_d
     {
         THROW_FH(EINVAL, StringBuilder() << "Failed to create C-plane flow rule for Peer " << info_.dst_mac_addr << " on NIC " << name << ": " << err.message);
     }
+#endif // AERIAL_FH_USE_DOCA_FLOW
 }
 
 void Peer::create_rx_rule_with_cpu_mirroring()
 {
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+    auto  port_id  = nic_->get_port_id();
+    auto* ddev     = nic_->get_doca_dev();
+    auto  name     = nic_->get_name();
+    auto  rxq_pcap = nic_->get_pcap_rxq();
+    if(unlikely(rxq_pcap == nullptr || rxq_ == nullptr))
+    {
+        THROW_FH(EINVAL, StringBuilder() << "Failed to get PCAP RXQ or RXQ for Peer " << info_.dst_mac_addr << " on NIC " << name);
+    }
+
+    // Best-effort mirroring. DOCA Flow's HWS mirror requires a shared-mirror
+    // resource bound to the port at init time; the wrapper currently only
+    // installs the primary forward. See doca_flow_obj.cpp::create_rule_attempt
+    // for the TODO needed to fully replicate the rte_flow 2-group SAMPLE
+    // behavior.
+    DocaFlowMatchSpec spec{};
+    spec.match_dst_mac = true;
+    spec.match_src_mac = true;
+    std::memcpy(spec.dst_mac, info_.src_mac_addr.bytes, 6);
+    std::memcpy(spec.src_mac, info_.dst_mac_addr.bytes, 6);
+    spec.outer_ethertype = RTE_ETHER_TYPE_VLAN;
+    spec.has_vlan        = true;
+    spec.vlan_tci        = info_.vlan.tci;
+
+    NVLOGD_FMT(TAG, "Setting up RX DOCA Flow rules with pdump support for Peer #{} of NIC {}: "\
+            "[Destination MAC: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}] "\
+            "[Source MAC: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}] "\
+            "[Outer Ethertype: 0x{:04x}]",
+                info_.id, name,
+                spec.dst_mac[0], spec.dst_mac[1], spec.dst_mac[2],
+                spec.dst_mac[3], spec.dst_mac[4], spec.dst_mac[5],
+                spec.src_mac[0], spec.src_mac[1], spec.src_mac[2],
+                spec.src_mac[3], spec.src_mac[4], spec.src_mac[5],
+                spec.outer_ethertype);
+
+    DocaFlowFwdSpec fwd{};
+    fwd.action           = DocaFlowAction::MIRROR_AND_FORWARD;
+    fwd.queue_idx        = rxq_->get_doca_flow_queue_id();
+    fwd.mirror_queue_idx = rxq_pcap->get_doca_flow_queue_id();
+
+    try
+    {
+        auto rule = doca_flow_obj_create_rule(
+            port_id, ddev, spec, fwd,
+            StringBuilder() << "fh_rx_pdump_peer" << info_.id);
+        rx_flow_rules_.emplace_back(std::make_unique<DocaRxFlowRule>(std::move(rule)));
+    }
+    catch(const std::exception& e)
+    {
+        THROW_FH(EINVAL, StringBuilder() << "Failed to create mirroring DOCA flow rule for Peer "
+                                         << info_.dst_mac_addr << " on NIC " << name << ": " << e.what());
+    }
+#else  // !AERIAL_FH_USE_DOCA_FLOW
     auto port_id  = nic_->get_port_id();
     auto name     = nic_->get_name();
     auto rxq_pcap = nic_->get_pcap_rxq();
@@ -1110,6 +1688,7 @@ void Peer::create_rx_rule_with_cpu_mirroring()
 
         rx_flow_rules_.emplace_back(new RxFlowRule(port_id, flow));
     }
+#endif // AERIAL_FH_USE_DOCA_FLOW
 }
 
 void Peer::get_uplane_txqs(Txq** txqs, size_t* num_txqs) const
@@ -1170,6 +1749,11 @@ Rxq* Peer::get_rxq()
 Rxq* Peer::get_rxq_srs()
 {
     return rxqSrs_;
+}
+
+Rxq* Peer::get_rxq_ulpia()
+{
+    return rxqUlpia_;
 }
 
 Txq* Peer::get_next_uplane_txq_gpu()
@@ -3780,6 +4364,24 @@ void Peer::send_cplane_packets(MbufArray& mbufs_bfw, MbufArray& mbufs_regular, r
 
 size_t Peer::send_cplane_mmimo(CPlaneMsgSendInfo const* info, size_t num_msgs)
 {
+    // Bail out before counting packets or taking mbufs from the pool. Reaching
+    // here without the sections cache is a dispatch-invariant violation
+    // (SKIP_DL_CPLANE / SKIP_UL_CPLANE should make it unreachable on the
+    // fapi_to_cplane_direct path); doing the bulk get first would churn - or
+    // exhaust - the mempool every slot only to free it again. Logged once per
+    // Peer because this runs on a SCHED_FIFO thread and a per-message log storm
+    // would itself disrupt slot timing.
+    if(cplane_sections_info_list_ == nullptr) [[unlikely]]
+    {
+        if(!cplane_cache_absent_logged_.exchange(true))
+        {
+            NVLOGE_FMT(TAG, AERIAL_DPDK_API_EVENT,
+                "Peer {} send_cplane_mmimo reached with no C-plane sections cache "
+                "(fapi_to_cplane_direct) - dropping C-plane; further occurrences suppressed", info_.id);
+        }
+        return 0;
+    }
+
     cplaneCountInfo cplane_count_info = count_cplane_packets_mmimo(info, num_msgs, kTxPktBurstCplane);
     size_t num_packets = cplane_count_info.num_packets;
     size_t bfw_mbufs = cplane_count_info.num_bfw_mbufs;
@@ -3842,6 +4444,26 @@ size_t Peer::send_cplane_mmimo(CPlaneMsgSendInfo const* info, size_t num_msgs)
             NVLOGI_FMT(TAG, "Peer {} freeing {} unused chain mbufs", info_.id, unused_chains);
             rte_pktmbuf_free_bulk(&chain_mbufs[chained_mbufs], unused_chains);
         }
+    }
+
+    // Nothing was prepared, so the block above freed every packet mbuf. Bail out
+    // before the send: send_cplane_packets() transmits num_packets - not
+    // created_pkts - on the non-BFW-queue path, which would hand freed mbufs to
+    // the TX queue. Reachable when prepare_cplane_message_mmimo() drops the batch
+    // because the C-plane sections cache is absent (fapi_to_cplane_direct).
+    if(created_pkts == 0) [[unlikely]]
+    {
+        // Chain mbufs are attached to packets, so none should exist when no packet
+        // was created. The block above only freed the *unused* tail
+        // [chained_mbufs, end); free the head too rather than leak it if that
+        // invariant ever fails to hold.
+        if(chained_mbufs > 0)
+        {
+            NVLOGE_FMT(TAG, AERIAL_DPDK_API_EVENT,
+                "Peer {} {} chained mbufs with 0 created packets - freeing to avoid leak", info_.id, chained_mbufs);
+            rte_pktmbuf_free_bulk(&chain_mbufs[0], chained_mbufs);
+        }
+        return 0;
     }
 
     // Any interception to dump the mbufs to PCAP can be done now. The logger clones the provided mbufs and frees them
@@ -4292,6 +4914,63 @@ void Peer::prepare_uplane_with_preallocated_tx_request(UPlaneMsgMultiSectionSend
     tx_request_local->tx_window_start = info->tx_window.tx_window_start;
 }
 
+void Peer::prepare_cplane_raw_with_preallocated_tx_request(CPlaneRawMsgSendInfo const* info, TxRequestUplane** tx_request)
+{
+    auto flow = static_cast<Flow*>(info->flow);
+    if(unlikely(flow == nullptr || flow->get_info().type != FlowType::CPLANE))
+    {
+        THROW_FH(EINVAL, "Prebuilt C-plane message needs a C-plane flow");
+    }
+
+    if(unlikely(info->payload == nullptr || info->payload_len == 0))
+    {
+        THROW_FH(EINVAL, "Prebuilt C-plane message has no payload");
+    }
+    const size_t pkt_len = sizeof(PacketHeaderTemplate) + info->payload_len;
+    if(unlikely(pkt_len > nic_->get_mtu()))
+    {
+        THROW_FH(EINVAL, StringBuilder() << "Prebuilt C-plane message of " << pkt_len << " bytes exceeds MTU " << nic_->get_mtu());
+    }
+
+    TxRequestUplane* tx_request_local = *tx_request;
+    if(tx_request_local->prepare_index == tx_request_local->preallocated_mbuf_count)
+    {
+        // Take one more mbuf in place: preallocate_mbufs() would restart the request and drop the
+        // messages prepared since the last send.
+        if(unlikely(tx_request_local->prepare_index >= kTxPktBurstUplane))
+        {
+            THROW_FH(ENOBUFS, StringBuilder() << "TX request already holds " << kTxPktBurstUplane << " messages");
+        }
+        void* mbuf_obj = nullptr;
+        if(unlikely(0 != rte_mempool_get(nic_->get_cpu_tx_mbuf_pool(), &mbuf_obj)))
+        {
+            THROW_FH(ENOMEM, "Failed to allocate an mbuf for a prebuilt C-plane message");
+        }
+        tx_request_local->mbufs[tx_request_local->prepare_index] = static_cast<rte_mbuf*>(mbuf_obj);
+        ++tx_request_local->preallocated_mbuf_count;
+    }
+
+    rte_mbuf* mbuf = tx_request_local->mbufs[tx_request_local->prepare_index];
+    mbuf->ol_flags = 0;
+    auto data      = rte_pktmbuf_mtod(mbuf, PacketHeaderTemplate*);
+    memcpy(data, &flow->get_packet_header_template(), sizeof(PacketHeaderTemplate));
+    memcpy(rte_pktmbuf_mtod_offset(mbuf, uint8_t*, sizeof(PacketHeaderTemplate)), info->payload, info->payload_len);
+    mbuf->data_len = static_cast<uint16_t>(pkt_len);
+    mbuf->pkt_len  = mbuf->data_len;
+
+    // Separate eCPRI sequence counters per direction, as prepare_cplane() keeps them.
+    const auto direction       = oran_msg_get_data_direction(rte_pktmbuf_mtod(mbuf, uint8_t*));
+    auto&      sequence_id_gen = (direction == DIRECTION_UPLINK) ? flow->get_sequence_id_generator_uplink() : flow->get_sequence_id_generator_downlink();
+    data->ecpri.ecpriSeqid     = sequence_id_gen.next();
+
+    // ecpriPayload counts the octets after the 4-octet eCPRI common header: ecpriPcid, ecpriSeqid and the payload.
+    constexpr size_t kEcpriCommonHdrSize = 4;
+    data->ecpri.ecpriPayload             = rte_cpu_to_be_16(static_cast<uint16_t>(sizeof(oran_ecpri_hdr) - kEcpriCommonHdrSize + info->payload_len));
+
+    ++tx_request_local->prepare_index;
+    tx_request_local->tx_window_start = info->tx_window.tx_window_start;
+}
+
 size_t Peer::prepare_uplane_count_packets(UPlaneMsgMultiSectionSendInfo const* info)
 {
     auto [num_packets, _] = count_uplane_packets(info, false);
@@ -4362,6 +5041,16 @@ void Peer::prepare_uplane(UPlaneMsgSendInfo const* info, size_t num_msgs, UPlane
 
 void Peer::gpu_comm_update_tx_metrics(TxRequestUplaneGpuComm* tx_request)
 {
+    if(tx_request == nullptr)
+    {
+        NVLOGW_FMT(TAG, "gpu_comm_update_tx_metrics: null tx_request, skip TX metrics");
+        return;
+    }
+    if(tx_request->partial_slot_info == nullptr)
+    {
+        NVLOGW_FMT(TAG, "gpu_comm_update_tx_metrics: null partial_slot_info, skip TX metrics");
+        return;
+    }
     PartialUplaneSlotInfo_t* partial_up_slot_info = tx_request->partial_slot_info;
     uint32_t tx_packets = 0, tx_bytes = 0;
     for(uint16_t symbol_id = 0; symbol_id < kPeerSymbolsInfo; symbol_id++)
@@ -4525,9 +5214,13 @@ void Peer::gpu_comm_prepare_uplane(UPlaneMsgSendInfo const* info, size_t num_msg
            partial_up_slot_info->message_info[symbol_id].mod_comp_params->prb_size_upl[current_messages]     = msgi_section_prb_size;
            partial_up_slot_info->message_info[symbol_id].mod_comp_params->mod_comp_enabled[current_messages] = 1;
        }
-       else
+       else if(info_.ud_comp_info.method == aerial_fh::UserDataCompressionMethod::MODULATION_COMPRESSION
+               && partial_up_slot_info->message_info[symbol_id].mod_comp_params != nullptr)
        {
-           partial_up_slot_info->message_info[symbol_id].mod_comp_params = nullptr;
+           // Only mod-comp peers allocate mod_comp_params. Keep the owned handle
+           // and clear stale enable flags; skip entirely for BFP/etc. hot paths.
+           // Null-check: CUDA_DRIVER_CHECK_NON_FATAL can leave the pointer null.
+           partial_up_slot_info->message_info[symbol_id].mod_comp_params->mod_comp_enabled[current_messages] = 0;
        }
        auto const eaxcid_it = dlu_eaxcid_idx_mp.find(info[i].eaxcid);
        if(unlikely(eaxcid_it == dlu_eaxcid_idx_mp.end()))

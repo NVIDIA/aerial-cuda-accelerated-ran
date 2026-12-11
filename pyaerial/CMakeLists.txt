@@ -35,75 +35,103 @@ else (ENABLE_PUSCH_PER_UE_PREQ_NOISE_VAR)
     add_definitions(-DUSE_PUSCH_PER_UE_PREQ_NOISE_VAR=0)
 endif (ENABLE_PUSCH_PER_UE_PREQ_NOISE_VAR)
 
-find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
-include_directories(${Python3_INCLUDE_DIRS})
+if(ACAR_PYAERIAL_WHEEL_ONLY)
+    # Standalone wheels require only Python's extension development files.
+    find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
+else()
+    find_package(Python REQUIRED COMPONENTS Interpreter Development)
+endif()
+option(
+    ACAR_PYAERIAL_STABLE_ABI
+    "Build the PyAerial extension against the CPython Stable ABI (abi3, >=3.12)"
+    OFF
+)
+set(PYAERIAL_NANOBIND_ARGS NB_STATIC NB_SUPPRESS_WARNINGS)
+set(PYAERIAL_NANOBIND_LIBRARY nanobind-static)
+set(PYAERIAL_PYTHON_MODULE Python::Module)
+if(ACAR_PYAERIAL_STABLE_ABI)
+    if(CMAKE_VERSION VERSION_LESS 3.26)
+        message(FATAL_ERROR "PyAerial Stable ABI builds require CMake >= 3.26")
+    endif()
+    find_package(Python 3.12 REQUIRED COMPONENTS Interpreter Development.SABIModule)
+    if(NOT Python_INTERPRETER_ID STREQUAL "Python" OR Python_SOABI MATCHES "^cpython-[0-9]+t")
+        message(FATAL_ERROR "PyAerial Stable ABI builds require GIL-enabled CPython")
+    endif()
+    list(APPEND PYAERIAL_NANOBIND_ARGS STABLE_ABI)
+    set(PYAERIAL_NANOBIND_LIBRARY nanobind-static-abi3)
+    set(PYAERIAL_PYTHON_MODULE Python::SABIModule)
+endif()
 
-set(SOURCES_CPP pybind11/cuda_array_interface.cpp
-                pybind11/pycuphy_srs_chest.cpp
-                pybind11/pycuphy_srs_rx.cpp
-                pybind11/pycuphy_srs_tx.cpp
-                pybind11/pycuphy_srs_util.cpp
-                pybind11/pycuphy_csirs_tx.cpp
-                pybind11/pycuphy_csirs_rx.cpp
-                pybind11/pycuphy_csirs_util.cpp
-                pybind11/pycuphy_channel_est.cpp
-                pybind11/pycuphy_channel_eq.cpp
-                pybind11/pycuphy_noise_intf_est.cpp
-                pybind11/pycuphy_cfo_ta_est.cpp
-                pybind11/pycuphy_ldpc_decoder.cpp
-                pybind11/pycuphy_ldpc_derate_match.cpp
-                pybind11/pycuphy_rsrp.cpp
-                pybind11/pycuphy_pusch_params.cpp
-                pybind11/pycuphy_ldpc_util.cpp
-                pybind11/pycuphy_crc_encode.cpp
-                pybind11/pycuphy_crc_check.cpp
-                pybind11/pycuphy_util.cpp
-                pybind11/pycuphy_debug.cpp)
-add_library(pycuphycpp ${SOURCES_CPP})
-target_link_libraries(pycuphycpp PUBLIC cuphy_channels cuphy ${Python3_LIBRARIES})
+if(NOT nanobind_DIR)
+    execute_process(
+        COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+        OUTPUT_VARIABLE nanobind_DIR
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY
+    )
+endif()
+find_package(nanobind 2.5...<3 CONFIG REQUIRED)
+
+set(PYCUPHY_COMMON_SOURCES nanobind/cuda_array_interface.cpp
+                            nanobind/pycuphy_srs_chest.cpp
+                            nanobind/pycuphy_srs_rx.cpp
+                            nanobind/pycuphy_srs_tx.cpp
+                            nanobind/pycuphy_srs_util.cpp
+                            nanobind/pycuphy_csirs_tx.cpp
+                            nanobind/pycuphy_csirs_rx.cpp
+                            nanobind/pycuphy_csirs_util.cpp
+                            nanobind/pycuphy_channel_est.cpp
+                            nanobind/pycuphy_channel_eq.cpp
+                            nanobind/pycuphy_noise_intf_est.cpp
+                            nanobind/pycuphy_cfo_ta_est.cpp
+                            nanobind/pycuphy_ldpc_decoder.cpp
+                            nanobind/pycuphy_ldpc_derate_match.cpp
+                            nanobind/pycuphy_rsrp.cpp
+                            nanobind/pycuphy_pusch_params.cpp
+                            nanobind/pycuphy_ldpc_util.cpp
+                            nanobind/pycuphy_crc_encode.cpp
+                            nanobind/pycuphy_crc_check.cpp
+                            nanobind/pycuphy_util.cpp
+                            nanobind/pycuphy_debug.cpp)
+add_library(pycuphycpp STATIC ${PYCUPHY_COMMON_SOURCES})
+set_target_properties(pycuphycpp PROPERTIES
+                      POSITION_INDEPENDENT_CODE ON
+                      CXX_VISIBILITY_PRESET hidden
+                      VISIBILITY_INLINES_HIDDEN ON)
+# These objects become part of _pycuphy, so retain nanobind's module size policy.
+nanobind_opt_size(pycuphycpp)
+target_link_libraries(pycuphycpp PUBLIC
+                      cuphy_channels
+                      cuphy
+                      ${PYAERIAL_NANOBIND_LIBRARY}
+                      ${PYAERIAL_PYTHON_MODULE})
 target_include_directories(pycuphycpp PRIVATE ../cuPHY/examples/common)
 
-set(SOURCES pybind11/cuda_array_interface.cpp
-            pybind11/pycuphy_pybind.cpp
-            pybind11/pycuphy_pdsch.cpp
-            pybind11/pycuphy_dmrs.cpp
-            pybind11/pycuphy_pusch.cpp
-            pybind11/pycuphy_csirs_tx.cpp
-            pybind11/pycuphy_csirs_rx.cpp
-            pybind11/pycuphy_csirs_util.cpp
-            pybind11/pycuphy_util.cpp
-            pybind11/pycuphy_pdsch_params.cpp
-            pybind11/pycuphy_pusch_params.cpp
-            pybind11/pycuphy_channel_est.cpp
-            pybind11/pycuphy_channel_eq.cpp
-            pybind11/pycuphy_noise_intf_est.cpp
-            pybind11/pycuphy_cfo_ta_est.cpp
-            pybind11/pycuphy_srs_chest.cpp
-            pybind11/pycuphy_srs_tx.cpp
-            pybind11/pycuphy_srs_rx.cpp
-            pybind11/pycuphy_srs_util.cpp
-            pybind11/pycuphy_ldpc_decoder.cpp
-            pybind11/pycuphy_ldpc_encoder.cpp
-            pybind11/pycuphy_ldpc_rate_match.cpp
-            pybind11/pycuphy_ldpc_derate_match.cpp
-            pybind11/pycuphy_ldpc_util.cpp
-            pybind11/pycuphy_crc_encode.cpp
-            pybind11/pycuphy_crc_check.cpp
-            pybind11/pycuphy_trt_engine.cpp
-            pybind11/pycuphy_rsrp.cpp
-            pybind11/pycuphy_debug.cpp
-            ../cuPHY/src/cuphy/tensor_desc.cpp
+set(PYCUPHY_MODULE_SOURCES nanobind/pycuphy_nanobind.cpp
+                           nanobind/pycuphy_pdsch.cpp
+                           nanobind/pycuphy_dmrs.cpp
+                           nanobind/pycuphy_pusch.cpp
+                           nanobind/pycuphy_pdsch_params.cpp
+                           nanobind/pycuphy_ldpc_encoder.cpp
+                           nanobind/pycuphy_ldpc_rate_match.cpp
+                           nanobind/pycuphy_trt_engine.cpp
+                           ../cuPHY/src/cuphy/tensor_desc.cpp
 )
+
+find_package(gsl-lite REQUIRED)
+nanobind_add_module(_pycuphy ${PYAERIAL_NANOBIND_ARGS} ${PYCUPHY_MODULE_SOURCES})
+target_link_libraries(_pycuphy PRIVATE
+                      pycuphycpp
+                      cuphy_channels
+                      cuphy
+                      gsl-lite::gsl-lite
+                      CUDA::cudart)
+target_include_directories(_pycuphy PRIVATE ../cuPHY/examples/common)
 
 if (ENABLE_TESTS)
     add_subdirectory(tests/cpp)
+    add_subdirectory(tests/nanobind)
 endif()
-
-find_package(gsl-lite REQUIRED)
-find_package(pybind11 REQUIRED)
-pybind11_add_module(_pycuphy ${SOURCES})
-target_link_libraries(_pycuphy PUBLIC cuphy_channels cuphy gsl-lite::gsl-lite CUDA::cudart)
-target_include_directories(_pycuphy PRIVATE ../cuPHY/examples/common)
 
 set(PYAERIAL_PYCUPHY_PKG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/aerial/pycuphy")
 set(PYAERIAL_EXTENSION_STAMP "${CMAKE_CURRENT_BINARY_DIR}/pyaerial_extension.stamp")
@@ -123,8 +151,34 @@ add_custom_command(
         "$<TARGET_FILE:_pycuphy>"
         "${PYAERIAL_PYCUPHY_PKG_DIR}/$<TARGET_FILE_NAME:_pycuphy>"
     COMMAND "${CMAKE_COMMAND}" -E touch "${PYAERIAL_EXTENSION_STAMP}"
-    DEPENDS _pycuphy
+    DEPENDS _pycuphy "${PYAERIAL_CLEAN_STAGED_LIBS_SCRIPT}"
     COMMENT "Staging _pycuphy extension into pyaerial/src/aerial/pycuphy/"
+)
+
+set(PYAERIAL_RAW_WHEEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/wheelhouse-raw")
+set(PYAERIAL_WHEEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/wheelhouse")
+add_custom_target(pyaerial_wheel
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_wheel.sh"
+        "${Python_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${PYAERIAL_RAW_WHEEL_DIR}"
+        "${PYAERIAL_WHEEL_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_wheel.py"
+        "$<TARGET_PROPERTY:gpu3gppchan_wheel,GPU3GPPCHAN_WHEEL_DIR>"
+        "$<TARGET_FILE:_pycuphy>"
+    DEPENDS
+        gpu3gppchan_wheel
+        _pycuphy
+        "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml"
+        "${CMAKE_CURRENT_SOURCE_DIR}/setup.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/build_wheel.sh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/wheel-tools-requirements.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/wheel-tools-requirements.lock"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_wheel.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/wheel_notices.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_companion_wheel.py"
+    COMMENT "Building standalone PyAerial wheel"
+    VERBATIM
 )
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/PythonEnv.cmake)
@@ -135,7 +189,7 @@ if(NOT TARGET gpu3gppchan_wheel)
         )
     endif()
     add_subdirectory(
-        "${CMAKE_CURRENT_LIST_DIR}/../testBenches/gpu3GPPChan/python"
+        "${CMAKE_CURRENT_LIST_DIR}/../simulators/channels/gpu3GPPChan/python"
         "${CMAKE_CURRENT_BINARY_DIR}/gpu3gppchan-python"
     )
 endif()
@@ -145,11 +199,7 @@ get_target_property(
 get_target_property(
     GPU3GPPCHAN_WHEEL_DIR gpu3gppchan_wheel GPU3GPPCHAN_WHEEL_DIR
 )
-get_target_property(
-    GPU3GPPCHAN_PYTHON_VENV gpu3gppchan_python_setup GPU3GPPCHAN_PYTHON_VENV
-)
-if(NOT GPU3GPPCHAN_WHEEL_STAMP OR NOT GPU3GPPCHAN_WHEEL_DIR OR
-   NOT GPU3GPPCHAN_PYTHON_VENV)
+if(NOT GPU3GPPCHAN_WHEEL_STAMP OR NOT GPU3GPPCHAN_WHEEL_DIR)
     message(FATAL_ERROR "pyAerial requires the gpu3gppchan_wheel artifact target")
 endif()
 pyaerial_add_python_env_targets(
@@ -158,5 +208,4 @@ pyaerial_add_python_env_targets(
     "${PYAERIAL_CLEAN_STAGED_LIBS_SCRIPT}"
     "${GPU3GPPCHAN_WHEEL_STAMP}"
     "${GPU3GPPCHAN_WHEEL_DIR}"
-    "${GPU3GPPCHAN_PYTHON_VENV}"
 )

@@ -31,6 +31,12 @@ static FlowHandle      uplane_flow_rx_mode_peer{};
 static FlowHandle      uplane_flow_rx_mode_hybrid{};
 static FlowHandle      cplane_flow_rx_mode_hybrid{};
 
+// Empty eAxC ID lists used by unit tests that exercise add_peer without real RU eAxC assignments.
+static const std::vector<uint16_t> s_test_eaxc_ul{};
+static const std::vector<uint16_t> s_test_eaxc_srs{};
+static const std::vector<uint16_t> s_test_eaxc_ulpia{};
+static const std::vector<uint16_t> s_test_eaxc_dl{};
+
 static void user_cb(void* addr, void* opaque) {}
 
 TEST(UnitTest, Iterator)
@@ -259,10 +265,10 @@ TEST(ApiTest, AddPeerWithCustomSrcMac)
     };
     for(int i = 0; i < 20; i++)
     {
-        EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_rx_flow));
+        EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_rx_flow, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
         EXPECT_EQ(0, remove_peer(peer_rx_flow));
     }
-    EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_rx_flow));
+    EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_rx_flow, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
 }
 
 TEST(ApiTest, AddPeerWithHybridMode)
@@ -279,10 +285,10 @@ TEST(ApiTest, AddPeerWithHybridMode)
     };
     for(int i = 0; i < 2; i++)
     {
-        EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_rx_hybrid));
+        EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_rx_hybrid, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
         EXPECT_EQ(0, remove_peer(peer_rx_hybrid));
     }
-    EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_rx_hybrid));
+    EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_rx_hybrid, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
 }
 
 TEST(ApiTest, AddPeerWithTxOnlyMode)
@@ -299,7 +305,7 @@ TEST(ApiTest, AddPeerWithTxOnlyMode)
         true,
     };
 
-    EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_local));
+    EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_local, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
     EXPECT_EQ(0, remove_peer(peer_local));
 }
 
@@ -316,7 +322,7 @@ TEST(ApiTest, AddPeerWithDefaultSrcMac)
         true,
     };
 
-    ASSERT_EQ(0, add_peer(nic, &peer_info, &peer_rx_peer));
+    ASSERT_EQ(0, add_peer(nic, &peer_info, &peer_rx_peer, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
 
     auto peer_handle    = static_cast<Peer*>(peer_rx_peer);
     auto peer_info_init = peer_handle->get_info();
@@ -330,7 +336,7 @@ TEST(ApiTest, AddPeerWithDefaultSrcMac)
     EXPECT_EQ(0, memcmp(dev_mac.addr_bytes, peer_mac, 6));
 
     EXPECT_EQ(0, remove_peer(peer_rx_peer));
-    EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_rx_peer));
+    EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_rx_peer, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
 }
 
 TEST(ApiTest, AddPeerWithNoUplaneTxqs)
@@ -346,7 +352,7 @@ TEST(ApiTest, AddPeerWithNoUplaneTxqs)
         RxApiMode::FLOW,
         true,
     };
-    EXPECT_NE(0, add_peer(nic, &peer_info, &peer_bad));
+    EXPECT_NE(0, add_peer(nic, &peer_info, &peer_bad, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
     EXPECT_EQ(0, remove_peer(peer_bad));
 }
 
@@ -363,7 +369,7 @@ TEST(ApiTest, AddPeerWithTooManyUplaneTxqs)
         RxApiMode::FLOW,
         true,
     };
-    EXPECT_NE(0, add_peer(nic, &peer_info, &peer_bad));
+    EXPECT_NE(0, add_peer(nic, &peer_info, &peer_bad, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
     EXPECT_EQ(0, remove_peer(peer_bad));
 }
 
@@ -838,11 +844,11 @@ TEST(ApiTest, AddPeerWithNoCplane)
 
     for(int i = 0; i < 3; i++)
     {
-        EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_no_cplane_tx));
+        EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_no_cplane_tx, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
         EXPECT_EQ(0, remove_peer(peer_no_cplane_tx));
     }
 
-    EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_no_cplane_tx));
+    EXPECT_EQ(0, add_peer(nic, &peer_info, &peer_no_cplane_tx, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
 }
 
 TEST(ApiTest, SendCplaneNoTxq)

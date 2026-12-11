@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 #include <vector>
 #include <algorithm>
+#include <array>
 #include <cstdint>
 
 #include "cuphy.hpp"
@@ -28,6 +29,17 @@
 
 namespace
 {
+
+constexpr uint32_t NCB         = 25344;
+constexpr uint32_t ZC          = 384;
+constexpr uint32_t QM_256      = 8;
+constexpr uint32_t TB_K        = 8448;
+constexpr uint32_t FILLER_BITS = 192;
+constexpr uint32_t NC          = 1600;
+constexpr std::array<uint32_t, 17> TILE_BOUNDARY_SIZES = {
+    8u, 16u, 248u, 256u, 264u, 2040u, 2048u, 2056u, 4096u, 8184u, 8192u,
+    8200u, 8208u, 16384u, 16392u, 32768u, 32776u};
+constexpr std::array<uint32_t, 5> GOLD_SEQUENCE_BOUNDARY_SIZES = {8192u, 8200u, 16384u, 16400u, 24552u};
 
 // Simple CUDA error check helper
 static void cudaCheck(cudaError_t e)
@@ -71,6 +83,13 @@ static void launch_with_cfg(const cuphyPuschRxRateMatchLaunchCfg_t& cfg, CUstrea
     cuCheck(cuStreamSynchronize(stream));
 }
 
+/** Run rate matching for a selected code-block range.
+ * @param[in] tbPrm Transport-block parameters.
+ * @param[in] hLlrs Input LLRs in modulation order.
+ * @param[in] cbRange Code-block range to process.
+ * @param[out] hOut Full padded output, including unprocessed code blocks.
+ * @param[out] launchCfgOut Optional destination for the launch configuration.
+ */
 static void run_rate_match_range_case(const PerTbParams&                    tbPrm,
                                       const std::vector<float>&             hLlrs,
                                       const cuphyPuschRxRateMatchCbRange_t& cbRange,
@@ -219,13 +238,24 @@ static PerTbParams make_min_tb_params(uint32_t Ncb,
     return tb;
 }
 
-// Allocates device input/output and runs setup + launch for one UE
+/** Allocate device buffers and run FP32 rate matching for one UE.
+ * @param[in] tbPrm Transport-block parameters.
+ * @param[in] h_llrs Input LLRs in modulation order.
+ * @param[out] h_out Rate-matched LLRs copied from the device.
+ * @param[in] descramblingOn Whether to enable descrambling.
+ * @param[in] enableCpuToGpuDescrAsyncCpy Whether setup copies the descriptor asynchronously.
+ * @param[out] launchCfgOut Optional destination for the launch configuration.
+ * @param[in] fullOutput Whether to copy the full padded output, including the punctured prefix.
+ * @param[in] initialOutput Optional initial values for the full device output buffer.
+ */
 static void run_rate_match_case(const PerTbParams&        tbPrm,
                                 const std::vector<float>& h_llrs,
                                 std::vector<float>&       h_out,
                                 bool                      descramblingOn,
                                 bool                      enableCpuToGpuDescrAsyncCpy,
-                                cuphyPuschRxRateMatchLaunchCfg_t* launchCfgOut = nullptr)
+                                cuphyPuschRxRateMatchLaunchCfg_t* launchCfgOut = nullptr,
+                                bool fullOutput = false,
+                                const std::vector<float>* initialOutput = nullptr)
 {
     ASSERT_EQ(h_llrs.size(), tbPrm.encodedSize);
     const uint32_t Ncb            = tbPrm.Ncb;
@@ -252,6 +282,12 @@ static void run_rate_match_case(const PerTbParams&        tbPrm,
     cudaCheck(cudaMalloc(&d_in, h_padded.size() * sizeof(float)));
     cudaCheck(cudaMalloc(&d_out, (NcbPadded + nPuncturedBits) * sizeof(float)));
     cudaCheck(cudaMemset(d_out, 0, (NcbPadded + nPuncturedBits) * sizeof(float)));
+    if(initialOutput != nullptr)
+    {
+        ASSERT_EQ(initialOutput->size(), NcbPadded + nPuncturedBits);
+        cuCheck(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(d_out), initialOutput->data(),
+                            initialOutput->size() * sizeof(float)));
+    }
     cudaCheck(cudaMemcpy(d_in, h_padded.data(), h_padded.size() * sizeof(float), cudaMemcpyHostToDevice));
 
     // ppRmOut (host-pinned array of device pointers; device dereferences host memory)
@@ -325,8 +361,8 @@ static void run_rate_match_case(const PerTbParams&        tbPrm,
     launch_with_cfg(launchCfg, 0);
 
     // Copy results back
-    h_out.resize(Ncb);
-    cudaCheck(cudaMemcpy(h_out.data(), d_out, Ncb * sizeof(float), cudaMemcpyDeviceToHost));
+    h_out.resize(fullOutput ? NcbPadded + nPuncturedBits : Ncb);
+    cudaCheck(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), cudaMemcpyDeviceToHost));
     if(launchCfgOut != nullptr)
     {
         *launchCfgOut = launchCfg;
@@ -344,12 +380,22 @@ static void run_rate_match_case(const PerTbParams&        tbPrm,
 
 } // namespace
 
-// FP16 helper: runs rate-match with FP16 in/out
+/** Run rate matching with FP16 input and output.
+ * @param[in] tbPrmIn Transport-block parameters.
+ * @param[in] h_llrs Input LLRs converted to FP16 before upload.
+ * @param[out] h_out Rate-matched FP16 LLRs copied from the device.
+ * @param[in] descramblingOn Whether to enable descrambling.
+ * @param[in] enableCpuToGpuDescrAsyncCpy Whether setup copies the descriptor asynchronously.
+ * @param[in] fullOutput Whether to copy the full padded output, including the punctured prefix.
+ * @param[in] initialOutput Optional initial output values converted to FP16 before upload.
+ */
 static void run_rate_match_case_fp16(const PerTbParams&        tbPrmIn,
                                      const std::vector<float>& h_llrs,
                                      std::vector<__half>&      h_out,
                                      bool                      descramblingOn,
-                                     bool                      enableCpuToGpuDescrAsyncCpy)
+                                     bool                      enableCpuToGpuDescrAsyncCpy,
+                                     bool                      fullOutput = false,
+                                     const std::vector<float>* initialOutput = nullptr)
 {
     PerTbParams tbPrm = tbPrmIn;
     ASSERT_EQ(h_llrs.size(), tbPrm.encodedSize);
@@ -375,6 +421,15 @@ static void run_rate_match_case_fp16(const PerTbParams&        tbPrmIn,
     cudaCheck(cudaMemcpy(d_in, h_padded.data(), h_padded.size() * sizeof(__half), cudaMemcpyHostToDevice));
     cudaCheck(cudaMalloc(&d_out, (tbPrm.Ncb_padded + nPuncturedBits) * sizeof(__half)));
     cudaCheck(cudaMemset(d_out, 0, (tbPrm.Ncb_padded + nPuncturedBits) * sizeof(__half)));
+    if(initialOutput != nullptr)
+    {
+        ASSERT_EQ(initialOutput->size(), tbPrm.Ncb_padded + nPuncturedBits);
+        std::vector<__half> initialHalf(initialOutput->size());
+        std::transform(initialOutput->begin(), initialOutput->end(), initialHalf.begin(),
+                       [](float value) { return __float2half(value); });
+        cuCheck(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(d_out), initialHalf.data(),
+                            initialHalf.size() * sizeof(__half)));
+    }
 
     void** ppRmOut_host = nullptr;
     cudaCheck(cudaHostAlloc(&ppRmOut_host, sizeof(void*), cudaHostAllocDefault));
@@ -424,8 +479,8 @@ static void run_rate_match_case_fp16(const PerTbParams&        tbPrmIn,
     }
     launch_with_cfg(launchCfg, 0);
 
-    h_out.resize(Ncb);
-    cudaCheck(cudaMemcpy(h_out.data(), d_out, Ncb * sizeof(__half), cudaMemcpyDeviceToHost));
+    h_out.resize(fullOutput ? tbPrm.Ncb_padded + nPuncturedBits : Ncb);
+    cudaCheck(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__half), cudaMemcpyDeviceToHost));
 
     EXPECT_EQ(cuphyDestroyPuschRxRateMatch(hndl), CUPHY_STATUS_SUCCESS);
     cudaCheck(cudaFreeHost(ppRmOut_host));
@@ -2076,6 +2131,173 @@ TEST(PUSCH_RateMatch, Scrambling_SignDistribution)
         << "Scrambling is too one-sided (too few positive values); pos=" << pos << " neg=" << neg;
     EXPECT_LT(pos_frac, 0.70f)
         << "Scrambling is too one-sided (too few negative values); pos=" << pos << " neg=" << neg;
+}
+
+/** Compare FP16 and FP32 rate matching for 256-QAM.
+ * Covers complete and partial CTA tiles, multiple CTAs, filler bits, wrap and
+ * HARQ combining. Both precisions share indexing code; the CPU-reference tests
+ * below check output indexing and the descrambling sequence independently.
+ * @param[in] encodedSize Number of input LLRs.
+ * @param[in] ndi New-data indicator controlling initialization or HARQ combining.
+ * @param[in] rv Redundancy version.
+ * @param[in] descramblingOn Whether to enable descrambling.
+ */
+static void check_qam8_fp16_against_fp32(uint32_t encodedSize,
+                                       uint8_t ndi,
+                                       uint32_t rv,
+                                       bool descramblingOn)
+{
+    SCOPED_TRACE(testing::Message() << "E=" << encodedSize << " ndi=" << unsigned(ndi)
+                                   << " rv=" << rv << " descrambling=" << descramblingOn);
+    PerTbParams tb = make_min_tb_params(NCB, ZC, QM_256,
+                                       encodedSize, TB_K, FILLER_BITS, ndi, /*nDmrs*/ 0);
+    tb.rv = rv;
+    tb.k0 = compute_k0_from_rv_bg(tb);
+    std::vector<float> input(encodedSize);
+    for(uint32_t i = 0; i < encodedSize; ++i)
+    {
+        // Small integers retain exact sums in both precisions under repetition.
+        input[i] = static_cast<float>(static_cast<int>((i * 13 + 7) % 31) - 15);
+    }
+    // Nonzero history checks HARQ combining and distinguishes zeroing from
+    // leaving untouched output entries, including the punctured prefix and tail.
+    std::vector<float> initial(tb.Ncb_padded + 2 * tb.Zc);
+    for(size_t i = 0; i < initial.size(); ++i)
+    {
+        initial[i] = static_cast<float>(static_cast<int>(i % 17) - 8);
+    }
+    std::vector<float> reference;
+    run_rate_match_case(tb, input, reference, descramblingOn, false, nullptr, true, &initial);
+    std::vector<__half> actual;
+    run_rate_match_case_fp16(tb, input, actual, descramblingOn, false, true, &initial);
+    ASSERT_EQ(actual.size(), reference.size());
+    for(size_t i = 0; i < actual.size(); ++i)
+    {
+        ASSERT_FLOAT_EQ(__half2float(actual[i]), reference[i]) << "output index " << i;
+    }
+}
+
+/** Check FP16 against FP32 at tile boundaries across HARQ and descrambling modes.
+ */
+TEST(PUSCH_RateMatch, Qam8Fp16TileBoundariesMatchFp32)
+{
+    for(uint32_t encodedSize : TILE_BOUNDARY_SIZES)
+    {
+        for(uint8_t ndi : {uint8_t{0}, uint8_t{1}})
+        {
+            for(uint32_t rv : {0u, 1u, 2u, 3u})
+            {
+                for(bool descramblingOn : {false, true})
+                {
+                    check_qam8_fp16_against_fp32(encodedSize, ndi, rv, descramblingOn);
+                }
+            }
+        }
+    }
+}
+
+/** Compare large new-data code blocks against the CPU reference.
+ * The reference indexes every LLR through derate_match_fast_calc_modulo.
+ * E = 9000 gives 17 complete 512-LLR tiles and a partial tile, and the LLRs cross
+ * the filler gap at Kd. QPSK, 16QAM and 256QAM complete tiles use direct stores
+ * for rv0 and rv1 (k0 > 0); rv2 (k0 past the filler) and rv3 (potential race)
+ * use the generic path.
+ */
+TEST(PUSCH_RateMatch, LargeNewDataTilesMatchCpuReference)
+{
+    for(uint32_t qm : {2u, 4u, QM_256})
+    {
+        for(uint32_t rv : {0u, 1u, 2u, 3u})
+        {
+            SCOPED_TRACE(testing::Message() << "Qm=" << qm << " rv=" << rv);
+            PerTbParams tb = make_min_tb_params(NCB, ZC, qm, /*E*/ 9000, TB_K, FILLER_BITS,
+                                                /*ndi*/ 1, /*nDmrs*/ 0);
+            tb.rv = rv;
+            tb.k0 = compute_k0_from_rv_bg(tb);
+            std::vector<float> input(tb.encodedSize);
+            for(uint32_t i = 0; i < tb.encodedSize; ++i)
+            {
+                // Distinct small integers are exact in FP16 and expose misplaced LLRs.
+                input[i] = static_cast<float>(1 + i % 997);
+            }
+
+            // The reference leaves filler bits at zero; new data writes them as LLR_MAX_ABS_VALUE.
+            std::vector<float> expected       = build_expected_noatomics(tb, input);
+            const uint32_t     nPuncturedBits = 2 * tb.Zc;
+            const uint32_t     Kd             = tb.K - nPuncturedBits - tb.F;
+            for(uint32_t n = Kd; n < Kd + tb.F && nPuncturedBits + n < expected.size(); ++n)
+            {
+                expected[nPuncturedBits + n] = LLR_MAX_ABS_VALUE;
+            }
+
+            std::vector<float>  fp32;
+            std::vector<__half> fp16;
+            run_rate_match_case(tb, input, fp32, /*descramblingOn*/ false, /*enableCpuToGpuDescrAsyncCpy*/ false);
+            run_rate_match_case_fp16(tb, input, fp16, /*descramblingOn*/ false, /*enableCpuToGpuDescrAsyncCpy*/ false);
+            ASSERT_EQ(fp32.size(), expected.size());
+            ASSERT_EQ(fp16.size(), expected.size());
+            for(size_t n = 0; n < expected.size(); ++n)
+            {
+                ASSERT_FLOAT_EQ(fp32[n], expected[n]) << "FP32 output " << n;
+                ASSERT_FLOAT_EQ(__half2float(fp16[n]), expected[n]) << "FP16 output " << n;
+            }
+        }
+    }
+}
+
+/** Validate large-tile descrambling against an independent bitwise Gold recurrence.
+ * Compare against descrambling-off output after applying the signs on the CPU,
+ * so a shared FP16/FP32 sequence-index error cannot mask a failure. Sizes straddle
+ * the 8192-LLR CTA tile at 32 LLRs per thread, and the 8192-LLR mySeq/nextSeq
+ * boundary and 16384-LLR CTA tile at 64 LLRs per thread.
+ */
+TEST(PUSCH_RateMatch, LargeTileGoldSequenceMatchesCpu)
+{
+    for(uint32_t qm : {1u, 2u, 4u, 6u, QM_256})
+    {
+        for(uint32_t requestedSize : GOLD_SEQUENCE_BOUNDARY_SIZES)
+        {
+            const uint32_t size = ((requestedSize + qm - 1) / qm) * qm;
+            for(uint32_t cinit : {1u, 0x12345678u})
+            {
+                SCOPED_TRACE(testing::Message() << "Qm=" << qm << " E=" << size << " cinit=" << cinit);
+                PerTbParams tb = make_min_tb_params(NCB, ZC, qm, size, TB_K, FILLER_BITS, 1, 0);
+                tb.cinit = cinit;
+                std::vector<uint8_t> x1(NC + size + 31, 0);
+                std::vector<uint8_t> x2(NC + size + 31, 0);
+                x1[0] = 1;
+                for(uint32_t n = 0; n < 31; ++n)
+                {
+                    x2[n] = (cinit >> n) & 1u;
+                }
+                for(uint32_t n = 0; n < NC + size; ++n)
+                {
+                    x1[n + 31] = x1[n + 3] ^ x1[n];
+                    x2[n + 31] = x2[n + 3] ^ x2[n + 2] ^ x2[n + 1] ^ x2[n];
+                }
+                std::vector<float> input(size);
+                std::vector<float> signedInput(size);
+                for(uint32_t n = 0; n < size; ++n)
+                {
+                    input[n] = static_cast<float>(1 + n % 13);
+                    signedInput[n] = (x1[NC + n] ^ x2[NC + n]) ? -input[n] : input[n];
+                }
+                std::vector<float> reference;
+                std::vector<float> fp32;
+                std::vector<__half> fp16;
+                run_rate_match_case(tb, signedInput, reference, false, false, nullptr, true);
+                run_rate_match_case(tb, input, fp32, true, false, nullptr, true);
+                run_rate_match_case_fp16(tb, input, fp16, true, false, true);
+                ASSERT_EQ(reference.size(), fp32.size());
+                ASSERT_EQ(reference.size(), fp16.size());
+                for(size_t n = 0; n < reference.size(); ++n)
+                {
+                    ASSERT_FLOAT_EQ(reference[n], fp32[n]) << "FP32 output " << n;
+                    ASSERT_FLOAT_EQ(reference[n], __half2float(fp16[n])) << "FP16 output " << n;
+                }
+            }
+        }
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////

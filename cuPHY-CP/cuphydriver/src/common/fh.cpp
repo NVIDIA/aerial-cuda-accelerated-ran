@@ -20,15 +20,25 @@
 
 #include "app_config.hpp"
 #include "fh.hpp"
+#include "dbt_pdu_layout.hpp"
 #include "exceptions.hpp"
 #include "context.hpp"
 #include <unistd.h>
 #include "ti_generic.hpp"
 #include <algorithm>
+#include <cstring>
 #include <limits>
+#include <span>
+#include <rte_ethdev.h>
+#include <rte_ether.h>
 
+// rte_ethdev.h pulls in rte_branch_prediction.h, which already defines these.
+#ifndef likely
 #define likely(x) __builtin_expect((x), 1)
+#endif
+#ifndef unlikely
 #define unlikely(x) __builtin_expect((x), 0)
+#endif
 
 #define __fh_always_inline inline __attribute__((always_inline))
 
@@ -61,10 +71,27 @@ FhProxy::FhProxy(
         .fh_stats_dump_cpu_core = ctx_cfg.fh_stats_dump_cpu_core,
         .cpu_rx_only = false,
         .enable_gpu_comm_via_cpu = ctx_cfg.enable_gpu_comm_via_cpu,
+        .disable_empw = (ctx_cfg.disable_empw != 0),
+        .enable_dl_cqe_tracing = (ctx_cfg.enable_dl_cqe_tracing != 0),
         .max_dl_antenna_ports = ctx_cfg.max_dl_antenna_ports
     };
 
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+    if(pdctx->getDlCtx() == nullptr)
+    {
+        if(!pdctx->isMinimalPhyDriver())
+        {
+            PHYDRIVER_THROW_EXCEPTIONS(-1, "Error: Dl ctx is nullptr, but PhyDriver not minimal");
+        }
+        else
+        {
+            NVLOGC_FMT(TAG, "Minimal PhyDriver used for testing purposes");
+        }
+    }
+    else
+    {
+        fh_info.dl_cuda_ctx = pdctx->getDlCtx()->getCuCtx();
+    }
     if(pdctx->getUeMode())
     {
         fh_info.cpu_rx_only = true;
@@ -150,6 +177,42 @@ struct fh_peer_t * FhProxy::getPeerFromId(peer_id_t peer_id) {
     return it->second.get();
 }
 
+std::optional<std::array<uint8_t, 6>>
+FhProxy::getPeerSrcMacAddr(peer_id_t peer_id, const std::string& nic_name)
+{
+    const auto* peer_ptr = getPeerFromId(peer_id);
+    if (peer_ptr == nullptr)
+    {
+        return std::nullopt;
+    }
+
+    std::array<uint8_t, 6> mac{};
+    std::memcpy(mac.data(), peer_ptr->peer_info.src_mac_addr.bytes, 6);
+    const bool use_nic_mac = std::all_of(
+        mac.begin(), mac.end(), [](const uint8_t octet) { return octet == 0; });
+    if (!use_nic_mac)
+    {
+        return mac;
+    }
+
+    uint16_t port_id{};
+    if (rte_eth_dev_get_port_by_name(nic_name.c_str(), &port_id) != 0)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+            "getPeerSrcMacAddr: cannot resolve NIC {} port for zero peer SA", nic_name);
+        return std::nullopt;
+    }
+    rte_ether_addr nic_mac{};
+    if (rte_eth_macaddr_get(port_id, &nic_mac) != 0)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+            "getPeerSrcMacAddr: cannot read NIC {} MAC for zero peer SA", nic_name);
+        return std::nullopt;
+    }
+    std::memcpy(mac.data(), nic_mac.addr_bytes, 6);
+    return mac;
+}
+
 struct fh_peer_t * FhProxy::getPeerFromAbsoluteId(int index) {
     if(index >= peer_id_vector.size())
     {
@@ -178,9 +241,8 @@ bool FhProxy::checkIfNicExists(std::string nic_name)
 
 std::vector<std::string> FhProxy::getNicList()
 {
-    std::vector<std::string> res;
-    for(auto [nic, _] : nic_map) res.push_back(nic);
-    return res;
+    // Registration order so indices match nic_configs_ / Cell::nic_index.
+    return nic_list_;
 }
 
 int FhProxy::registerNic(struct nic_cfg cfg, int gpu_id)
@@ -222,6 +284,7 @@ int FhProxy::registerNic(struct nic_cfg cfg, int gpu_id)
     }
 
     nic_map[cfg.nic_bus_addr] = nic;
+    nic_list_.push_back(cfg.nic_bus_addr);
 
     return 0;
 }
@@ -243,8 +306,11 @@ int FhProxy::registerPeer(
     std::string                    nic_name,
     struct doca_rx_items*          doca_rxq_info,
     struct doca_rx_items*          doca_rxq_info_srs,
+    struct doca_rx_items*          doca_rxq_info_ulpia,
     std::vector<uint16_t>&         eAxC_list_ul,
     std::vector<uint16_t>&         eAxC_list_srs,
+    const std::vector<uint16_t>&   eAxC_list_ulpia,
+    bool                           ulpia_cplane_rx,
     std::vector<uint16_t>&         eAxC_list_dl,
     uint16_t                       max_num_prbs_per_symbol)
 {
@@ -316,8 +382,28 @@ int FhProxy::registerPeer(
         peer_info.txq_bfw_cplane = false;
     }
     peer_info.enable_srs       = pdctx->get_enable_srs();
+    peer_info.fapi_to_cplane_direct = pdctx->isFapiToCplaneDirect();
+    peer_info.enable_ulpia     = !eAxC_list_ulpia.empty();
+    peer_info.enable_ulpia_cplane_rx = peer_info.enable_ulpia && ulpia_cplane_rx;
 
-    if(aerial_fh::add_peer(nic_map[nic_name], &peer_info, &peer,eAxC_list_ul,eAxC_list_srs, eAxC_list_dl))
+    NVLOGI_FMT(TAG, "[ULPI-A] peer setup: enable_ulpia={} cplane_rx={} eAxC count={}",
+               +peer_info.enable_ulpia, +peer_info.enable_ulpia_cplane_rx, eAxC_list_ulpia.size());
+    for(auto ulpia_eaxc : eAxC_list_ulpia)
+    {
+        NVLOGI_FMT(TAG, "[ULPI-A] peer setup: eAxC {}", ulpia_eaxc);
+    }
+
+    // Validate the caller's ULPI-A output pointer before add_peer allocates anything: the
+    // peer is not owned by peer_map until the end of this function, so returning after
+    // creating it would leak the peer and its queues.
+    if(!eAxC_list_ulpia.empty() && doca_rxq_info_ulpia == nullptr)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+            "registerPeer: eAxC_list_ulpia is non-empty but doca_rxq_info_ulpia is null");
+        return -1;
+    }
+
+    if(aerial_fh::add_peer(nic_map[nic_name], &peer_info, &peer, eAxC_list_ul, eAxC_list_srs, eAxC_list_ulpia, eAxC_list_dl))
     {
         NVLOGE_FMT(TAG, AERIAL_ORAN_FH_EVENT, "aerial_fh::add_peer error");
         return -1;
@@ -358,6 +444,12 @@ int FhProxy::registerPeer(
         doca_rxq_info_srs->sem_gpu=d_rxq_info.sem_gpu;
         doca_rxq_info_srs->nitems=d_rxq_info.nitems;
         doca_rxq_info_srs->sem_gpu_aerial_fh=d_rxq_info.sem_gpu_aerial_fh;
+    }
+
+    if(!eAxC_list_ulpia.empty())
+    {
+        aerial_fh::get_doca_rxq_items_ulpia(peer, &d_rxq_info);
+        *doca_rxq_info_ulpia = d_rxq_info;
     }
 
     peer_id = Time::nowNs().count();
@@ -815,57 +907,68 @@ inline int16_t convert_static_beam_weight_endian(int16_t value) {
     #endif
 }
 
-[[nodiscard]] int FhProxy::storeDBTPdu(uint16_t cell_id, void* data_buf)
+// dbt_pdu_layout.hpp restates the packed FAPI DBT structs as byte counts; keep the two in step.
+static_assert(sizeof(scf_fapi_dbt_pdu_t) == nv::DBT_HEADER_BYTES, "DBT header layout changed");
+static_assert(sizeof(scf_fapi_digBeam_t) == nv::DBT_BEAM_IDX_BYTES, "DBT beam entry layout changed");
+static_assert(sizeof(scf_fapi_digBeamWeight_t) == nv::DBT_WEIGHT_BYTES, "DBT weight layout changed");
+
+[[nodiscard]] tl::expected<void, nv::DbtPduFault> FhProxy::storeDBTPdu(uint16_t cell_id, const std::span<const uint8_t> pdu)
 {
-    int retVal = 0;
-    scf_fapi_dbt_pdu_t& dbt_pdu = *reinterpret_cast<scf_fapi_dbt_pdu_t*>(data_buf);
-
-    auto numDigBeams = dbt_pdu.numDigBeams;
-    auto numBBPorts = dbt_pdu.numTXRUs;
-    NVLOGD_FMT(TAG,"cell_id = {} numDigBeams={}, numBBPorts={}", cell_id, numDigBeams, numBBPorts);
-    scf_fapi_digBeam_t *digBeamStart = dbt_pdu.digBeam;
-    for ( uint16_t digBeamIdx = 0 ; digBeamIdx < numDigBeams ; digBeamIdx++)
+    // Validate the whole PDU first so a rejected table leaves fhStaticBfwStorage untouched.
+    const auto layout = nv::validate_dbt_pdu(pdu, {.first = static_beam_id_start, .last = static_beam_id_end});
+    if (!layout)
     {
-        //const auto& digBeam = dbt_pdu.digBeam[digBeamIdx];
-        auto beamId         = digBeamStart->beamIdx;
-        auto digBeamIQStart = digBeamStart->digBeamWeightPerTxRU;
-        if((beamId < static_beam_id_start) || (beamId > static_beam_id_end))
-        {
-            retVal = -1;
-            NVLOGE_FMT(TAG, AERIAL_ORAN_FH_EVENT, "cell_id {} beamId={} is out of range", cell_id, beamId);
-            break;
-        }
+        NVLOGE_FMT(TAG, AERIAL_ORAN_FH_EVENT, "cell_id {} DBT PDU rejected: {} (value={}) len={} static beam range [{}, {}]",
+                   cell_id, wise_enum::to_string(layout.error().error), layout.error().value, pdu.size(),
+                   static_beam_id_start, static_beam_id_end);
+        return tl::unexpected(layout.error());
+    }
+    const uint16_t numDigBeams = layout->num_beams;
+    const uint16_t numBBPorts = layout->num_txrus;
+    NVLOGD_FMT(TAG,"cell_id = {} numDigBeams={}, numBBPorts={}", cell_id, numDigBeams, numBBPorts);
 
-        //Flatten IQ weighets into BeamInfoArray
-        int flattenedBuffOffset = 0;
+    // Static SE11 bundles always carry NUM_GNB_TX_RX_ANT_PORTS weights (static_bfwCoeff_buf_info.nGnbAnt),
+    // so size every stored beam for that many ports; ports the PDU does not provide stay zero.
+    constexpr size_t STATIC_BFW_PORTS = slot_command_api::NUM_GNB_TX_RX_ANT_PORTS;
+    if (numBBPorts < STATIC_BFW_PORTS)
+    {
+        NVLOGW_FMT(TAG, "cell_id {} DBT numTXRUs={} < {}; zero-padding static beam weights", cell_id, numBBPorts, STATIC_BFW_PORTS);
+    }
+    const size_t beamWeightsBytes = nv::static_beam_weight_bytes(numBBPorts, STATIC_BFW_PORTS);
+
+    for (uint16_t digBeamIdx = 0; digBeamIdx < numDigBeams; digBeamIdx++)
+    {
+        const uint16_t beamId = nv::read_dbt_u16(pdu, layout->beam_offset(digBeamIdx));
+        const uint8_t* weightIQ = pdu.data() + layout->weights_offset(digBeamIdx);
+
         // Disabling dynamic memory allocation check as this is happening duing Cell Bring-up.
         MemtraceDisableScope md;
-        auto beamWeights = std::make_unique<uint8_t[]>(numBBPorts * 2 * sizeof(int16_t));
+        auto beamWeights = std::make_unique<uint8_t[]>(beamWeightsBytes); // value-initialized: padding is zero
         NVLOGD_FMT(TAG,"beamId={} beamWeight={}", beamId, static_cast<void *>(beamWeights.get()));
-        for ( uint16_t bbPortIdx = 0 ; bbPortIdx < numBBPorts ; bbPortIdx++)
+        //Flatten IQ weights into BeamInfoArray
+        size_t flattenedBuffOffset = 0;
+        for (uint16_t bbPortIdx = 0; bbPortIdx < numBBPorts; bbPortIdx++)
         {
-            // Original value in Q15 format
-            // Note: The actual numerical value changes after the byte swap, but that's expected as we're just reordering the bytes for transmission or protocol requirements.
-            // The byte swap is done to ensure the correct byte order for the transmission or protocol requirements.
-            int16_t real      = convert_static_beam_weight_endian(digBeamIQStart->digBeamWeightRe);
-            int16_t imaginary = convert_static_beam_weight_endian(digBeamIQStart->digBeamWeightIm);
+            int16_t weightRe{};
+            int16_t weightIm{};
+            std::memcpy(&weightRe, weightIQ, sizeof(int16_t));
+            std::memcpy(&weightIm, weightIQ + sizeof(int16_t), sizeof(int16_t));
+            weightIQ += nv::DBT_WEIGHT_BYTES;
 
-            NVLOGD_FMT(TAG,"real={} imaginary={} digBeamWeightRe={} digBeamWeightIm={}", real, imaginary,static_cast<int16_t>(digBeamIQStart->digBeamWeightRe), static_cast<int16_t>(digBeamIQStart->digBeamWeightIm));
-            std::memcpy(&beamWeights[flattenedBuffOffset],
-                &real,
-                sizeof(int16_t));
+            // Byte-swap Q15 weights into the order the static SE11 sender transmits.
+            const int16_t real      = convert_static_beam_weight_endian(weightRe);
+            const int16_t imaginary = convert_static_beam_weight_endian(weightIm);
+            NVLOGD_FMT(TAG,"real={} imaginary={} digBeamWeightRe={} digBeamWeightIm={}", real, imaginary, weightRe, weightIm);
+
+            std::memcpy(&beamWeights[flattenedBuffOffset], &real, sizeof(int16_t));
             flattenedBuffOffset += sizeof(int16_t);
-            std::memcpy(&beamWeights[flattenedBuffOffset],
-                &imaginary,
-                sizeof(int16_t));
+            std::memcpy(&beamWeights[flattenedBuffOffset], &imaginary, sizeof(int16_t));
             flattenedBuffOffset += sizeof(int16_t);
-            digBeamIQStart++;
         }
         // Insert data
         fhStaticBfwStorage[cell_id][beamId] = std::make_tuple(false, std::move(beamWeights));
-        digBeamStart = reinterpret_cast<scf_fapi_digBeam_t*>(digBeamIQStart);
     }
-    return retVal;
+    return {};
 }
 
 int FhProxy::resetDBTStorage(uint16_t cell_id)
@@ -3122,10 +3225,17 @@ void FhProxy::UpdateTxMetricsGpuComm(
     struct umsg_fh_tx_msg& umsg_tx_list)
 {
     struct fh_peer_t* peer_ptr = getPeerFromId(peer_id);
+    if(peer_ptr == nullptr) {
+        NVLOGW_FMT(TAG, "UpdateTxMetricsGpuComm: skip TX metrics, peer {} not registered", peer_id);
+        return;
+    }
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
 
-    if(pdctx->gpuCommDlEnabled())
+    if(pdctx->gpuCommDlEnabled() && peer_ptr != nullptr && umsg_tx_list.txrq_gpu != nullptr)
     {
+        if(umsg_tx_list.txrq_gpu == nullptr) {
+            return;
+        }
         gpu_comm_update_tx_metrics(peer_ptr->peer, umsg_tx_list.txrq_gpu);
     }
 }
@@ -4042,12 +4152,21 @@ uint16_t FhProxy::countPuschPucchPrbs(slot_command_api::slot_info_t& slot_info, 
     SlotMapUl*                                                                   slot_map = (SlotMapUl*)param;
     PhyDriverCtx*                                                                pdctx    = StaticConversion<PhyDriverCtx>(slot_map->getPhyDriverHandler()).get();    
     uint16_t pusch_prb_count = 0;
-    
+    // An eAxC count of 0 means this order kernel receives none of that channel: for example the
+    // slot's PUSCH runs on the ULPI-A order kernel, or the ULPI-A order kernel takes no PUCCH.
+    // The non-mMIMO counts already scale to 0; the mMIMO counts use the port mask, so skip the
+    // channel's entries there too.
+    const bool count_pusch = (pusch_eAxC_id_count != 0);
+    const bool count_pucch = (pucch_eAxC_id_count != 0);
 
     for(int symbol_id = 0; symbol_id < slot_info.symbols.size(); symbol_id++)
     {
         for (auto prb_info_idx : slot_info.symbols[symbol_id][slot_command_api::channel_type::PUSCH])
         {
+            if(!count_pusch)
+            {
+                break;
+            }
             auto &prb_info = slot_info.prbs[prb_info_idx].common;
             if(pdctx->getmMIMO_enable())
             {
@@ -4085,6 +4204,10 @@ uint16_t FhProxy::countPuschPucchPrbs(slot_command_api::slot_info_t& slot_info, 
     {
         for (auto prb_info_idx : slot_info.symbols[symbol_id][slot_command_api::channel_type::PUCCH])
         {
+            if(!count_pucch)
+            {
+                break;
+            }
             auto &prb_info = slot_info.prbs[prb_info_idx].common;
             if(pdctx->getmMIMO_enable())
             {

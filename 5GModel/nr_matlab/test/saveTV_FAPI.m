@@ -67,17 +67,122 @@ if ~isempty(FAPIpdu)
     if nTimelines ~= 0
         hdf5_write_nv_exp(h5File, 'nTimelines', uint32(nTimelines));
     end
-    hdf5_write_nv_exp(h5File, 'X_tf', complex(single(X_tf)));
+
+    % Slot IQ gold for ru-emulator is X_tf_fp16 / X_tf_cSamples_bfp* / X_tf_fx (not unsuffixed X_tf).
+    % BFW-only FAPI TVs do not need that grid; ru-emulator uses bfwUeGrp* / bfwCompUeGrp*.
+    % SRS-only FAPI TVs use X_tf_srs_fp16 / X_tf_srs_cSamples_bfp* / X_tf_srs_fx instead.
+    % PRACH-only FAPI TVs use X_tf_prach_{n}_fp16 / _cSamples_bfp* / _fx instead.
+
+    hasPusch = false;
+    isBfwOnlyFapi = nPdu > 0;
+    isSrsOnlyFapi = nPdu > 0;
+    isPrachOnlyFapi = nPdu > 0;
+    for idxPdu = 1:nPdu
+        if ~(isfield(FAPIpdu{idxPdu}, 'type'))
+            isBfwOnlyFapi = false;
+            isSrsOnlyFapi = false;
+            isPrachOnlyFapi = false;
+            continue;
+        end
+        pduType = FAPIpdu{idxPdu}.type;
+        if ischar(pduType) || isstring(pduType)
+            if strcmp(pduType, 'pusch')
+                hasPusch = true;
+            end
+            if ~strcmp(pduType, 'bfw')
+                isBfwOnlyFapi = false;
+            end
+            if ~strcmp(pduType, 'srs')
+                isSrsOnlyFapi = false;
+            end
+            if ~strcmp(pduType, 'prach')
+                isPrachOnlyFapi = false;
+            end
+        else
+            isBfwOnlyFapi = false;
+            isSrsOnlyFapi = false;
+            isPrachOnlyFapi = false;
+        end
+    end
+    if hasPusch
+        if ~(isfield(SimCtrl.genTV, 'X_ULPIA_input') && ~isempty(SimCtrl.genTV.X_ULPIA_input) ...
+                && isfield(SimCtrl.genTV, 'Ree_inv_ULPIA_input') && ~isempty(SimCtrl.genTV.Ree_inv_ULPIA_input))
+            error(['PUSCH FAPI TV is missing ULPIA inputs (X_ULPIA_input / Ree_inv_ULPIA_input). ', ...
+                   'Expected packPuschULPIAInputs() to run in detPusch before saveTV_FAPI.']);
+        end
+        X_ULPIA = SimCtrl.genTV.X_ULPIA_input;
+        Ree_inv_ULPIA = SimCtrl.genTV.Ree_inv_ULPIA_input;
+        X_ULPIA_fp16 = reshape(fp16nv(real(X_ULPIA), SimCtrl.fp16AlgoSel) + 1i*fp16nv(imag(X_ULPIA), SimCtrl.fp16AlgoSel), [size(X_ULPIA)]);
+        hdf5_write_nv_exp(h5File, 'X_ULPIA_input_fp16', complex(X_ULPIA_fp16), 'fp16');
+        hdf5_write_nv_exp(h5File, 'Ree_inv_ULPIA_input', single(Ree_inv_ULPIA));
+        % O-RAN BFP of the equalized grid (same helper as X_tf; keeps full 14 symbols)
+        if ~genTV.bypassComp
+            [X_ULPIA_cSamples_uint8] = oranCompress(X_ULPIA, sim_is_uplink);
+            for k = 1:length(SimCtrl.oranComp.iqWidth)
+                hdf5_write_nv_exp(h5File, ['X_ULPIA_input_cSamples_bfp', num2str(SimCtrl.oranComp.iqWidth(k))], ...
+                    uint8(X_ULPIA_cSamples_uint8{k}));
+            end
+        end
+    end
+    % Always clear so a later PUSCH FAPI TV cannot reuse tensors from a prior slot
+    if isfield(SimCtrl.genTV, 'X_ULPIA_input')
+        SimCtrl.genTV.X_ULPIA_input = [];
+    end
+    if isfield(SimCtrl.genTV, 'Ree_inv_ULPIA_input')
+        SimCtrl.genTV.Ree_inv_ULPIA_input = [];
+    end
+
     if ~isempty(X_tf_prach)
-        nPrach = length(X_tf_prach);
+        nPrachTensor = length(X_tf_prach);
+        % ru-emulator / order-kernel look up X_tf_prach_{n} by PDU dataset
+        % index (PDU{n}), not packed PRACH order. The i-th PRACH tensor is
+        % the i-th PRACH PDU in FAPIpdu (gNBreceiver idxPrach).
+        prachPduIdx = [];
+        nPrachPdu = 0;
+        for idxPdu = 1:nPdu
+            pdu = FAPIpdu{idxPdu};
+            if isfield(pdu, 'type') && (ischar(pdu.type) || isstring(pdu.type)) && strcmp(pdu.type, 'prach')
+                nPrachPdu = nPrachPdu + 1;
+                prachPduIdx(nPrachPdu) = idxPdu;
+            end
+        end
+        if nPrachPdu == 0
+            % No PRACH PDU to map; keep packed 1..N names.
+            nPrach = nPrachTensor;
+            prachPduIdx = 1:nPrach;
+        else
+            nPrach = min(nPrachTensor, nPrachPdu);
+            prachPduIdx = prachPduIdx(1:nPrach);
+        end
         hdf5_write_nv_exp(h5File, 'nPrach', uint32(nPrach));
         for idxPrach = 1:nPrach
-            prachName = ['X_tf_prach_', num2str(idxPrach)];
-            hdf5_write_nv_exp(h5File, prachName, complex(single(X_tf_prach{idxPrach})));
+            X_tf_prach_fp16 = reshape(fp16nv(real(X_tf_prach{idxPrach}), SimCtrl.fp16AlgoSel) + 1i*fp16nv(imag(X_tf_prach{idxPrach}), SimCtrl.fp16AlgoSel), [size(X_tf_prach{idxPrach})]);
+            prachName = ['X_tf_prach_', num2str(prachPduIdx(idxPrach)), '_fp16'];
+            hdf5_write_nv_exp(h5File, prachName, complex(X_tf_prach_fp16), 'fp16');
+        end
+        if ~genTV.bypassComp
+            for idxPrach = 1:nPrach
+                [X_tf_prach_cSamples_uint8] = oranCompress(X_tf_prach_uncomp{idxPrach}, 1);
+                for k = 1:length(SimCtrl.oranComp.iqWidth)
+                    prachName = ['X_tf_prach_', num2str(prachPduIdx(idxPrach)), '_cSamples_bfp'];
+                    hdf5_write_nv_exp(h5File, [prachName,num2str(SimCtrl.oranComp.iqWidth(k))], uint8(X_tf_prach_cSamples_uint8{k}));
+                end
+            end
+            if sim_is_uplink
+                iqWidth = SimCtrl.oranFixedPoint.iqWidth_UL;
+                beta = SimCtrl.oranFixedPoint.beta_UL;
+            else
+                iqWidth = SimCtrl.oranFixedPoint.iqWidth_DL;
+                beta = SimCtrl.oranFixedPoint.beta_DL;
+            end
+            for idxPrach = 1:nPrach
+                X_tf_prach_fx = oranFL2FX(X_tf_prach{idxPrach}, iqWidth, beta);
+                prachName = ['X_tf_prach_', num2str(prachPduIdx(idxPrach)), '_fx'];
+                hdf5_write_nv_exp(h5File, prachName, uint8(X_tf_prach_fx));
+            end
         end
     end
     if ~isempty(X_tf_srs)
-        hdf5_write_nv_exp(h5File, 'X_tf_srs', complex(single(X_tf_srs)));
         [X_tf_srs_cSamples_uint8] = oranCompress(X_tf_srs_uncomp, sim_is_uplink); % generate ORAN compressed samples
         X_tf_srs_fp16 = reshape(fp16nv(real(X_tf_srs), SimCtrl.fp16AlgoSel) + 1i*fp16nv(imag(X_tf_srs), SimCtrl.fp16AlgoSel), [size(X_tf_srs)]);
         hdf5_write_nv_exp(h5File, 'X_tf_srs_fp16', complex(X_tf_srs_fp16), 'fp16');
@@ -109,8 +214,6 @@ if ~isempty(FAPIpdu)
         for ueIdx = 0 : (nUesInBuff - 1)
             temp         = srsChEstBuff{ueIdx + 1};
             Hest         = reshape(fp16nv(real(temp), 2) + 1i*fp16nv(imag(temp), 2), [size(temp)]);
-            srsChEstName = ['srsChEst', num2str(ueIdx)];
-            hdf5_write_nv_exp(h5File, srsChEstName, complex(single(Hest)));
             srsChEstName = ['srsChEstHalf', num2str(ueIdx)];
             hdf5_write_nv_exp(h5File, srsChEstName, complex(single(Hest)),'fp16');
             
@@ -155,41 +258,30 @@ if ~isempty(FAPIpdu)
     end
     
     bypassComp = genTV.bypassComp;
-    if ~bypassComp
-        % BFP compression
-        [X_tf_cSamples_uint8] = oranCompress(X_tf_uncomp, sim_is_uplink); % generate ORAN compressed samples
-        X_tf_fp16 = reshape(fp16nv(real(X_tf), SimCtrl.fp16AlgoSel) + 1i*fp16nv(imag(X_tf), SimCtrl.fp16AlgoSel), [size(X_tf)]);
-        hdf5_write_nv_exp(h5File, 'X_tf_fp16', complex(X_tf_fp16), 'fp16');
-        for k=1:length(SimCtrl.oranComp.iqWidth)
-            hdf5_write_nv_exp(h5File, ['X_tf_cSamples_bfp',num2str(SimCtrl.oranComp.iqWidth(k))], uint8(X_tf_cSamples_uint8{k}));
-        end
-        nPrach = length(X_tf_prach);
-        for idxPrach = 1:nPrach
-            [X_tf_prach_cSamples_uint8] = oranCompress(X_tf_prach_uncomp{idxPrach}, 1); % generate ORAN compressed samples
-            X_tf_prach_fp16 = reshape(fp16nv(real(X_tf_prach{idxPrach}), SimCtrl.fp16AlgoSel) + 1i*fp16nv(imag(X_tf_prach{idxPrach}), SimCtrl.fp16AlgoSel), [size(X_tf_prach{idxPrach})]);
-            prachName = ['X_tf_prach_', num2str(idxPrach), '_fp16'];
-            hdf5_write_nv_exp(h5File, prachName, complex(X_tf_prach_fp16), 'fp16');
+    if ~isBfwOnlyFapi && ~isSrsOnlyFapi && ~isPrachOnlyFapi
+        if ~bypassComp
+            % BFP compression
+            [X_tf_cSamples_uint8] = oranCompress(X_tf_uncomp, sim_is_uplink); % generate ORAN compressed samples
+            X_tf_fp16 = reshape(fp16nv(real(X_tf), SimCtrl.fp16AlgoSel) + 1i*fp16nv(imag(X_tf), SimCtrl.fp16AlgoSel), [size(X_tf)]);
+            hdf5_write_nv_exp(h5File, 'X_tf_fp16', complex(X_tf_fp16), 'fp16');
             for k=1:length(SimCtrl.oranComp.iqWidth)
-                prachName = ['X_tf_prach_', num2str(idxPrach), '_cSamples_bfp'];
-                hdf5_write_nv_exp(h5File, [prachName,num2str(SimCtrl.oranComp.iqWidth(k))], uint8(X_tf_prach_cSamples_uint8{k}));
+                hdf5_write_nv_exp(h5File, ['X_tf_cSamples_bfp',num2str(SimCtrl.oranComp.iqWidth(k))], uint8(X_tf_cSamples_uint8{k}));
             end
-        end
-        % Fixed Point
-        if sim_is_uplink
-            iqWidth = SimCtrl.oranFixedPoint.iqWidth_UL;
-            beta = SimCtrl.oranFixedPoint.beta_UL;
+            % Fixed Point
+            if sim_is_uplink
+                iqWidth = SimCtrl.oranFixedPoint.iqWidth_UL;
+                beta = SimCtrl.oranFixedPoint.beta_UL;
+            else
+                iqWidth = SimCtrl.oranFixedPoint.iqWidth_DL;
+                beta = SimCtrl.oranFixedPoint.beta_DL;
+            end
+            X_tf_fx = oranFL2FX(X_tf, iqWidth, beta); % generate ORAN fixed point samples
+            hdf5_write_nv_exp(h5File, 'X_tf_fx', uint8(X_tf_fx));
         else
-            iqWidth = SimCtrl.oranFixedPoint.iqWidth_DL;
-            beta = SimCtrl.oranFixedPoint.beta_DL;
+            % bypassComp: still write fp16 so ru-emulator can load the grid / antenna count
+            X_tf_fp16 = reshape(fp16nv(real(X_tf), SimCtrl.fp16AlgoSel) + 1i*fp16nv(imag(X_tf), SimCtrl.fp16AlgoSel), [size(X_tf)]);
+            hdf5_write_nv_exp(h5File, 'X_tf_fp16', complex(X_tf_fp16), 'fp16');
         end
-        X_tf_fx = oranFL2FX(X_tf, iqWidth, beta); % generate ORAN fixed point samples
-        hdf5_write_nv_exp(h5File, 'X_tf_fx', uint8(X_tf_fx));
-        nPrach = length(X_tf_prach);
-        for idxPrach = 1:nPrach
-            X_tf_prach_fx = oranFL2FX(X_tf_prach{idxPrach}, iqWidth, beta); % generate ORAN fixed point samples
-            prachName = ['X_tf_prach_', num2str(idxPrach), '_fx'];
-            hdf5_write_nv_exp(h5File, prachName, uint8(X_tf_prach_fx));
-        end        
     end
 
     H5F.close(h5File);
@@ -804,7 +896,6 @@ switch pdu.type
         report1.numPRGs               = uint16(pdu.srsOutput.nUniqueHops * pdu.srsOutput.nPrbsPerHop / pdu.srsOutput.prgSizeL2);
 
         HestBuff = complex(single(pdu.srsOutput.Hest));     % Hest buffer for the user. May contain PRBs / ueAnts not sounded by this SRS PDU
-        HestToL2 = complex(single(pdu.srsOutput.HestToL2)); % Hest to be reported to L2. Only contains PRBs / ueAnts sounded by this SRS PDU
         HestNormToL2 = complex(single(int16(pdu.srsOutput.HestNormToL2))); % show error (Complex integer arithmetic is not supported) in s.(dset.Name) = data.re + (i * data.im); without single() 
 
         pdu.type = 9;
@@ -816,7 +907,6 @@ switch pdu.type
         hdf5_write_nv_exp(h5File, [indicationName 'report1']   , report1);
         hdf5_write_nv_exp(h5File, [indicationName, '_rbSNR']   , rbSNR);
         hdf5_write_nv_exp(h5File, [indicationName, '_Hest']    , HestBuff);
-        hdf5_write_nv_exp(h5File, [indicationName, '_HestToL2'], HestToL2);
         hdf5_write_nv_exp(h5File, [indicationName, '_HestNormToL2'], HestNormToL2);
 
         idxIndication = idxIndication + 1;
@@ -828,7 +918,9 @@ switch pdu.type
         
         pdu.type = 10;
         pdu = force1dArray(pdu);
-        pdu = formatU32Struct(pdu);
+        % snrDb is signed FP32 per UE; converting it to uint32 would lose
+        % negative and fractional targets before testMAC encodes FAPI.
+        pdu = formatU32Struct(pdu, {'snrDb'});
         hdf5_write_nv_exp(h5File, pduName, pdu);
         idxIndication = idxIndication + 1;
 end
@@ -1077,5 +1169,3 @@ if enable_static_dynamic_beamforming
 end
 
 return
-
-

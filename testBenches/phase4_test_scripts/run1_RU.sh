@@ -179,6 +179,7 @@ if [[ ! -f $TEST_CONFIG_FILE ]]; then
     echo "$TEST_CONFIG_FILE is missing. Please run setup1_DU.sh and setup2_RU.sh first"
     exit 1
 fi
+MLBFW_ENABLED=0 # Older summaries have no MLBF selection.
 source $TEST_CONFIG_FILE
 
 #-------------------------------------------------------------------------------------------------------
@@ -248,6 +249,9 @@ fi
 #-------------------------------------------------------------------------------------------------------
 # use user-defined base path for for test vectors (if specified)
 EXTRA_ARGS=()
+if [[ "${MLBFW_ENABLED:-0}" == 1 ]]; then
+  EXTRA_ARGS+=(--mlbfw)
+fi
 if [[ -n "$TV_BASE_PATH" ]]; then
   # ru_emulator concatenates --tv verbatim with each TV filename (config_parser.cpp:
   # `user_defined_tv_base_path + tv_path`), so the base path MUST end with a slash or

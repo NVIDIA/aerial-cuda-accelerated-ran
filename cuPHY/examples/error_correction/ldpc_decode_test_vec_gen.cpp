@@ -178,7 +178,7 @@ void ldpc_decode_test_vec_gen::populate_config(const test_vec_gen_params& gparam
         // for BG2 cases for Kb < 10), no punctured parity bits.
         config_.Z  = gparams.lifting_size;
         config_.mb = gparams.num_parity;
-        config_.Kb = get_num_info_nodes_from_Z(config_.BG, config_.Z);
+        config_.Kb = gparams.Kb > 0 ? gparams.Kb : get_num_info_nodes_from_Z(config_.BG, config_.Z);
         config_.B  = config_.Z * config_.Kb;
         if(1 == config_.BG)
         {

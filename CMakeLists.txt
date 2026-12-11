@@ -82,8 +82,24 @@ endif ()
 
 
 option(ENABLE_TESTS "Enable cuBB tests" ON)
-if (ENABLE_TESTS)
+option(ACAR_PYAERIAL_WHEEL_ONLY "Configure only PyAerial and its native wheel dependencies" OFF)
+option(ACAR_GPU3GPPCHAN_BUILD_TESTS "Build channel-model native regression tests" OFF)
+if (ENABLE_TESTS OR ACAR_GPU3GPPCHAN_BUILD_TESTS)
     enable_testing()
+endif()
+
+# Python only: no build step, and off by default so the SDK gains no dependency.
+option(ENABLE_GPU_PERF_PROFILE_SELFTEST "Register the tools/gpu_perf_profile self-test with ctest (needs python3 with numpy)" OFF)
+if (ENABLE_TESTS AND ENABLE_GPU_PERF_PROFILE_SELFTEST)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME gpu_perf_profile_selftest
+             COMMAND ${Python3_EXECUTABLE} -m gpu_perf_profile.selftest.selftest_suite
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    set_tests_properties(gpu_perf_profile_selftest PROPERTIES
+        ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tools;PYTHONDONTWRITEBYTECODE=1"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 600
+        LABELS "python;gpu_perf_profile")
 endif()
 
 if (NOT DEFINED ENV{cuBB_SDK})
@@ -104,12 +120,13 @@ endif()
 
 #
 #
-project(cuphy_ctrl_plane LANGUAGES C CXX ASM CUDA)
+project(aerial_sdk LANGUAGES C CXX ASM CUDA)
 
 include(cmake/CompileOptions.cmake)
 include(cmake/Cuda.cmake)
 include(cmake/ClangFormat.cmake)
 include(cmake/CMakeFormat.cmake)
+include(cmake/TestBuildTargets.cmake)
 
 # clang-tidy is opt-in and target-scoped; ordinary builds do not find or run it.
 option(ENABLE_CLANG_TIDY "Enable clang-tidy for explicitly opted-in C++ targets" OFF)
@@ -118,6 +135,19 @@ include(cmake/StaticAnalyzers.cmake)
 if (ENABLE_TESTS)
     find_package(GTest     REQUIRED)
     find_package(benchmark REQUIRED)
+endif()
+include(cmake/Dependencies.cmake)
+
+# Ninja job pools that bound peak compile memory.  Pool depths are auto-derived
+# from the host's available RAM (cmake_host_system_information).  Heavy compute
+# targets opt in via cuphy_target_compile_pool(); all remaining compiles use the
+# model-derived light pool (or share cuda when no independent light slot fits).
+# See cmake/JobPools.cmake.
+include(cmake/JobPools.cmake)
+if(ENABLE_TESTS)
+    add_test(
+        NAME jobpool_model_self_test
+        COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/cmake/JobPoolModel.cmake)
 endif()
 
 message(STATUS "Using GPU architectures ${CMAKE_CUDA_ARCHITECTURES}")
@@ -166,18 +196,30 @@ OPTION(BUILD_DOCS "Build cuBB documentation" ON)
 OPTION(BUILD_NVIPC_ONLY "Build libnvipc.so only" OFF)
 OPTION(SCF_FAPI_10_04 "Set flag SCF_FAPI_10_04" OFF)
 OPTION(ENABLE_L2_SLT_RSP "Enable L2 Slot Response" ON)
-OPTION(ENABLE_FAPI_STORE_REPLAY "Enable FAPI store-replay. Requires ENABLE_L2_SLT_RSP." OFF)
+OPTION(ENABLE_FAPI_STORE_REPLAY "Enable FAPI store-replay. Requires ENABLE_L2_SLT_RSP." ON)
 OPTION(SCF_FAPI_10_04_SRS "Set flag SCF_FAPI_10_04_SRS for 10.04 SRS Only" OFF)
 OPTION(CMAKE_CUDA_ARCHITECTURES "Set CUDA Architectures" OFF)
 # Having BUILD_SHARED_LIBS set to OFF resulted in significant increase in cuPHY build directory in cuBB builds
 OPTION(BUILD_SHARED_LIBS "Build Shared Libs" ON)
 OPTION(AERIAL_METRICS "Enable Aerial Metrics" ON)
 OPTION(ENABLE_PYAERIAL "Enable pyaerial Python bindings" ON)
+if(ACAR_PYAERIAL_WHEEL_ONLY)
+    if(NOT ENABLE_PYAERIAL)
+        message(FATAL_ERROR "ACAR_PYAERIAL_WHEEL_ONLY requires ENABLE_PYAERIAL=ON")
+    endif()
+    if(ENABLE_TESTS OR ACAR_GPU3GPPCHAN_BUILD_TESTS)
+        message(FATAL_ERROR "ACAR_PYAERIAL_WHEEL_ONLY requires ENABLE_TESTS=OFF and ACAR_GPU3GPPCHAN_BUILD_TESTS=OFF")
+    endif()
+endif()
 OPTION(ENABLE_GPU3GPPCHAN_PYTHON "Enable gpu3gppchan Python bindings and wheel" ON)
 OPTION(ENABLE_CELL_GROUP "Enable Cell Groups" ON)
 OPTION(DOCA_ALLOW_EXPERIMENTAL_API "Enable DOCA Experimental API without compiler warnings" ON)
 OPTION(NVIPC_FMTLOG_ENABLE "Enable nvIPC logging with fmtlog" ON)
 OPTION(NVIPC_DOCA_ENABLE "Enable nvIPC on DOCA" OFF)
+# Never turn ENABLE_BLOCKING_LOGGER ON for a real-time run. With it ON, a thread that logs into a
+# full queue spins until bg_fmtlog drains it. When timer_thread and msg_processing share
+# low_priority_core with bg_fmtlog (SCHED_FIFO vs SCHED_OTHER), bg_fmtlog never runs and the
+# PHY livelocks; PHY_module rejects that core layout at startup when this option is ON.
 OPTION(ENABLE_BLOCKING_LOGGER "Logger blocks calling thread, instead of dropping message, if log queue is full" OFF)
 OPTION(ENABLE_CUPHY_PTI_TRACING "Enable kernel tracing using cuPHY PTI" OFF)
 OPTION(ENABLE_SCHED_FIFO_ALL_RT "Enable SCHED_FIFO on all high priority threads.  When OFF, SCHED_FIFO still used on some threads." ON)
@@ -313,13 +355,21 @@ if (ENABLE_PYAERIAL)
 endif()
 if (ENABLE_GPU3GPPCHAN_PYTHON)
     # Build gpu3gppchan's Python wheel from the native target created by cuPHY.
-    add_subdirectory(testBenches/gpu3GPPChan/python)
+    add_subdirectory(simulators/channels/gpu3GPPChan/python)
 endif()
 if (ENABLE_PYAERIAL)
     add_subdirectory(pyaerial)
 endif()
+if(ACAR_PYAERIAL_WHEEL_ONLY)
+    # The wheel needs L1 libraries, without the control-plane networking stack.
+    return()
+endif()
 if (ENABLE_TESTS)
+    add_subdirectory(simulators/channels/gpu3GPPChan)
     add_subdirectory(testBenches)
+elseif (ACAR_GPU3GPPCHAN_BUILD_TESTS)
+    # Register only channel-model tests without configuring the SDK test stack.
+    add_subdirectory(simulators/channels/gpu3GPPChan EXCLUDE_FROM_ALL)
 endif()
 
 # Include cuMAC and cuMAC-CP if exist
@@ -347,14 +397,8 @@ add_subdirectory(cuPHY-CP/cuphyoam)
 add_subdirectory(cuPHY-CP/ru-emulator)
 add_subdirectory(cuPHY-CP/aerial-fh-driver)
 
-# Set BEFORE cuphydriver is added (cuphydriver gates sources on this).
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/cuPHY-CP/external/aerial-framework/CMakeLists.txt)
-    set(AERIAL_FRAMEWORK_AVAILABLE ON CACHE INTERNAL "aerial-framework submodule present")
-else()
-    set(AERIAL_FRAMEWORK_AVAILABLE OFF CACHE INTERNAL "aerial-framework submodule present")
-endif()
-
 add_subdirectory(cuPHY-CP/cuphydriver)
+add_subdirectory(cuPHY-CP/oran)
 add_subdirectory(cuPHY-CP/data_lake)
 add_subdirectory(cuPHY-CP/cuphyl2adapter)
 add_subdirectory(cuPHY-CP/scfl2adapter)
@@ -366,26 +410,13 @@ set(SCF_FAPI_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/cuPHY-CP/scfl2adapter/lib/scf_5
 set(CUPHY_COMMON_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/cuPHY/examples/common)
 add_subdirectory(cuPHY-CP/testMAC)
 
-# Optional aerial-framework submodule (opt in via: git submodule update --init --checkout -- cuPHY-CP/external/aerial-framework)
-if(AERIAL_FRAMEWORK_AVAILABLE)
-    set(FRAMEWORK_BUILD_TESTING OFF CACHE BOOL "" FORCE)
-    set(FRAMEWORK_MAINTAINER_MODE OFF CACHE BOOL "" FORCE)
-    set(FRAMEWORK_BUILD_DOCS OFF CACHE BOOL "" FORCE)
-    set(FRAMEWORK_SKIP_ACAR_DOWNLOAD ON CACHE BOOL "" FORCE)
-    set(FRAMEWORK_ENABLE_RAN_PY OFF CACHE BOOL "" FORCE)
-    set(ACAR_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR} CACHE PATH "" FORCE)
-    set(ACAR_BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR} CACHE PATH "" FORCE)
-    set(FRAMEWORK_USE_FMTLOG_BACKEND ON CACHE BOOL "" FORCE)
-    add_subdirectory(cuPHY-CP/external/aerial-framework EXCLUDE_FROM_ALL)
-else()
-    message(STATUS "aerial-framework submodule not present; providing empty ran::fapi / ran::oran stubs")
-    add_library(ran_fapi_stub INTERFACE)
-    add_library(ran::fapi ALIAS ran_fapi_stub)
-    add_library(ran_oran_stub INTERFACE)
-    add_library(ran::oran ALIAS ran_oran_stub)
-endif()
-
 # cuPHY-CP unit tests
 if (ENABLE_TESTS AND AERIAL_METRICS)
     add_subdirectory(cuPHY-CP/tests)
+endif()
+
+# Focused CI builds derive their dependencies from selected test registrations.
+set(ACAR_TEST_BUILD_LABEL "" CACHE STRING "Test label used to assemble the focused build target")
+if(ENABLE_TESTS AND ACAR_TEST_BUILD_LABEL)
+    sdk_add_test_build_target(sdk_selected_tests)
 endif()

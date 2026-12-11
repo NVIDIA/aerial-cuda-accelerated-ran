@@ -38,6 +38,10 @@ PucchRx::PucchRx(cuphyPucchStatPrms_t const* pStatPrms, cudaStream_t strm) :
     m_kernelDynDescr("PucchDynDescr"),
     m_cuStream(strm),
     m_cuphyPucchStatPrms(*(pStatPrms)),
+    m_nF0MaxGrps(pStatPrms->nMaxF0UciGrps),
+    m_nF1MaxGrps(pStatPrms->nMaxF1UciGrps),
+    m_nF2MaxUcis(pStatPrms->nMaxF2Ucis),
+    m_nF3MaxUcis(pStatPrms->nMaxF3Ucis),
     m_LinearAlloc(getBufferSize(pStatPrms), &m_memoryFootprint),
     m_outputPrms(),
     m_tPrmDataRxBufCpu(pStatPrms->nMaxCellsPerSlot),
@@ -50,7 +54,9 @@ PucchRx::PucchRx(cuphyPucchStatPrms_t const* pStatPrms, cudaStream_t strm) :
     m_polDcdrListSz(pStatPrms->polarDcdrListSz),
     m_polSegPrmsBufCpu(CUPHY_MAX_N_POL_CWS),
     m_polCwPrmsBufCpu(CUPHY_MAX_N_POL_CWS),
-    m_rmCwPrmsBufCpu(CUPHY_PUCCH_F3_MAX_UCI),
+    // RM decode serves both F2 and F3; size for the combined max so an F2-only
+    // (or F3-only) config with the other format disabled (0) does not OOB.
+    m_rmCwPrmsBufCpu(static_cast<std::size_t>(m_nF2MaxUcis) + static_cast<std::size_t>(m_nF3MaxUcis)),
     m_pucchEnableUlRxBf(pStatPrms->enableUlRxBf),
     m_batchedMemcpyHelper(PUCCH_MAX_OUTPUT_TO_CPU_COPIES, batchedMemcpySrcHint::srcIsDevice, batchedMemcpyDstHint::dstIsHost, (PUCCH_USE_BATCHED_MEMCPY == 1) && (pStatPrms->enableBatchedMemcpy == 1))
  {
@@ -88,13 +94,14 @@ PucchRx::PucchRx(cuphyPucchStatPrms_t const* pStatPrms, cudaStream_t strm) :
     }
     m_polCwTreeLLRsAddrVec.resize(CUPHY_MAX_N_POL_CWS);
     m_pUciSegEst.resize(CUPHY_MAX_N_POL_UCI_SEGS);
-    // CUPHY_PUCCH_F2_MAX_UCI and CUPHY_PUCCH_F3_MAX_UCI are defined considering multi-cells per group
-    m_F2RmSizesVec.resize(CUPHY_PUCCH_F2_MAX_UCI);
-    m_F3RmSizesVec.resize(CUPHY_PUCCH_F3_MAX_UCI);
-    m_F3seg1LLRaddrsVec.resize(CUPHY_PUCCH_F3_MAX_UCI);
-    m_F2seg1LLRaddrsVec.resize(CUPHY_PUCCH_F2_MAX_UCI);
-    m_F2nBitsUciSeg1.resize(CUPHY_PUCCH_F2_MAX_UCI);
-    m_F3nBitsUciSeg1.resize(CUPHY_PUCCH_F3_MAX_UCI);
+    // F2/F3 vectors sized to the runtime per-slot UCI limits (derived from
+    // nMaxCellsPerSlot), not the compile-time MAX_CELLS_PER_SLOT upper bounds.
+    m_F2RmSizesVec.resize(m_nF2MaxUcis);
+    m_F3RmSizesVec.resize(m_nF3MaxUcis);
+    m_F3seg1LLRaddrsVec.resize(m_nF3MaxUcis);
+    m_F2seg1LLRaddrsVec.resize(m_nF2MaxUcis);
+    m_F2nBitsUciSeg1.resize(m_nF2MaxUcis);
+    m_F3nBitsUciSeg1.resize(m_nF3MaxUcis);
     m_LinearAlloc.memset(0,strm);
     // set debug prms
     m_outputPrms.debugOutputFlag = false;
@@ -1445,6 +1452,11 @@ cuphyStatus_t PucchRx::run()
     NVLOG_FMT(log_level, NVLOG_PUCCH,"=======print PUCCH printStaticApiPrms==========");
     NVLOG_FMT(log_level, NVLOG_PUCCH,"nMaxCells:        {}", pStaticPrm->nMaxCells);
     NVLOG_FMT(log_level, NVLOG_PUCCH,"nMaxCellsPerSlot: {}", pStaticPrm->nMaxCellsPerSlot);
+    NVLOG_FMT(log_level, NVLOG_PUCCH,"nMaxF0UciGrps:   {}", pStaticPrm->nMaxF0UciGrps);
+    NVLOG_FMT(log_level, NVLOG_PUCCH,"nMaxF1UciGrps:   {}", pStaticPrm->nMaxF1UciGrps);
+    NVLOG_FMT(log_level, NVLOG_PUCCH,"nMaxF2Ucis:      {}", pStaticPrm->nMaxF2Ucis);
+    NVLOG_FMT(log_level, NVLOG_PUCCH,"nMaxF3Ucis:      {}", pStaticPrm->nMaxF3Ucis);
+    NVLOG_FMT(log_level, NVLOG_PUCCH,"nMaxF4Ucis:      {}", pStaticPrm->nMaxF4Ucis);
     NVLOG_FMT(log_level, NVLOG_PUCCH,"uciOutputMode:    {}", pStaticPrm->uciOutputMode);
     NVLOG_FMT(log_level, NVLOG_PUCCH,"pipelineMode: {} (0=FULL, 1=SKIP_POLAR, 2=SKIP_BACKEND)",
               static_cast<unsigned int>(pStaticPrm->pipelineMode));
@@ -1534,20 +1546,21 @@ cuphyStatus_t PucchRx::run()
      // Polar cw tree types + SC operation lists, one buffer per UCI segment, sized per slot
      nBytesBuffer += CUPHY_MAX_N_POL_UCI_SEGS * (cuphy::polar::PolarCwTreeLayout::sizeBytes(CUPHY_POLAR_DECODER_MAX_BITS) + 128);
      
-     // F3 output bytes
-     nBytesBuffer += 14*12*14*2 * CUPHY_PUCCH_F3_MAX_UCI + EXTRA_PADDING;
+     // F3 output bytes (sized to the runtime per-slot UCI limit)
+     nBytesBuffer += 14*12*14*2 * m_nF3MaxUcis + EXTRA_PADDING;
 
-     // F0 UCI outputs
-     nBytesBuffer += sizeof(cuphyPucchF0F1UciOut_t) * CUPHY_PUCCH_F0_MAX_GRPS * CUPHY_PUCCH_F0_MAX_UCI_PER_GRP + EXTRA_PADDING;
+     // F0 UCI outputs (sized to the runtime per-slot group limit m_nF0MaxGrps,
+     // derived from nMaxCellsPerSlot, not the compile-time MAX_CELLS_PER_SLOT bound)
+     nBytesBuffer += sizeof(cuphyPucchF0F1UciOut_t) * m_nF0MaxGrps * CUPHY_PUCCH_F0_MAX_UCI_PER_GRP + EXTRA_PADDING;
 
      // account for F2/F3 TaEst, Sinr, Rssi, Rsrp, NoiseVar, and Interf
-     nBytesBuffer += (CUPHY_PUCCH_F3_MAX_UCI + CUPHY_PUCCH_F2_MAX_UCI)*sizeof(float)*6;
+     nBytesBuffer += (m_nF3MaxUcis + m_nF2MaxUcis)*sizeof(float)*6;
 
      // account for F2/F3 DtxFlag, CrcFlag, harqDet, csiP1 & CsiP2
-     nBytesBuffer += (CUPHY_PUCCH_F3_MAX_UCI + CUPHY_PUCCH_F2_MAX_UCI)*5;
+     nBytesBuffer += (m_nF3MaxUcis + m_nF2MaxUcis)*5;
 
-     // F1 UCI outputs for all cells
-     nBytesBuffer += sizeof(cuphyPucchF0F1UciOut_t) * CUPHY_PUCCH_F1_MAX_GRPS * CUPHY_PUCCH_F1_MAX_UCI_PER_GRP + EXTRA_PADDING;
+     // F1 UCI outputs for all cells (sized to the runtime per-slot group limit)
+     nBytesBuffer += sizeof(cuphyPucchF0F1UciOut_t) * m_nF1MaxGrps * CUPHY_PUCCH_F1_MAX_UCI_PER_GRP + EXTRA_PADDING;
 
      return nBytesBuffer;
  }
@@ -1569,35 +1582,40 @@ cuphyStatus_t PucchRx::run()
      pDynDescrSizeBytes[PUCCH_CELL_INFO]  = sizeof(cuphyPucchCellPrm_t) * m_cuphyPucchStatPrms.nMaxCellsPerSlot;
      pDynDescrAlignBytes[PUCCH_CELL_INFO] = alignof(cuphyPucchCellPrm_t);
 
-     cuphyStatus_t status = cuphyPucchF0RxGetDescrInfo(&pDynDescrSizeBytes[PUCCH_F0_Rx],
-                                                       &pDynDescrAlignBytes[PUCCH_F0_Rx]);
+     cuphyStatus_t status = cuphyPucchF0RxGetDescrInfo(m_nF0MaxGrps,
+                                                        &pDynDescrSizeBytes[PUCCH_F0_Rx],
+                                                        &pDynDescrAlignBytes[PUCCH_F0_Rx]);
      if(CUPHY_STATUS_SUCCESS != status)
      {
          throw cuphy::cuphy_fn_exception(status, "cuphyPucchF0RxGetDescrInfo()");
      }
 
-     status = cuphyPucchF1RxGetDescrInfo(&pDynDescrSizeBytes[PUCCH_F1_Rx],
-                                         &pDynDescrAlignBytes[PUCCH_F1_Rx]);
+     status = cuphyPucchF1RxGetDescrInfo(m_nF1MaxGrps,
+                                        &pDynDescrSizeBytes[PUCCH_F1_Rx],
+                                        &pDynDescrAlignBytes[PUCCH_F1_Rx]);
      if(CUPHY_STATUS_SUCCESS != status)
      {
          throw cuphy::cuphy_fn_exception(status, "cuphyPucchF1RxGetDescrInfo()");
      }
 
-     status = cuphyPucchF2RxGetDescrInfo(&pDynDescrSizeBytes[PUCCH_F2_RX],
-                                         &pDynDescrAlignBytes[PUCCH_F2_RX]);
+     status = cuphyPucchF2RxGetDescrInfo(m_nF2MaxUcis,
+                                        &pDynDescrSizeBytes[PUCCH_F2_RX],
+                                        &pDynDescrAlignBytes[PUCCH_F2_RX]);
      if(CUPHY_STATUS_SUCCESS != status)
      {
          throw cuphy::cuphy_fn_exception(status, "cuphyPucchF2RxGetDescrInfo()");
      }
 
-     status = cuphyPucchF3RxGetDescrInfo(&pDynDescrSizeBytes[PUCCH_F3_RX],
-                                         &pDynDescrAlignBytes[PUCCH_F3_RX]);
+     status = cuphyPucchF3RxGetDescrInfo(m_nF3MaxUcis,
+                                        &pDynDescrSizeBytes[PUCCH_F3_RX],
+                                        &pDynDescrAlignBytes[PUCCH_F3_RX]);
      if(CUPHY_STATUS_SUCCESS != status)
      {
          throw cuphy::cuphy_fn_exception(status, "cuphyPucchF3RxGetDescrInfo()");
      }
 
-     status = cuphyPucchF234UciSegGetDescrInfo(&pDynDescrSizeBytes[PUCCH_F234_UCI_SEG],
+     status = cuphyPucchF234UciSegGetDescrInfo(m_nF2MaxUcis, m_nF3MaxUcis,
+                                               &pDynDescrSizeBytes[PUCCH_F234_UCI_SEG],
                                                &pDynDescrAlignBytes[PUCCH_F234_UCI_SEG]);
      if(CUPHY_STATUS_SUCCESS != status)
      {
@@ -1654,31 +1672,31 @@ cuphyStatus_t PucchRx::run()
 
  void PucchRx::createComponents()
  {
-     cuphyStatus_t status = cuphyCreatePucchF0Rx(&m_pucchF0RxHndl, m_cuStream);
+     cuphyStatus_t status = cuphyCreatePucchF0Rx(&m_pucchF0RxHndl, m_nF0MaxGrps, m_cuStream);
      if(CUPHY_STATUS_SUCCESS != status)
      {
          throw cuphy::cuphy_fn_exception(status, "cuphyCreatePucchF0Rx()");
      }
 
-     status = cuphyCreatePucchF1Rx(&m_pucchF1RxHndl, m_cuStream);
+     status = cuphyCreatePucchF1Rx(&m_pucchF1RxHndl, m_nF1MaxGrps, m_cuStream);
      if(CUPHY_STATUS_SUCCESS != status)
      {
          throw cuphy::cuphy_fn_exception(status, "cuphyCreatePucchF1Rx()");
      }
 
-     status = cuphyCreatePucchF2Rx(&m_pucchF2RxHndl, m_cuStream);
+     status = cuphyCreatePucchF2Rx(&m_pucchF2RxHndl, m_nF2MaxUcis, m_cuStream);
      if(CUPHY_STATUS_SUCCESS != status)
      {
          throw cuphy::cuphy_fn_exception(status, "cuphyCreatePucchF2Rx()");
      }
 
-     status = cuphyCreatePucchF3Rx(&m_pucchF3RxHndl, m_cuStream);
+     status = cuphyCreatePucchF3Rx(&m_pucchF3RxHndl, m_nF3MaxUcis, m_cuStream);
      if(CUPHY_STATUS_SUCCESS != status)
      {
          throw cuphy::cuphy_fn_exception(status, "cuphyCreatePucchF3Rx()");
      }
 
-     status = cuphyCreatePucchF234UciSeg(&m_pucchF234UciSegHndl);
+     status = cuphyCreatePucchF234UciSeg(&m_pucchF234UciSegHndl, m_nF2MaxUcis, m_nF3MaxUcis);
      if(CUPHY_STATUS_SUCCESS != status)
      {
          throw cuphy::cuphy_fn_exception(status, "cuphyCreatePucchF234UciSeg()");

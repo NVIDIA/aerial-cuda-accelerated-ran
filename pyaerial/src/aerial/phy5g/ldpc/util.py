@@ -23,6 +23,7 @@ from typing import Tuple
 import numpy as np
 
 from aerial.phy5g.config import PdschConfig
+from aerial.phy5g.config import PuschConfig
 from aerial import pycuphy
 
 
@@ -44,6 +45,28 @@ __all__ = [
     "get_pdsch_config_attrs",
     "get_pdsch_tb_sizes"
 ]
+
+
+def get_pusch_rate_match_lengths(pusch_config: PuschConfig) -> List[int]:
+    """Return the number of rate-matched bits per UE for Type-1 PUSCH DMRS.
+
+    With one CDM group without data, half of the REs in each DMRS symbol
+    carry data. Count only symbols within the scheduled PUSCH allocation.
+
+    Args:
+        pusch_config (PuschConfig): Resource allocation and UE configurations.
+
+    Returns:
+        List[int]: Number of coded data bits per UE, including data on DMRS symbols.
+    """
+    dmrs_syms = np.asarray(pusch_config.dmrs_syms[
+        pusch_config.start_sym:pusch_config.start_sym + pusch_config.num_symbols
+    ])
+    data_re_per_prb = 12 * int(np.count_nonzero(dmrs_syms == 0))
+    if pusch_config.num_dmrs_cdm_grps_no_data == 1:
+        data_re_per_prb += 6 * int(np.count_nonzero(dmrs_syms))
+    return [data_re_per_prb * int(pusch_config.num_prbs) * int(ue.mod_order) * int(ue.layers)
+            for ue in pusch_config.ue_configs]
 
 
 def get_mcs(mcs: int, table_idx: int = 2) -> Tuple[int, float]:

@@ -18,11 +18,13 @@
 #include "scf_5g_fapi_phy.hpp"
 #include "scf_5g_fapi_config_decode.hpp"
 #include "aerial/casts/casts.hpp"
+#include "cuphydriver_api.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <numeric>
+#include <utility>
 
 #define TAG (NVLOG_TAG_BASE_SCF_L2_ADAPTER + 3) // "SCF.PHY"
 
@@ -65,8 +67,10 @@ void phy::on_config_request_offload(int32_t cell_id, nv::phy_mac_msg_desc& msg)
         }
 
         update_cells_stats(cell_id);
+        MemtraceDisableScope md;
         // Shared with the serial reconfig path; see scf_5g_fapi_config_decode.hpp.
-        const bool dbt_pdu_present = decode_reconfig_tlvs(*config_request, cell_update_config);
+        std::vector<const scf_fapi_tl_t*> dbt_tlvs;
+        const bool dbt_pdu_present = decode_reconfig_tlvs(*config_request, cell_update_config, &dbt_tlvs);
 
         if (phyDriver.l1_phy_cell_id_mismatch(cell_id, cell_update_config.cell_config_.phy_cell_id))
         {
@@ -77,23 +81,17 @@ void phy::on_config_request_offload(int32_t cell_id, nv::phy_mac_msg_desc& msg)
             return;
         }
 
+        update_phy_driver_info_reconfig(phyDriver, cell_id);
         if (dbt_pdu_present)
         {
-            if (msg.data_pool == NV_IPC_MEMPOOL_CPU_LARGE && msg.data_buf != nullptr && phy_module().bf_enabled())
-            {
-                const int ret = update_dbt_pdu_table_ptr(cell_id, msg.data_buf);
-                if (ret != 0) {
-                    NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: Failed to store DBT PDU for cell_id={} in CONFIGURED state", func, cell_id);
-                }
-            }
-            else
-            {
-                NVLOGW_FMT(TAG, "{}: Beamforming not enabled or invalid buffer for DBT PDU in CONFIGURED state", func);
+            const uint8_t dbt_error = capture_reconfig_dbt(
+                cell_id, msg.data_pool, msg.data_buf, msg.data_len, dbt_tlvs);
+            if (dbt_error != SCF_ERROR_CODE_MSG_OK) {
+                send_cell_config_response(cell_id, dbt_error);
+                phyDriver.l1_unlock_update_cell_config_mutex();
+                return;
             }
         }
-
-        update_phy_driver_info_reconfig(phyDriver, cell_id);
-        MemtraceDisableScope md;
         // Single caller-runs entry: it branches internally on active cells -- when others
         // are running it drives the staged slot-boundary PRACH handover (non-disruptive),
         // otherwise the synchronous in-place swap. The active? decision now lives in the
@@ -139,6 +137,18 @@ void phy::on_config_request_offload(int32_t cell_id, nv::phy_mac_msg_desc& msg)
         }
         if (error_code == SCF_ERROR_CODE_MSG_OK)
         {
+            auto& cfg = phy_module().config_options();
+            if (l1_install_cplane_cell(phyDriver.get_driver(),
+                                       static_cast<uint16_t>(cell_id),
+                                       cfg.bf_enabled,
+                                       cfg.precoding_enabled) != 0)
+            {
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: l1_install_cplane_cell failed for cell_id={}", func, cell_id);
+                error_code = SCF_ERROR_CODE_MSG_INVALID_CONFIG;
+            }
+        }
+        if (error_code == SCF_ERROR_CODE_MSG_OK)
+        {
             state = fapi_state_t::FAPI_STATE_CONFIGURED;
         }
 
@@ -153,50 +163,13 @@ void phy::on_config_request_offload(int32_t cell_id, nv::phy_mac_msg_desc& msg)
         }
 
         phy_module().transport_wrapper().set_cell_configured(cell_id);
-        auto& config = phy_module().config_options();
-        if (config.duplicateConfigAllCells && !first_config_req && phyDriver.driver_exist()) {
-            first_config_req = true;
-            auto& instances = phy_module().PHY_instances();
-            // Publish the configured cell count so print_cell_stats() iterates
-            // every fanned-out cell, matching the serial CONFIG path.
-            total_cell_num = phyDriver.l1_get_cell_group_num();
-            const uint32_t cell_group_num = total_cell_num;
-            NVLOGI_FMT(TAG, "{}: duplicateConfigAllCells copying CONFIG from cell_id={} to {} cells",
-                       func, cell_id, cell_group_num);
-            for (uint32_t i = 0; i < cell_group_num; i++) {
-                auto& phy = instances[i];
-                if (static_cast<int32_t>(i) == cell_id) {
-                    continue;
-                }
-                auto& instance = reinterpret_cast<scf_5g_fapi::phy&>(phy.get());
-                instance.copy_phy_configs_from(phy_config);
-                instance.copy_csi2_maps_from(nCsi2Maps, csi2MapCpuBuffer.get(), csi2MapParamsCpuBuffer.get());
-                instance.phy_config.cell_config_.phy_cell_id = fake_phy_cell_id[i];
-                instance.phy_config.cell_config_.carrier_idx = static_cast<int32_t>(i);
-                instance.create_cell_configs();
-                instance.copy_precoding_configs_to(static_cast<int32_t>(i));
-                // Update the FH
-                instance.update_dbt_pdu_table_ptr(instance.phy_config.cell_config_.carrier_idx , this->dbt_pdu_table_ptr);
-                // Clear the dbt_pdu_table_ptr for the instance cell - No FH storing
-                instance.update_dbt_pdu_table_ptr(instance.phy_config.cell_config_.carrier_idx, nullptr);
-                instance.update_cell_state(fapi_state_t::FAPI_STATE_CONFIGURED);
-                phy_module().transport_wrapper().set_cell_configured(i);
-            }
-            update_dbt_pdu_table_ptr(phy_config.cell_config_.carrier_idx, nullptr);
-        }
+        const bool all_installed = fan_out_duplicate_config(phyDriver, cell_id);
 
-        if (phy_module().transport_wrapper().get_all_cells_configured()) {
+        if (all_installed && phy_module().transport_wrapper().get_all_cells_configured()) {
             memfoot_global_print_all();
-
-            if (l1_init_cplane_generator(phyDriver.get_driver(),
-                                         config.bf_enabled,
-                                         config.precoding_enabled) != 0) {
-                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "l1_init_cplane_generator failed");
-                return false;
-            }
             phy_module().set_all_cells_configured(true);
         }
-        return true;
+        return all_installed;
     };
 
     NVLOGI_FMT(TAG,
@@ -243,6 +216,37 @@ void phy::on_cell_start_request_offload(int32_t cell_id)
     }
 
     nv::PHYDriverProxy& phyDriver = nv::PHYDriverProxy::getInstance();
+#ifdef ENABLE_FAPI_STORE_REPLAY
+    // Reinstall before Cell::start(). A CONFIG/OAM arm only sets the pending bit;
+    // the SLOT.indication publish can land behind this START on nonslot_lp, and
+    // sends then skip C-plane until that publish runs.
+    const phydriver_handle driver = phyDriver.get_driver();
+    if (l1_cplane_replace_pending(driver) != 0ULL)
+    {
+        if (!std::in_range<uint16_t>(cell_id)) [[unlikely]]
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "{}: cell_id={} out of range for C-plane reinstall", __FUNCTION__, cell_id);
+            send_error_indication(SCF_FAPI_START_REQUEST, SCF_ERROR_CODE_MSG_INVALID_CONFIG, 0, 0);
+            return;
+        }
+        const int reinstall_rc = l1_try_reinstall_cplane_cell(driver, static_cast<uint16_t>(cell_id));
+        if (reinstall_rc == L1_CPLANE_REPLACE_BUSY)
+        {
+            // The pending bit stays set; the next SLOT.indication publish retries.
+            NVLOGI_FMT(TAG, "{}: C-plane reinstall busy before START cell_id={}, deferring to publish",
+                       __FUNCTION__, cell_id);
+        }
+        else if (reinstall_rc != 0)
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "{}: C-plane reinstall before START failed cell_id={} rc={}",
+                       __FUNCTION__, cell_id, reinstall_rc);
+            send_error_indication(SCF_FAPI_START_REQUEST, SCF_ERROR_CODE_MSG_INVALID_CONFIG, 0, 0);
+            return;
+        }
+    }
+#endif
     phyDriver.l1_cell_start(phy_config.cell_config_.phy_cell_id);
     phy_module().send_call_backs();
 
@@ -305,6 +309,9 @@ void phy::on_cell_start_request_offload(int32_t cell_id)
     state = fapi_state_t::FAPI_STATE_RUNNING;
     phy_module().transport(cell_id).set_started_cells_mask(cell_id, true);
 #ifdef ENABLE_L2_SLT_RSP
+    // Set before staging so the store path sees the bit for the cell's first slot message.
+    phy_module().set_ulpi_a_cell(static_cast<uint16_t>(phy_config.cell_config_.carrier_idx),
+                                 phyDriver.getMPlaneConfig(phy_config.cell_config_.carrier_idx).ulpi_flags != ULPI_FLAGS_DISABLED);
     phy_module().stage_cell_started(static_cast<uint16_t>(phy_config.cell_config_.carrier_idx));
 #endif
 }

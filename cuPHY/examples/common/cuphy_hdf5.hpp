@@ -648,14 +648,14 @@ inline void read_ue_pars_from_file(cuphyPdschUePrm_t* pdsch_ue_params,
 /**
  * @brief Compute target code rate for downlink based on the appropriate
  *        Modulation and Coding Scheme (MCS) table Id and index.
- * @param[in] mcs_table_index: MCS table Id. Values  [0, 3); tb_pars.mcsTableIndex starts from 1.
+ * @param[in] mcs_table_index: MCS table Id. Values [0, 4); cw_pars.mcsTableIndex is 0-based.
  * @param[in] mcs_index: MCS index within the mcs_table_index table.
  * @return code rate
  */
 inline uint16_t derive_pdsch_target_code_rate(uint32_t mcs_table_index, uint32_t mcs_index) {
 
 
-    float pdsch_code_rate_mcs_table[3][29] = {
+    float pdsch_code_rate_mcs_table[4][29] = {
         /* MCS index Table 1 for PDSCH */
         {120, 157, 193, 251, 308, 379, 449, 526, 602, 679, /* end of Qm=2 */
          340, 378, 434, 490, 553, 616, 658, /* end of Qm=4 */
@@ -670,10 +670,18 @@ inline uint16_t derive_pdsch_target_code_rate(uint32_t mcs_table_index, uint32_t
         /* MCS index Table 3 for PDSCH */
         {30, 40, 50, 64, 78, 99, 120, 157, 193, 251, 308, 379, 449, 526, 602, /* end of Qm=2 */
          340, 378, 434, 490, 553, 616, /* end of Qm=4 */
-         438, 466, 517, 567, 616, 666, 719, 772} /* end of Qm=6 */
+         438, 466, 517, 567, 616, 666, 719, 772}, /* end of Qm=6 */
+
+        /* MCS index Table 4 for PDSCH (TS 38.214 Table 5.1.3.1-4, 1024-QAM; MCS 27-28 reserved) */
+        {120, 193, 449, /* end of Qm=2 */
+         378, 490, 616, /* end of Qm=4 */
+         466, 517, 567, 616, 666, 719, 772, 822, 873, /* end of Qm=6 */
+         682.5, 711, 754, 797, 841, 885, 916.5, 948, /* end of Qm=8 */
+         805.5, 853, 900.5, 948, /* end of Qm=10 */
+         0, 0}
         };
 
-    if ((mcs_table_index >= 3) || (mcs_index >= 29)) {
+    if ((mcs_table_index >= 4) || (mcs_index >= 29)) {
         throw std::runtime_error("Invalid MCS index.");
     }
     return  (pdsch_code_rate_mcs_table[mcs_table_index][mcs_index] * 10);
@@ -682,19 +690,20 @@ inline uint16_t derive_pdsch_target_code_rate(uint32_t mcs_table_index, uint32_t
 /**
  * @brief Compute modulation order Qm for downlink based on the appropriate
  *        Modulation and Coding Scheme (MCS) table Id and index.
- * @param[in] mcs_table_index: MCS table Id. Values  [0, 3); tb_pars.mcsTableIndex starts from 1.
+ * @param[in] mcs_table_index: MCS table Id. Values [0, 4); cw_pars.mcsTableIndex is 0-based.
  * @param[in] mcs_index: MCS index within the mcs_table_index table.
  * @return modulation order
  */
 inline int derive_pdsch_modulation_order(uint32_t mcs_table_index, uint32_t mcs_index) {
 
-    /* MCS index Tables 1 to 3 for PDSCH */
-    uint32_t pdsch_qm_mcs_table[3][29] = {
+    /* MCS index Tables 1 to 4 for PDSCH (table 4 = TS 38.214 Table 5.1.3.1-4) */
+    uint32_t pdsch_qm_mcs_table[4][29] = {
         {2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6},
         {2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6, 6, 6, 6, 8, 8, 8, 8, 8, 8, 8, 8, 0},
-        {2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6, 6, 6}
+        {2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6, 6, 6},
+        {2, 2, 2, 4, 4, 4, 6, 6, 6, 6, 6, 6, 6, 6, 6, 8, 8, 8, 8, 8, 8, 8, 8, 10, 10, 10, 10, 0, 0}
     };
-    if ((mcs_table_index >= 3) || (mcs_index >= 29)) {
+    if ((mcs_table_index >= 4) || (mcs_index >= 29)) {
         throw std::runtime_error("Invalid MCS index.");
     }
     return  pdsch_qm_mcs_table[mcs_table_index][mcs_index];

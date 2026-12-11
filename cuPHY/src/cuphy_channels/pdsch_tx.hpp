@@ -25,9 +25,11 @@
 #include "hdf5hpp.hpp"
 #include "pdsch_dmrs/pdsch_dmrs.hpp"
 #include "util.hpp"
+#include <array>
 #include <iostream>
 #include <cstdlib>
 #include <string>
+#include <vector>
 #include "empty_kernels.hpp"
 
 #define PDSCH_USE_BATCHED_MEMCPY 1 // Enables batches async memcpy along with a static parameter field.  Set to 0, to disable just this specific batched memcpy.
@@ -215,11 +217,52 @@ private:
     struct testDescr_sz<32> arg_32B;
     struct testDescr_sz<48> arg_48B;
 
-    // Parameters for delay kernel launched before PDSCH-run GPU work in cuphyPdschPipelineMode_t::PDSCH_POST_FEC_PROCESSING mode
+    // Artificial accelerator delay used before PDSCH-run GPU work in
+    // cuphyPdschPipelineMode_t::PDSCH_POST_FEC_PROCESSING mode.
     void* delayKernelParams[1]{};
     CUDA_KERNEL_NODE_PARAMS m_delayKernelParamsDriver;
+    CUgraphNode m_delayNode{};
 
     static constexpr int BITS_PER_U32 = sizeof(uint32_t) * 8; // in bits
+
+    // Padding in the CRC output buffer (d_code_blocks): prepareCRCMultipleCells rounds each TB's
+    // base offset up to TB_OUTPUT_ALIGNMENT_WORDS, so every TB starts 16-byte (uint4) aligned, which
+    // is required by the TB kernel's partitionEligible path. The TB/CB CRC kernels and the LDPC
+    // encoder locate each TB at that offset; no kernel reads or writes the gaps.
+    //
+    //   d_code_blocks: | TB0 | pad | TB1 | pad | TB2 |
+    static constexpr uint32_t TB_OUTPUT_ALIGNMENT_WORDS = 4; // same as crc::PDSCH_TB_WORDS_PER_THREAD
+
+    // Per-CB stride in words; the LDPC encoder needs each CB word-aligned.
+    static constexpr uint32_t cbOutputWords(uint32_t K)
+    {
+        return (K + BITS_PER_U32 - 1) / BITS_PER_U32;
+    }
+
+    // Per-TB stride in words (including padding). Every site that sizes or indexes d_code_blocks
+    // per TB must call this func, so they all agree on the padding: per_cell_CRC_output_bytes,
+    // crcOutputWordOffset and refCheckCRCMultipleCells.
+    static constexpr uint32_t paddedTbOutputWords(uint32_t K, uint32_t numCBs)
+    {
+        return round_up_to_next_cexp<uint32_t>(cbOutputWords(K) * numCBs, TB_OUTPUT_ALIGNMENT_WORDS);
+    }
+
+    // Compile-time check that each TB is aligned to TB_OUTPUT_ALIGNMENT_WORDS in the CRC output buffer.
+    static constexpr bool crcOutputStepIsGroupAligned()
+    {
+        for(uint32_t K = 1; K <= CUPHY_LDPC_BG1_INFO_NODES * CUPHY_LDPC_MAX_LIFTING_SIZE; ++K) {
+            // numCBs stops at TB_OUTPUT_ALIGNMENT_WORDS because for a fixed K the padding
+            // depends only on numCBs mod TB_OUTPUT_ALIGNMENT_WORDS.
+            for(uint32_t numCBs = 1; numCBs <= TB_OUTPUT_ALIGNMENT_WORDS; ++numCBs) {
+                const uint32_t unpaddedWords = cbOutputWords(K) * numCBs;
+                const uint32_t paddedWords   = paddedTbOutputWords(K, numCBs);
+                if(paddedWords % TB_OUTPUT_ALIGNMENT_WORDS != 0) { return false; }
+                if(paddedWords < unpaddedWords) { return false; }
+                if(paddedWords - unpaddedWords >= TB_OUTPUT_ALIGNMENT_WORDS) { return false; }
+            }
+        }
+        return true;
+    }
 
     //DL Pipeline is driven by HDF5 input or h_pipeline_input_bytes if no HDF5 file is available
     std::string hdf5_filename;
@@ -257,6 +300,7 @@ private:
 
     uint32_t prev_first_unused_ldpc_node;
     bool prev_had_CSIRS_params;
+    bool prev_had_cells_in_TM;
     bool rev_bit_order; //Should be set to true in E2E
 
     // Vector (one element per TB) of the number of parity nodes the LDPC encoder should compute.
@@ -326,10 +370,8 @@ private:
     cuphy::unique_device_ptr<uint32_t> d_TB_CRCs; // standalone TB-CRCs
     cuphy::unique_device_ptr<uint8_t>  d_code_blocks; // CRC output consumed by LDPC encoder
     PdschPerTbParams* d_tbPrmsArray;
-    cuphy::unique_device_ptr<uint32_t> d_crc_workspace;
 
     //Moved vectors used only in prepareCRC and prepareCRCMultipleCells to avoid alloc/dealloc cost during setup
-    std::vector<uint32_t> total_CB_byte_sizes; // first num_TBs elements used
     std::vector<uint32_t> CB_data_byte_sizes;  // first num_TBs elements used per setup. number of data bytes per CB (i.e, prior to CRC attachment and filler bits)
     std::vector<int>      tb_size;            // in bits; first num_TBs elements used
     std::vector<int>      padding_bytes;      // first num_TBs elements used.
@@ -350,7 +392,6 @@ private:
     std::vector<int> per_cell_crc_h_in_tensor_bytes;
     std::vector<int> per_cell_crc_h_in_tensor_bytes_offset;
 
-    size_t max_per_cell_crc_workspace_elements;
     size_t max_per_cell_CB_CRCs_elements;
     size_t max_per_cell_code_blocks_bytes;
 
@@ -360,16 +401,13 @@ private:
     int cell_group_crc_h_in_tensor_bytes;
     uint32_t cell_group_CRC_output_bytes;
 
-    cuphy::tensor_ref cell_group_crc_d_in_tensor_ref;
 
     std::vector<uint32_t> TB_padded_byte_sizes;
     std::vector<uint32_t> TB_sizes; // tb_size read (in bits)
 
     struct LDPC_batch_info {
         uint32_t signature; // LDPC signature of all TBs in this batch
-        uint16_t num_TBs;    // number of TBs in this batch; they will be processed by a single kernel
-        uint8_t TB_idxs[PDSCH_MAX_UES_PER_CELL_GROUP]; //the TBs indices from the cell group included in the batch; first num_TBs elements are valid.
-        //FIXME need to revisit design as we scale. Also, added runtime check if we have more than 256 UEs and thus data type should change to uint16_t
+        std::vector<uint16_t> TB_idxs; // cell-group TB indices processed by a single kernel
     };
 
     uint32_t total_LDPC_kernel_configs; // in a cell group
@@ -419,6 +457,16 @@ private:
     size_t rm_allocated_workspace_size;
 
     bool has_cells_in_TM; // at least one cell in cell group is in testing mode if set
+
+    // Who word-aligns and bit-reverses the CRC input, for TBs that are not in testing mode.
+    // true:  the CRC kernels do it, reading the caller's byte-aligned payload. The prepare kernel
+    //        then only has to cover the testing-mode TBs.
+    // false is not supported and the PdschTx constructor rejects it. We introduce this flag to
+    // ensure consistency between pdsch crc function call sites.
+    // The two sites below must agree:
+    //   prepareCRC_step2MultipleCells() prepareTestModelTbsOnly argument
+    //   setupCRCMultipleCells()         inputIsBitRev argument
+    inline static constexpr bool CRC_KERNELS_ALIGN_NON_TM_TBS = true;
 
     // DMRS
     PdschDmrsParams* h_dmrs_params;

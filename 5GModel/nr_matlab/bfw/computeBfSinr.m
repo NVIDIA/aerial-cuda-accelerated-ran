@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -23,7 +23,7 @@ noiseEnergy_linear = 10^(noiseEnergy_dB / 10);
 nRxAnt = bfwPdu.gnbAntIdxEnd(1) - bfwPdu.gnbAntIdxStart(1) + 1;
 
 nUes = bfwPdu.nUes;
-RNTI = bfwPdu.RNTI;
+srsChestBufferIndex = bfwPdu.srsChestBufferIndex;
 
 numOfUeAnt = bfwPdu.numOfUeAnt;
 nBfLayers  = sum(bfwPdu.numOfUeAnt);
@@ -57,7 +57,7 @@ for prbGrpIdx = 0 : (nPrbGrp - 1)
     for ueIdx = 0 : (nUes - 1)
         for i = 0 : (numOfUeAnt(ueIdx + 1) - 1)
             
-            chEstBufIdx  =  RNTI(ueIdx + 1)-1;
+            chEstBufIdx  =  srsChestBufferIndex(ueIdx + 1);
             ueAntIdx     =  ueAntIdxs(i + 1, ueIdx + 1);
 
             % use the closest valid SRS chEst on an unestimated PRB

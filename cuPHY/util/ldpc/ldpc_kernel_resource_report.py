@@ -21,7 +21,7 @@ LDPC decoder kernel R/S/L (REG/STACK/LOCAL) resource report.
 For every accessory-capable decoder kernel it prints REG/STACK/LOCAL per GPU
 arch, for the two variants that live in the SAME build:
 
-    noET    the `_no_accessories` (ET-compiled-out / lean) kernel
+    noET    the `_core` (ET-compiled-out) kernel
     ET-on   the accessory kernel (ET compiled in)
 
 So a single `.so` already shows the ET cost per kernel -- no GPU, fully offline
@@ -31,7 +31,7 @@ either run this twice (build A, build B) and diff the two outputs, or pass
 one shot (the git-worktree pattern for agents). A genuinely pre-ET baseline
 simply shows `-` under PreMR-noET.
 
-Accessory pairs are auto-discovered (every `*_no_accessories` symbol implies a
+Accessory pairs are auto-discovered (every `*_core` symbol implies a
 pair), so new kernels appear automatically.
 
 This tool reports static resource usage only. To see which algo the
@@ -68,7 +68,7 @@ SO_REL = "cuPHY/src/cuphy/libcuphy_ldpc.so"
 RES_RE  = re.compile(r'(REG|STACK|LOCAL):(\d+)')
 ARCH_RE = re.compile(r'arch = (sm_\d+)')
 FUNC_RE = re.compile(r'\s*Function (\S+):')
-SUFFIX  = "_no_accessories"
+SUFFIX  = "_core"
 
 
 def default_so() -> Path | None:
@@ -136,7 +136,7 @@ def main() -> None:
     mr = parse(dump_text(so))
     pm = parse(dump_text(args.premr)) if args.premr else None
 
-    # Auto-discover accessory pairs: any *_no_accessories symbol.
+    # Auto-discover accessory pairs: any *_core symbol.
     bases = sorted({n[:-len(SUFFIX)] for (a, n) in mr if n.endswith(SUFFIX)})
     if not bases:
         raise SystemExit(f"No *{SUFFIX} kernels found in {so} -- is this libcuphy_ldpc.so, "

@@ -48,14 +48,7 @@ PhyPdcchAggr::PhyPdcchAggr(
     cuphyMf.init(_pdh, std::string("cuphyPdcchTx"), 0);
 
     channel_type = ch;
-    if (channel_type == slot_command_api::channel_type::PDCCH_DL)
-        channel_name.assign("PDCCH_DL");
-    else if (channel_type == slot_command_api::channel_type::PDCCH_UL)
-        channel_name.assign("PDCCH_UL");
-    else {
-        channel_name.assign("ERR_CHANNEL");
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: Error channel type: {}", __FUNCTION__, +channel_type);
-    }
+    channel_name.assign("PDCCH_DL");
 
     std::memset(&static_params, 0, sizeof(cuphyPdcchStatPrms_t));
     static_params.pOutInfo = &cuphy_tracker;
@@ -160,12 +153,7 @@ int PhyPdcchAggr::createPhyObj()
 
 slot_command_api::pdcch_group_params* PhyPdcchAggr::getDynParams()
 {
-    if(channel_type == slot_command_api::channel_type::PDCCH_DL || channel_type == slot_command_api::channel_type::PDCCH_UL)
-        return aggr_slot_params->cgcmd->pdcch.get();
-    else {
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: Error channel type: {}", __FUNCTION__, +channel_type);
-        return nullptr;
-    }
+    return aggr_slot_params->cgcmd->pdcch.get();
 }
 
 int PhyPdcchAggr::setup(const std::vector<Cell *> &aggr_cell_list, const std::vector<DLOutputBuffer *> &aggr_dlbuf)
@@ -189,14 +177,25 @@ int PhyPdcchAggr::setup(const std::vector<Cell *> &aggr_cell_list, const std::ve
     //NVLOGI_FMT(TAG, "PhyPdcchAggr::setup - nCoresets {} nDci {}",dyn_params.nCoresets,dyn_params.nDci);
 
     for(int idx_cs = 0; idx_cs < dyn_params.nCoresets; idx_cs++) {
+        bool found_buf = false;
         for(int idx_buf = 0; idx_buf < aggr_dlbuf.size(); idx_buf++) {
             if(aggr_cell_list[idx_buf]->getPhyId() == params->phy_cell_index_list[idx_cs]) {
                 params->csets_group.csets[idx_cs].slotBufferIdx = idx_buf;
                 //NVLOGI_FMT(TAG, "PhyPdcchAggr::setup - slotBufferIdx,idx_buf {} idx_cs {} PCI {} DLBuffer {} ",
                     //idx_buf, idx_cs, aggr_cell_list[idx_buf]->getPhyId(), aggr_dlbuf[idx_buf]->getId());
                 NVLOGD_FMT(TAG, "{}:{} PDCCH testModel={}",__func__,__LINE__, params->csets_group.csets[idx_cs].testModel);
+                found_buf = true;
                 break;
             }
+        }
+        if(!found_buf) {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "SFN {}, slot {}: PDCCH coreset {} cell {} has no DL output buffer in the slot map. Will not call cuphyRunPdcchTx().",
+                       static_cast<unsigned>(aggr_slot_params->si->sfn_), static_cast<unsigned>(aggr_slot_params->si->slot_),
+                       idx_cs, params->phy_cell_index_list[idx_cs]);
+            MemtraceDisableScope md;
+            CUDA_DRIVER_CHECK(cuEventRecord(start_setup, s_channel));
+            CUDA_DRIVER_CHECK(cuEventRecord(end_setup, s_channel));
+            return -1;
         }
     }
 

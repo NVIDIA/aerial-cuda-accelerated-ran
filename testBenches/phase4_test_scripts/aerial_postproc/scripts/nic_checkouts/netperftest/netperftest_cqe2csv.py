@@ -120,7 +120,7 @@ def get_cqe_dfs(input_file,only_last_empw):
 
     if(only_last_empw):
         gb = df_summary.groupby(['empw_desired_time','rte_vport','rte_tx_que'])
-        df_summary = df_summary.assign(empw_max_completion_time=gb.empw_completion_time.transform(max))
+        df_summary = df_summary.assign(empw_max_completion_time=gb.empw_completion_time.transform("max"))
         df_summary = df_summary[df_summary.empw_completion_time==df_summary.empw_max_completion_time].reset_index()
         df_summary = df_summary.drop(['index','empw_max_completion_time'], axis=1)
 
@@ -198,21 +198,21 @@ def combine_rx_data(rx_logs,cqe_log=None,pkt_len=1518):
     gb = df_final.groupby('desired_tx_timestamp')
     keep_keys = []
     if(CQE_ENABLED):
-        df_final = df_final.assign(enqueue_start_deadline=gb.enqueue_start_deadline.transform(min))
-        df_final = df_final.assign(enqueue_end_deadline=gb.enqueue_complete_deadline.transform(max))
+        df_final = df_final.assign(enqueue_start_deadline=gb.enqueue_start_deadline.transform("min"))
+        df_final = df_final.assign(enqueue_end_deadline=gb.enqueue_complete_deadline.transform("max"))
         #Note: Original had these separated out, but now treating entire TX section as one section (tx_start_deadline to tx_end_deadline)
-        # df_final = df_final.assign(wait_start_deadline=gb.wait_complete_deadline.transform(min))
-        # df_final = df_final.assign(wait_end_deadline=gb.wait_complete_deadline.transform(max))
-        # df_final = df_final.assign(empw_start_deadline=gb.empw_complete_deadline.transform(min))
-        # df_final = df_final.assign(empw_end_deadline=gb.empw_complete_deadline.transform(max))
-        df_final = df_final.assign(tx_start_deadline=gb.wait_complete_deadline.transform(min))
-        df_final = df_final.assign(tx_end_deadline=gb.empw_complete_deadline.transform(max))
+        # df_final = df_final.assign(wait_start_deadline=gb.wait_complete_deadline.transform("min"))
+        # df_final = df_final.assign(wait_end_deadline=gb.wait_complete_deadline.transform("max"))
+        # df_final = df_final.assign(empw_start_deadline=gb.empw_complete_deadline.transform("min"))
+        # df_final = df_final.assign(empw_end_deadline=gb.empw_complete_deadline.transform("max"))
+        df_final = df_final.assign(tx_start_deadline=gb.wait_complete_deadline.transform("min"))
+        df_final = df_final.assign(tx_end_deadline=gb.empw_complete_deadline.transform("max"))
         keep_keys.extend(['enqueue_start_deadline','enqueue_end_deadline','tx_start_deadline','tx_end_deadline'])
 
-    df_final = df_final.assign(rx_start_deadline=gb.rx_deadline.transform(min))
-    df_final = df_final.assign(rx_end_deadline=gb.rx_deadline.transform(max))
-    df_final = df_final.assign(min_packet_idx=gb.packet_idx.transform(min))
-    df_final = df_final.assign(max_packet_idx=gb.packet_idx.transform(max))
+    df_final = df_final.assign(rx_start_deadline=gb.rx_deadline.transform("min"))
+    df_final = df_final.assign(rx_end_deadline=gb.rx_deadline.transform("max"))
+    df_final = df_final.assign(min_packet_idx=gb.packet_idx.transform("min"))
+    df_final = df_final.assign(max_packet_idx=gb.packet_idx.transform("max"))
     df_final = df_final.assign(num_ques=gb.packet_idx.transform('count') // 2)#Note: Assume we have first/last packet for each TX que
     df_final = df_final.assign(num_packets=df_final.num_ques*(df_final.max_packet_idx+1))#Note: Assumption here is all ques have same number of packets (and max_packet_idx = num_packets-1)
     keep_keys.extend(['burst_idx','desired_tir','rx_start_deadline','rx_end_deadline','num_ques','num_packets'])

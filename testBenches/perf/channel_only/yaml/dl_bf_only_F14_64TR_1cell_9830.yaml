@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# One-cell F14 64TR isolated DL path using the rank-2 BFW TV 9830.
+# dl_bf_only schedules PDSCH + DLBFW and disables all UL execution. The TDD
+# parser still requires a PUSCH anchor TV, but that TV is not scheduled.
+
+config:
+  usecase: F14
+  vector_files:
+    PDSCH:
+      - TVnr_DLMIX_20566_PDSCH_gNB_CUPHY_s6p15.h5
+    PUSCH:
+      - TVnr_ULMIX_6998_PUSCH_gNB_CUPHY_s0p7.h5
+    DLBFW:
+      - TVnr_9830_BFW_gNB_CUPHY_s0.h5
+
+  gpu: 0
+  freq: 1610
+  power: 165
+  start: 1
+  cap: 1
+  slots: 30
+  iterations: 1
+  delay: 10000
+  tdd_pattern: dddsuudddd_mMIMO
+  graph: true
+  dl_bf_only: true
+  # Dedicated MLBF deployment YAML forwarded to cubb_gpu_test_bench as --F.
+  bfw_ml_config: /opt/nvidia/cuBB/cuPHY/config/ml_bfw_config.yaml
+  save_buffers: true
+  enable_ref_check: false # Functionality runners override this; performance runs must keep it disabled.
+  setup_once: false       # Run setup for every pattern instead of reusing pattern 0 descriptors.
+  nsys_use_cuda_sw: true  # nsys --trace cuda-sw legacy trace instead of HES (--nsys_use_cuda_sw)
+
+  prach: false
+  pdcch: false
+  pucch: false
+  ssb: false
+  csirs: false
+  rec_bf: false
+  mac: false
+
+  latency_budget:
+    DLBFW: 300

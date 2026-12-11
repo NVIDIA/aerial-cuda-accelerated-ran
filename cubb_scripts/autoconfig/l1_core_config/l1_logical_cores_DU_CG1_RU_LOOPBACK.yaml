@@ -54,9 +54,9 @@ ul_worker_threads: [2,3]
 dl_worker_threads: [4,5,6]
 l2a_timer_thread: 7
 l2a_message_processing_thread: 8
-l2a_nonslot_lp_thread: 0 #Note: low-priority non-slot worker, co-located on low-priority core
 dl_debug_thread: 9 #Note: set to -1 to disable
 l2a_pcap_capture_thread: 10
+ul_pcap_capture_thread: 10 #Note: UL pcap capture and pcap logger threads; shares the l2a pcap core so it stays off the ru_emulator cores
 
 ##Test Bench Only (testmac)
 tbonly_tm_all_low_priority_threads: 0
@@ -71,7 +71,7 @@ tbonly_re_ul_threads: [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 3
 tbonly_re_ul_srs_threads: []
 tbonly_re_dl_threads: [42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61]
 tbonly_re_all_low_priority_threads: 0
-tbonly_re_dpdk_thread: 0
+tbonly_re_dpdk_thread: 15
 tbonly_re_pdump_client_thread: -1
 
 

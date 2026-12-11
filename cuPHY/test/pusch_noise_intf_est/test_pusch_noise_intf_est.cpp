@@ -402,9 +402,14 @@ static inline void validate_outputs(const TestConfig& cfg, const AllocSet& as, b
     std::vector<float> lw_host(nant * nant * 2, 0.0f);
     const size_t       elems_per_prb = static_cast<size_t>(nant) * nant * 2;
     memcpy_d2h(lw_host.data(), static_cast<const float*>(as.dLwInv.get()) + prb * elems_per_prb, elems_per_prb * sizeof(float));
-    auto at = [&](uint32_t r, uint32_t c) -> std::pair<float, float> {
+    struct LwCmplx
+    {
+        float re;
+        float im;
+    };
+    auto at = [&](uint32_t r, uint32_t c) {
         const size_t idx = (static_cast<size_t>(c) * nant + r) * 2;
-        return {lw_host[idx + 0], lw_host[idx + 1]};
+        return LwCmplx{lw_host[idx + 0], lw_host[idx + 1]};
     };
     if(!expectLwInvComputed)
     {

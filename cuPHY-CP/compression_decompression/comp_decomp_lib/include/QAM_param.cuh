@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -31,6 +31,7 @@ struct QamListParam
         MODCOMP_QAM16 = 2,
         MODCOMP_QAM64 = 3,
         MODCOMP_QAM256 = 4,
+        MODCOMP_QAM1024 = 5,
         MODCOMP_BPSK = 10
     } qamwidth;
 
@@ -76,7 +77,8 @@ struct QamListParam
     // Return the floating point value to use for the shift (Do not use the value for BPSK)
     __host__ __device__ inline float get_shift() const
     {
-        // BPSK = invalid, QPSK = 1/2, QAM16 = 1/4, QAM64 = 1/8. QAM256 = 1/16
+        // BPSK = invalid, QPSK = 1/2, QAM16 = 1/4, QAM64 = 1/8,
+        // QAM256 = 1/16, QAM1024 = 1/32
         union
         {
             uint32_t i;
@@ -90,7 +92,8 @@ struct QamListParam
     // Return the factor to apply to converting from float to a signed int
     __host__ __device__ inline float get_f2i_fact() const
     {
-        // BPSK = 2.0, QPSK = 1.0, QAM16 = 2.0, QAM64 = 4.0, QAM256 = 8.0
+        // BPSK = 2.0, QPSK = 1.0, QAM16 = 2.0, QAM64 = 4.0,
+        // QAM256 = 8.0, QAM1024 = 16.0
         union
         {
             uint32_t i;
@@ -104,7 +107,8 @@ struct QamListParam
     // Return the factor to apply to converting from a signed int to a float
     __host__ __device__ inline float get_i2f_fact() const
     {
-        // BPSK = 0.5, QPSK = 1.0, QAM16 = 0.5, QAM64 = 0.25, QAM256 = 0.125
+        // BPSK = 0.5, QPSK = 1.0, QAM16 = 0.5, QAM64 = 0.25,
+        // QAM256 = 0.125, QAM1024 = 0.0625
         union
         {
             uint32_t i;

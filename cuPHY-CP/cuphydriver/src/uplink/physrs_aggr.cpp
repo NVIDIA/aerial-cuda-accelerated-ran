@@ -18,6 +18,7 @@
 #define TAG (NVLOG_TAG_BASE_CUPHY_DRIVER + 39) // "DRV.SRS"
 
 #include "physrs_aggr.hpp"
+#include <thread>
 #include "cuda_driver_utils/cuda_driver_utils.hpp"
 #include "cuphydriver_api.hpp"
 #include "context.hpp"
@@ -621,6 +622,7 @@ int PhySrsAggr::setup(
                               dyn_params.pCellGrpDynPrm->pUeSrsPrms[k].srsStartPrg,
                               dyn_params.pCellGrpDynPrm->pUeSrsPrms[k].startValidPrg,
                               dyn_params.pCellGrpDynPrm->pUeSrsPrms[k].nValidPrg);
+        chest_reservations_[num_chest_reservations_++] = cv_ptr;
 
         DataOut.pChEstBuffInfo[k].tChEstBuffer.desc  = cv_ptr->getSrsDescr();
         DataOut.pChEstBuffInfo[k].tChEstBuffer.pAddr = cv_ptr->getAddr();
@@ -799,7 +801,39 @@ int PhySrsAggr::validate()
 
 
 
-int PhySrsAggr::callback(const std::array<bool,UL_MAX_CELLS_PER_SLOT>& srs_order_cell_timeout_list)
+bool PhySrsAggr::flushAborted(bool gpu_completed)
+{
+    if(!gpu_completed && getSetupStatus() != CH_SETUP_NOT_DONE)
+    {
+        // A failed event record may leave a previous slot's event intact.
+        // Back off on this error-only path; a timeout never makes reuse safe.
+        setCtx();
+        const auto deadline = Time::nowNs() + std::chrono::milliseconds(2);
+        while(true)
+        {
+            const auto status = cuStreamQuery(s_channel);
+            if(status == CUDA_SUCCESS)
+            {
+                break;
+            }
+            if(status != CUDA_ERROR_NOT_READY || Time::nowNs() >= deadline)
+            {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(10));
+        }
+    }
+
+    // Only undo the reservations this slot actually made. NONE makes them reusable
+    // by SRS without exposing invalid estimates to DL beamforming.
+    for(std::size_t i = 0; i < num_chest_reservations_; ++i)
+        chest_reservations_[i]->setSrsChestBuffState(slot_command_api::SRS_CHEST_BUFF_NONE);
+    num_chest_reservations_ = 0;
+    callback({}, true);
+    return true;
+}
+
+int PhySrsAggr::callback(const std::array<bool,UL_MAX_CELLS_PER_SLOT>& srs_order_cell_timeout_list, bool aborted)
 {
     PhyDriverCtx*                       pdctx    = StaticConversion<PhyDriverCtx>(this->getPhyDriverHandler()).get();
 
@@ -819,17 +853,34 @@ int PhySrsAggr::callback(const std::array<bool,UL_MAX_CELLS_PER_SLOT>& srs_order
 
         auto srs = getDynParams();
 
-        // Notify DataLake that SRS data is ready. This only copies pointers and signals the worker thread.
-        if(pdctx->getDataLake() != nullptr) {
+        // DataLake collects the whole slot and has no timeout filter. Notify only when
+        // reports exist and every active cell is healthy; mixed/all-timeout slots skip
+        // DataLake (FAPI still gets the IND + timeout list below). Avoids data_lake changes.
+        bool srs_datalake_ok = !aborted && (DataOut.pSrsReports != nullptr) && (srs != nullptr);
+        if(srs_datalake_ok)
+        {
+            const int n_cells = srs->cell_grp_info.nCells;
+            srs_datalake_ok = (n_cells > 0);
+            for(int i = 0; i < n_cells; ++i)
+            {
+                const uint16_t dyn = srs->cell_dyn_info[i].cellPrmDynIdx;
+                if(dyn >= srs_order_cell_timeout_list.size() || srs_order_cell_timeout_list[dyn])
+                {
+                    srs_datalake_ok = false;
+                    break;
+                }
+            }
+        }
+        if(pdctx->getDataLake() != nullptr && srs_datalake_ok) {
             pdctx->getDataLake()->notifySrs(aggr_slot_params->si, srs, &DataOut, &static_params);
         }
 
-        // Only for compilation to run pass actual cuphySrsDataOut_t* struct
-        ul_cb.srs_cb_fn(ul_cb.srs_cb_context, msg, *(aggr_slot_params->si), *srs, &DataOut, &static_params, srs_order_cell_timeout_list);
+        ul_cb.srs_cb_fn(ul_cb.srs_cb_context, msg, *si, *srs,
+                         aborted ? nullptr : &DataOut, &static_params, srs_order_cell_timeout_list);
     }
 
     // Dump the SRS memory pools to H5 file if dumping is enabled
-    if (CvSrsChestMemBank != nullptr)
+    if (!aborted && CvSrsChestMemBank != nullptr)
     {
         const uint32_t active_num_cells = static_cast<uint32_t>(dyn_params.pCellGrpDynPrm->nCells);
         CvSrsChestMemBank->getSrsIpcManager()->dump_h5(si->sfn_, si->slot_, active_num_cells);
@@ -1002,6 +1053,8 @@ void PhySrsAggr::updatePhyCellId(uint16_t phyCellId_old,uint16_t phyCellId_new)
 
 int PhySrsAggr::cleanup()
 {
+    submission_.store(Submission::Pending, std::memory_order_relaxed);
+    num_chest_reservations_ = 0;
     PhyChannel::cleanup();
     return 0;
 }

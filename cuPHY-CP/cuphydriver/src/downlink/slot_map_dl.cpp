@@ -21,6 +21,7 @@
 #include "slot_map_dl.hpp"
 #include "context.hpp"
 #include "nvlog_fmt.hpp"
+#include "slot_map_release.hpp"
 
 SlotMapDl::SlotMapDl(phydriver_handle _pdh, uint64_t _id, uint8_t _enableBatchedMemcpy) :
     pdh(_pdh),
@@ -34,7 +35,6 @@ SlotMapDl::SlotMapDl(phydriver_handle _pdh, uint64_t _id, uint8_t _enableBatched
 
     aggr_pdsch = nullptr;
     aggr_pdcch_dl = nullptr;
-    aggr_pdcch_ul = nullptr;
     aggr_pbch = nullptr;
     aggr_csirs = nullptr;
     aggr_dlbfw = nullptr;
@@ -83,9 +83,70 @@ int SlotMapDl::reserve()
     if(atom_active.load() == true)
         return -1;
 
-    atom_active = true;
+    // An error path (timeout, failed enqueue) can let a late signal land after release().
+    // Only such a map is tainted; normal flow does one relaxed load here.
+    const t_ns::rep tainted_at_ns = atom_tainted_at_ns.load(std::memory_order_relaxed);
+    if(tainted_at_ns != 0) [[unlikely]]
+    {
+        // Quarantine: a task late from that error may still signal this map. The pool
+        // moves on to the next map.
+        if(Time::nowNs().count() - tainted_at_ns < kTaintQuarantineNs)
+        {
+            return -1;
+        }
+        NVLOGW_FMT(TAG, "reserve: DL Map {} tainted by an error path (dlc={} uplane_prep={} slot_end={}); counters cleared",
+                   getId(), atom_dlc_done.load(), atom_uplane_prep_done.load(), atom_dl_end_threads.load());
+        // Every per-slot completion signal release() clears: a late one would satisfy this slot's wait.
+        atom_fhcb_done.store(false);
+        for(auto& cell_fhcb_done : atom_cell_fhcb_done)
+        {
+            cell_fhcb_done.store(false);
+        }
+        atom_dlc_done.store(0);
+        atom_uplane_prep_done.store(0);
+        atom_cplane_done_mask.store(0);
+        atom_dl_cplane_start            = 0;
+        atom_dl_end_threads             = 0;
+        atom_dl_channel_end_threads     = 0;
+        atom_dl_gpu_comm_end            = false;
+        atom_dl_comp_end                = false;
+        atom_dl_cpu_door_bell_task_done = false;
+        pdsch_cb_done                   = false;
+        atom_dl_cplane_info_for_uplane_rdy_count.store(0);
+        atom_tainted_at_ns.store(0, std::memory_order_relaxed);
+    }
 
+    atom_active = true;
     return 0;
+}
+
+void SlotMapDl::releaseAfterCplaneBatches()
+{
+    markTainted();
+    // Failed after aggrSetPhy: the caller returns those aggregators to their pools right
+    // away, so a later release here could hand back aggregators another slot now holds.
+    // Release now, as before; reserve() clears any late batch count (map is tainted).
+    if(ownsPhyAggr())
+    {
+        release(DL_MAX_CELLS_PER_SLOT);
+        return;
+    }
+    // Hand the map to its C-plane batches: the bias marks it abandoned on the slot-end
+    // counter, which each batch increments as its last access to the map. Exactly one
+    // operation brings it to fired + bias and releases; no batch touches the map after.
+    const int before = std::atomic_fetch_add(&atom_dl_end_threads, kCplaneAbandonBias);
+    if(before == cplane_batches_fired_)
+    {
+        release(DL_MAX_CELLS_PER_SLOT);
+    }
+}
+
+void SlotMapDl::releaseAbandonedAfterLastBatch(const int count_after)
+{
+    if(count_after == kCplaneAbandonBias + cplane_batches_fired_)
+    {
+        release(DL_MAX_CELLS_PER_SLOT);
+    }
 }
 
 int SlotMapDl::waitCplaneReady(int num_threads) {
@@ -179,6 +240,7 @@ int SlotMapDl::waitDLCDone(int num_dlc_tasks) {
         {
             NVLOGI_FMT(TAG, "waitDLCDone for Map {} is taking more than {} ns (target={} current={})",
                        getId(), (GENERIC_WAIT_THRESHOLD_NS * 2), num_dlc_tasks, atom_dlc_done.load());
+            markTainted();
             return -1;
         }
 
@@ -214,6 +276,7 @@ int SlotMapDl::waitUplanePrepDone(int num_uplane_prep_tasks) {
         {
             NVLOGI_FMT(TAG, "waitUplanePrepDone for Map {} is taking more than {} ns (target={} current={})",
                        getId(), (GENERIC_WAIT_THRESHOLD_NS * 2), num_uplane_prep_tasks, atom_uplane_prep_done.load());
+            markTainted();
             return -1;
         }
 
@@ -223,8 +286,7 @@ int SlotMapDl::waitUplanePrepDone(int num_uplane_prep_tasks) {
 }
 
 int SlotMapDl::addSlotEndTask() {
-    std::atomic_fetch_add(&(atom_dl_end_threads),1);
-    return 0; 
+    return std::atomic_fetch_add(&(atom_dl_end_threads),1) + 1;
 }
 
 int SlotMapDl::addSlotChannelEnd() {
@@ -303,6 +365,7 @@ int SlotMapDl::waitSlotEndTask(int num_tasks) {
         {
             NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Wait Slot End Task for Map {} is taking more than {} ns (target={} current={})",
                        getId(), (GENERIC_WAIT_THRESHOLD_NS * 2), num_tasks, atom_dl_end_threads.load());
+            markTainted();
             return -1;
         }
     } while(atom_dl_end_threads != num_tasks);
@@ -320,6 +383,7 @@ int SlotMapDl::waitSlotChannelEnd(int num_channels) {
         {
             NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Wait Slot Channel End for Map {} is taking more than {} ns (target={} current={})",
                        getId(), (GENERIC_WAIT_THRESHOLD_NS * 2), num_channels, atom_dl_channel_end_threads.load());
+            markTainted();
             return -1;
         }
 
@@ -366,63 +430,60 @@ int SlotMapDl::release(int num_cells)
     if((n_active > 0) && (prev_cells + num_cells < n_active))
         return 0;
 
-    bool dlBfwPrinted = false;
-    if(n_active > 0)
+    const bool cells_present = (n_active > 0);
+    bool       printed       = false;
+    auto       print         = [this] { printTimes(); };
+
+    if(cells_present)
     {
-        printTimes();
-        dlBfwPrinted = true;
-
-        if (aggr_pdsch) {
-            aggr_pdsch->cleanup();
-            aggr_pdsch->release();
-            aggr_pdsch = nullptr;
-        }
-
-        if (aggr_pdcch_dl) {
-            aggr_pdcch_dl->cleanup();
-            aggr_pdcch_dl->release();
-            aggr_pdcch_dl = nullptr;
-        }
-
-        if (aggr_pdcch_ul) {
-            aggr_pdcch_ul->cleanup();
-            aggr_pdcch_ul->release();
-            aggr_pdcch_ul = nullptr;
-        }
-
-        if (aggr_pbch) {
-            aggr_pbch->cleanup();
-            aggr_pbch->release();
-            aggr_pbch = nullptr;
-        }
-
-        if (aggr_csirs) {
-            aggr_csirs->cleanup();
-            aggr_csirs->release();
-            aggr_csirs = nullptr;
-        }
-
-        aggr_dlbuf_list.clear();
-        aggr_cell_list.clear();
-        //aggr_slot_info.clear();
-
-        //Valid for all the channels
-        // for(int idx = 0; idx < aggr_slot_params.size(); idx++)
-        //     aggr_slot_params[idx]->slot_phy_prms.pdsch = nullptr;
-        // aggr_slot_params.clear();
-
-        aggr_slot_params = nullptr;
+        nv::printTimesOnce(printed, print);
     }
 
-    if(aggr_dlbfw){
-        if(!dlBfwPrinted)
-        {
-            printTimes();
-        }
-        aggr_dlbfw->cleanup();
-        aggr_dlbfw->release();
-        aggr_dlbfw = nullptr;
+    // Reported before the releases, while the pointers still say which channels
+    // were attached.
+    if(!cells_present && nv::anyAttached(aggr_pdsch, aggr_pdcch_dl, aggr_pbch, aggr_csirs))
+    {
+        NVLOGW_FMT(TAG,
+                   "SlotMapDl::release: aggregator attached with an empty cell list; releasing anyway:{}{}{}{}",
+                   aggr_pdsch ? " PDSCH" : "",
+                   aggr_pdcch_dl ? " PDCCH" : "",
+                   aggr_pbch ? " PBCH" : "",
+                   aggr_csirs ? " CSI_RS" : "");
     }
+
+    // Released whether or not the slot carried cells, matching aggr_dlbfw below.
+    // Each release keeps its own null check, so hoisting these out of the
+    // cell-count check cannot dereference null; it only adds the case where an
+    // aggregator is attached to a map whose cell list is already empty. That case
+    // is believed unreachable, which is what the warning above is here to verify --
+    // a silent fix would turn a detectable leak into an undetectable one.
+    nv::releaseAttached(aggr_pdsch);
+    nv::releaseAttached(aggr_pdcch_dl);
+    nv::releaseAttached(aggr_pbch);
+    nv::releaseAttached(aggr_csirs);
+
+    // SlotMapDl objects are pooled and recycled. had_ul_dci is written only in the
+    // PDCCH branch of l1_enqueue_phy_work, so a slot with no PDCCH never touches it;
+    // clearing it here stops a stale true from making a later slot's error report
+    // SCF_FAPI_UL_DCI_REQUEST when the slot carried no uplink grant.
+    had_ul_dci = false;
+
+    aggr_dlbuf_list.clear();
+    aggr_cell_list.clear();
+
+    if(aggr_dlbfw)
+    {
+        nv::printTimesOnce(printed, print);
+        // Beamforming weights legitimately arrive on a slot with no downlink cells,
+        // which is why this release was already outside the cell-count check and
+        // why it is not part of the warning above.
+        nv::releaseAttached(aggr_dlbfw);
+    }
+
+    // After the print above, not before: printTimes() reads sfn/slot through this
+    // pointer, and on a weights-only slot that print is the one below rather than
+    // the one at the top of the function.
+    aggr_slot_params = nullptr;
 
     cleanupTimes();
     atom_num_cells = 0;
@@ -447,6 +508,7 @@ int SlotMapDl::release(int num_cells)
     numTasksWaitDl2Tx_      = 0;
     numTasksWaitBufCleanup_ = 0;
     numDlcTasks_            = 0;
+    cplane_batches_fired_   = 0;
     num_dl_cplane_peer_ready_targets_ = 0;
     slotRefTs_            = t_ns{};
     return 0;
@@ -468,14 +530,13 @@ int SlotMapDl::aggrSetCells(Cell* c, slot_command_api::phy_slot_params * _phy_sl
     return 0;
 }
 
-int SlotMapDl::aggrSetPhy(PhyPdschAggr* pdsch, PhyPdcchAggr * pdcch_dl, PhyPdcchAggr * pdcch_ul, PhyPbchAggr * pbch, PhyCsiRsAggr * csirs,PhyDlBfwAggr* dlbfw ,slot_params_aggr * _aggr_slot_params)
+int SlotMapDl::aggrSetPhy(PhyPdschAggr* pdsch, PhyPdcchAggr * pdcch_dl, PhyPbchAggr * pbch, PhyCsiRsAggr * csirs,PhyDlBfwAggr* dlbfw ,slot_params_aggr * _aggr_slot_params)
 {
-    if(pdsch == nullptr && pdcch_dl == nullptr && pdcch_ul == nullptr && pbch == nullptr && csirs == nullptr && dlbfw==nullptr)
+    if(pdsch == nullptr && pdcch_dl == nullptr && pbch == nullptr && csirs == nullptr && dlbfw==nullptr)
         return EINVAL;
 
     aggr_pdsch = pdsch;
     aggr_pdcch_dl = pdcch_dl;
-    aggr_pdcch_ul = pdcch_ul;
     aggr_pbch = pbch;
     aggr_csirs = csirs;
     aggr_dlbfw = dlbfw;
@@ -657,28 +718,6 @@ void SlotMapDl::printTimes()
             Time::NsToUs(timings.end_t_dl_pdcchdl_compl[0] - timings.start_t_dl_pdcchdl_setup[0]).count(),
             timings.start_t_dl_pdcchdl_compl[0].count(), timings.end_t_dl_pdcchdl_compl[0].count(),
             Time::NsToUs(timings.end_t_dl_pdcchdl_compl[0] - timings.start_t_dl_pdcchdl_compl[0]).count()
-        );
-    }
-
-    if (aggr_pdcch_ul != nullptr) {
-        NVLOGI_FMT(TAG, "[PHYDRV] SFN {}.{} Aggr PDCCH UL {:x} Map {} times ===> "
-            "[CPU CUDA Setup] {{ START: {} END: {} DURATION: {} us Setup STATUS: {} }} "
-            "[CPU CUDA Run] {{ START: {} END: {} DURATION: {} us Run STATUS: {} }} "
-            "[GPU Setup] {{ DURATION: {:.2f} us }} "
-            "[GPU Run] {{ DURATION: {:.2f} us }} "
-            "[Max GPU Time] {{ START: {} END: {} DURATION: {} us }} "
-            "[CPU wait GPU Time] {{ START: {} END: {} DURATION: {} us }}",
-            sfn, slot, aggr_pdcch_ul->getId(), getId(),
-            timings.start_t_dl_pdcchul_setup[0].count(), timings.end_t_dl_pdcchul_setup[0].count(),
-            Time::NsToUs(timings.end_t_dl_pdcchul_setup[0] - timings.start_t_dl_pdcchul_setup[0]).count(), +aggr_pdcch_ul->getSetupStatus(),
-            timings.start_t_dl_pdcchul_run[0].count(), timings.end_t_dl_pdcchul_run[0].count(),
-            Time::NsToUs(timings.end_t_dl_pdcchul_run[0] - timings.start_t_dl_pdcchul_run[0]).count(), +aggr_pdcch_ul->getRunStatus(),
-            (aggr_pdcch_ul->getSetupStatus()==CH_SETUP_DONE_NO_ERROR)?aggr_pdcch_ul->getGPUSetupTime():0,
-            (aggr_pdcch_ul->getRunStatus()==CH_RUN_DONE_NO_ERROR)?aggr_pdcch_ul->getGPURunTime():0,
-            timings.start_t_dl_pdcchul_setup[0].count(), timings.end_t_dl_pdcchul_compl[0].count(),
-            Time::NsToUs(timings.end_t_dl_pdcchul_compl[0] - timings.start_t_dl_pdcchul_setup[0]).count(),
-            timings.start_t_dl_pdcchul_compl[0].count(), timings.end_t_dl_pdcchul_compl[0].count(),
-            Time::NsToUs(timings.end_t_dl_pdcchul_compl[0] - timings.start_t_dl_pdcchul_compl[0]).count()
         );
     }
 

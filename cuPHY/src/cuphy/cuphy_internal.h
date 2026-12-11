@@ -157,7 +157,11 @@ CUDA_BOTH_INLINE bool is_set(unsigned int flag, unsigned int mask)
 {
     return (0 != (flag & mask));
 }
-CUDA_BOTH_INLINE unsigned int bit(unsigned int pos) { return (1UL << pos); }
+CUDA_BOTH_INLINE unsigned int bit(unsigned int pos)
+{
+    // Retain the unsigned-long shift before truncating to the result width.
+    return static_cast<unsigned int>(1UL << pos);
+}
 CUDA_BOTH_INLINE unsigned int bit_set(unsigned int pos, unsigned int mask)
 {
     return (mask |= bit(pos));
@@ -167,6 +171,12 @@ template <typename T>
 CUDA_BOTH_INLINE T round_up_to_next(T val, T increment)
 {
     return ((val + (increment - 1)) / increment) * increment;
+}
+
+template <typename T>
+[[nodiscard]] CUDA_BOTH_INLINE T padding_to_next(T val, T increment)
+{
+    return (increment - val % increment) % increment;
 }
 
 template <typename T>

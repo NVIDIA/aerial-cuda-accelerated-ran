@@ -19,6 +19,9 @@
 #define BFW_TX_HPP_INCLUDED_
 #include "cuphy_hdf5.hpp"
 #include <cuda_runtime.h>
+#include <memory>
+
+class IBfwModule;
 
 // enables batched async memcpy in combination with static parameter field
 static constexpr bool BFW_TX_USE_BATCHED_MEMCPY = true;
@@ -29,16 +32,14 @@ struct cuphyBfwTx
 class BfwTx : public cuphyBfwTx
 {
 public:
-    enum DescriptorTypes
-    {
-        BFW_COEF_COMP                    = 0,
-        BFW_COEF_COMP_HET_CFG_UE_GRP_MAP = BFW_COEF_COMP                    + 1,
-        BFW_COEF_COMP_UE_GRP_PRMS        = BFW_COEF_COMP_HET_CFG_UE_GRP_MAP + 1,
-        BFW_COEF_COMP_LAYER_PRMS         = BFW_COEF_COMP_UE_GRP_PRMS        + 1,
-        N_BFW_TX_DESCR_TYPES             = BFW_COEF_COMP_LAYER_PRMS         + 1
-    };
-
-    BfwTx(cuphyBfwStatPrms_t const* pStatPrms, cudaStream_t cuStrm);
+    /**
+     * Construct a BFW transmitter and its selected implementation.
+     *
+     * @param[in] pStatPrms Static BFW parameters.
+     * @param[in] cuStrm CUDA stream used during creation.
+     */
+    BfwTx(cuphyBfwStatPrms_t const* pStatPrms,
+          cudaStream_t cuStrm);
     BfwTx(BfwTx const&)            = delete;
     BfwTx& operator=(BfwTx const&) = delete;
     ~BfwTx();
@@ -47,10 +48,13 @@ public:
 
     [[nodiscard]] cuphyStatus_t setup(cuphyBfwDynPrms_t* pDynPrm);
     [[nodiscard]] cuphyStatus_t run(uint64_t procModeBmsk);
-    void destroyComponents();
-    const void* getMemoryTracker();
+    /** @return Memory-footprint tracker owned by this transmitter. */
+    [[nodiscard]] const void* getMemoryTracker();
 
     // uint32_t processApi(cuphyBfwDynPrms_t* pDynPrm, cuphyPuschRxUeGrpPrms_t* pDrvdUeGrpPrms, uint8_t enableRssiMeasurement);
+
+    /** @return ML entries selected by the latest setup; zero on rZF fallback. */
+    [[nodiscard]] uint32_t activeMlEntries() const noexcept;
 
     // debug functions:
     template <fmtlog::LogLevel log_level=fmtlog::DBG>
@@ -60,11 +64,13 @@ public:
     void writeDbgBufSynch(cudaStream_t cuStream);
 
 private:
+    /**
+     * Compute the persistent buffer size for the static configuration.
+     *
+     * @param[in] pStatPrms Static BFW parameters.
+     * @return Required buffer size in bytes.
+     */
     size_t getBufferSize(cuphyBfwStatPrms_t const* pStatPrms);
-    void allocateDescrs(cuphyBfwStatPrms_t const* pStatPrm);
-    void createComponents(cuphyBfwStatPrms_t const* pStatPrm);
-    void createGraphExec();
-    void updateGraphExec();
 
     static constexpr int getNoOfMemcopies() {
         #ifdef BFW_BOTH_COMP_FLOAT
@@ -94,15 +100,7 @@ private:
     std::vector<cuphy::tensor_ref>            m_tRefBfwVec;
 #endif
     std::vector<uint8_t*>                     m_bfwComppVec;
-
-    cuphy::kernelDescrs<N_BFW_TX_DESCR_TYPES> m_kernelStatDescr;
-    cuphy::kernelDescrs<N_BFW_TX_DESCR_TYPES> m_kernelDynDescr;
-
-    cuphyBfwCoefCompHndl_t m_bfwCoefCompHndl{};
-    cuphyBfwCoefCompLaunchCfgs_t m_bfwCoefCompLaunchCfgs{};
-
-    CUgraphNode m_emptyRootNode{};
-    CUDA_KERNEL_NODE_PARAMS m_emptyNodePrms{};
+    std::unique_ptr<IBfwModule>               m_bfwModule;
 
     // Paramaters: 
     cuphyBfwDynPrms_t* m_pDynPrms{};
@@ -118,17 +116,6 @@ private:
 
     bool m_hostOutputBuffer = true;
 
-    // Graph parameters
-    bool m_enableGraph = false;
-    cudaGraph_t     m_graph{};
-    cudaGraphExec_t m_graphExec{};
-
-#if CUDA_VERSION >= 13020
-    // Attribute value for kernel nodes that may need dynamic shared memory opt-in
-    CUkernelNodeAttrValue m_kernelNodeAttrValue{.sharedMemoryMode = CU_SHARED_MEMORY_MODE_ALLOW_NON_PORTABLE};
-#endif
-    CUgraphNode m_bfwCoefCompNodes[CUPHY_BFW_COEF_COMP_N_MAX_HET_CFGS]{};
-    int32_t m_prevBfwCoefCompNodesCfgs{};
     // Batched memcpy helper object
     cuphyBatchedMemcpyHelper m_batchedMemcpyHelperD2H;
 

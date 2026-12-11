@@ -218,7 +218,7 @@ detect_ru_host_type() {
         detected_type="_R750"
     fi
     if [[ "$(arch)" == "aarch64" ]]; then
-        if grep -qx "QuantaEdge EGN77C-2U" /sys/devices/virtual/dmi/id/board_name 2>/dev/null; then
+        if grep -Fq 'QuantaEdge EGN77C-2U' /sys/devices/virtual/dmi/id/product_name 2>/dev/null; then
             detected_type="_MGX1"
         else
             detected_type="_CG1"

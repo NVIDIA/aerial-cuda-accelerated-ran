@@ -16,13 +16,20 @@
  */
 
 #include "yamlparser.hpp"
+#include "ml_chest_settings.hpp"
+#include "ml_bfw_settings.hpp"
 #include "cuphydriver.hpp"
 #include "constant.hpp"
+#include <algorithm>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <span>
 #include <sstream>
-#include <fstream>
+#include <string>
+#include <system_error>
+#include <utility>
 #include "app_config.hpp"
 #include "nvlog.hpp"
 #include <arpa/inet.h>
@@ -33,6 +40,54 @@
 #include "yaml_sdk_version.hpp"
 
 #define TAG (NVLOG_TAG_BASE_CUPHY_CONTROLLER + 4) // "CTL.YAML"
+
+namespace {
+
+[[nodiscard]] PdschTbSource parse_pdsch_tb_source_scalar(yaml::node node, const char* key)
+{
+    try
+    {
+        const std::string raw = static_cast<std::string>(node);
+        if(raw == YAML_VALUE_PDSCH_TB_SOURCE_L1_H2D || raw == "DriverH2D" || raw == "0")
+        {
+            return PdschTbSource::DriverH2D;
+        }
+        if(raw == YAML_VALUE_PDSCH_TB_SOURCE_L2_GPU_DATA || raw == "L2StagedGpuData" || raw == "1")
+        {
+            return PdschTbSource::L2StagedGpuData;
+        }
+        // Numeric 0/1 (and padded forms like 01).
+        try
+        {
+            const auto n = static_cast<uint16_t>(node);
+            if(n == static_cast<uint16_t>(PdschTbSource::L2StagedGpuData))
+            {
+                return PdschTbSource::L2StagedGpuData;
+            }
+            if(n == static_cast<uint16_t>(PdschTbSource::DriverH2D))
+            {
+                return PdschTbSource::DriverH2D;
+            }
+            NVLOGW_FMT(TAG, "{}={} is invalid; defaulting to {}",
+                       key, n, wise_enum::to_string(PdschTbSource::DriverH2D));
+            return PdschTbSource::DriverH2D;
+        }
+        catch(const std::exception&)
+        {
+            NVLOGW_FMT(TAG, "{}={} is invalid; defaulting to {}",
+                       key, raw, wise_enum::to_string(PdschTbSource::DriverH2D));
+            return PdschTbSource::DriverH2D;
+        }
+    }
+    catch(const std::exception& e)
+    {
+        NVLOGW_FMT(TAG, "{} {} cast/type failure; defaulting to {}",
+                   e.what(), key, wise_enum::to_string(PdschTbSource::DriverH2D));
+        return PdschTbSource::DriverH2D;
+    }
+}
+
+} // namespace
 
 static inline bool is_port_in_use(int port)
 {
@@ -172,6 +227,12 @@ int YamlParser::parse_file(const char* filename)
         }
 #endif
 
+        // Before the cells: each cell's ulpi_profile is resolved against these while it is parsed.
+        if(parse_ulpi_profiles(root) != 0)
+        {
+            return -1;
+        }
+
         yaml::node pd_config_root = root[YAML_PARAM_CUPHYDRIVER_CONFIG];
 
         if(parse_cuphydriver_configs(pd_config_root) != 0)
@@ -275,6 +336,20 @@ static bool isSupportedCompression(aerial_fh::UserDataCompressionMethod method) 
     return false;
 }
 
+// ulpi_profile.hpp holds the equalized-IQ compression methods numerically so that it stays
+// independent of aerial-fh. This is the only place both spellings are visible, so it is where they
+// are tied together: renumbering the enum breaks the build instead of silently changing which
+// compression-method values a profile may request.
+static_assert(ULPI_COMP_METH_NO_COMPRESSION ==
+                  static_cast<uint8_t>(aerial_fh::UserDataCompressionMethod::NO_COMPRESSION),
+              "ULPI compression encoding must track aerial_fh::UserDataCompressionMethod");
+static_assert(ULPI_COMP_METH_BLOCK_FLOATING_POINT ==
+                  static_cast<uint8_t>(aerial_fh::UserDataCompressionMethod::BLOCK_FLOATING_POINT),
+              "ULPI compression encoding must track aerial_fh::UserDataCompressionMethod");
+static_assert(ULPI_COMP_METH_MODULATION_COMPRESSION ==
+                  static_cast<uint8_t>(aerial_fh::UserDataCompressionMethod::MODULATION_COMPRESSION),
+              "ULPI compression encoding must track aerial_fh::UserDataCompressionMethod");
+
 static inline bool is_valid_mac_address(std::string_view mac_addr)
 {
     // MAC address must be exactly 17 characters: XX:XX:XX:XX:XX:XX
@@ -330,7 +405,10 @@ int YamlParser::parse_cell_configs(yaml::node root)
         }
     }
 
-    // max_ul_antenna_ports = max over cells of max(PUSCH, PUCCH, PRACH, SRS) eAxC ID count.
+    // max_ul_antenna_ports = max over cells of max(PUSCH, PUSCH_ULPI, PUCCH, PRACH, SRS) eAxC
+    // ID count. PUSCH_ULPI is included because an ULPI profile's rx-eaxc-id-group pool can be
+    // larger than the legacy PUSCH list, and the UL buffer/map sizing derived from this value
+    // must cover whichever channel needs the most ports.
     // max_dl_antenna_ports = max over cells of max(PDCCH, PDSCH, CSI_RS, PBCH) eAxC ID count.
     uint16_t max_ul_antenna_ports = 0;
     uint16_t max_dl_antenna_ports = 0;
@@ -339,6 +417,7 @@ int YamlParser::parse_cell_configs(yaml::node root)
     {
         size_t cell_ul = std::max({
             mplane_cfg.eAxC_ids[channel_type::PUSCH].size(),
+            mplane_cfg.eAxC_ids[channel_type::PUSCH_ULPI].size(),
             mplane_cfg.eAxC_ids[channel_type::PUCCH].size(),
             mplane_cfg.eAxC_ids[channel_type::PRACH].size(),
             mplane_cfg.eAxC_ids[channel_type::SRS].size()
@@ -351,6 +430,18 @@ int YamlParser::parse_cell_configs(yaml::node root)
         });
         max_ul_antenna_ports = std::max(max_ul_antenna_ports, static_cast<uint16_t>(cell_ul));
         max_dl_antenna_ports = std::max(max_dl_antenna_ports, static_cast<uint16_t>(cell_dl));
+    }
+
+    // OAM eAxC update expands one stopped cell to 16 DL eAxCs while the other
+    // cells keep the flows they took at startup. The NIC GPU-comm flow-index
+    // pool and each cell's DL PRB pointer table are sized from this cap. At the
+    // YAML count (often 4) the expanded cell reuses the other cell's flow slots
+    // and that cell's DL U-plane is overwritten.
+    if(max_dl_antenna_ports > 0)
+    {
+        max_dl_antenna_ports = std::max(
+            max_dl_antenna_ports,
+            static_cast<uint16_t>(MAX_RX_ANT_PUSCH_PUCCH_PRACH_64T64R));
     }
 
     if (max_ul_antenna_ports > static_cast<uint16_t>(slot_command_api::MAX_AP_PER_SLOT_SRS)) {
@@ -422,6 +513,37 @@ int YamlParser::parse_single_cell(yaml::node cell, std::string *p_unique_nic_inf
             return -1;
         }
         cell_id_set.insert(mplane_cfg.mplane_id);
+
+        if(resolve_ulpi_profile_for_cell(cell, mplane_cfg) != 0)
+        {
+            return -1;
+        }
+        // Populate ULPI-A eAxC IDs from the resolved profile (ulpi_flags/ulpi_profile set by resolve_ulpi_profile_for_cell above)
+        if(mplane_cfg.ulpi_flags != ULPI_FLAGS_DISABLED && mplane_cfg.ulpi_profile.has_value())
+        {
+            for(const auto& grp : mplane_cfg.ulpi_profile->rx_eaxc_id_groups)
+            {
+                mplane_cfg.eAxC_ids[slot_command_api::channel_type::PUSCH_ULPI].push_back(
+                    grp.representative_rx_eaxc_id);
+                for(auto id : grp.member_rx_eaxc_id)
+                {
+                    mplane_cfg.eAxC_ids[slot_command_api::channel_type::PUSCH_ULPI].push_back(id);
+                }
+            }
+            // The ULPI-A order kernel indexes its equalized IQ buffer by position in
+            // this flat list, and that buffer holds MAX_ULPI_LAYERS layers. A longer list would
+            // have its tail silently dropped every slot, so fail startup instead until
+            // group/layer indexing is supported.
+            const auto num_ulpi_eaxc = mplane_cfg.eAxC_ids[slot_command_api::channel_type::PUSCH_ULPI].size();
+            if(num_ulpi_eaxc > MAX_ULPI_LAYERS)
+            {
+                NVLOGE_FMT(TAG, AERIAL_CONFIG_EVENT,
+                           "Cell id {} selects ULPI profile '{}' with {} rx eAxC IDs; the ULPI-A order kernel supports at most {}",
+                           mplane_cfg.mplane_id, mplane_cfg.ulpi_profile->name, num_ulpi_eaxc,
+                           static_cast<int>(MAX_ULPI_LAYERS));
+                return -1;
+            }
+        }
 
         int ru = static_cast<int>(cell[YAML_PARAM_CELL_RU_TYPE]);
         if(ru > OTHER_MODE || ru < SINGLE_SECT_MODE)
@@ -693,6 +815,122 @@ int YamlParser::parse_eAxC_to_beam_map(yaml::node node, const std::vector<slot_c
 }
 
 /**
+ * Loads the ULPI-A profiles named by the top-level ulpi_profiles_filename key.
+ *
+ * The key is optional, and its absence is a valid configuration rather than an error: it leaves
+ * ULPI-A unavailable, which is how every configuration that predates the feature behaves. Both
+ * members are cleared in that case so a re-parse cannot leave profiles from a previous file behind.
+ *
+ * A named file that is not present is also not a startup failure: F08 CICD copies the controller
+ * YAML into CUBB_HOME but does not yet copy ulpi_profiles.yaml (cicd-scripts helper.sh). Cells
+ * remain ulpi_disabled. A cell that names a real profile still fails in resolve_ulpi_profile_for_cell().
+ * Corrupt or invalid profile YAML still fails. Remove the missing-file warning once
+ * create_cubb_home_cuphycontroller_config_files stages the sidecar.
+ *
+ * @param[in] root The root node of the cuphycontroller configuration.
+ * @return Returns 0 when the key is absent, the file is missing, or every profile loaded and validated, -1 otherwise.
+ */
+int YamlParser::parse_ulpi_profiles(yaml::node root)
+{
+    if(!root.has_key(YAML_PARAM_ULPI_PROFILES_FILENAME))
+    {
+        ulpi_profiles_filename.clear();
+        ulpi_profiles.clear();
+        return 0;
+    }
+
+    char ulpi_profiles_full_path[MAX_PATH_LEN];
+    get_full_path_file(ulpi_profiles_full_path, CONFIG_YAML_FILE_PATH, static_cast<std::string>(root[YAML_PARAM_ULPI_PROFILES_FILENAME]).c_str(), CONFIG_CUBB_ROOT_DIR_RELATIVE_NUM);
+    ulpi_profiles_filename = std::string(ulpi_profiles_full_path);
+
+    // CUBB_HOME (/home/aerial in F08 CICD) holds the staged controller YAML; the profiles
+    // sidecar is still only under cuBB_SDK until cicd-scripts copies it. Only a missing
+    // file is optional; other filesystem errors must still fail startup.
+    std::error_code fs_error;
+    const bool profiles_file_present = std::filesystem::is_regular_file(ulpi_profiles_filename, fs_error);
+    if(fs_error && (fs_error != std::errc::no_such_file_or_directory))
+    {
+        const std::string fs_message = fs_error.message();
+        NVLOGE_FMT(TAG, AERIAL_CONFIG_EVENT,
+                   "Failed to access ULPI-A profiles file {} named by YAML key {}: {}",
+                   ulpi_profiles_filename, YAML_PARAM_ULPI_PROFILES_FILENAME, fs_message);
+        return -1;
+    }
+    if(!profiles_file_present)
+    {
+        NVLOGW_FMT(TAG,
+                   "ULPI-A profiles file {} named by YAML key {} is not present; continuing with no profiles loaded. Cells that name a real ulpi_profile will fail",
+                   ulpi_profiles_filename,
+                   YAML_PARAM_ULPI_PROFILES_FILENAME);
+        ulpi_profiles.clear();
+        return 0;
+    }
+
+
+    if(parse_ulpi_profiles_file(ulpi_profiles_filename.c_str(), ulpi_profiles) != 0)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CONFIG_EVENT, "Failed to parse ULPI-A profiles from YAML file: {}, named by YAML key: {}", ulpi_profiles_filename, YAML_PARAM_ULPI_PROFILES_FILENAME);
+        return -1;
+    }
+
+    std::string profile_names;
+    for(const ulpi_profile_config& profile : ulpi_profiles)
+    {
+        profile_names += (profile_names.empty() ? "" : ", ") + profile.name;
+    }
+    NVLOGC_FMT(TAG, "ULPI-A: {} profile(s) available from {}: {}", ulpi_profiles.size(), ulpi_profiles_filename, profile_names);
+
+    return 0;
+}
+
+/**
+ * @brief Resolves one cell's ulpi_profile name onto mplane ulpi_flags / ulpi_profile.
+ *
+ * enable_ulpi_a_pusch is no longer a YAML key; leftover copies fail so a mixed config cannot
+ * silently keep the old enable. A named real profile enables ULPI-A (ST5 + SE10 + SE24 on the
+ * store-replay FAPI-to-C-plane path). Unknown names and empty strings still fail rather than
+ * falling back to the legacy ST1 path.
+ *
+ * @param cell The cell's node within the cells sequence.
+ * @param mplane_cfg Receives ulpi_flags and ulpi_profile; mplane_id is already set for messages.
+ * @return Returns 0 when the cell's ULPI-A configuration is usable, -1 otherwise.
+ */
+int YamlParser::resolve_ulpi_profile_for_cell(yaml::node cell, cell_mplane_info& mplane_cfg) const
+{
+    if(cell.has_key(YAML_PARAM_CELL_ENABLE_ULPI_A_PUSCH))
+    {
+        NVLOGE_FMT(TAG, AERIAL_CONFIG_EVENT, "YAML key '{}' has been removed; use '{}' (set '{}' to disable ULPI-A). Check cell id {} configuration", YAML_PARAM_CELL_ENABLE_ULPI_A_PUSCH, YAML_PARAM_CELL_ULPI_PROFILE, ULPI_PROFILE_DISABLED, mplane_cfg.mplane_id);
+        return -1;
+    }
+
+    const char* profile_name = nullptr;
+    std::string profile_name_storage;
+    if(cell.has_key(YAML_PARAM_CELL_ULPI_PROFILE))
+    {
+        profile_name_storage = static_cast<std::string>(cell[YAML_PARAM_CELL_ULPI_PROFILE]);
+        profile_name         = profile_name_storage.c_str();
+    }
+
+    ulpi_cell_state resolved;
+    if(resolve_ulpi_cell_profile(profile_name, ulpi_profiles, resolved) != 0)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CONFIG_EVENT, "Failed to resolve YAML key: {} for cell id {}", YAML_PARAM_CELL_ULPI_PROFILE, mplane_cfg.mplane_id);
+        return -1;
+    }
+
+    mplane_cfg.ulpi_flags   = resolved.ulpi_flags;
+    mplane_cfg.ulpi_profile = std::move(resolved.ulpi_profile);
+
+    if(mplane_cfg.ulpi_flags != ULPI_FLAGS_DISABLED)
+    {
+        const auto cell_id = mplane_cfg.mplane_id;
+        NVLOGC_FMT(TAG, "ULPI-A enabled for cell id {} profile '{}'", cell_id, profile_name_storage);
+    }
+
+    return 0;
+}
+
+/**
  * @brief Parses and loads cuPHY driver configuration parameters from the provided YAML node.
  *
  * This function reads the cuPHY driver configuration section from the YAML input, extracts relevant parameters,
@@ -720,28 +958,6 @@ int YamlParser::parse_cuphydriver_configs(yaml::node root)
         phydriver_config.ul_order_timeout_cpu_ns    = static_cast<uint32_t>(root[YAML_PARAM_UL_ORDER_TIMEOUT_CPU_NS]);
         phydriver_config.ul_order_timeout_gpu_ns    = static_cast<uint32_t>(root[YAML_PARAM_UL_ORDER_TIMEOUT_GPU_NS]);
         phydriver_config.cplane_disable             = (uint8_t)static_cast<uint16_t>(root[YAML_PARAM_CPLANE_DISABLE]);
-        if(root.has_key(YAML_PARAM_CPLANE_PROCESSING_DL_BATCH_SIZE))
-        {
-            phydriver_config.cplane_processing_dl_batch_size =
-                static_cast<uint16_t>(root[YAML_PARAM_CPLANE_PROCESSING_DL_BATCH_SIZE]);
-        } else
-        {
-            phydriver_config.cplane_processing_dl_batch_size = static_cast<uint16_t>(MAX_CELLS_PER_SLOT);
-            NVLOGC_FMT(TAG,
-                       "cuphycontroller config. yaml does not have cplane_processing_dl_batch_size key; defaulting to {}.",
-                       phydriver_config.cplane_processing_dl_batch_size);
-        }
-        if(root.has_key(YAML_PARAM_CPLANE_PROCESSING_UL_BATCH_SIZE))
-        {
-            phydriver_config.cplane_processing_ul_batch_size =
-                static_cast<uint16_t>(root[YAML_PARAM_CPLANE_PROCESSING_UL_BATCH_SIZE]);
-        } else
-        {
-            phydriver_config.cplane_processing_ul_batch_size = static_cast<uint16_t>(MAX_CELLS_PER_SLOT);
-            NVLOGC_FMT(TAG,
-                       "cuphycontroller config. yaml does not have cplane_processing_ul_batch_size key; defaulting to {}.",
-                       phydriver_config.cplane_processing_ul_batch_size);
-        }
         phydriver_config.dpdk_thread                = static_cast<uint32_t>(root[YAML_PARAM_DPDK_THREAD]);
         phydriver_config.dpdk_verbose_logs          = (uint8_t)static_cast<uint16_t>(root[YAML_PARAM_DPDK_VERBOSE_LOGS]);
         phydriver_config.accu_tx_sched_res_ns       = static_cast<uint32_t>(root[YAML_PARAM_ACCU_TX_SCHED_RES_NS]);
@@ -760,7 +976,18 @@ int YamlParser::parse_cuphydriver_configs(yaml::node root)
         // mps_sm_gpu_comms assigned below with a fallback default value if the key is missing
         phydriver_config.pdsch_fallback             = (uint8_t)static_cast<uint16_t>(root[YAML_PARAM_PDSCH_FACLLBACK]);
         phydriver_config.gpu_init_comms_dl          = (uint8_t)static_cast<uint16_t>(root[YAML_PARAM_GPU_INIT_COMMS_DL]);
-        phydriver_config.cell_group_num             = (uint8_t)static_cast<uint16_t>(root[YAML_PARAM_CELL_GROUP_NUM]);
+        // Validate before narrowing to uint8_t. A value above 255 wraps in the cast, so a
+        // later check of cell_group_num can accept a different number than the YAML file.
+        const uint32_t cell_group_num = static_cast<uint32_t>(root[YAML_PARAM_CELL_GROUP_NUM]);
+        if (cell_group_num > MAX_CELLS_PER_SLOT)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CONFIG_EVENT,
+                "Configuration error: cell_group_num ({}) exceeds this build's MAX_CELLS_PER_SLOT ({}). "
+                "Lower 'cell_group_num' or rebuild with a higher cell ceiling (ENABLE_64C).",
+                cell_group_num, MAX_CELLS_PER_SLOT);
+            return -1;
+        }
+        phydriver_config.cell_group_num             = static_cast<uint8_t>(cell_group_num);
         phydriver_config.cell_group                 = (uint8_t)static_cast<uint16_t>(root[YAML_PARAM_CELL_GROUP]);
 
         if(root.has_key("ul_order_timeout_gpu_srs_ns"))
@@ -771,6 +998,28 @@ int YamlParser::parse_cuphydriver_configs(yaml::node root)
         {
             phydriver_config.ul_order_timeout_gpu_srs_ns = 5200000; // default value as the key is currently only present in a few config. files.
             NVLOGC_FMT(TAG, "cuphycontroller config. yaml does not have ul_order_timeout_gpu_srs_ns key; defaulting to {} ns", phydriver_config.ul_order_timeout_gpu_srs_ns);
+        }
+
+        if(root.has_key(YAML_PARAM_UL_ORDER_TIMEOUT_GPU_ULPIA_NS))
+        {
+            phydriver_config.ul_order_timeout_gpu_ulpia_ns = static_cast<uint32_t>(root[YAML_PARAM_UL_ORDER_TIMEOUT_GPU_ULPIA_NS]);
+        }
+        else
+        {
+            phydriver_config.ul_order_timeout_gpu_ulpia_ns = 0; // 0 = driver default (ULPIA_ORDER_KERNEL_WAIT_TIMEOUT_NS)
+        }
+
+        // First-packet timeout for the ULPI-A order kernel, measured from the first
+        // packet. Independent of ul_order_timeout_gpu_ulpia_ns (the no-packet timeout); 0 selects
+        // the driver default ULPIA_ORDER_KERNEL_FIRST_PKT_TIMEOUT_NS (context.cpp).
+        if(root.has_key(YAML_PARAM_UL_ORDER_TIMEOUT_FIRST_PKT_GPU_ULPIA_NS))
+        {
+            phydriver_config.ul_order_timeout_first_pkt_gpu_ulpia_ns =
+                static_cast<uint32_t>(root[YAML_PARAM_UL_ORDER_TIMEOUT_FIRST_PKT_GPU_ULPIA_NS]);
+        }
+        else
+        {
+            phydriver_config.ul_order_timeout_first_pkt_gpu_ulpia_ns = 0; // 0 = driver default
         }
 
         if(root.has_key("ul_srs_aggr3_task_launch_offset_ns"))
@@ -1087,6 +1336,19 @@ int YamlParser::parse_cuphydriver_configs(yaml::node root)
             phydriver_config.h2d_cpy_th_cfg.h2d_copy_thread_sched_priority = 0;
         }
 
+        if(root.has_key(YAML_PARAM_PDSCH_TB_SOURCE))
+        {
+            phydriver_config.pdsch_tb_source =
+                parse_pdsch_tb_source_scalar(root[YAML_PARAM_PDSCH_TB_SOURCE], YAML_PARAM_PDSCH_TB_SOURCE);
+        }
+        else
+        {
+            phydriver_config.pdsch_tb_source = PdschTbSource::DriverH2D;
+            NVLOGC_FMT(TAG, "cuphycontroller config. yaml does not have {}; defaulting to {}",
+                       YAML_PARAM_PDSCH_TB_SOURCE,
+                       wise_enum::to_string(PdschTbSource::DriverH2D));
+        }
+
         try
         {
             phydriver_config.mMIMO_enable = static_cast<uint8_t>(static_cast<uint16_t>(root[YAML_PARAM_MMIMO_ENABLE]));
@@ -1106,6 +1368,7 @@ int YamlParser::parse_cuphydriver_configs(yaml::node root)
             NVLOGW_FMT(TAG, "{} Using default value of 0 to YAML_PARAM_ENABLE_SRS", e.what());
             phydriver_config.enable_srs = 0;
         }
+
 
         try
         {
@@ -1135,6 +1398,21 @@ int YamlParser::parse_cuphydriver_configs(yaml::node root)
         {
             NVLOGW_FMT(TAG, "{} Using default value of 5 to YAML_PARAM_AGGR_OBJ_NON_AVAIL_TH", e.what());
             phydriver_config.aggr_obj_non_avail_th = 5;
+        }
+
+        try
+        {
+            const uint32_t enable_l1_recovery = static_cast<uint32_t>(root[YAML_PARAM_ENABLE_L1_RECOVERY]);
+            if(enable_l1_recovery > 1)
+            {
+                NVLOGE_FMT(TAG, AERIAL_CONFIG_EVENT, "Invalid YAML_PARAM_ENABLE_L1_RECOVERY {} (expected 0 or 1), using 0", enable_l1_recovery);
+            }
+            phydriver_config.enable_l1_recovery = (enable_l1_recovery == 1) ? 1 : 0;
+        }
+        catch(const std::exception& e)
+        {
+            NVLOGW_FMT(TAG, "{} Using default value of 0 to YAML_PARAM_ENABLE_L1_RECOVERY", e.what());
+            phydriver_config.enable_l1_recovery = 0;
         }
         try
         {
@@ -1190,6 +1468,17 @@ int YamlParser::parse_cuphydriver_configs(yaml::node root)
         {
             NVLOGW_FMT(TAG, "{} Using default value of 0 to PUSCH-TDI", e.what());
             phydriver_config.puschTdi = 0;
+        }
+
+        if(root.has_key(YAML_PARAM_PUSCH_PACK_TB_D2H_TO_FAPI))
+        {
+            phydriver_config.pusch_pack_tb_d2h_to_fapi =
+                static_cast<uint8_t>(static_cast<uint16_t>(root[YAML_PARAM_PUSCH_PACK_TB_D2H_TO_FAPI]));
+        }
+        else
+        {
+            // Intentionally absent from shipped YAMLs: keep develop TB D2H + memmove.
+            phydriver_config.pusch_pack_tb_d2h_to_fapi = 0;
         }
 
         try
@@ -1323,17 +1612,30 @@ int YamlParser::parse_cuphydriver_configs(yaml::node root)
             phydriver_config.puschWeightedAverageCfo = 0;
         }
 
-        try
         {
-            if (root.has_key(YAML_PARAM_PUSCHRX_CHEST_FACTORY_SETTINGS_FILENAME))
+            const auto settings{parse_ml_chest_settings(root)};
+            if(!settings)
             {
-                phydriver_config.puschrxChestFactorySettingsFilename = root[
-                    YAML_PARAM_PUSCHRX_CHEST_FACTORY_SETTINGS_FILENAME].operator std::string();
+                NVLOGE_FMT(TAG, AERIAL_CONFIG_EVENT,
+                           "Invalid ML ChEst controller settings: {}", settings.error());
+                return -1;
             }
+            phydriver_config.ml_chest_enabled = settings->enabled;
+            phydriver_config.puschrxChestFactorySettingsFilename = settings->filename;
         }
-        catch(const std::exception& e)
+
         {
-            NVLOGW_FMT(TAG, "{} PuschRx Chest Factory settings filename was not provided", e.what());
+            const auto mmimoMode{phydriver_config.mMIMO_enable == 1
+                ? nv::MmimoMode::enabled : nv::MmimoMode::disabled};
+            const auto settings{parse_ml_bfw_settings(root, mmimoMode)};
+            if(!settings)
+            {
+                NVLOGE_FMT(TAG, AERIAL_CONFIG_EVENT,
+                           "Invalid ML-BFW controller settings: {}", settings.error());
+                return -1;
+            }
+            phydriver_config.ml_bfw_enable = settings->enabled;
+            phydriver_config.ml_bfw_config_filename = settings->filename;
         }
 
         try
@@ -1354,6 +1656,16 @@ int YamlParser::parse_cuphydriver_configs(yaml::node root)
         {
             NVLOGW_FMT(TAG, "{} Using default value of 0 to YAML_PARAM_SPLIT_UL_CUDA_STREAMS", e.what());
             phydriver_config.split_ul_cuda_streams = 0;
+        }
+
+        try
+        {
+            phydriver_config.pusch_stream1_priority = static_cast<int>(root[YAML_PARAM_PUSCH_STREAM1_PRIORITY]);
+        }
+        catch(const std::exception& e)
+        {
+            NVLOGW_FMT(TAG, "{} Using default value of {} to YAML_PARAM_PUSCH_STREAM1_PRIORITY", e.what(), PUSCH_STREAM1_PRIORITY_DEFAULT);
+            phydriver_config.pusch_stream1_priority = PUSCH_STREAM1_PRIORITY_DEFAULT;
         }
 
         try
@@ -1711,6 +2023,37 @@ int YamlParser::parse_cuphydriver_configs(yaml::node root)
             phydriver_config.enable_tx_notification = 0;
         }
 
+        // Optional PCIe copy pacing of the PUSCH TB payload D2H and PDSCH TB H2D
+        // copies. Absent keys leave pacing off; an out-of-range or malformed
+        // value is reported and also leaves that parameter at 0 (off).
+        const auto read_pace_param = [&root](const char* key, uint64_t max_value) -> uint64_t {
+            if(!root.has_key(key))
+            {
+                return 0;
+            }
+            try
+            {
+                const uint64_t value = root[key].as_uint64_checked();
+                if(value <= max_value)
+                {
+                    return value;
+                }
+                NVLOGW_FMT(TAG, "{} = {} exceeds the maximum of {}; copy pacing parameter set to 0 (off)", key, value, max_value);
+            }
+            catch(const std::exception& e)
+            {
+                NVLOGW_FMT(TAG, "{}; copy pacing parameter set to 0 (off)", e.what());
+            }
+            return 0;
+        };
+        constexpr uint64_t PACE_MAX_CHUNK_KB = 1024 * 1024; // 1 GiB
+        constexpr uint64_t PACE_MAX_GAP_US   = 100;         // one gap well under a slot; larger values would only add latency
+        phydriver_config.pusch_tb_d2h_pace_chunk_kb  = static_cast<std::uint32_t>(read_pace_param(YAML_PARAM_PUSCH_TB_D2H_PACE_CHUNK_KB, PACE_MAX_CHUNK_KB));
+        phydriver_config.pusch_tb_d2h_pace_gap_us    = static_cast<std::uint32_t>(read_pace_param(YAML_PARAM_PUSCH_TB_D2H_PACE_GAP_US, PACE_MAX_GAP_US));
+        phydriver_config.pdsch_tb_h2d_pace_chunk_kb  = static_cast<std::uint32_t>(read_pace_param(YAML_PARAM_PDSCH_TB_H2D_PACE_CHUNK_KB, PACE_MAX_CHUNK_KB));
+        phydriver_config.pdsch_tb_h2d_pace_gap_us    = static_cast<std::uint32_t>(read_pace_param(YAML_PARAM_PDSCH_TB_H2D_PACE_GAP_US, PACE_MAX_GAP_US));
+        phydriver_config.pdsch_tb_h2d_pace_slot_mask = static_cast<std::uint16_t>(read_pace_param(YAML_PARAM_PDSCH_TB_H2D_PACE_SLOT_MASK, PDSCH_TB_H2D_PACE_SLOT_MASK_ALL));
+
         std::string log_str = static_cast<std::string>(root[YAML_PARAM_LOGLVL]);
 
         if(log_str.compare("ERROR") == 0)
@@ -2042,6 +2385,15 @@ int YamlParser::parse_cuphydriver_configs(yaml::node root)
             NVLOGW_FMT(TAG, "{} Using default value of 4 to YAML_PARAM_MAX_HARQ_TX_COUNT_NON_BUNDLED", e.what());
             phydriver_config.max_harq_tx_count_non_bundled = 4;
         }
+
+        const auto overrides = slot_command_api::read_pucch_capacity_overrides(root);
+        if (!overrides)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CONFIG_EVENT, "Invalid PUCCH capacity configuration: {}", overrides.error());
+            return -1;
+        }
+        phydriver_config.pucch_cap = overrides->resolve(phydriver_config.cell_group_num);
+
     }
     catch (const std::exception& e)
     {
@@ -2083,6 +2435,9 @@ void YamlParser::print_configs() const
     NVLOGC_FMT(TAG, "MPS SM PUSCH: {}", phydriver_config.mps_sm_pusch);
     NVLOGC_FMT(TAG, "MPS SM PUCCH: {}", phydriver_config.mps_sm_pucch);
     NVLOGC_FMT(TAG, "MPS SM PRACH: {}", phydriver_config.mps_sm_prach);
+    NVLOGC_FMT(TAG, "ul_order_timeout_gpu_ulpia_ns: {}", phydriver_config.ul_order_timeout_gpu_ulpia_ns);
+    NVLOGC_FMT(TAG, "ul_order_timeout_first_pkt_gpu_ulpia_ns: {} (0 = driver default)",
+               phydriver_config.ul_order_timeout_first_pkt_gpu_ulpia_ns);
     NVLOGC_FMT(TAG, "MPS SM UL ORDER: {}", phydriver_config.mps_sm_ul_order);
     NVLOGC_FMT(TAG, "MPS SM PDSCH: {}", phydriver_config.mps_sm_pdsch);
     NVLOGC_FMT(TAG, "MPS SM PDCCH: {}", phydriver_config.mps_sm_pdcch);
@@ -2091,6 +2446,7 @@ void YamlParser::print_configs() const
     NVLOGC_FMT(TAG, "MPS SM SRS: {}", phydriver_config.mps_sm_srs);
     NVLOGC_FMT(TAG, "UL Order Kernel Mode: {}", phydriver_config.ul_order_kernel_mode);
     NVLOGC_FMT(TAG, "PDSCH fallback: {}", phydriver_config.pdsch_fallback);
+    NVLOGC_FMT(TAG, "PDSCH TB source: {}", wise_enum::to_string(phydriver_config.pdsch_tb_source));
 
     NVLOGC_FMT(TAG, "Massive MIMO enable: {}", phydriver_config.mMIMO_enable);
 
@@ -2101,10 +2457,16 @@ void YamlParser::print_configs() const
     NVLOGC_FMT(TAG, "ul_order_timeout_gpu_log_enable: {}", phydriver_config.ul_order_timeout_gpu_log_enable);
     NVLOGC_FMT(TAG, "ue_mode: {}", phydriver_config.ue_mode);
     NVLOGC_FMT(TAG, "Aggr Obj Non-availability threshold: {}", phydriver_config.aggr_obj_non_avail_th);
+    NVLOGC_FMT(TAG, "enable_l1_recovery: {}", phydriver_config.enable_l1_recovery);
     NVLOGC_FMT(TAG, "sendCPlane_timing_error_th_ns: {}", phydriver_config.sendCPlane_timing_error_th_ns);
     NVLOGC_FMT(TAG, "pusch_aggr_per_ctx: {}", phydriver_config.pusch_aggr_per_ctx);
     NVLOGC_FMT(TAG, "prach_aggr_per_ctx: {}", phydriver_config.prach_aggr_per_ctx);
     NVLOGC_FMT(TAG, "pucch_aggr_per_ctx: {}", phydriver_config.pucch_aggr_per_ctx);
+    NVLOGC_FMT(TAG, "pucch_max_f0_uci_grps: {}", phydriver_config.pucch_cap.nMaxF0UciGrps);
+    NVLOGC_FMT(TAG, "pucch_max_f1_uci_grps: {}", phydriver_config.pucch_cap.nMaxF1UciGrps);
+    NVLOGC_FMT(TAG, "pucch_max_f2_ucis: {}",    phydriver_config.pucch_cap.nMaxF2Ucis);
+    NVLOGC_FMT(TAG, "pucch_max_f3_ucis: {}",    phydriver_config.pucch_cap.nMaxF3Ucis);
+    NVLOGC_FMT(TAG, "pucch_max_f4_ucis: {}",    phydriver_config.pucch_cap.nMaxF4Ucis);
     NVLOGC_FMT(TAG, "srs_aggr_per_ctx: {}", phydriver_config.srs_aggr_per_ctx);
     NVLOGC_FMT(TAG, "max_harq_pools: {}", phydriver_config.max_harq_pools);
     NVLOGC_FMT(TAG, "max_harq_tx_count_bundled: {}", phydriver_config.max_harq_tx_count_bundled);
@@ -2145,6 +2507,7 @@ void YamlParser::print_configs() const
     NVLOGC_FMT(TAG, "Cell group num: {}", phydriver_config.cell_group_num);
     NVLOGC_FMT(TAG, "puxchPolarDcdrListSz: {}", phydriver_config.puxchPolarDcdrListSz);
     NVLOGC_FMT(TAG, "split_ul_cuda_streams: {}", phydriver_config.split_ul_cuda_streams);
+    NVLOGC_FMT(TAG, "pusch_stream1_priority: {}", phydriver_config.pusch_stream1_priority);
     NVLOGC_FMT(TAG, "serialize_pucch_pusch: {}", phydriver_config.serialize_pucch_pusch);
     NVLOGC_FMT(TAG, "bfw_c_plane_chaining_mode: {}", phydriver_config.bfw_c_plane_chaining_mode);
 
@@ -2156,7 +2519,16 @@ void YamlParser::print_configs() const
     //NVLOGC_FMT(TAG, "log_level: {}", phydriver_config.log_level); // determine how this should be displayed
     NVLOGC_FMT(TAG, "datalake_address: {}", phydriver_config.datalake_address);
     NVLOGC_FMT(TAG, "dpdk_file_prefix: {}", phydriver_config.dpdk_file_prefix);
-    NVLOGC_FMT(TAG, "puschrxChestFactorySettingsFilename: {}", phydriver_config.puschrxChestFactorySettingsFilename);
+    NVLOGC_FMT(TAG, "ml_chest_enabled: {}", phydriver_config.ml_chest_enabled);
+    if(!phydriver_config.puschrxChestFactorySettingsFilename.empty())
+    {
+        NVLOGC_FMT(TAG, "puschrx_chest_factory_settings_filename: {}", phydriver_config.puschrxChestFactorySettingsFilename);
+    }
+    NVLOGC_FMT(TAG, "ml_bfw_enable: {}", phydriver_config.ml_bfw_enable);
+    if(!phydriver_config.ml_bfw_config_filename.empty())
+    {
+        NVLOGC_FMT(TAG, "ml_bfw_config_filename: {}", phydriver_config.ml_bfw_config_filename);
+    }
     //NVLOGC_FMT(TAG, "nics_list: {}", phydriver_config.nics_list); // determine how this should be displayed
     //NVLOGC_FMT(TAG, "workers_dl_validation: {}", phydriver_config.workers_dl_validation); // determine how this should be displayed
     //NVLOGC_FMT(TAG, "gpus_list: {}", phydriver_config.gpus_list); // determine how this should be displayed
@@ -2187,6 +2559,7 @@ void YamlParser::print_configs() const
     NVLOGC_FMT(TAG, "puschSinr: {}", phydriver_config.puschSinr);
     NVLOGC_FMT(TAG, "puschTbSizeCheck: {}", phydriver_config.puschTbSizeCheck);
     NVLOGC_FMT(TAG, "puschTdi: {}", phydriver_config.puschTdi);
+    NVLOGC_FMT(TAG, "pusch_pack_tb_d2h_to_fapi: {}", phydriver_config.pusch_pack_tb_d2h_to_fapi);
     NVLOGC_FMT(TAG, "puschTo: {}", phydriver_config.puschTo);
     NVLOGC_FMT(TAG, "pusch_deviceGraphLaunchEn: {}", phydriver_config.pusch_deviceGraphLaunchEn);
     NVLOGC_FMT(TAG, "ulc_alloc_cplane_bfw_txq: {}", phydriver_config.ulc_alloc_cplane_bfw_txq);
@@ -2215,6 +2588,11 @@ void YamlParser::print_configs() const
     NVLOGC_FMT(TAG, "ul_srs_task1_order_launch_offset_ns: {}", phydriver_config.ul_srs_task1_order_launch_offset_ns);
     NVLOGC_FMT(TAG, "workers_sched_priority: {}", phydriver_config.workers_sched_priority);
     NVLOGC_FMT(TAG, "cqe_trace_cell_mask: {}", phydriver_config.cqe_trace_cell_mask);
+    NVLOGC_FMT(TAG, "pusch_tb_d2h_pace_chunk_kb: {}", phydriver_config.pusch_tb_d2h_pace_chunk_kb);
+    NVLOGC_FMT(TAG, "pusch_tb_d2h_pace_gap_us: {}", phydriver_config.pusch_tb_d2h_pace_gap_us);
+    NVLOGC_FMT(TAG, "pdsch_tb_h2d_pace_chunk_kb: {}", phydriver_config.pdsch_tb_h2d_pace_chunk_kb);
+    NVLOGC_FMT(TAG, "pdsch_tb_h2d_pace_gap_us: {}", phydriver_config.pdsch_tb_h2d_pace_gap_us);
+    NVLOGC_FMT(TAG, "pdsch_tb_h2d_pace_slot_mask: {:#05x}", phydriver_config.pdsch_tb_h2d_pace_slot_mask);
     // --
 
     NVLOGC_FMT(TAG, "Number of Cell Configs: {}", cell_configs.size());
@@ -2273,6 +2651,11 @@ void YamlParser::print_configs() const
         NVLOGC_FMT(TAG, "\tFlow list PRACH: ");
         for(auto eAxC_id : mplane_config.eAxC_ids[slot_command_api::channel_type::PRACH])
             NVLOGC_FMT(TAG, "\t\t{}", eAxC_id);
+        NVLOGC_FMT(TAG, "\tFlow list PUSCH_ULPI: ");
+        for(auto eAxC_id : mplane_config.eAxC_ids[slot_command_api::channel_type::PUSCH_ULPI])
+        {
+            NVLOGC_FMT(TAG, "\t\t{}", eAxC_id);
+        }
 
         if(!mplane_config.tv_pusch_h5.empty())
             NVLOGC_FMT(TAG, "\tPUSCH TV: {}", mplane_config.tv_pusch_h5.c_str());
@@ -2506,16 +2889,6 @@ uint8_t& YamlParser::get_cplane_disable()
     return phydriver_config.cplane_disable;
 }
 
-const uint16_t& YamlParser::get_cplane_processing_dl_batch_size() const noexcept
-{
-    return phydriver_config.cplane_processing_dl_batch_size;
-}
-
-const uint16_t& YamlParser::get_cplane_processing_ul_batch_size() const noexcept
-{
-    return phydriver_config.cplane_processing_ul_batch_size;
-}
-
 uint8_t& YamlParser::get_cuphydriver_use_green_contexts() {
     return phydriver_config.use_green_contexts;
 }
@@ -2587,6 +2960,10 @@ uint8_t YamlParser::get_cuphydriver_pusch_tdi()const {
     return phydriver_config.puschTdi;
 }
 
+uint8_t YamlParser::get_cuphydriver_pusch_pack_tb_d2h_to_fapi() const {
+    return phydriver_config.pusch_pack_tb_d2h_to_fapi;
+}
+
 uint8_t YamlParser::get_cuphydriver_pusch_cfo()const {
     return phydriver_config.puschCfo;
 }
@@ -2641,6 +3018,14 @@ uint8_t YamlParser::get_cuphydriver_pusch_weighted_average_cfo()const {
 
 const std::string& YamlParser::get_cuphydriver_puschrx_chest_factory_settings_filename() const noexcept {
     return phydriver_config.puschrxChestFactorySettingsFilename;
+}
+
+bool YamlParser::get_cuphydriver_ml_bfw_enable() const noexcept {
+    return phydriver_config.ml_bfw_enable;
+}
+
+const std::string& YamlParser::get_cuphydriver_ml_bfw_config_filename() const noexcept {
+    return phydriver_config.ml_bfw_config_filename;
 }
 
 uint8_t YamlParser::get_cuphydriver_puxchPolarDcdrListSz()const {
@@ -2708,6 +3093,14 @@ uint8_t YamlParser::get_cuphydriver_ul_rx_pkt_tracing_level_srs()const {
     return phydriver_config.ul_rx_pkt_tracing_level_srs;
 }
 
+uint32_t YamlParser::get_cuphydriver_ul_order_timeout_gpu_ulpia_ns()const {
+    return phydriver_config.ul_order_timeout_gpu_ulpia_ns;
+}
+
+uint32_t YamlParser::get_cuphydriver_ul_order_timeout_first_pkt_gpu_ulpia_ns()const {
+    return phydriver_config.ul_order_timeout_first_pkt_gpu_ulpia_ns;
+}
+
 uint32_t YamlParser::get_cuphydriver_ul_warmup_frame_count() const {
     return phydriver_config.ul_warmup_frame_count;
 }
@@ -2721,6 +3114,10 @@ struct h2d_copy_thread_config YamlParser::get_cuphydriver_h2d_cpy_th_cfg()const 
     return phydriver_config.h2d_cpy_th_cfg;
 }
 
+PdschTbSource YamlParser::get_cuphydriver_pdsch_tb_source() const {
+    return phydriver_config.pdsch_tb_source;
+}
+
 uint8_t& YamlParser::get_cuphydriver_mMIMO_enable() {
     return phydriver_config.mMIMO_enable;
 }
@@ -2728,6 +3125,7 @@ uint8_t& YamlParser::get_cuphydriver_mMIMO_enable() {
 uint8_t& YamlParser::get_cuphydriver_enable_srs() {
     return phydriver_config.enable_srs;
 }
+
 
 uint8_t& YamlParser::get_cuphydriver_enable_dl_core_affinity() {
     return phydriver_config.enable_dl_core_affinity;
@@ -2739,6 +3137,10 @@ uint8_t& YamlParser::get_cuphydriver_dlc_core_packing_scheme() {
 
 uint32_t& YamlParser::get_cuphydriver_aggr_obj_non_avail_th() {
     return phydriver_config.aggr_obj_non_avail_th;
+}
+
+uint8_t YamlParser::get_cuphydriver_enable_l1_recovery() const {
+    return phydriver_config.enable_l1_recovery;
 }
 
 uint32_t& YamlParser::get_cuphydriver_sendCPlane_timing_error_th_ns() {
@@ -2755,6 +3157,10 @@ uint32_t& YamlParser::get_cuphydriver_sendCPlane_dlbfw_backoff_th_ns() {
 
 uint8_t YamlParser::get_cuphydriver_split_ul_cuda_streams() {
     return phydriver_config.split_ul_cuda_streams;
+}
+
+int YamlParser::get_cuphydriver_pusch_stream1_priority() const noexcept {
+    return phydriver_config.pusch_stream1_priority;
 }
 
 uint8_t YamlParser::get_cuphydriver_serialize_pucch_pusch() {
@@ -2792,6 +3198,8 @@ uint8_t& YamlParser::get_prach_aggr_per_ctx() {
 uint8_t& YamlParser::get_pucch_aggr_per_ctx() {
     return phydriver_config.pucch_aggr_per_ctx;
 }
+
+const slot_command_api::pucch_capacity& YamlParser::get_pucch_capacity() const noexcept { return phydriver_config.pucch_cap; }
 
 uint8_t& YamlParser::get_srs_aggr_per_ctx() {
     return phydriver_config.srs_aggr_per_ctx;
@@ -2931,7 +3339,13 @@ int YamlParser::parse_launch_pattern_file(const char* filename)
         NVLOGC_FMT(TAG, "Slots node length: {}", slots_node.length());
         for(int slot_idx = 0; slot_idx < slots_node.length(); ++slot_idx)
         {
-            slot_command_list.push_back(std::unique_ptr<struct slot_command_api::slot_command>(new slot_command_api::slot_command));
+            // Launch-pattern entries are sized dynamically: cells are pushed
+            // per slot from the pattern below, so start from a zero-cell
+            // layout (slot_command self-sizes its cells from max_cells).
+            // PUCCH storage stays disabled -- this path carries only
+            // PUSCH/PDSCH/SSB channel commands.
+            slot_command_list.push_back(std::unique_ptr<struct slot_command_api::slot_command>(
+                new slot_command_api::slot_command(slot_command_api::slot_command_layout{})));
 
             yaml::node cells_node_ul = slots_node[slot_idx][YAML_LP_PUSCH][YAML_LP_CELLS];
             for(int cell_idx = 0; cell_idx < cells_node_ul.length(); ++cell_idx)
@@ -3016,4 +3430,24 @@ uint16_t& YamlParser::get_max_harq_tx_count_non_bundled() {
 
 uint8_t YamlParser::get_notify_ul_harq_buffer_release() const {
     return phydriver_config.notify_ul_harq_buffer_release;
+}
+
+uint32_t YamlParser::get_pusch_tb_d2h_pace_chunk_kb() const {
+    return phydriver_config.pusch_tb_d2h_pace_chunk_kb;
+}
+
+uint32_t YamlParser::get_pusch_tb_d2h_pace_gap_us() const {
+    return phydriver_config.pusch_tb_d2h_pace_gap_us;
+}
+
+uint32_t YamlParser::get_pdsch_tb_h2d_pace_chunk_kb() const {
+    return phydriver_config.pdsch_tb_h2d_pace_chunk_kb;
+}
+
+uint32_t YamlParser::get_pdsch_tb_h2d_pace_gap_us() const {
+    return phydriver_config.pdsch_tb_h2d_pace_gap_us;
+}
+
+uint16_t YamlParser::get_pdsch_tb_h2d_pace_slot_mask() const {
+    return phydriver_config.pdsch_tb_h2d_pace_slot_mask;
 }

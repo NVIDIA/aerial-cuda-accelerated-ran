@@ -51,8 +51,8 @@ cd "${CUBB_SDK}"
 echo "=== Configure: preset=${PRESET} ==="
 cmake --preset "${PRESET}"
 
-echo "=== Build: _pycuphy (CTest fixture builds pyaerial_setup) ==="
-cmake --build --preset "${PRESET}" --target _pycuphy
+echo "=== Build: _pycuphy and test_pusch_rx_main (CTest fixture builds pyaerial_setup) ==="
+cmake --build --preset "${PRESET}" --target _pycuphy test_pusch_rx_main
 
 # No per-test timeout: the develop pyAerial pipeline runs uncapped, and the
 # suite (full TV set) legitimately exceeds any short cap. The Jenkins job

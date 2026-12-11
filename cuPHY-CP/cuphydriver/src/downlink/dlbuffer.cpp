@@ -19,6 +19,7 @@
 
 #include "dlbuffer.hpp"
 #include "cuda_driver_utils/cuda_driver_utils.hpp"
+#include "cuda_driver_utils/cuda_graph_utils.hpp"  // make_event_record_node_params
 #include "cuphydriver_api.hpp"
 #include "context.hpp"
 #include "nvlog.hpp"
@@ -71,9 +72,10 @@ DLOutputBuffer::DLOutputBuffer(phydriver_handle _pdh, GpuDevice* _gDev, cell_id_
     addr_h->clear();
     mf.addCpuPinnedSize(sz_mr);
 
-    umsg_tx_list.umsg_info_symbol_antenna = (fhproxy_umsg_tx*)calloc(MAX_UPLANE_MSGS_PER_SLOT, sizeof(fhproxy_umsg_tx)); //Overallocation
-    if(umsg_tx_list.umsg_info_symbol_antenna == NULL)
+    umsg_tx_list_.umsg_info_symbol_antenna = (fhproxy_umsg_tx*)calloc(MAX_UPLANE_MSGS_PER_SLOT, sizeof(fhproxy_umsg_tx)); //Overallocation
+    if(umsg_tx_list_.umsg_info_symbol_antenna == nullptr) {
         PHYDRIVER_THROW_EXCEPTIONS(-1, "Couldn't allocate fhproxy_umsg_tx");
+    }
 
     mf.addCpuRegularSize(MAX_UPLANE_MSGS_PER_SLOT * sizeof(fhproxy_umsg_tx*));
 
@@ -86,6 +88,10 @@ DLOutputBuffer::DLOutputBuffer(phydriver_handle _pdh, GpuDevice* _gDev, cell_id_
     if(!resolve_kernel_write_handle(&kernel_write_func_))
     {
         PHYDRIVER_THROW_EXCEPTIONS(EINVAL, "Failed to resolve kernel_write CUfunction handle");
+    }
+    if(!resolve_kernel_multiple_writes_handle(&kernel_multiple_writes_func_))
+    {
+        PHYDRIVER_THROW_EXCEPTIONS(EINVAL, "Failed to resolve kernel_multiple_writes CUfunction handle");
     }
     if(!resolve_compression_kernel_handles(comp_kerns_))
     {
@@ -104,8 +110,9 @@ DLOutputBuffer::DLOutputBuffer(phydriver_handle _pdh, GpuDevice* _gDev, cell_id_
     // PRB pointer table sized by configured max DL antennas from YAML.
     const size_t ap_dim_for_prb = static_cast<size_t>(pdctx->getMaxDlAntennaPorts());
     size_t prb_num_ptrs = ORAN_MAX_PRB * OFDM_SYMBOLS_PER_SLOT * ap_dim_for_prb;
+    prb_ptrs_bytes_ = prb_num_ptrs * sizeof(uint8_t*);
     prb_ptrs = cuphy::make_unique_device<uint8_t*>(prb_num_ptrs);
-    mf.addGpuRegularSize(prb_num_ptrs * sizeof(uint8_t*));
+    mf.addGpuRegularSize(prb_ptrs_bytes_);
 
     mod_comp_params_per_cell = nullptr;
     mod_comp_config_temp = nullptr;
@@ -154,7 +161,7 @@ DLOutputBuffer::~DLOutputBuffer()
     // Do not call cuMemFree on addr_d: large_buffer allocation is released via device_deleter.
 
     delete buffer_ready_gdr;
-    free(umsg_tx_list.umsg_info_symbol_antenna);
+    free(umsg_tx_list_.umsg_info_symbol_antenna);
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
     Cell * cell_ptr = pdctx->getCellById(cell_id);
     if(cell_ptr)
@@ -213,7 +220,17 @@ void DLOutputBuffer::release()
 }
 
 struct umsg_fh_tx_msg& DLOutputBuffer::getTxMsgContainer() {
-    return umsg_tx_list;
+    return umsg_tx_list_;
+}
+
+void DLOutputBuffer::clearPrbPtrs()
+{
+    if(!prb_ptrs || prb_ptrs_bytes_ == 0)
+    {
+        return;
+    }
+    // Compression skips nullptr destinations (scale_compress_* valid_prb check).
+    CUDA_DRIVER_CHECK(cuMemsetD8(reinterpret_cast<CUdeviceptr>(prb_ptrs.get()), 0, prb_ptrs_bytes_));
 }
 
 void DLOutputBuffer::cleanup(cudaStream_t stream, MpsCtx * mpsCtx)
@@ -275,17 +292,63 @@ cuphy::tensor_device* DLOutputBuffer::getTensor()
 //// COMPRESSION
 /////////////////////////////////////////////////////////////////////////////////////////
 
-int DLOutputBuffer::runCompression(const std::array<compression_params, NUM_USER_DATA_COMPRESSION_METHODS>& cparams_array, MpsCtx * mpsCtx, cudaStream_t stream)
+int DLOutputBuffer::runCompression(const std::array<compression_params, NUM_USER_DATA_COMPRESSION_METHODS>& cparams_array, MpsCtx * mpsCtx, cudaStream_t stream, CompressionKernelGraphHelper* comp_graph_helper, std::span<uint32_t* const> ready_flags)
 {
     mpsCtx->setCtx();
 
+    // With event nodes in the graph, point them to this buffer's events and update the ready flags node;
+    // otherwise record the events on the stream
+    int  launch_status    = 0;
+    bool events_in_graph = (comp_graph_helper != nullptr) && comp_graph_helper->has_event_nodes;
+    if(events_in_graph)
+    {
+        CUresult cu_result = CUDA_SUCCESS;
+        {
+            MemtraceDisableScope md;
+            CUgraphNodeParams start_params = make_event_record_node_params(compression_start_evt, comp_graph_helper->evt_ctx);
+            cu_result = cuGraphExecNodeSetParams(comp_graph_helper->exec_graph, comp_graph_helper->start_evt_node, &start_params);
+            if(cu_result == CUDA_SUCCESS)
+            {
+                CUgraphNodeParams stop_params = make_event_record_node_params(compression_stop_evt, comp_graph_helper->evt_ctx);
+                cu_result = cuGraphExecNodeSetParams(comp_graph_helper->exec_graph, comp_graph_helper->stop_evt_node, &stop_params);
+            }
+            CUDA_DRIVER_CHECK_NON_FATAL(cu_result);
+            if(cu_result != CUDA_SUCCESS)
+            {
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "cuGraphExecNodeSetParams failed for a compression graph event node, CUresult {}", static_cast<int>(cu_result));
+            }
+        }
+        if(cu_result != CUDA_SUCCESS || set_compression_graph_ready_flags(comp_graph_helper, ready_flags.data(), static_cast<uint32_t>(ready_flags.size())) != 0)
+        {
+            launch_status   = -1;
+            events_in_graph = false; // record the events on the stream below, but do not launch
+        }
+    }
+
+    if(!events_in_graph)
     {
         MemtraceDisableScope md;
         CUDA_DRIVER_CHECK(cuEventRecord(compression_start_evt, stream));
     }
 
-    launch_kernel_compression(comp_kerns_, stream, cparams_array);
+    if(launch_status == 0)
+    {
+        launch_status = launch_compression_kernels_or_graph(comp_kerns_, stream, cparams_array, comp_graph_helper);
+        if(launch_status != 0)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "launch_compression_kernels_or_graph() failed with status {}", launch_status);
+            if(events_in_graph)
+            {
+                // The graph was not launched, so its event nodes did not run: record the start event here and the stop
+                // event below, on the stream
+                MemtraceDisableScope md;
+                CUDA_DRIVER_CHECK(cuEventRecord(compression_start_evt, stream));
+                events_in_graph = false;
+            }
+        }
+    }
 
+    if(!events_in_graph)
     {
         MemtraceDisableScope md;
         CUDA_DRIVER_CHECK(cuEventRecord(compression_stop_evt, stream));
@@ -293,7 +356,7 @@ int DLOutputBuffer::runCompression(const std::array<compression_params, NUM_USER
 
     compression_is_queued = true;
 
-    return 0;
+    return (launch_status != 0) ? -1 : 0;
 }
 
 // Non-blocking wait on externally specified CUDA driver event (cuEventQuery)
@@ -413,6 +476,20 @@ int DLOutputBuffer::setReadyFlag(cudaStream_t stream)
 {
     MemtraceDisableScope md;
     launch_kernel_write(kernel_write_func_, stream, (uint32_t*)buffer_ready_gdr->addrd(), (uint32_t)1);
+    return 0;
+}
+
+void DLOutputBuffer::releaseReadyFlagFromHost()
+{
+    // Order earlier host writes before the flag, then write through the GDR mapping.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    ACCESS_ONCE(((uint32_t*)buffer_ready_gdr->addrh())[0]) = 1;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+int DLOutputBuffer::setReadyFlags(cudaStream_t stream, uint32_t* const* ready_flags, uint32_t num_flags)
+{
+    launch_kernel_multiple_writes(kernel_multiple_writes_func_, stream, ready_flags, num_flags, (uint32_t)1);
     return 0;
 }
 

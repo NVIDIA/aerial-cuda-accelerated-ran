@@ -51,10 +51,12 @@
 #include "yaml.hpp"
 #include "aerial-fh-driver/oran.hpp"
 #include "aerial-fh-driver/packet_stats.hpp"
+#include "ulpi_a.hpp"
 #include "aerial-fh-driver/api.hpp"
 #include "oran_structs.hpp"
 #include "nvlog.hpp"
 #include "cuphy.h"
+#include "ulpi_a.hpp"
 
 // DPDK and threading configuration
 #define PORT_ID 0                   //!< Default DPDK port identifier
@@ -335,6 +337,7 @@ struct cell_config
     dbt_md_t dbt_cfg;           //!< Dynamic beamforming table configuration
     std::array<std::array<std::unordered_set<uint16_t>, MAX_LAUNCH_PATTERN_SLOTS>, MAX_AP_PER_SLOT>
         dyn_bfw_beam_id_with_full_bw{};  //!< Full-BW dynamic beam IDs [eAxC][launch_pattern_slot]; slot-local so one slot cannot prime another after RU restart
+    ru_ulpi_a_config ulpi_a{};  //!< Per-cell ULPI-A profile (from cell ulpi_profile + shared sidecar)
 };
 
 struct _cuphyPdcchDciDynPrm;
@@ -393,6 +396,17 @@ struct pdu_info
     uint64_t freqDomainResource; //!< Frequency domain resource allocation
     uint8_t scid;                //!< Scrambling ID
     std::vector<uint8_t> flow_indices;  //!< Flow indices associated with this PDU
+
+    // ULPI-A / PUSCH metadata (populated when ulpi_profile is enabled; otherwise left 0)
+    uint16_t ue_index{0};            //!< UE index used to form ST5 ueId MSBs
+    uint16_t dmrs_symbol_mask{0};    //!< DMRS symbol bitmap (matches SE24 dmrsSymbolMask)
+    uint16_t scrambling_id{0};       //!< PUSCH DMRS scrambling ID
+    uint8_t  n_scid{0};              //!< nSCID
+    uint8_t  cdm_groups_no_data{0};  //!< Number of CDM groups without data
+    uint8_t  transform_precoding{0}; //!< 1 when transform precoding enabled
+    uint16_t section_id{0};          //!< Expected C-Plane sectionId when section_id_present
+    bool     section_id_present{false}; //!< True when the TV supplied a sectionId (including 0)
+    ulpi_st10_ue_values ulpi_st10{};  //!< ST10 values of the UE, built at TV load; invalid when ST10 is off
 };
 
 // SRS configuration constants
@@ -718,7 +732,9 @@ ul_cell_cpu_assignment_array get_cell_cpu_assignment(int num_cells, int num_core
  */
 struct ul_tv_info : tv_info
 {
-    uint8_t numSections = 0;  //!< Number of sections in the C-plane message
+    uint8_t num_sections{};  //!< Number of sections in the C-plane message
+    int eq_slot_index{-1};   //!< Index into eq_slots[*], or -1 when X_ULPIA_input is absent
+    ulpi_st9_sinr_table ulpi_st9_sinr{};  //!< ST9 SINR per layer and PRB, from Ree_inv_ULPIA_input; empty when absent
 };
 
 /**
@@ -842,7 +858,15 @@ typedef struct tx_symbol_helper
     uint16_t numPrbc;           //!< Number of PRBs (compressed)
     uint16_t reMask;            //!< Resource element mask
     uint8_t ef;                 //!< Extension flag
-    uint8_t startSym;           //!< Starting OFDM symbol index
+    uint8_t startSym;           //!< Starting OFDM symbol index (also U-Plane header symbolId)
+    /// Sentinel: IQ uses startSym (not a remapped packed data-symbol index).
+    static constexpr uint8_t IQ_SYM_IDX_INVALID{0xFF};
+    /// Sentinel: IQ uses eaxcId_index (not a separate stream index).
+    static constexpr uint8_t IQ_STREAM_IDX_INVALID{0xFF};
+    /// When != IQ_SYM_IDX_INVALID, IQ is taken from Slot::ptrs[][iq_sym_idx] instead of startSym.
+    /// Used for ULPI-A X_ULPIA_input packed data-symbol indexing.
+    uint8_t iq_sym_idx{IQ_SYM_IDX_INVALID};
+    uint8_t iq_stream_idx{IQ_STREAM_IDX_INVALID}; //!< Optional Slot::ptrs stream override
     uint16_t beamId;            //!< Beam ID for beamforming
     int32_t freqOffset;         //!< Frequency offset
     uint64_t tx_time;           //!< Transmit time in nanoseconds
@@ -881,6 +905,7 @@ typedef struct oran_c_plane_section_info_t
     uint16_t beamId;            //!< Beam ID for beamforming
     int32_t freqOffset;         //!< Frequency offset
     uint8_t reserved;           //!< Reserved field
+    uint16_t ueId{0};           //!< ST5 ueId (15-bit); unused for ST1/ST3
 
     uint64_t rx_time;           //!< Receive time in nanoseconds
     uint64_t tx_time;           //!< Transmit time in nanoseconds
@@ -891,7 +916,12 @@ typedef struct oran_c_plane_section_info_t
     oran_c_plane_section_ext_info_t ext_infos[MAX_NUM_SECTION_EXTENSIONS];  //!< Array of section extensions
     int ext_infos_size = 0;     //!< Number of valid section extensions
     int error_status = 0;       //!< 0: no error, 1: error
-    public:
+
+    // ULPI-A association for an ST5 section on a ULPI-A cell.
+    // Opaque storage filled by parse path; typed accessors live in ulpi_a.hpp consumers.
+    // The generation disambiguates indices reused by the bounded association ring.
+    int ulpi_assoc_index{-1}; //!< Index into the ULPI-A association ring; -1 when the section has no association
+    uint64_t ulpi_assoc_generation{}; //!< Generation of the referenced association ring entry
     /**
      * Print section information to console for debugging
      */
@@ -1135,6 +1165,37 @@ inline uint32_t fss_to_key(const struct fssId& fss)
     return (static_cast<uint32_t>(fss.frameId) << 16) |
            (static_cast<uint32_t>(fss.subframeId) << 8) |
             static_cast<uint32_t>(fss.slotId);
+}
+
+/**
+ * True when @p new_key is strictly ahead of @p cur_key in radio-slot order
+ * (wrap-aware, same half-space rule as SlotSectionIdTracker::is_forward_slot).
+ */
+inline bool fss_key_is_forward(uint32_t cur_key, uint32_t new_key)
+{
+    if (cur_key == new_key)
+    {
+        return false;
+    }
+    // Uninitialized tracker: any concrete FSS is treated as a forward transition.
+    if (cur_key == FSS_KEY_UNUSED)
+    {
+        return true;
+    }
+    constexpr int32_t total_slots = ORAN_MAX_FRAME_ID * ORAN_MAX_SUBFRAME_ID * ORAN_MAX_SLOT_ID;
+    auto linearize = [](uint32_t key) -> int32_t {
+        const int32_t frame = static_cast<int32_t>((key >> 16) & 0xFF);
+        const int32_t subframe = static_cast<int32_t>((key >> 8) & 0xFF);
+        const int32_t slot = static_cast<int32_t>(key & 0xFF);
+        return frame * (ORAN_MAX_SUBFRAME_ID * ORAN_MAX_SLOT_ID)
+             + subframe * ORAN_MAX_SLOT_ID + slot;
+    };
+    int32_t diff = linearize(new_key) - linearize(cur_key);
+    if (diff < 0)
+    {
+        diff += total_slots;
+    }
+    return diff > 0 && diff < total_slots / 2;
 }
 
 /**
@@ -1466,7 +1527,8 @@ struct dl_tv_object : tv_object
     std::array<aerial_fh::FHMutex, MAX_CELLS_PER_SLOT> mtx;  //!< Mutex per cell for thread safety
 };
 
-// Sentinels for ul_tv_object::prb_rx_counter_frame (outside O-RAN 8-bit frameId).
+// Sentinels for ul_tv_object::prb_rx_counter_frame and prb_rx_credited_frame
+// (outside O-RAN 8-bit frameId).
 static constexpr uint16_t PRB_RX_FRAME_UNSET = 0xFFFF;
 static constexpr uint16_t PRB_RX_FRAME_TRANSITIONING = 0xFFFE;
 
@@ -1477,6 +1539,10 @@ struct ul_tv_object : tv_object
 {
     ul_tv_object() : blank_prbs(nullptr, aerial_fh::free_memory),channel_type(ul_channel::NONE) {}
     std::array<std::vector<Slot>, IQ_DATA_FMT_MAX> slots;  //!< UL slot data indexed by IQ format type
+    /// Equalized per-layer slot data for ULPI-A from 5GModel X_ULPIA_input(_fp16)
+    /// (same tensors as cuPHY pTX_ULPIA). Indexed [stream/layer][packed data-sym][prb].
+    /// Look up via ul_tv_info::eq_slot_index; handle_sect5 falls back to slots[] when absent.
+    std::array<std::vector<Slot>, IQ_DATA_FMT_MAX> eq_slots;
     std::array<std::vector<std::vector<Slot> >, IQ_DATA_FMT_MAX> prach_slots;  //!< PRACH slot data [fmt][occasion][preamble]
 
     ul_channel channel_type;            //!< Uplink channel type
@@ -1489,6 +1555,7 @@ struct ul_tv_object : tv_object
     std::array<std::array<std::atomic<uint16_t>, SLOT_3GPP>, MAX_CELLS_PER_SLOT> section_rx_counters{};  //!< Section RX counters [cell][slot]
     std::array<std::array<std::atomic<uint32_t>, SLOT_3GPP>, MAX_CELLS_PER_SLOT> prb_rx_counters{};  //!< PRB RX counters [cell][slot] (summation-counter path)
     std::array<std::array<std::atomic<uint16_t>, SLOT_3GPP>, MAX_CELLS_PER_SLOT> prb_rx_counter_frame{};  //!< Last frameId for prb_rx_counters (PRB_RX_FRAME_UNSET / PRB_RX_FRAME_TRANSITIONING, else O-RAN frameId); drops leftover counts on radio-frame rollover after RU mid-slot join
+    std::array<std::array<std::atomic<uint16_t>, SLOT_3GPP>, MAX_CELLS_PER_SLOT> prb_rx_credited_frame{};  //!< frameId of the last credited PRB completion (PRB_RX_FRAME_UNSET before the first)
 };
 
 // ---------------------------------------------------------------------------
@@ -1552,6 +1619,20 @@ bool check_force_quit();
  * Set global force quit flag to request shutdown
  */
 void set_force_quit();
+
+/**
+ * Request shutdown and mark the run as failed.
+ *
+ * Use for worker/runtime failures (e.g. FH receive error). SIGINT/normal
+ * completion should call set_force_quit() only so exit status stays 0.
+ */
+void set_force_quit_error();
+
+/**
+ * Check if shutdown was requested due to a worker/runtime error.
+ * @return true if a runtime error triggered quit, false otherwise
+ */
+[[nodiscard]] bool check_force_quit_error();
 
 /**
  * Check if timer has started
@@ -1801,6 +1882,48 @@ inline void *get_prb(Slot const& s, uint16_t flow_id, uint16_t symbol_id, size_t
 }
 
 /**
+ * True when [prb_id, prb_id + num_prb) lies in the populated TV PRB span.
+ *
+ * Slot::ptrs is sized to MAX_NUM_PRBS_PER_SYMBOL, but dataset_to_slot() only
+ * fills Slot::prbs_per_symbol entries with pointers into Dataset::raw_data.
+ * Legacy ST1 TX passes startPrbc into tx_symbol()'s .at() and then copies
+ * numPrbc * prb_size contiguous bytes from that pointer — a start-only check
+ * against the vector length can still read past the TV buffer.
+ *
+ * @param[in] s          Slot whose ptrs / prbs_per_symbol are checked.
+ * @param[in] flow_id    Antenna / eAxC stream index into s.ptrs.
+ * @param[in] symbol_id  OFDM symbol index within the slot.
+ * @param[in] prb_id     Starting PRB index (section startPrbc).
+ * @param[in] num_prb    Contiguous PRB count copied from that start (section numPrbc).
+ * @return true when flow/symbol are in range and [prb_id, prb_id + num_prb) is
+ *         inside [0, s.prbs_per_symbol); false otherwise.
+ */
+[[nodiscard]] inline bool slot_prb_in_range(Slot const& s, int flow_id, int symbol_id,
+                                            size_t prb_id, size_t num_prb)
+{
+    // Happy-path TV spans are in range; keep the reject path cold.
+    if (unlikely(flow_id < 0
+                 || symbol_id < 0
+                 || num_prb == 0
+                 || s.prbs_per_symbol == 0
+                 || prb_id >= s.prbs_per_symbol
+                 || num_prb > s.prbs_per_symbol - prb_id))
+    {
+        return false;
+    }
+    if (unlikely(static_cast<size_t>(flow_id) >= s.ptrs.size()
+                 || static_cast<size_t>(symbol_id)
+                        >= s.ptrs[static_cast<size_t>(flow_id)].size()))
+    {
+        return false;
+    }
+    // Contiguous copy from ptrs[prb_id] for num_prb PRBs must stay inside the
+    // populated TV span, not merely the fixed MAX_NUM_PRBS_PER_SYMBOL vector.
+    const auto& prb_vec = s.ptrs[static_cast<size_t>(flow_id)][static_cast<size_t>(symbol_id)];
+    return likely((prb_id + num_prb) <= prb_vec.size());
+}
+
+/**
  * Increment frame/subframe/slot ID with proper rollover
  * @param[in,out] fss FSS structure to increment
  * @param[in] max_slot_id Maximum slot ID before rollover (depends on TTI)
@@ -1828,14 +1951,57 @@ inline void increment_fss(struct fssId& fss, int max_slot_id)
 }
 
 /**
- * Convert FSS to launch pattern slot index
+ * Convert FSS to launch pattern slot index.
+ *
+ * Does not clamp subframeId/slotId. Callers that index fixed
+ * MAX_LAUNCH_PATTERN_SLOTS arrays (Ext11 beam-ID caches, etc.) must reject
+ * subframeId >= ORAN_MAX_SUBFRAME_ID, slotId above the configured max, or a
+ * result outside [0, launch_pattern_slot_size) / [0, MAX_LAUNCH_PATTERN_SLOTS)
+ * before use — wire FSS fields are attacker-controlled.
+ *
  * @param[in] fss Frame/subframe/slot ID
  * @param[in] launch_pattern_slot_size Total launch pattern slots
- * @return Launch pattern slot index
+ * @return Launch pattern slot index (may be out of range for malformed FSS)
  */
 inline int fss_to_launch_pattern_slot(const struct fssId& fss, int launch_pattern_slot_size)
 {
     return fss.frameId % (launch_pattern_slot_size / (ORAN_MAX_SLOT_X_SUBFRAME_ID)) * (ORAN_MAX_SLOT_X_SUBFRAME_ID) + fss.subframeId * (ORAN_MAX_SLOT_ID) + fss.slotId;
+}
+
+/**
+ * Validate FSS and compute a launch_pattern_slot safe to index fixed arrays.
+ *
+ * Packet subframeId (4 bits) and slotId (6 bits) can otherwise produce indices
+ * past MAX_LAUNCH_PATTERN_SLOTS - 1. Also rejects slotId above the configured
+ * numerology maximum, matching C-plane parse (slotId > max_slot_id).
+ *
+ * @param[in]  fss                     Packet frame/subframe/slot.
+ * @param[in]  launch_pattern_slot_size Configured launch-pattern length. Must be > 0.
+ * @param[in]  max_slot_id             Highest slotId accepted for this numerology.
+ * @param[out] lp_slot                 Set to the launch-pattern index when the call returns true.
+ *                                     Unchanged when the call returns false.
+ * @return true when subframeId < ORAN_MAX_SUBFRAME_ID, slotId < ORAN_MAX_SLOT_ID,
+ *         slotId <= max_slot_id, and lp_slot is inside both the configured pattern and
+ *         MAX_LAUNCH_PATTERN_SLOTS. false otherwise; do not index timer or counter arrays.
+ */
+[[nodiscard]] inline bool fss_to_bounded_launch_pattern_slot(const struct fssId& fss,
+                                                            int launch_pattern_slot_size,
+                                                            int max_slot_id,
+                                                            int& lp_slot)
+{
+    if (fss.subframeId >= ORAN_MAX_SUBFRAME_ID || fss.slotId >= ORAN_MAX_SLOT_ID ||
+        fss.slotId > max_slot_id || launch_pattern_slot_size <= 0)
+    {
+        return false;
+    }
+    const int candidate = fss_to_launch_pattern_slot(fss, launch_pattern_slot_size);
+    if(candidate < 0 || candidate >= launch_pattern_slot_size ||
+       candidate >= static_cast<int>(MAX_LAUNCH_PATTERN_SLOTS))
+    {
+        return false;
+    }
+    lp_slot = candidate;
+    return true;
 }
 
 //!< Map from test vector name to dataset

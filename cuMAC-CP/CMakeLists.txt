@@ -37,7 +37,7 @@ set(TARGET cumac_cp)
 add_executable(${TARGET} ${SOURCES})
 target_include_directories(${TARGET} PUBLIC ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} ${HDF5_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/../cuMAC/examples/tools)
 
-target_link_libraries(${TARGET} PRIVATE pthread ${L2ADAPTER_LIBS} cumac cumac_msg cuphy nvlog nvipc cuphy_hdf5 cuphy_cpp_header_only nvphy yaml ${HDF5_C_LIBRARIES})
+target_link_libraries(${TARGET} PRIVATE pthread ${L2ADAPTER_LIBS} cumac cumac_msg cuphy nvlog nvipc cuphy_hdf5 cuphy_cpp_header_only nvphy yaml cuda_driver_utils ${HDF5_C_LIBRARIES})
 target_link_libraries(${TARGET} PRIVATE cuphydriver)
 
 # Add L2 integration examples

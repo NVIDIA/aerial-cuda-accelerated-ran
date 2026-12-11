@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -42,12 +42,20 @@ struct perUciPrms
 };
 typedef struct perUciPrms perUciPrms_t;
 
+// Per-UCI entry bundling the UCI parameters with its input-LLR address.
+// Bundling the two former parallel arrays into a single entry keeps the descriptor
+// as one trailing FAM and avoids multi-array offset/relocation complexity.
+struct pucchF3SegLLRsUciEntry
+{
+    perUciPrms_t params;
+    __half*      pInLLRaddr;
+};
+typedef struct pucchF3SegLLRsUciEntry pucchF3SegLLRsUciEntry_t;
+
 struct pucchF3SegLLRsDynDescr
 {
     uint16_t numUcis;
-    perUciPrms_t perUciPrmsArray[CUPHY_PUCCH_F3_MAX_UCI];
-    
-    __half* pInLLRaddrs[CUPHY_PUCCH_F3_MAX_UCI];
+    pucchF3SegLLRsUciEntry_t uciEntries[];  // per-UCI entries (trailing FAM, runtime-sized)
 };
 typedef struct pucchF3SegLLRsDynDescr pucchF3SegLLRsDynDescr_t;
 
@@ -60,7 +68,7 @@ typedef struct pucchF3SegLLRsKernelArgs pucchF3SegLLRsKernelArgs_t;
 class pucchF3SegLLRs : public cuphyPucchF3SegLLRs
 {
 public:
-    pucchF3SegLLRs();
+    pucchF3SegLLRs(uint16_t nMaxUcis);
     ~pucchF3SegLLRs() = default;
     pucchF3SegLLRs(pucchF3SegLLRs const&)            = delete;
     pucchF3SegLLRs& operator=(pucchF3SegLLRs const&) = delete;
@@ -77,7 +85,13 @@ public:
     void kernelSelect(uint16_t                           nF3Ucis,
                       cuphyPucchF3SegLLRsLaunchCfg_t*    pLaunchCfg);
 
-    static void getDescrInfo(size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes);
+    // Capacity-aware sizing: descriptor sized for nMaxUcis UCI entries.
+    static void getDescrInfo(uint16_t nMaxUcis, size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes);
 
     pucchF3SegLLRsKernelArgs_t m_kernelArgs;
+
+    // Configured aggregate max F3 UCIs per slot (fixed at creation from
+    // cuphyPucchStatPrms_t::nMaxF3Ucis; 0 = F3 disabled). Shared pool across
+    // all cells of the group; NOT derived from cell count. Bounds the H2D copy size.
+    uint16_t m_nMaxUcis{0};
 };

@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Numeric helpers shared across blocks — re-exports from shared/ submodules."""
+
+from __future__ import annotations
+
+from .angle_spread import c_phi, c_theta
+from .linalg import extend_inv, hermitian_outer, interp1_linear, rcond
+from .reductions import argmax_first, argmax_first_dim, argmin_first
+from .rng import make_generator
+
+__all__ = [
+    "argmax_first",
+    "argmax_first_dim",
+    "argmin_first",
+    "c_phi",
+    "c_theta",
+    "extend_inv",
+    "hermitian_outer",
+    "interp1_linear",
+    "make_generator",
+    "rcond",
+]

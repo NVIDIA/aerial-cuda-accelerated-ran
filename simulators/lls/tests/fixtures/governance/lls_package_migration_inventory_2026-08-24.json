@@ -1,0 +1,62 @@
+{
+  "schema": "lls.package-migration-inventory.v2",
+  "phase_0_baselines": {
+    "console_entrypoints": "pyproject.toml:[project.scripts]",
+    "public_import_contract": "src/aerial_lls/__init__.py",
+    "public_exports": [
+      "BatchAxes",
+      "ExecutionPolicy"
+    ],
+    "frozen_namespaces": [
+      "_compat",
+      "_kernels",
+      "_generated"
+    ]
+  },
+  "dependency_layers": {
+    "0_runtime": [
+      "runtime"
+    ],
+    "1_shared_numerics": [
+      "channel",
+      "common",
+      "fec",
+      "fronthaul",
+      "interop",
+      "rf"
+    ],
+    "2_physical_channels": [
+      "bfw",
+      "csirs",
+      "pdcch",
+      "pdsch",
+      "phy_abstraction",
+      "prach",
+      "pucch",
+      "pusch",
+      "srs",
+      "ssb"
+    ],
+    "3_composition": [
+      "sim"
+    ],
+    "4_catalogs_and_observers": [
+      "artifacts",
+      "catalogs",
+      "compliance",
+      "data",
+      "validation"
+    ],
+    "5_applications": [
+      "chest_model",
+      "regression"
+    ],
+    "6_commands": [
+      "test"
+    ]
+  },
+  "module_aliases": [],
+  "package_facades": {},
+  "syspar_interop_bridges": [],
+  "generated_source_roots": {}
+}

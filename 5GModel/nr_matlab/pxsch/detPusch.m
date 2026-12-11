@@ -238,6 +238,13 @@ else
     idxPdu = pdu.puschPduIdx-1;
 end
 
+% Pack PUSCH ULPIA split inputs for cuPHY and/or FAPI TVs
+if SimCtrl.genTV.enable && ismember(idxSlot, SimCtrl.genTV.slotIdx) && ...
+        (SimCtrl.genTV.cuPHY || SimCtrl.genTV.FAPI)
+    [SimCtrl.genTV.X_ULPIA_input, SimCtrl.genTV.Ree_inv_ULPIA_input] = ...
+        packPuschULPIAInputs(UegList, PuschParamsList, rxDataList, Xtf);
+end
+
 if SimCtrl.genTV.enable && SimCtrl.genTV.cuPHY && ...
         ismember(idxSlot, SimCtrl.genTV.slotIdx)
 
@@ -250,6 +257,12 @@ if SimCtrl.genTV.enable && SimCtrl.genTV.cuPHY && ...
 %     saveTV_pusch(SimCtrl.genTV.tvDirName, TVname, pusch_payload, PuschParams, Xtf);
     saveTV_pusch_cuphy(SimCtrl.genTV.tvDirName, TVname, UegList, pusch_payload_list, PuschParamsList, ...
         Xtf, carrier, rxDataList, cbErrList, tbErrList, puschTable, UciRmSeqLenList);
+    % cuPHY-only: drop packed tensors here. When FAPI is also on, saveTV_FAPI
+    % still reads them later in the same slot and clears after write.
+    if ~SimCtrl.genTV.FAPI
+        SimCtrl.genTV.X_ULPIA_input = [];
+        SimCtrl.genTV.Ree_inv_ULPIA_input = [];
+    end
 
     if(SimCtrl.genTV.polDbg && (nPolUciSegs > 0))
         saveTV_polar_debug(nPolUciSegs, polarBuffers, TVname);
@@ -497,9 +510,8 @@ if SimCtrl.enable_get_genie_channel_matrix
     else
         error('Genie channel matrix is not available!')
     end    
-    chest_error = H_est_save - H_genie_save;
-    NMSE_ChestError = sqrt(mean(abs(chest_error(:)).^2)) / sqrt(mean(abs(H_genie_save(:)).^2));
-    NMSE_ChestError_dB = pow2db(NMSE_ChestError); % get the normalized MSEl
+    [chEstErrorPower, chEstReferencePower, chEstNmseDb] = ...
+        getChEstNmse(H_est_save, H_genie_save, layer2Ue, nUe);
 
     % use genie channel for the following MIMO equalization
     if SimCtrl.alg.enable_use_genie_channel_for_equalizer
@@ -756,7 +768,8 @@ if SimCtrl.alg.enable_get_genie_meas
                     error('Undefined case!')
                 end
                 idx_RE_allocated = scIdxs;%(PuschParams.startPrb-1)*12+1:(PuschParams.startPrb-1)*12+PuschParams.nPrb*12;
-                if strcmp(Chan_UL{1}.model_source, 'MATLAB5Gtoolbox') || strcmp(Chan_UL{1}.model_source, 'sionna')
+                if isfield(Chan_UL{idxUe}, 'chanMatrix_FD_oneSlot') && ...
+                        ~isempty(Chan_UL{idxUe}.chanMatrix_FD_oneSlot)
                     if PuschParams.prcdBf
                         error('Undefined case: we need to get precoding matrix from PDU and then enable this case')
 %                         genie_chanMatrix_FD{idxUe} = Chan_UL{idxUe}.chanMatrix_FD_oneSlot(idx_RE_allocated,:,:,:)*PuschParams.PM_W;
@@ -764,7 +777,7 @@ if SimCtrl.alg.enable_get_genie_meas
                         genie_chanMatrix_FD{idxUe} = Chan_UL{idxUe}.chanMatrix_FD_oneSlot(idx_RE_allocated,:,:,1:numLayersThisUE);
                     end
                 else
-                    error("Undefined FD channel matrix! Please set Chan.model_source to 'MATLAB5Gtoolbox' or 'sionna'!")
+                    error('Genie channel matrix is not available!')
                     
                 end
         end
@@ -1875,7 +1888,6 @@ for idxUe = 1:nUe
     rxDataUeg{idxUe}.derateCbs = derateCbs;
     rxDataUeg{idxUe}.derateCbsIndices = derateCbsIndices;
     rxDataUeg{idxUe}.derateCbsIndicesSizes = derateCbsIndicesSizes;
-    rxDataUeg{idxUe}.LLR_descr = LLR_descr;
     rxDataUeg{idxUe}.lowPaprGroupNumber = lowPaprGroupNumber(1);
     rxDataUeg{idxUe}.lowPaprSequenceNumber = lowPaprSequenceNumber(1);
     rxDataUeg{idxUe}.cfoEstHz = cfo_est_Hz(:,find(layer2Ue == idxUe-1, 1));
@@ -1986,7 +1998,12 @@ for idxUe = 1:nUe
     end
     % ChEst error
     if  SimCtrl.enable_get_genie_channel_matrix
-        rxDataUeg{idxUe}.NMSE_ChestError_dB = NMSE_ChestError_dB;
+        rxDataUeg{idxUe}.chEstErrorPower = chEstErrorPower(idxUe);
+        rxDataUeg{idxUe}.chEstReferencePower = ...
+            chEstReferencePower(idxUe);
+        rxDataUeg{idxUe}.chEstNmseDb = chEstNmseDb(idxUe);
+        % Preserve the legacy field name for existing result consumers.
+        rxDataUeg{idxUe}.NMSE_ChestError_dB = chEstNmseDb(idxUe);
     end
     if SimCtrl.alg.ChEst_alg_selector == 1 %'MMSE_w_delay_and_spread_est'
         rxDataUeg{idxUe}.ChEst_delay_mean_microsec = delay_mean_microsec;
@@ -2009,6 +2026,23 @@ for idxUe = 1:nUe
 end
 
 return
+
+function [errorPower, referencePower, nmseDb] = getChEstNmse( ...
+    estimatedChannel, genieChannel, layer2Ue, nUe)
+
+errorPower = zeros(1, nUe);
+referencePower = zeros(1, nUe);
+nmseDb = zeros(1, nUe);
+for idxUe = 1:nUe
+    layerIndices = find(layer2Ue == (idxUe - 1));
+    estimationError = estimatedChannel(:, layerIndices, :, :) - ...
+        genieChannel(:, layerIndices, :, :);
+    genieChannelThisUe = genieChannel(:, layerIndices, :, :);
+    errorPower(idxUe) = sum(abs(estimationError).^2, 'all');
+    referencePower(idxUe) = sum(abs(genieChannelThisUe).^2, 'all');
+    nmseDb(idxUe) = 10 * log10(errorPower(idxUe) / ...
+        max(referencePower(idxUe), realmin));
+end
 
 function [rxDataUeg] = detPusch_cuphy_early_harq_measurement(Xtf, PuschParamsUeg, puschTable, harqState, srsState, Chan_UL, interfChan_UL, Xtf_noNoise, carrier, rxDataUeg)
 
@@ -2220,9 +2254,7 @@ if SimCtrl.enable_get_genie_channel_matrix
     else
         error('Genie channel matrix is not available!')
     end    
-    chest_error = H_est_save - H_genie_save;
-    NMSE_ChestError = sqrt(mean(abs(chest_error(:)).^2)) / sqrt(mean(abs(H_genie_save(:)).^2));
-    NMSE_ChestError_dB = pow2db(NMSE_ChestError); % get the normalized MSEl
+    getChEstNmse(H_est_save, H_genie_save, layer2Ue, nUe);
 
     % use genie channel for the following MIMO equalization
     if SimCtrl.alg.enable_use_genie_channel_for_equalizer
@@ -2498,15 +2530,11 @@ nPolUciSegs      = 0;
 
 % Intermediate variables
 reference_LLR_demap = [];
-reference_LLR_descr = [];
-reference_derateCbs = [];
 reference_derateCbsIndices = [];
 reference_derateCbsIndicesSizes = [];
-reference_TbCbs_est = [];
 expDerateCbs = [];
 StartPrb = zeros(nPdu,1);
 
-nUplinkStreamsMax = 0;
 % construct ueGrp_pars
 for idxUeg = 1:nUeg
     ueGrp_pars(idxUeg).nUes      = uint16(length(UegList{idxUeg}.idxPdu));
@@ -2539,10 +2567,6 @@ for idxUeg = 1:nUeg
     else
         [~, ~, ueGrp_pars(idxUeg).nUplinkStreams] = size(Xtf);
     end
-
-    if nUplinkStreamsMax < ueGrp_pars(idxUeg).nUplinkStreams
-        nUplinkStreamsMax = ueGrp_pars(idxUeg).nUplinkStreams;
-    end
 end
 
 % find max number of CBs for all UEs
@@ -2552,7 +2576,6 @@ for idxPdu = 1:nPdu
 end
 reference_ldpcNumItr = zeros(nPdu, maxNcb); % >0 means the actual number of iterations in LDPC decoding for current CB; 0 means not a CB
 
-dmrsAddlPositionMax = 0;
 for idxPdu = 1:nPdu
     % initialize buffer offsets
     ue_refBufferOffsets(idxPdu).harqPayloadByteOffset = 0;
@@ -2583,7 +2606,7 @@ for idxPdu = 1:nPdu
 
     % Back-end parameters
     tb_pars(idxPdu).dataScramId = uint32(PuschParams.N_id);
-    tb_pars(idxPdu).mcsTableIndex = uint32(PuschParams.mcsTable+1);
+    tb_pars(idxPdu).mcsTableIndex = uint32(PuschParams.mcsTable);
     tb_pars(idxPdu).mcsIndex = uint32(PuschParams.mcsIndex);
     tb_pars(idxPdu).rv = uint32(PuschParams.rvIdx);
     tb_pars(idxPdu).ndi = uint32(PuschParams.newDataIndicator);
@@ -2626,9 +2649,6 @@ for idxPdu = 1:nPdu
 
     % DMRS parameters
     tb_pars(idxPdu).dmrsAddlPosition = uint32(PuschParams.AdditionalPosition);
-    if dmrsAddlPositionMax < tb_pars(idxPdu).dmrsAddlPosition
-        dmrsAddlPositionMax = tb_pars(idxPdu).dmrsAddlPosition;
-    end
     tb_pars(idxPdu).dmrsMaxLength = uint32(PuschParams.maxLength);
     tb_pars(idxPdu).dmrsScramId = uint32(PuschParams.N_dmrs_id);
     tb_pars(idxPdu).nSCID = uint32(PuschParams.n_scid);
@@ -2701,15 +2721,12 @@ for idxPdu = 1:nPdu
     LLR_demap_tmp = [LLR_demap_tmp ; zeros(numZeros, size(LLR_demap_tmp,2))];
     LLR_demap_tmp = LLR_demap_tmp(:);
     reference_LLR_demap = [reference_LLR_demap; LLR_demap_tmp];
-    LLR_descr = rxData.LLR_descr;
-    reference_LLR_descr = [reference_LLR_descr; LLR_descr];
     if UciRmSeqLen.G > 0
         K = PuschParams.K;
         Zc = PuschParams.Zc;
         derateCbs = rxData.derateCbs;
         C = size(derateCbs, 2);
         expDerateCbs = [zeros(2*Zc, C); derateCbs; zeros(3*K -2*Zc -size(derateCbs, 1), C) ];
-        reference_derateCbs = [reference_derateCbs; reshape(expDerateCbs, size(expDerateCbs,1)*size(expDerateCbs,2), 1)];
 
         for c = 1:C
             L = rxData.derateCbsIndicesSizes(c);
@@ -2722,7 +2739,7 @@ for idxPdu = 1:nPdu
     expDerateCbs_fp16 = expDerateCbs(:);
     expDerateCbs_fp16 = single(fp16nv(expDerateCbs_fp16, SimCtrl.fp16AlgoSel));
     saveStr = strcat('reference_rmOutLLRs',num2str(idxPdu - 1));
-    hdf5_write_nv(h5File, saveStr, single(expDerateCbs_fp16));
+    hdf5_write_nv(h5File, saveStr, single(expDerateCbs_fp16), 'fp16');
 
     % Weighted average CFO estimation
     saveStr = strcat('reference_foCompensationBuffer',num2str(idxPdu - 1));
@@ -2821,7 +2838,7 @@ for idxPdu = 1:nPdu
     if(UciRmSeqLenList{idxPdu}.G_harq > 0)
         harqLLRs = single(fp16nv(rxData.harq_LLR_descr, SimCtrl.fp16AlgoSel));
         saveStr = strcat('reference_harqLLRs',num2str(nUcisHarq));
-        hdf5_write_nv(h5File, saveStr, single(harqLLRs));
+        hdf5_write_nv(h5File, saveStr, single(harqLLRs), 'fp16');
         if PuschParamsList{idxPdu}.harqAckBitLength > 11
             reference_uciCrcFlags = [reference_uciCrcFlags rxData.harqCrcFlag];
         end
@@ -2832,7 +2849,7 @@ for idxPdu = 1:nPdu
     if(UciRmSeqLenList{idxPdu}.G_csi1 > 0)
         csiOneLLRs = single(fp16nv(rxData.csi1_LLR_descr, SimCtrl.fp16AlgoSel));
         saveStr = strcat('reference_csi1LLRs',num2str(nUcisCsiOne));
-        hdf5_write_nv(h5File, saveStr, single(csiOneLLRs));
+        hdf5_write_nv(h5File, saveStr, single(csiOneLLRs), 'fp16');
         if PuschParamsList{idxPdu}.csiPart1BitLength > 11
             reference_uciCrcFlags = [reference_uciCrcFlags rxData.csi1CrcFlag];
         end
@@ -2843,7 +2860,7 @@ for idxPdu = 1:nPdu
     if(UciRmSeqLenList{idxPdu}.G_csi2 > 0)
         csiTwoLLRs = single(fp16nv(rxData.csi2_LLR_descr, SimCtrl.fp16AlgoSel));
         saveStr = strcat('reference_csi2LLRs',num2str(nUcisCsiTwo));
-        hdf5_write_nv(h5File, saveStr, single(csiTwoLLRs));
+        hdf5_write_nv(h5File, saveStr, single(csiTwoLLRs), 'fp16');
         if UciRmSeqLenList{idxPdu}.nBitsCsi2 > 11
             reference_uciCrcFlags = [reference_uciCrcFlags rxData.csi2CrcFlag];
         end
@@ -2854,7 +2871,7 @@ for idxPdu = 1:nPdu
     if((UciRmSeqLenList{idxPdu}.G_csi1 > 0) || (UciRmSeqLenList{idxPdu}.G_harq > 0))
         schLLRs = single(fp16nv(rxData.sch_LLR_descr, SimCtrl.fp16AlgoSel));
         saveStr = strcat('reference_schLLRs',num2str(nUciUes));
-        hdf5_write_nv(h5File, saveStr, single(schLLRs));
+        hdf5_write_nv(h5File, saveStr, single(schLLRs), 'fp16');
         nUciUes = nUciUes + 1;
     end
 
@@ -2864,8 +2881,6 @@ for idxPdu = 1:nPdu
 
     saveStr = strcat('reference_TbCbs_est',num2str(idxPdu - 1));
     hdf5_write_nv(h5File, saveStr, uint8(rxData.TbCbs_est));
-    TbCbs_est = rxData.TbCbs_est;
-    reference_TbCbs_est = [reference_TbCbs_est; reshape(TbCbs_est, size(TbCbs_est,1)*size(TbCbs_est,2), 1)];
 
     StartPrb(idxPdu) = PuschParams.startPrb - 1;
 
@@ -2885,14 +2900,6 @@ for idxPdu = 1:nPdu
         reference_ldpcNumItr(idxPdu, 1:PuschParams.C) = uint8(rxData.numItr);
     end
 end
-
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%% maximum dimensions
-%% 273 PRBs
-%% 14 symbols
-X_72e_input = zeros(3276,14,nUplinkStreamsMax);
-Ree_inv_72e_input = zeros(12,nUplinkStreamsMax,273,dmrsAddlPositionMax+1);
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
 % tb_data_uint8 = zeros(1, length(tb_data)/8);
 % for ii=1:length(tb_data)/8
@@ -2991,11 +2998,10 @@ hdf5_write_nv_exp(h5File, 'ueGrp_pars', ueGrp_pars);
 hdf5_write_nv_exp(h5File, 'tb_pars', tb_pars);
 hdf5_write_nv(h5File, 'debug_pars', debug_pars);
 
-hdf5_write_nv(h5File, 'reference_LLR_descr'            , single(reference_LLR_descr));
-hdf5_write_nv(h5File, 'reference_derateCbs'            , single(reference_derateCbs));
+% Do not write concatenated reference_derateCbs LLRs: unused by cuPHY/pyAerial
+% (optional DRM debug compares Indices/Sizes only). LLR gold is reference_rmOutLLRs*.
 hdf5_write_nv(h5File, 'reference_derateCbsIndices'     , uint32(reference_derateCbsIndices));
 hdf5_write_nv(h5File, 'reference_derateCbsIndicesSizes', uint32(reference_derateCbsIndicesSizes));
-hdf5_write_nv(h5File, 'reference_TbCbs_est'            , single(reference_TbCbs_est));
 hdf5_write_nv(h5File, 'reference_uci_pars'             , reference_uci_pars);
 hdf5_write_nv(h5File, 'reference_ldpcNumItr'           , reference_ldpcNumItr);
 
@@ -3047,7 +3053,7 @@ for ueGrpIdx = 0 : (nUeg - 1)
     end
     eqOutputLLRs_zp = fp16nv(eqOutputLLRs_zp, SimCtrl.fp16AlgoSel);
     saveStr = strcat('reference_eqOutLLRs',num2str(ueGrpIdx));
-    hdf5_write_nv(h5File, saveStr, single(eqOutputLLRs_zp));
+    hdf5_write_nv(h5File, saveStr, single(eqOutputLLRs_zp), 'fp16');
     saveStr = strcat('reference_H_est',num2str(ueGrpIdx));
     hdf5_write_nv(h5File, saveStr, complex(single(ueGrpRxData.H_est)));
     if SimCtrl.genTV.add_LS_chEst
@@ -3058,46 +3064,8 @@ for ueGrpIdx = 0 : (nUeg - 1)
     hdf5_write_nv(h5File, saveStr, complex(single(ueGrpRxData.eqCoef)));
     saveStr = strcat('reference_X_est',num2str(ueGrpIdx));
     hdf5_write_nv(h5File, saveStr, complex(single(ueGrpRxData.X_est)));
-    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-    startPrb         = ueGrp_pars(ueGrpIdx+1).startPrb;
-    nPrb             = ueGrp_pars(ueGrpIdx+1).nPrb;
-    if ueGrpRxData.enableTfPrcd == 0
-        [nSc, nDataSymb, nLayer] = size(ueGrpRxData.X_est);
-        %%%%% dimension checks %%%%%
-        if nPrb*12 ~= nSc
-            error('The number of sub-carriers does not match for X_est!')
-        end
-        assert(startPrb*12 + nSc <= size(X_72e_input, 1), 'SC range exceeds X_72e_input bounds');
-        assert(nDataSymb <= size(X_72e_input, 2), 'Symbol range exceeds X_72e_input bounds');
-        X_72e_input(startPrb*12+1:startPrb*12+nSc, 1:nDataSymb, 1:nLayer) = ueGrpRxData.X_est;
-    else
-        [nSc, nDataSymb, nLayer] = size(ueGrpRxData.X_est_DFT_s_OFDM);
-        %%%%% dimension checks %%%%%
-        if nPrb*12 ~= nSc
-            error('The number of sub-carriers does not match for X_est_DFT_s_OFDM!')
-        end
-        if nLayer ~= 1
-            error('X_est_DFT_s_OFDM has more than one layer!')
-        end
-        assert(startPrb*12 + nSc <= size(X_72e_input, 1), 'SC range exceeds X_72e_input bounds');
-        assert(nDataSymb <= size(X_72e_input, 2), 'Symbol range exceeds X_72e_input bounds');
-        X_72e_input(startPrb*12+1:startPrb*12+nSc, 1:nDataSymb, 1:nLayer) = ueGrpRxData.X_est_DFT_s_OFDM;
-    end
-    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
     saveStr = strcat('reference_Ree',num2str(ueGrpIdx));
     hdf5_write_nv(h5File, saveStr, single(ueGrpRxData.Ree));
-    [nLayer, nSc, nDmrsSymb] = size(ueGrpRxData.Ree);
-    %%%%% dimension checks %%%%%
-    if nPrb*12 ~= nSc
-        error('The number of sub-carriers does not match for Ree!')
-    end
-    assert(startPrb + nPrb <= size(Ree_inv_72e_input, 3), 'PRB range exceeds Ree_inv_72e_input bounds');
-    assert(nDmrsSymb <= size(Ree_inv_72e_input, 4), 'DMRS symbol count exceeds Ree_inv_72e_input bounds');
-    Ree = reshape(ueGrpRxData.Ree, [nLayer, 12, nPrb, nDmrsSymb]);
-    Ree = permute(Ree, [2, 1, 3, 4]);
-    ReeInv = real(1./max(Ree, 1e-10));  % Prevent division by zero
-    Ree_inv_72e_input(:, 1:nLayer, startPrb+1:startPrb+nPrb, 1:nDmrsSymb) = ReeInv;
-    %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
     saveStr = strcat('reference_cfoEst',num2str(ueGrpIdx));
     hdf5_write_nv(h5File, saveStr, complex(single(ueGrpRxData.cfoRot)));
     saveStr = strcat('reference_cfoAngle',num2str(ueGrpIdx));
@@ -3145,11 +3113,14 @@ end
 hdf5_write_nv_exp(h5File, 'ue_refBufferOffsets', ue_refBufferOffsets);
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%
-hdf5_write_nv(h5File, 'X_72e_input', complex(single(X_72e_input)));
-hdf5_write_nv(h5File, 'X_72e_input_fp16', complex(single(X_72e_input)), 'fp16');
-hdf5_write_nv(h5File, 'Ree_inv_72e_input', single(Ree_inv_72e_input));
+% PUSCH ULPIA split inputs (packed in detPusch via packPuschULPIAInputs)
+assert(isfield(SimCtrl.genTV, 'X_ULPIA_input') && ~isempty(SimCtrl.genTV.X_ULPIA_input), ...
+    'X_ULPIA_input missing; expected packPuschULPIAInputs before saveTV_pusch_cuphy');
+assert(isfield(SimCtrl.genTV, 'Ree_inv_ULPIA_input') && ~isempty(SimCtrl.genTV.Ree_inv_ULPIA_input), ...
+    'Ree_inv_ULPIA_input missing; expected packPuschULPIAInputs before saveTV_pusch_cuphy');
+hdf5_write_nv(h5File, 'X_ULPIA_input_fp16', complex(single(SimCtrl.genTV.X_ULPIA_input)), 'fp16');
+hdf5_write_nv(h5File, 'Ree_inv_ULPIA_input', single(SimCtrl.genTV.Ree_inv_ULPIA_input));
 %%%%%%%%%%%%%%%%%%%%%%%%%%%
-
 
 % write uci buffers
 if(nUciUes > 0)
@@ -3176,8 +3147,6 @@ end
 
 % For CFO estimation
 hdf5_write_nv(h5File, 'dmrsSymbIdxs'      , PuschParams.symIdx_dmrs);
-% To be removed
-hdf5_write_nv(h5File, 'reference_H_est'   , complex(single(rxData.H_est)));
 if SimCtrl.genTV.add_LS_chEst
     hdf5_write_nv(h5File, 'reference_H_LS_est'   , complex(single(rxData.H_LS_est)));
 end
@@ -3187,12 +3156,10 @@ hdf5_write_nv(h5File, 'reference_rssiFull', single(rxData.dmrsRssiDb));
 hdf5_write_nv(h5File, 'reference_rssi'    , single(rxData.dmrsRssiReportedDb));
 hdf5_write_nv(h5File, 'reference_rssi_ehq'    , single(rxData.dmrsRssiReportedDb_ehq));
 
-Xtf0 = Xtf;
 Xtf = reshape(fp16nv(double(real(Xtf)), SimCtrl.fp16AlgoSel) + 1i*fp16nv(double(imag(Xtf)), SimCtrl.fp16AlgoSel), [size(Xtf)]);
 % [rssiReportedDb, rssiDb] = measureRssi(Xtf,tb_pars.startPrb+1,tb_pars.numPRb,PuschParams.symIdx_dmrs);
 
 hdf5_write_nv(h5File, 'DataRx', complex(single(Xtf)),'fp16');
-hdf5_write_nv(h5File, 'X_tf', complex(single(Xtf)));
 
 % dump Tx X_tf
 global SimCtrl
@@ -3312,20 +3279,6 @@ hdf5_write_nv(h5File, 'reference_taEstMicroSecPerUe', single(transpose(taEstMicr
 
 hdf5_write_nv(h5File, 'reference_postEqSinrdB', single(transpose(postEqSinrdB)),'fp32');
 hdf5_write_nv(h5File, 'reference_postEqNoiseVardB', single(transpose(postEqNoiseVardB)),'fp32');
-
-global SimCtrl
-bypassComp = SimCtrl.genTV.bypassComp;
-if ~bypassComp
-    Xtf = Xtf0;
-    [cSamples_uint8, X_tf_fp16] = oranCompress(Xtf, 1); % generate ORAN compressed samples
-    hdf5_write_nv(h5File, 'X_tf_fp16', X_tf_fp16, 'fp16');
-    for k=1:length(SimCtrl.oranComp.iqWidth)
-        hdf5_write_nv(h5File, ['X_tf_cSamples_bfp',num2str(SimCtrl.oranComp.iqWidth(k))], uint8(cSamples_uint8{k}));
-    end
-end
-
-
-
 
 % RKHS PUSCH objects
 if SimCtrl.alg.ChEst_alg_selector == 2   % 'RKHS'
@@ -3533,3 +3486,92 @@ function saveTV_polar_debug(nPolUciSegs, polarBuffers, TVname)
 
 return;
 
+function [X_ULPIA_input, Ree_inv_ULPIA_input] = packPuschULPIAInputs(UegList, PuschParamsList, rxDataList, Xtf)
+%PACKPUSCHULPIAINPUTS Pack PUSCH ULPIA split-input tensors for cuPHY / FAPI TVs.
+%   X_ULPIA_input      - equalized symbols on a 3276 x 14 x nUplinkStreamsMax grid
+%   Ree_inv_ULPIA_input - inverse Ree on 12 x nUplinkStreamsMax x 273 x (dmrsAddlPositionMax+1)
+%   PuschParams.startPrb is 1-based; packing uses a 0-based PRB index.
+
+global SimCtrl
+
+nUeg = length(UegList);
+nPdu = length(PuschParamsList);
+
+nUplinkStreamsMax = 0;
+for idxUeg = 1:nUeg
+    idxPdu = UegList{idxUeg}.idxPdu(1) + 1;
+    PuschParams = PuschParamsList{idxPdu};
+    if SimCtrl.enable_static_dynamic_beamforming % 64TR
+        if PuschParams.digBFInterfaces == 0
+            nUplinkStreams = UegList{idxUeg}.nlUeg;
+        else
+            nUplinkStreams = PuschParams.digBFInterfaces;
+        end
+    else
+        [~, ~, nUplinkStreams] = size(Xtf);
+    end
+    if nUplinkStreamsMax < nUplinkStreams
+        nUplinkStreamsMax = nUplinkStreams;
+    end
+end
+
+dmrsAddlPositionMax = 0;
+for idxPdu = 1:nPdu
+    if dmrsAddlPositionMax < PuschParamsList{idxPdu}.AdditionalPosition
+        dmrsAddlPositionMax = PuschParamsList{idxPdu}.AdditionalPosition;
+    end
+end
+
+%% maximum dimensions: 273 PRBs, 14 symbols
+X_ULPIA_input = zeros(3276, 14, nUplinkStreamsMax);
+Ree_inv_ULPIA_input = zeros(12, nUplinkStreamsMax, 273, dmrsAddlPositionMax + 1);
+
+ueGrpIdxOffset = 0;
+for ueGrpIdx = 0:(nUeg - 1)
+    ueGrpRxData = rxDataList{ueGrpIdxOffset + 1};
+    idxPdu = UegList{ueGrpIdx + 1}.idxPdu(1) + 1;
+    PuschParams = PuschParamsList{idxPdu};
+    % PuschParams.startPrb is 1-based (same as alloc.startPrb). Convert once
+    % to 0-based; this matches ueGrp_pars.startPrb = uint16(startPrb-1).
+    prbStartZeroBased = PuschParams.startPrb - 1;
+    nPrb = PuschParams.nPrb;
+
+    if ueGrpRxData.enableTfPrcd == 0
+        [nSc, nDataSymb, nLayer] = size(ueGrpRxData.X_est);
+        if nPrb * 12 ~= nSc
+            error('The number of sub-carriers does not match for X_est!')
+        end
+        assert(nLayer <= size(X_ULPIA_input, 3), 'Layer count exceeds X_ULPIA_input bounds');
+        assert(prbStartZeroBased * 12 + nSc <= size(X_ULPIA_input, 1), 'SC range exceeds X_ULPIA_input bounds');
+        assert(nDataSymb <= size(X_ULPIA_input, 2), 'Symbol range exceeds X_ULPIA_input bounds');
+        X_ULPIA_input(prbStartZeroBased * 12 + 1:prbStartZeroBased * 12 + nSc, 1:nDataSymb, 1:nLayer) = ueGrpRxData.X_est;
+    else
+        [nSc, nDataSymb, nLayer] = size(ueGrpRxData.X_est_DFT_s_OFDM);
+        if nPrb * 12 ~= nSc
+            error('The number of sub-carriers does not match for X_est_DFT_s_OFDM!')
+        end
+        if nLayer ~= 1
+            error('X_est_DFT_s_OFDM has more than one layer!')
+        end
+        assert(nLayer <= size(X_ULPIA_input, 3), 'Layer count exceeds X_ULPIA_input bounds');
+        assert(prbStartZeroBased * 12 + nSc <= size(X_ULPIA_input, 1), 'SC range exceeds X_ULPIA_input bounds');
+        assert(nDataSymb <= size(X_ULPIA_input, 2), 'Symbol range exceeds X_ULPIA_input bounds');
+        X_ULPIA_input(prbStartZeroBased * 12 + 1:prbStartZeroBased * 12 + nSc, 1:nDataSymb, 1:nLayer) = ueGrpRxData.X_est_DFT_s_OFDM;
+    end
+
+    [nLayer, nSc, nDmrsSymb] = size(ueGrpRxData.Ree);
+    if nPrb * 12 ~= nSc
+        error('The number of sub-carriers does not match for Ree!')
+    end
+    assert(nLayer <= size(Ree_inv_ULPIA_input, 2), 'Layer count exceeds Ree_inv_ULPIA_input bounds');
+    assert(prbStartZeroBased + nPrb <= size(Ree_inv_ULPIA_input, 3), 'PRB range exceeds Ree_inv_ULPIA_input bounds');
+    assert(nDmrsSymb <= size(Ree_inv_ULPIA_input, 4), 'DMRS symbol count exceeds Ree_inv_ULPIA_input bounds');
+    Ree = reshape(ueGrpRxData.Ree, [nLayer, 12, nPrb, nDmrsSymb]);
+    Ree = permute(Ree, [2, 1, 3, 4]);
+    ReeInv = real(1 ./ max(Ree, 1e-10)); % Prevent division by zero
+    Ree_inv_ULPIA_input(:, 1:nLayer, prbStartZeroBased + 1:prbStartZeroBased + nPrb, 1:nDmrsSymb) = ReeInv;
+
+    ueGrpIdxOffset = ueGrpIdxOffset + length(UegList{ueGrpIdx + 1}.idxPdu);
+end
+
+return

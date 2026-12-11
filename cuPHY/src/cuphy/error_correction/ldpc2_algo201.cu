@@ -15,11 +15,9 @@
  * limitations under the License.
  */
 
-// BG1 / Z=256..384 (runtime; the five 38.212 liftings 256/288/320/352/384),
+// BG1 / Z=32..384 (runtime; every 38.212 lifting in that range),
 // p=4..11 (runtime), 2 codewords per CTA exact box-plus layered decoder.
-// LDPC_ALGO_BG1_Z256UP_BP_ALLREG_X2 = 201. (The Z256to352 spelling this file
-// grew up with survives only in internal helper names below; it is stale --
-// the id is 201 and the zone reaches 384.)
+// LDPC_ALGO_BG1_Z32UP_BP_ALLREG_X2 = 201.
 //
 // ONE kernel, no per-Z or per-p specialization: the evolved all-register
 // body -- deferred normalization, register-resident APP columns,
@@ -45,15 +43,18 @@
 //   V24 (forwarding, rows 1/2 + row 8): clean through row 22.
 // Rows 9 and 10 touch none of the protected columns (p=11 verified clean:
 // llr_check PASS, waterfall equivalent to box-plus). p >= 12 at these Z
-// belongs to the E5M5-family band decoder (bg1_z256up_bp_gmext_x2), whose mechanisms are
+// belongs to the E5M5-family band decoder (bg1_z32up_bp_gmext_x2), whose mechanisms are
 // p-aware by design.
 
+#include <algorithm>
 #include <array>
+#include <limits>
 
 #include "ldpc2_algo103.cuh"   // box-plus prims, token search, norm, output, APP
 #include "ldpc2_app_address_dp_desc.cuh" // BG_adj_desc tables + get_adj_BG_desc(Z)
 #include "nrLDPC_templates.cuh"
 #include "ldpc2_algo201.hpp"
+#include "ldpc2_mixed.hpp"
 
 namespace
 {
@@ -63,8 +64,8 @@ namespace
     // Top of the Z zone. blockDim == Z at launch, so this is both the
     // __launch_bounds__ thread count and the largest Z the kernel may see.
     //
-    //   A201_Z_MAX=352 -> the original zone {256,288,320,352}
-    //   A201_Z_MAX=384 -> {256,288,320,352,384}, i.e. every lifting >= 256
+    //   A201_Z_MAX=352 -> caps the zone at {..., 288, 320, 352}
+    //   A201_Z_MAX=384 -> the full zone, every multiple-of-32 lifting >= A201_Z_MIN
     //
     // The original 352 was chosen on a FALSE premise, preserved here as a
     // warning: the code claimed "register budget = 65536/352 -> 184 for every Z
@@ -79,6 +80,10 @@ namespace
     static constexpr int A201_MAX_THREADS_PER_CTA = A201_Z_MAX;
     static constexpr int A201_MIN_CTA_PER_SM      = 1;
 
+    // Bottom of the Z zone. Not a build knob, unlike A201_Z_MAX above: no
+    // variant wants a different floor.
+    static constexpr int A201_Z_MIN = 32;
+
     //------------------------------------------------------------------
     // Compile-time cumulative edge offset: edge_base<R> = sum of degrees of
     // rows 0..R-1. Used to index the flat register C2V array.
@@ -88,7 +93,7 @@ namespace
     };
     template <> struct edge_base<0> { static constexpr int value = 0; };
 
-    static constexpr int A201_TOTAL_EDGES = edge_base<A201_MAX_PARITY>::value; // 113
+    static constexpr int A201_TOTAL_EDGES = edge_base<A201_MAX_PARITY>::value; // 129 (rows 0..10)
 
     // Rows 4..10 each end in one isolated degree-1 parity edge. That edge's
     // C2V is never read by a later gather, so the register C2V frame stores
@@ -129,7 +134,7 @@ namespace
     }
 
     //------------------------------------------------------------------
-    // Iteration-invariant APP addressing (BG1, RUNTIME Z = 256..384).
+    // Iteration-invariant APP addressing (BG1, RUNTIME Z = 32..384).
     //
     // Every edge's APP location is app[V*Z + ((z + S) mod Z)]; V is a
     // compile-time column index but S = base_shift mod Z and Z itself are
@@ -154,23 +159,54 @@ namespace
 
     typedef ldpc2::BG_adj_desc<1> a201_bg_desc_t;
 
-    template <int R, int POS>
-    struct a201_shift0_zone
+    // Row 1's V23, row 2's V17 and every row's LAST edge take the
+    // descriptor-free fast path (V*Zsz + tbase, a single IMAD) instead of a
+    // table lookup, so every admitted lifting must place them at shift 0 --
+    // otherwise the kernel silently addresses the wrong APP word. Proved per
+    // lifting below, not assumed.
+    //
+    // Row 1's V22 is NOT in this set: it is the only edge in the kernel whose
+    // shift is not 0 in every lifting set (105 in set 6, a=13 -> Z=52/104/208),
+    // so it takes the ordinary descriptor path and the list below covers the
+    // whole lifting set.
+    //
+    // Still spelled as an explicit LIST rather than a range: the shift-0
+    // property is a per-lifting fact, so the proof has to fold over named
+    // liftings. It now happens to be every 38.212 lifting in the bounds.
+    template <int R, int POS, int Z>
+    inline constexpr bool a201_shift0_at =
+        (Z > A201_Z_MAX) ||
+        ((vnode_shift<ALGO103_BG, set_index<Z>::value, R, POS>::value % Z) == 0);
+
+    // The admitted liftings, named ONCE: the shift-0 proof folds over this list
+    // and can_decode_config() tests membership in it, so the compile-time
+    // guarantee and the runtime gate cannot drift apart.
+    //
+    // This is every 38.212 lifting in [A201_Z_MIN, A201_Z_MAX], set 6 included.
+    // Adding a Z whose remaining fast-path edges are not shift-0 is a COMPILE
+    // ERROR from the static_asserts below, not a silent miscompute.
+    template <int... ZS>
+    struct a201_zone
     {
-        static constexpr bool value =
-            ((vnode_shift<ALGO103_BG, set_index<256>::value, R, POS>::value % 256) == 0) &&
-            ((vnode_shift<ALGO103_BG, set_index<288>::value, R, POS>::value % 288) == 0) &&
-            ((vnode_shift<ALGO103_BG, set_index<320>::value, R, POS>::value % 320) == 0) &&
-            ((vnode_shift<ALGO103_BG, set_index<352>::value, R, POS>::value % 352) == 0) &&
-            // Z=384 is a DIFFERENT 38.212 lifting set from 352, so it needs its
-            // own term -- this predicate is the real reason the kernel could not
-            // simply be pointed at Z=384, not the register budget above.
-            ((A201_Z_MAX < 384) ||
-             ((vnode_shift<ALGO103_BG, set_index<384>::value, R, POS>::value % 384) == 0));
+        template <int R, int POS>
+        static constexpr bool shift0_all = (a201_shift0_at<R, POS, ZS> && ...);
+
+        // Equivalent to ldpc2::nr_lifting_in_range(Z, A201_Z_MIN, A201_Z_MAX):
+        // the list IS every lifting in the bounds. Kept as a read of the list
+        // because shift0_all above folds over that same list, so the runtime
+        // gate and the compile-time proof cannot come to name different sets.
+        [[nodiscard]] static bool contains(int Z) { return ((Z == ZS) || ...); }
     };
 
-    static_assert(a201_shift0_zone<1, 16>::value, "row 1 V22 is shift-0 for the ALGO201 Z zone");
-    static_assert(a201_shift0_zone<1, 17>::value, "row 1 V23 is shift-0 for the ALGO201 Z zone");
+    using a201_zone_t = a201_zone<32,  36,  40,  44,  48,  52,  56,  60,
+                                  64,  72,  80,  88,  96, 104, 112, 120,
+                                 128, 144, 160, 176, 192, 208, 224, 240,
+                                 256, 288, 320, 352, 384>;
+
+    // V22 is deliberately NOT asserted: it no longer uses the fast path, which
+    // is exactly what admits 52/104/208.
+    static_assert(a201_zone_t::shift0_all<1, 17>, "row 1 V23 is shift-0 for the ALGO201 Z zone");
+    static_assert(a201_zone_t::shift0_all<2, 17>, "row 2 V24 is shift-0 for the ALGO201 Z zone");
 
     struct a201_app_addr
     {
@@ -205,16 +241,6 @@ namespace
                 const int LO = i * 2;
                 const int HI = i * 2 + 1;
 
-                if constexpr(R == 1)
-                {
-                    if(LO == 16)
-                    {
-                        addr[16] = vnode_index<ALGO103_BG, 1, 16>::value * Zsz + tbase;
-                        addr[17] = vnode_index<ALGO103_BG, 1, 17>::value * Zsz + tbase;
-                        continue;
-                    }
-                }
-
                 // Shift-0 last-edge fast path: the last variable node of every
                 // BG1 parity row is the row's identity/parity column with
                 // circulant shift 0 in ALL lifting sets -- no descriptor load,
@@ -239,6 +265,22 @@ namespace
 
                 if(HI < D)
                 {
+                    // Row 1 V23 keeps the descriptor-free address. Its partner
+                    // V22 does NOT: V22 is the one edge in this kernel whose
+                    // shift is non-zero in lifting set 6, so it takes the
+                    // ordinary descriptor path above and set 6 becomes
+                    // serviceable. Measured: doing so is not a cost -- it is
+                    // -0.0% to -1.2% across the liftings that already worked,
+                    // because dropping the paired special case leaves a uniform
+                    // loop body for ptxas to schedule.
+                    if constexpr(R == 1)
+                    {
+                        if(HI == 17)
+                        {
+                            addr[17] = vnode_index<ALGO103_BG, 1, 17>::value * Zsz + tbase;
+                            continue;
+                        }
+                    }
                     if constexpr(R == 2)
                     {
                         if(HI == 17)
@@ -571,22 +613,25 @@ namespace
     // the tail. p >= A201_MIN_PARITY (== 4) is guaranteed by can_decode, so
     // rows whose successor is still below that floor can chain without paying
     // an always-true runtime row-existence branch.
-    template <int R, bool FIRST, bool DUMP>
+    template <int R, bool FIRST, bool DUMP, bool PADDED = false>
     __device__ __forceinline__
     void a201_do_rows(const a201_app_addr& ag, __half2 norm, word_t* c2v, a201_resident<DUMP>& res, int p,
                       int elide)
     {
-        a201_process_row<R, FIRST, DUMP>(ag, norm, c2v, res, p, elide);
+        if(!PADDED || threadIdx.x < static_cast<unsigned>(ag.Zsz / A201_WSZ))
+        {
+            a201_process_row<R, FIRST, DUMP>(ag, norm, c2v, res, p, elide);
+        }
         __syncthreads();
         if constexpr((R + 1) < A201_MIN_PARITY)
         {
-            a201_do_rows<R + 1, FIRST, DUMP>(ag, norm, c2v, res, p, elide);
+            a201_do_rows<R + 1, FIRST, DUMP, PADDED>(ag, norm, c2v, res, p, elide);
         }
         else if constexpr((R + 1) < A201_MAX_PARITY)
         {
             if((R + 1) < p)
             {
-                a201_do_rows<R + 1, FIRST, DUMP>(ag, norm, c2v, res, p, elide);
+                a201_do_rows<R + 1, FIRST, DUMP, PADDED>(ag, norm, c2v, res, p, elide);
             }
         }
     }
@@ -594,22 +639,23 @@ namespace
     // Rows 0..3 are active for every supported runtime p (p >= 4). Keep the
     // high-degree core block separate from the runtime-p tail so the compiler
     // does not have to carry tail-control state through the mandatory rows.
-    template <bool FIRST, bool DUMP>
+    template <bool FIRST, bool DUMP, bool PADDED = false>
     __device__ __forceinline__
     void a201_do_core_rows(const a201_app_addr& ag, __half2 norm, word_t* c2v, a201_resident<DUMP>& res,
                            int p, int elide)
     {
-        a201_process_row<0, FIRST, DUMP>(ag, norm, c2v, res, p, elide);
+        const bool active = !PADDED || threadIdx.x < static_cast<unsigned>(ag.Zsz / A201_WSZ);
+        if(active) { a201_process_row<0, FIRST, DUMP>(ag, norm, c2v, res, p, elide); }
         __syncthreads();
-        a201_process_row<1, FIRST, DUMP>(ag, norm, c2v, res, p, elide);
+        if(active) { a201_process_row<1, FIRST, DUMP>(ag, norm, c2v, res, p, elide); }
         __syncthreads();
-        a201_process_row<2, FIRST, DUMP>(ag, norm, c2v, res, p, elide);
+        if(active) { a201_process_row<2, FIRST, DUMP>(ag, norm, c2v, res, p, elide); }
         __syncthreads();
-        a201_process_row<3, FIRST, DUMP>(ag, norm, c2v, res, p, elide);
+        if(active) { a201_process_row<3, FIRST, DUMP>(ag, norm, c2v, res, p, elide); }
         __syncthreads();
         if(4 < p)
         {
-            a201_do_rows<4, FIRST, DUMP>(ag, norm, c2v, res, p, elide);
+            a201_do_rows<4, FIRST, DUMP, PADDED>(ag, norm, c2v, res, p, elide);
         }
     }
 
@@ -778,6 +824,7 @@ namespace
     // ALGO201 channel setup: directly zero BG1's two punctured systematic APP
     // columns, then vector-load columns 2..(21+p). The iteration-0 collapse
     // already relies on those two columns being exact zero for TB decode.
+    template <bool MIXED_P = false, bool MIXED_Z = false>
     __device__ __forceinline__
     tb_token a201_load_channel_app_token_nobar(char*                        dst_smem,
                                                const cuphyLDPCDecodeDesc_t& decodeDesc,
@@ -788,12 +835,15 @@ namespace
 
         tb_token tok = a201_find_block_tb_token_allwarp<2>(decodeDesc, decodeIndex);
 
-        const int Z = decodeDesc.config.Z;
+        const int Z = MIXED_Z ? decodeDesc.tb_config[tb_from_token(tok)].Z : decodeDesc.config.Z;
         word_t* const app = app_smem(dst_smem);
         uint2 zero2;
         zero2.x = 0u;
         zero2.y = 0u;
-        *reinterpret_cast<uint2*>(app + (threadIdx.x << 1)) = zero2;
+        if(!MIXED_Z || threadIdx.x < static_cast<unsigned>(Z))
+        {
+            *reinterpret_cast<uint2*>(app + (threadIdx.x << 1)) = zero2;
+        }
 
         const a201_loader_params params(decodeDesc, tok);
         typedef uint2 ldg_t;
@@ -820,14 +870,18 @@ namespace
         #pragma unroll
         for(int ii = 0; ii < MIN_CHUNKS; ++ii)
         {
-            const ldg_t r0 = *reinterpret_cast<const ldg_t*>(in0 + ld_off + (ii * ld_stride));
-            const ldg_t r1 = *reinterpret_cast<const ldg_t*>(in1 + ld_off + (ii * ld_stride));
-            const sts_t sv = llr_op_clamp<__half, sts_t>::apply(interleave_llr(r0, r1),
-                                                                 params.clamp_value);
-            *reinterpret_cast<sts_t*>(out + st_off + (ii * st_stride)) = sv;
+            if(!MIXED_Z || threadIdx.x < static_cast<unsigned>(Z))
+            {
+                const ldg_t r0 = *reinterpret_cast<const ldg_t*>(in0 + ld_off + (ii * ld_stride));
+                const ldg_t r1 = *reinterpret_cast<const ldg_t*>(in1 + ld_off + (ii * ld_stride));
+                const sts_t sv = llr_op_clamp<__half, sts_t>::apply(interleave_llr(r0, r1),
+                                                                     params.clamp_value);
+                *reinterpret_cast<sts_t*>(out + st_off + (ii * st_stride)) = sv;
+            }
         }
 
-        const int rem_cols = decodeDesc.config.num_parity_nodes - A201_MIN_PARITY;
+        const int parity_nodes = MIXED_P ? decodeDesc.tb_config[tb_from_token(tok)].num_parity_nodes : decodeDesc.config.num_parity_nodes;
+        const int rem_cols = parity_nodes - A201_MIN_PARITY;
         if(rem_cols > 0)
         {
             const int cols0  = (rem_cols < 4) ? rem_cols : 4;
@@ -902,15 +956,99 @@ namespace
         }
     }
 
-    //------------------------------------------------------------------
+    // Remainder-aware twin of the writer above, for the liftings where
+    // Z % 32 != 0 and a warp therefore does NOT own a whole number of output
+    // words. Words are addressed linearly by bit index rather than by
+    // (column, z), which is what makes it Z-agnostic.
+    //
+    // Only FULL warps take part. blockDim == Z, so when Z % 32 != 0 the last
+    // warp is short and must not reach a full-mask ballot; it returns instead.
+    // Striding the remaining words over the full warps is not a refinement but
+    // a requirement: giving each warp a fixed 32 words would need
+    // ceil(22*Z/1024) warps, which exceeds floor(Z/32) at Z=48, 56 and 60.
+    // There is no barrier after this point, so the early return is safe.
+    template <int KB>
     __device__ __forceinline__
-    void a201_tb_body(cuphyLDPCDecodeDesc_t decodeDesc, const a201_bg_desc_t& bgdesc)
+    void a201_hard_output_x2_remainder(const cuphyLDPCDecodeDesc_t& decodeDesc,
+                                       tb_token                     tok,
+                                       const app_buf_t*             app,
+                                       int                          Z)
+    {
+        enum { THREADS_PER_WARP = 32 };
+        const int NUM_FULL_WARPS = static_cast<int>(blockDim.x) / THREADS_PER_WARP;
+        const int WARP_IDX       = threadIdx.x / THREADS_PER_WARP;
+        if(WARP_IDX >= NUM_FULL_WARPS)
+        {
+            return;
+        }
+        const int LANE        = threadIdx.x & (THREADS_PER_WARP - 1);
+        const int num_cw_bits = KB * Z;
+        const int out_words   = (num_cw_bits + 31) / 32;
+
+        const int tb               = tb_from_token(tok);
+        const int offset           = offset_from_token(tok);
+        const int out_stride_words = decodeDesc.tb_output[tb].stride_words;
+        uint32_t* dst              = decodeDesc.tb_output[tb].addr + (offset * out_stride_words);
+        const bool partial         = is_partial_from_token(tok);
+
+        // Each pass turns 32 consecutive output words into one coalesced store:
+        // ballot ii produces word (base + ii), and lane ii keeps it.
+        for(int base = WARP_IDX * THREADS_PER_WARP;
+            base < out_words;
+            base += NUM_FULL_WARPS * THREADS_PER_WARP)
+        {
+            uint32_t output[2] = {0, 0};
+            #pragma unroll
+            for(int ii = 0; ii < THREADS_PER_WARP; ++ii)
+            {
+                const int APP_IDX = ((base + ii) * THREADS_PER_WARP) + LANE;
+                // Past the last information bit, vote a value whose hard
+                // decision is 0 so the ballot still spans all 32 lanes. Those
+                // bits land only in the tail word, which the caller ignores.
+                __half2 fp16x2 = (APP_IDX < num_cw_bits)
+                                     ? __half2(app[APP_IDX])
+                                     : __half2(__float2half2_rn(1.0f));
+                const unsigned int vote0 = __ballot_sync(c_ldpc_full_warp_mask,
+                                                         llr_hard_decision(fp16x2.x));
+                const unsigned int vote1 = __ballot_sync(c_ldpc_full_warp_mask,
+                                                         llr_hard_decision(fp16x2.y));
+                if(LANE == ii)
+                {
+                    output[0] = vote0;
+                    output[1] = vote1;
+                }
+            }
+            const int output_idx = base + LANE;
+            if(output_idx < out_words)
+            {
+                dst[output_idx] = output[0];
+                if(!partial)
+                {
+                    dst[output_idx + out_stride_words] = output[1];
+                }
+            }
+        }
+    }
+
+    //------------------------------------------------------------------
+    template <bool MIXED_P = false, bool MIXED_Z = false>
+    __device__ __forceinline__
+    void a201_tb_body(cuphyLDPCDecodeDesc_t decodeDesc, const a201_bg_desc_t& bgdesc,
+                     const ldpc2::mixed_pz_parameters* geometry = nullptr)
     {
         extern __shared__ char smem[];
 
-        const tb_token tok = a201_load_channel_app_token_nobar(smem, decodeDesc, blockIdx.x);
+        const tb_token tok = a201_load_channel_app_token_nobar<MIXED_P, MIXED_Z>(smem, decodeDesc, blockIdx.x);
 
-        const cuphyLDPCDecodeConfigDesc_t config = decodeDesc.config;
+        cuphyLDPCDecodeConfigDesc_t config = decodeDesc.config;
+        if constexpr(MIXED_P)
+        {
+            config.num_parity_nodes = decodeDesc.tb_config[tb_from_token(tok)].num_parity_nodes;
+        }
+        if constexpr(MIXED_Z)
+        {
+            config.Z = decodeDesc.tb_config[tb_from_token(tok)].Z;
+        }
         const __half2 norm = norm_from_config(config);
         const int     p    = config.num_parity_nodes;
         const int     Z    = config.Z;
@@ -918,7 +1056,9 @@ namespace
         word_t* const app = app_smem(smem);
         const int       z = threadIdx.x;
 
-        const a201_app_addr ag(bgdesc, app, z, Z);
+        const a201_bg_desc_t& actual_bg = MIXED_Z ? geometry->bg[geometry->bg_index[tb_from_token(tok)]] : bgdesc;
+        const a201_app_addr ag(actual_bg, app, z, Z);
+        const bool active = !MIXED_Z || z < Z;
 
         word_t c2v[A201_TOTAL_C2V_WORDS];
         a201_resident<false> res;
@@ -943,90 +1083,234 @@ namespace
                 c2v[e] = c2v_zero;                    // row 0 edges: all-zero C2V
             }
             // col 23 first touch (= the row-0 no-op's posterior mirror)
-            res.slot[a201_res_slot<0, 18>::value] =
-                smem_address_as<word_t>(ag.tbase + (23 * ag.Zsz));
+            if(active)
+            {
+                res.slot[a201_res_slot<0, 18>::value] =
+                    smem_address_as<word_t>(ag.tbase + (23 * ag.Zsz));
+            }
 
             // Rows 1 and 2 collapse to a single output each (V0's, then V1's);
             // their barriers remain (V0/V1 feed later rows).
             const int elide0 = hard_only & static_cast<int>(1 == config.max_iterations);
-            a201_process_row_iter0_punctured<false, 1, 0>(ag, norm, c2v, res);
+            if(active) { a201_process_row_iter0_punctured<false, 1, 0>(ag, norm, c2v, res); }
             __syncthreads();
-            a201_process_row_iter0_punctured<false, 2, 1>(ag, norm, c2v, res);
+            if(active) { a201_process_row_iter0_punctured<false, 2, 1>(ag, norm, c2v, res); }
             __syncthreads();
-            a201_do_rows<3, true, false>(ag, norm, c2v, res, p, elide0);   // rows 3..p-1: no C2V subtract
+            a201_do_rows<3, true, false, MIXED_Z>(ag, norm, c2v, res, p, elide0);   // rows 3..p-1: no C2V subtract
             ++iter;
         }
         for(; iter < config.max_iterations; ++iter)
         {
             const int elide = hard_only & static_cast<int>((iter + 1) == config.max_iterations);
-            a201_do_core_rows<false, false>(ag, norm, c2v, res, p, elide);
+            a201_do_core_rows<false, false, MIXED_Z>(ag, norm, c2v, res, p, elide);
         }
 
-        a201_hard_output_x2_all_warps<22>(decodeDesc, tok, reinterpret_cast<const app_buf_t*>(smem));
+        // Z % 32 == 0 keeps the guard-free all-warps writer (every lifting in
+        // the original 256..384 zone, and 7 of the new ones). The branch is
+        // CTA-uniform and runs once, after the last iteration.
+        if(0 == (Z & 31))
+        {
+            // The decoder's last barrier has passed; whole padded warps may exit.
+            if constexpr(MIXED_Z)
+            {
+                if(z >= Z) { return; }
+            }
+            a201_hard_output_x2_all_warps<22>(decodeDesc, tok, reinterpret_cast<const app_buf_t*>(smem));
+        }
+        else
+        {
+            a201_hard_output_x2_remainder<22>(decodeDesc, tok, reinterpret_cast<const app_buf_t*>(smem), Z);
+        }
     }
 
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////
-// ldpc2_BG1_z256up_bp_allreg_x2_tb()
+// ldpc2_BG1_z32up_bp_allreg_x2_tb()
 extern "C"
 __global__ __launch_bounds__(A201_MAX_THREADS_PER_CTA, A201_MIN_CTA_PER_SM)
-void ldpc2_BG1_z256up_bp_allreg_x2_tb(cuphyLDPCDecodeDesc_t decodeDesc, a201_bg_desc_t bgdesc)
+void ldpc2_BG1_z32up_bp_allreg_x2_tb(cuphyLDPCDecodeDesc_t decodeDesc, a201_bg_desc_t bgdesc)
 {
     a201_tb_body(decodeDesc, bgdesc);
+}
+
+extern "C"
+__global__ __launch_bounds__(A201_MAX_THREADS_PER_CTA, A201_MIN_CTA_PER_SM)
+void ldpc2_BG1_z32up_bp_allreg_x2_tb_mixed_p(cuphyLDPCDecodeDesc_t decodeDesc,
+                                          a201_bg_desc_t bgdesc)
+{
+    a201_tb_body<true>(decodeDesc, bgdesc);
+}
+
+extern "C"
+__global__ __launch_bounds__(A201_MAX_THREADS_PER_CTA, A201_MIN_CTA_PER_SM)
+void ldpc2_BG1_z32up_bp_allreg_x2_tb_mixed_pz(cuphyLDPCDecodeDesc_t decodeDesc,
+                                           const __grid_constant__ ldpc2::mixed_pz_parameters geometry)
+{
+    a201_tb_body<true, true>(decodeDesc, geometry.bg[0], &geometry);
 }
 
 namespace ldpc2
 {
 
+static cuphyStatus_t prepare_mixed_base(cuphyLDPCDecoder_t decoder,
+                                        cuphyLDPCDecodeLaunchConfig_t& lc,
+                                        bool mixed_z)
+{
+    auto& desc = lc.decode_desc;
+    lc.kernel_node_params_driver = {};
+    if(decoder == nullptr || desc.num_tbs <= 0 || desc.num_tbs > CUPHY_LDPC_DECODE_DESC_MAX_TB)
+    {
+        return CUPHY_STATUS_INVALID_ARGUMENT;
+    }
+    if(desc.config.algo != 201 || desc.config.max_iterations <= 0 ||
+       desc.config.BG != ALGO103_BG || desc.config.Kb != 22 || desc.config.llr_type != CUPHY_R_16F ||
+       (desc.config.flags & ~CUPHY_LDPC_DECODE_CHOOSE_THROUGHPUT) != 0 ||
+       desc.interm_results != nullptr)
+    {
+        return CUPHY_STATUS_UNSUPPORTED_CONFIG;
+    }
+    int max_p = A201_MIN_PARITY;
+    int max_z = A201_Z_MIN;
+    int max_shared = 0;
+    for(int tb = 0; tb < desc.num_tbs; ++tb)
+    {
+        const int p = desc.tb_config[tb].num_parity_nodes;
+        const int Z = desc.tb_config[tb].Z;
+        const auto& in = desc.llr_input[tb];
+        const auto& out = desc.tb_output[tb];
+        if(p < A201_MIN_PARITY || p > A201_MAX_PARITY ||
+           Z < A201_Z_MIN || Z > A201_Z_MAX || !a201_zone_t::contains(Z) ||
+           (!mixed_z && Z != desc.tb_config[0].Z))
+        {
+            return CUPHY_STATUS_UNSUPPORTED_CONFIG;
+        }
+        if(in.addr == nullptr || out.addr == nullptr || in.num_codewords <= 0 ||
+           (reinterpret_cast<uintptr_t>(in.addr) & (alignof(uint2) - 1)) != 0 ||
+           (reinterpret_cast<uintptr_t>(out.addr) & (alignof(uint32_t) - 1)) != 0 ||
+           in.stride_elements % 4 != 0 ||
+           in.num_codewords >= (1 << 26) || out.num_codewords != in.num_codewords ||
+           in.stride_elements < (ALGO103_INFO_NODES + p) * Z ||
+           out.stride_words < (22 * Z + 31) / 32 ||
+           static_cast<int64_t>(in.stride_elements) * in.num_codewords * sizeof(__half) > std::numeric_limits<int>::max() ||
+           static_cast<int64_t>(out.stride_words) * out.num_codewords > std::numeric_limits<int>::max())
+        {
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
+        max_p = std::max(max_p, p);
+        max_z = std::max(max_z, Z);
+        max_shared = std::max(max_shared, a201_shmem_launch_required(p, Z));
+    }
+    desc.config.num_parity_nodes = static_cast<int16_t>(max_p);
+    desc.config.Z = static_cast<int16_t>(max_z);
+    const cuphyStatus_t status = cuphyErrorCorrectionLDPCDecodeGetLaunchDescriptor(decoder, &lc);
+    if(status != CUPHY_STATUS_SUCCESS)
+    {
+        return status;
+    }
+    lc.kernel_node_params_driver.sharedMemBytes = static_cast<unsigned>(max_shared);
+    return CUPHY_STATUS_SUCCESS;
+}
+
+cuphyStatus_t prepare_bg1_mixed_p_launch(cuphyLDPCDecoder_t decoder,
+                                        cuphyLDPCDecodeLaunchConfig_t& lc)
+{
+    const cuphyStatus_t status = prepare_mixed_base(decoder, lc, false);
+    if(status != CUPHY_STATUS_SUCCESS) { return status; }
+    cudaFunction_t function = nullptr;
+    if(cudaGetFuncBySymbol(&function, reinterpret_cast<const void*>(ldpc2_BG1_z32up_bp_allreg_x2_tb_mixed_p)) != cudaSuccess)
+    {
+        lc.kernel_node_params_driver = {};
+        return CUPHY_STATUS_INTERNAL_ERROR;
+    }
+    lc.kernel_node_params_driver.func = static_cast<CUfunction>(function);
+    lc.kernel_args[2] = nullptr;
+    return CUPHY_STATUS_SUCCESS;
+}
+
+cuphyStatus_t prepare_bg1_mixed_pz_launch(cuphyLDPCDecoder_t decoder,
+                                         mixed_pz_launch_config& config)
+{
+    auto& lc = config.launch;
+    auto& geometry = config.parameters;
+    const cuphyStatus_t status = prepare_mixed_base(decoder, lc, true);
+    if(status != CUPHY_STATUS_SUCCESS) { return status; }
+    std::array<uint16_t, mixed_lifting_capacity> liftings{};
+    int distinct = 0;
+    for(int tb = 0; tb < lc.decode_desc.num_tbs; ++tb)
+    {
+        const uint16_t Z = lc.decode_desc.tb_config[tb].Z;
+        int slot = 0;
+        while(slot < distinct && liftings[slot] != Z) { ++slot; }
+        if(slot == distinct)
+        {
+            if(distinct == mixed_lifting_capacity)
+            {
+                lc.kernel_node_params_driver = {};
+                return CUPHY_STATUS_UNSUPPORTED_CONFIG;
+            }
+            liftings[slot] = Z;
+            geometry.bg[slot] = *get_adj_BG_desc<__half2, 1>(Z);
+            ++distinct;
+        }
+        geometry.bg_index[tb] = static_cast<int16_t>(slot);
+    }
+    cudaFunction_t function = nullptr;
+    if(cudaGetFuncBySymbol(&function, reinterpret_cast<const void*>(ldpc2_BG1_z32up_bp_allreg_x2_tb_mixed_pz)) != cudaSuccess)
+    {
+        lc.kernel_node_params_driver = {};
+        return CUPHY_STATUS_INTERNAL_ERROR;
+    }
+    lc.kernel_node_params_driver.func = static_cast<CUfunction>(function);
+    lc.kernel_args[1] = &geometry;
+    lc.kernel_args[2] = nullptr;
+    return CUPHY_STATUS_SUCCESS;
+}
+
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_allreg_x2::bg1_z256up_bp_allreg_x2()
-bg1_z256up_bp_allreg_x2::bg1_z256up_bp_allreg_x2(ldpc::decoder& dec)
+// bg1_z32up_bp_allreg_x2::bg1_z32up_bp_allreg_x2()
+bg1_z32up_bp_allreg_x2::bg1_z32up_bp_allreg_x2(ldpc::decoder& dec)
 {
     const int MAX_SHMEM_A201 = a201_shmem_launch_required(A201_MAX_PARITY, A201_Z_MAX);
     const int MAX_SHMEM         = dec.max_shmem_per_block_optin();
 
     typedef std::pair<const void*, int> func_attr_t;
-    std::array<func_attr_t, 1> func_attrs =
+    std::array<func_attr_t, 3> func_attrs =
     {
-        func_attr_t((const void*)ldpc2_BG1_z256up_bp_allreg_x2_tb, std::min(MAX_SHMEM_A201, MAX_SHMEM))
+        func_attr_t(reinterpret_cast<const void*>(ldpc2_BG1_z32up_bp_allreg_x2_tb), std::min(MAX_SHMEM_A201, MAX_SHMEM)),
+        func_attr_t(reinterpret_cast<const void*>(ldpc2_BG1_z32up_bp_allreg_x2_tb_mixed_p), std::min(MAX_SHMEM_A201, MAX_SHMEM)),
+        func_attr_t(reinterpret_cast<const void*>(ldpc2_BG1_z32up_bp_allreg_x2_tb_mixed_pz), std::min(MAX_SHMEM_A201, MAX_SHMEM))
     };
     if(MAX_SHMEM_A201 > (48 * 1024))
     {
         for(func_attr_t f_a : func_attrs)
         {
-            cudaError_t e = cudaFuncSetAttribute(f_a.first,
-                                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                 f_a.second);
+            cudaFunction_t function = nullptr;
+            cudaError_t e = cudaGetFuncBySymbol(&function, f_a.first);
             if(cudaSuccess != e)
             {
                 throw cuphy_i::cuda_exception(e);
             }
+            const CUresult result = cuFuncSetAttribute(static_cast<CUfunction>(function),
+                                                       CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                                       f_a.second);
+            if(result != CUDA_SUCCESS)
+            {
+                throw cuphy_i::cu_exception(result);
+            }
         }
     }
-    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_z256up_bp_allreg_x2_tb);
+    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_z32up_bp_allreg_x2_tb);
 }
 
-////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_allreg_x2::decode()
-cuphyStatus_t bg1_z256up_bp_allreg_x2::decode(ldpc::decoder&,
-                                             LDPC_output_t&,
-                                             const_tensor_pair&,
-                                             const cuphy_optional<tensor_pair>&,
-                                             const cuphyLDPCDecodeConfigDesc_t&,
-                                             cudaStream_t)
-{
-    DEBUG_PRINTF("ldpc2::bg1_z256up_bp_allreg_x2::decode() tensor interface is unsupported\n");
-    return CUPHY_STATUS_NOT_SUPPORTED;
-}
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_allreg_x2::decode_tb()
-cuphyStatus_t bg1_z256up_bp_allreg_x2::decode_tb(ldpc::decoder&               dec,
+// bg1_z32up_bp_allreg_x2::decode_tb()
+cuphyStatus_t bg1_z32up_bp_allreg_x2::decode_tb(ldpc::decoder&               dec,
                                                 const cuphyLDPCDecodeDesc_t& decodeDesc,
                                                 cudaStream_t                 strm)
 {
-    DEBUG_PRINTF("ldpc2::bg1_z256up_bp_allreg_x2::decode_tb()\n");
+    DEBUG_PRINTF("ldpc2::bg1_z32up_bp_allreg_x2::decode_tb()\n");
 
     cuphyStatus_t s = CUPHY_STATUS_NOT_SUPPORTED;
     // No assert on the soft-output flag here: can_decode_config() below
@@ -1053,27 +1337,16 @@ cuphyStatus_t bg1_z256up_bp_allreg_x2::decode_tb(ldpc::decoder&               de
         if(!bgdesc) return CUPHY_STATUS_INTERNAL_ERROR;
 
 
-        DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_z256up_bp_allreg_x2_tb, blkDim, SHMEM_SIZE);
-        ldpc2_BG1_z256up_bp_allreg_x2_tb<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(indexedDecodeDesc, *bgdesc);
-        s = CUPHY_STATUS_SUCCESS;
+        DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_z32up_bp_allreg_x2_tb, blkDim, SHMEM_SIZE);
+        s = launch_kernel_driver(ldpc2_BG1_z32up_bp_allreg_x2_tb, grdDim, blkDim, SHMEM_SIZE, strm, indexedDecodeDesc, *bgdesc);
     }
 
-    if(CUPHY_STATUS_SUCCESS != s)
-    {
-        return s;
-    }
-
-#if CUPHY_DEBUG
-    cudaDeviceSynchronize();
-#endif
-    cudaError_t e = cudaGetLastError();
-    DEBUG_PRINTF("CUDA STATUS (%s:%i): %s\n", __FILE__, __LINE__, cudaGetErrorString(e));
-    return (e == cudaSuccess) ? CUPHY_STATUS_SUCCESS : CUPHY_STATUS_INTERNAL_ERROR;
+    return LDPC_DEBUG_SYNC(s);
 }
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_allreg_x2::get_workspace_size()
-std::pair<bool, size_t> bg1_z256up_bp_allreg_x2::get_workspace_size(const ldpc::decoder&,
+// bg1_z32up_bp_allreg_x2::get_workspace_size()
+std::pair<bool, size_t> bg1_z32up_bp_allreg_x2::get_workspace_size(const ldpc::decoder&,
                                                                    const cuphyLDPCDecodeConfigDesc_t&,
                                                                    int)
 {
@@ -1081,16 +1354,26 @@ std::pair<bool, size_t> bg1_z256up_bp_allreg_x2::get_workspace_size(const ldpc::
 }
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_allreg_x2::can_decode_config()
-bool bg1_z256up_bp_allreg_x2::can_decode_config(const ldpc::decoder&               dec,
+// bg1_z32up_bp_allreg_x2::can_decode_config()
+bool bg1_z32up_bp_allreg_x2::can_decode_config(const ldpc::decoder&               dec,
                                                const cuphyLDPCDecodeConfigDesc_t& cfg)
 {
-    // Z zone: the five valid 38.212 liftings in 256..A201_Z_MAX (384 by
-    // default). Every one is a multiple of 32 -- in this range that is the
-    // same set, which is what lets the %32 test below stand in for a table
-    // lookup -- so the all-warps output writer and full-warp token machinery
-    // hold. See EveryAcceptedLiftingHasABaseGraphDescriptor, which pins that
-    // coincidence; it does NOT survive widening the zone below 256.
+    // Z zone: membership in a201_zone_t, which is the authority. The bounds
+    // either side of it are not redundant -- they keep an A201_Z_MAX build
+    // override (352) from admitting a lifting the list still names.
+    //
+    // The gate is a list rather than arithmetic because no arithmetic test
+    // identifies the valid liftings -- see the note at nr_is_lifting().
+    // Membership implies a base graph descriptor by construction.
+    //
+    // Warp shape is not a constraint. blockDim == Z, so Z % 32 != 0
+    // leaves a short final warp; the writer selected in a201_tb_body() handles
+    // that, and nothing else in this kernel uses a warp-level primitive -- the
+    // TB token search is a uniform binary search, not a ballot.
+    //
+    // The channel loader spans the whole zone unchanged: it stages four columns
+    // per uint2 chunk (Z_quads = Z >> 2), so it needs Z % 4 == 0, and every
+    // 38.212 lifting >= 32 is a multiple of 4.
     //
     // Hard decisions only, and that is enforced rather than assumed: this
     // kernel has no soft-LLR writer, and prepare_ldpc_tb_pair_index()
@@ -1104,7 +1387,7 @@ bool bg1_z256up_bp_allreg_x2::can_decode_config(const ldpc::decoder&            
        (cfg.BG != ALGO103_BG)                            ||
        (cfg.Kb != 22)                                    ||
        (0 != (cfg.flags & CUPHY_LDPC_DECODE_WRITE_SOFT_OUTPUTS)) ||
-       (cfg.Z < 256) || (cfg.Z > A201_Z_MAX) || (cfg.Z % 32) ||
+       (cfg.Z < A201_Z_MIN) || (cfg.Z > A201_Z_MAX) || !a201_zone_t::contains(cfg.Z) ||
        (cfg.num_parity_nodes < A201_MIN_PARITY)          ||
        (cfg.num_parity_nodes > A201_MAX_PARITY))
     {
@@ -1115,8 +1398,8 @@ bool bg1_z256up_bp_allreg_x2::can_decode_config(const ldpc::decoder&            
 }
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_allreg_x2::get_launch_config()
-cuphyStatus_t bg1_z256up_bp_allreg_x2::get_launch_config(const ldpc::decoder&           dec,
+// bg1_z32up_bp_allreg_x2::get_launch_config()
+cuphyStatus_t bg1_z32up_bp_allreg_x2::get_launch_config(const ldpc::decoder&           dec,
                                                         cuphyLDPCDecodeLaunchConfig_t& launchConfig)
 {
     const cuphyLDPCDecodeConfigDesc_t& config = launchConfig.decode_desc.config;
@@ -1144,7 +1427,7 @@ cuphyStatus_t bg1_z256up_bp_allreg_x2::get_launch_config(const ldpc::decoder&   
 
     cudaFunction_t deviceFunction;
     MemtraceDisableScope md;
-    const void* kernel_func = (const void*)ldpc2_BG1_z256up_bp_allreg_x2_tb;
+    const void* kernel_func = (const void*)ldpc2_BG1_z32up_bp_allreg_x2_tb;
     cudaError_t e = cudaGetFuncBySymbol(&deviceFunction, kernel_func);
     if(e != cudaSuccess)
     {

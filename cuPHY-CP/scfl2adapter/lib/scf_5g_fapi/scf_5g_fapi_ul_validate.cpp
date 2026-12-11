@@ -20,6 +20,7 @@
 #include "aerial/casts/casts.hpp"
 
 #include <cstddef>
+#include <limits>
 
 #define TAG (NVLOG_TAG_BASE_SCF_L2_ADAPTER + 9) // "SCF.UL_FAPI_VALIDATE"
 
@@ -46,7 +47,7 @@ static constexpr uint8_t srs_symb_idx_to_numSymb[]={1,2,4};
  */
 static int validate_srs_pdu(scf_fapi_srs_pdu_t& srs_pdu)
 {
-    if(srs_pdu.rnti > 65535)
+    if(srs_pdu.rnti > std::numeric_limits<uint16_t>::max())
     {
         NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "SRS PDU rnti {} out of range", static_cast<uint16_t>(srs_pdu.rnti));
         return INVALID_FAPI_PDU;
@@ -583,21 +584,344 @@ static int validate_prach_pdu(scf_fapi_prach_pdu_t& prach_pdu){
 }
 
 /**
+ * @brief Whether a resource-allocation type 0 rb_bitmap sets exactly the RBs
+ *        [rb_start, rb_start + rb_size).
+ *
+ * Bit i of the bitmap (LSB first within each byte) is RB i of the BWP.
+ *
+ * @param pdu_info PUSCH PDU carrying rb_bitmap, rb_start and rb_size
+ * @return true when the set bits form exactly that range
+ */
+static bool rb_bitmap_matches_range(const scf_fapi_pusch_pdu_t& pdu_info) noexcept
+{
+    constexpr uint32_t BITMAP_BITS = sizeof(scf_fapi_pusch_pdu_t::rb_bitmap) * 8u;
+    const uint32_t first = pdu_info.rb_start;
+    const uint32_t end = first + pdu_info.rb_size;
+    for (uint32_t rb = 0; rb < BITMAP_BITS; ++rb)
+    {
+        const bool set = ((static_cast<std::uint32_t>(pdu_info.rb_bitmap[rb / 8u]) >> (rb % 8u)) & 1u) != 0u;
+        const bool in_range = (rb >= first) && (rb < end);
+        if (set != in_range)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief Validates PUSCH PDU parameters.
+ *
+ * @param pdu_info Reference to the PUSCH PDU to validate
+ * @return int Returns VALID_FAPI_PDU if validation passes, INVALID_FAPI_PDU otherwise
+ */
+int validate_pusch_pdu(const scf_fapi_pusch_pdu_t& pdu_info) noexcept
+{
+        if (pdu_info.rnti == 0) { }
+        else {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid RNTI={}", __FUNCTION__, static_cast<int>(pdu_info.rnti));  
+            return INVALID_FAPI_PDU;
+        }
+        if (pdu_info.bwp.bwp_size > 0  && pdu_info.bwp.bwp_size <= scf_5g_fapi::MAX_CARRIER_PRBS) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid BWP size={}", __FUNCTION__, static_cast<int>(pdu_info.bwp.bwp_size));
+            return INVALID_FAPI_PDU;
+        }
+        if (pdu_info.bwp.bwp_start < scf_5g_fapi::MAX_CARRIER_PRBS) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid BWP start={}", __FUNCTION__, static_cast<int>(pdu_info.bwp.bwp_start));
+            return INVALID_FAPI_PDU;
+        }
+        if (static_cast<uint32_t>(pdu_info.bwp.bwp_start) + pdu_info.bwp.bwp_size <= scf_5g_fapi::MAX_CARRIER_PRBS) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH BWP start={} size={} exceeds carrier", __FUNCTION__, static_cast<int>(pdu_info.bwp.bwp_start), static_cast<int>(pdu_info.bwp.bwp_size));
+            return INVALID_FAPI_PDU;
+        }
+        if (pdu_info.bwp.scs < 4) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid BWP SCS ={}", __FUNCTION__, static_cast<int>(pdu_info.bwp.scs));
+            return INVALID_FAPI_PDU;
+        }
+        if (pdu_info.mcs_index < 32){ }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid MCS Index={}", __FUNCTION__, static_cast<int>(pdu_info.mcs_index));
+            return INVALID_FAPI_PDU;
+        }
+        if ((pdu_info.mcs_table < 6) && (pdu_info.mcs_table != 3)) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid MCS Table={}", __FUNCTION__, static_cast<int>(pdu_info.mcs_table));
+            return INVALID_FAPI_PDU;
+        }
+        if (pdu_info.transform_precoding < 2 ) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Transform Precoding={}", __FUNCTION__, static_cast<int>(pdu_info.transform_precoding));
+            return INVALID_FAPI_PDU;
+        }
+        // data_scrambling_id ranges from 0 through 65535.
+        // if (pdu_info.data_scrambling_id )
+        if (pdu_info.num_of_layers > 0 && pdu_info.num_of_layers < 5) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Number of Layers={}", __FUNCTION__, static_cast<int>(pdu_info.num_of_layers));
+            return INVALID_FAPI_PDU;
+        }
+        if (pdu_info.ul_dmrs_sym_pos != 0) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid UL DMRS Symbol Position={}", __FUNCTION__, static_cast<int>(pdu_info.ul_dmrs_sym_pos));
+            return INVALID_FAPI_PDU;
+        }
+        if (pdu_info.dmrs_config_type < 2 ) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid DMRS Config Type={}", __FUNCTION__, static_cast<int>(pdu_info.dmrs_config_type));
+            return INVALID_FAPI_PDU;
+        }
+        // ul_dmrs_scrambling_id  ranges from 0 through 65535.
+        // if (pdu_info.ul_dmrs_scrambling_id)
+        if (pdu_info.pusch_identity < 1008) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid PUSCH Identity={}", __FUNCTION__, static_cast<int>(pdu_info.pusch_identity));
+            return INVALID_FAPI_PDU;
+        }
+        if (pdu_info.scid < 2) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid SCID={}", __FUNCTION__, static_cast<int>(pdu_info.scid));
+            return INVALID_FAPI_PDU;
+        }
+        if (pdu_info.num_dmrs_cdm_groups_no_data > 0 && pdu_info.num_dmrs_cdm_groups_no_data < 4) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid numDmrsCdmGrpsNoData={}", __FUNCTION__, static_cast<int>(pdu_info.num_dmrs_cdm_groups_no_data));
+            return INVALID_FAPI_PDU;
+        }
+        if (pdu_info.dmrs_ports > 0 && pdu_info.dmrs_ports < (1 << 12)) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid DMRS Ports={}", __FUNCTION__, static_cast<int>(pdu_info.dmrs_ports));
+            return INVALID_FAPI_PDU;
+        }
+        // Resource allocation type is 0 (bitmap) or 1 (rb_start/rb_size).
+        if (pdu_info.resource_alloc <= 1) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid RA-Type={}", __FUNCTION__, static_cast<int>(pdu_info.resource_alloc));
+            return INVALID_FAPI_PDU;
+        }
+        // Both types carry rb_start/rb_size, which the parser reads. Type 0 must
+        // also set exactly those RBs in rb_bitmap (checked below).
+        if (pdu_info.rb_start < scf_5g_fapi::MAX_CARRIER_PRBS) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid RBStart={}", __FUNCTION__, static_cast<int>(pdu_info.rb_start));
+            return INVALID_FAPI_PDU;
+        }
+        if (pdu_info.rb_size > 0 && pdu_info.rb_size <= scf_5g_fapi::MAX_CARRIER_PRBS) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid RB Size={}", __FUNCTION__, static_cast<int>(pdu_info.rb_size));
+            return INVALID_FAPI_PDU;
+        }
+        if (static_cast<uint32_t>(pdu_info.rb_start) + pdu_info.rb_size <= pdu_info.bwp.bwp_size) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH RB allocation start={} size={} exceeds BWP size={}", __FUNCTION__, static_cast<int>(pdu_info.rb_start), static_cast<int>(pdu_info.rb_size), static_cast<int>(pdu_info.bwp.bwp_size));
+            return INVALID_FAPI_PDU;
+        }
+        if (pdu_info.resource_alloc == 0 && !rb_bitmap_matches_range(pdu_info))
+        {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH RA-Type 0 rb_bitmap does not match RB start={} size={}", __FUNCTION__, static_cast<int>(pdu_info.rb_start), static_cast<int>(pdu_info.rb_size));
+            return INVALID_FAPI_PDU;
+        }
+
+        // Range checks for vrb_to_prb_mapping, frequency_hopping,
+        // tx_direct_current_location, and ul_frequency_shift_7p5_khz are not
+        // enforced. The log calls stay commented with the checks so an accepted
+        // PDU does not emit AERIAL_L2ADAPTER_EVENT errors.
+        // if (pdu_info.vrb_to_prb_mapping < 2) { }
+        // else {
+        //     NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH VRB To PRB mapping={}", __FUNCTION__, static_cast<int>(pdu_info.vrb_to_prb_mapping));
+        //     return INVALID_FAPI_PDU;
+        // }
+        // if (pdu_info.frequency_hopping <  2) { }
+        // else {
+        //     NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Frequency Hopping={}", __FUNCTION__, static_cast<int>(pdu_info.frequency_hopping));
+        //     return INVALID_FAPI_PDU;
+        // }
+        // if (pdu_info.tx_direct_current_location < (1<<12)) { }
+        // else {
+        //     NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Tx Direct current location={}", __FUNCTION__, static_cast<int>(pdu_info.tx_direct_current_location));
+        //     return INVALID_FAPI_PDU;
+        // }
+        // if (pdu_info.ul_frequency_shift_7p5_khz < 2 ) { }
+        // else {
+        //     NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Uplink Frequency Shift 7.5Khz={}", __FUNCTION__, static_cast<int>(pdu_info.ul_frequency_shift_7p5_khz));
+        //     return INVALID_FAPI_PDU;
+        // }
+        if (pdu_info.start_symbol_index < OFDM_SYMBOLS_PER_SLOT) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Start Symbol={}", __FUNCTION__, static_cast<int>(pdu_info.start_symbol_index));
+            return INVALID_FAPI_PDU;
+        }
+        if (pdu_info.num_of_symbols > 0
+            && static_cast<uint16_t>(pdu_info.start_symbol_index) + pdu_info.num_of_symbols <= OFDM_SYMBOLS_PER_SLOT) { }
+        else {
+             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Num of Symbols={}", __FUNCTION__, static_cast<int>(pdu_info.num_of_symbols));
+            return INVALID_FAPI_PDU;
+        }
+        //puschData
+        const uint8_t* next = pdu_info.payload;
+
+        if (pdu_info.pdu_bitmap & 0x01) {
+            const auto* data = aerial::casts::assume_cast<scf_fapi_pusch_data_t>(next);
+            if (data->rv_index < 4) { }
+                else {
+                     NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid RV Index={}", __FUNCTION__, static_cast<int>(data->rv_index));
+                    return INVALID_FAPI_PDU;
+                }
+            if (data->harq_process_id < 16) { }
+            else {
+                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid HARQ Process Id={}", __FUNCTION__, static_cast<int>(data->harq_process_id));
+                return INVALID_FAPI_PDU;
+            }
+            if (data->new_data_indicator < 2 ) { }
+            else {
+                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid New Data Indicator={}", __FUNCTION__, static_cast<int>(data->new_data_indicator));
+                return INVALID_FAPI_PDU;
+            }
+            if (data->tb_size < MAX_BYTES_PER_TRANSPORT_BLOCK ) { }
+            else {
+                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid TB Size={}", __FUNCTION__, static_cast<int>(data->tb_size));
+                return INVALID_FAPI_PDU;
+            }
+            next += sizeof(scf_fapi_pusch_data_t);
+        }
+        if (pdu_info.pdu_bitmap & 0x02) {
+            const auto* data = aerial::casts::assume_cast<scf_fapi_pusch_uci_t>(next);
+            if (data->harq_ack_bit_length < scf_5g_fapi::UCI_BIT_LEN_LIMIT) { }
+            else {
+                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid HARQ Ack Bit length={}", __FUNCTION__, static_cast<int>(data->harq_ack_bit_length));
+                return INVALID_FAPI_PDU;
+            }
+            if (data->csi_part_1_bit_length < scf_5g_fapi::UCI_BIT_LEN_LIMIT) { }
+            else {
+                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid CSI Part 1 Bit Length={}", __FUNCTION__, static_cast<int>(data->csi_part_1_bit_length));
+                return INVALID_FAPI_PDU;
+            }
+#ifdef SCF_FAPI_10_04
+            if (data->flag_csi_part2 == 0 || data->flag_csi_part2 == std::numeric_limits<uint16_t>::max()) { }
+            else {
+                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid flag_csi_part2 Length={}", __FUNCTION__, static_cast<int>(data->flag_csi_part2));
+                return INVALID_FAPI_PDU;
+            }
+#else
+            // 10.02 packs the rank-bit offset and size into this field. 0 and 255
+            // disable rank decode. The parser accepts every value below UCI_BIT_LEN_LIMIT.
+            if (data->csi_part_2_bit_length < scf_5g_fapi::UCI_BIT_LEN_LIMIT) { }
+            else {
+                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid CSI Part 2 Bit Length={}", __FUNCTION__, static_cast<int>(data->csi_part_2_bit_length));
+                return INVALID_FAPI_PDU;
+            }
+#endif
+            if (data->alpha_scaling < 4) { }
+            else {
+                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid alpha Scaling={}", __FUNCTION__, static_cast<int>(data->alpha_scaling));
+                return INVALID_FAPI_PDU;
+            }
+            if (data->beta_offset_harq_ack < 16) { }
+            else {
+                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Beta Offset HARQ Ack={}", __FUNCTION__, static_cast<int>(data->beta_offset_harq_ack));
+                return INVALID_FAPI_PDU;
+            }
+            if (data->beta_offset_csi_1 < 16) { }
+            else {
+                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Beta offset CSI Part 1={}", __FUNCTION__, static_cast<int>(data->beta_offset_csi_1));
+                return INVALID_FAPI_PDU;
+            }
+            if (data->beta_offset_csi_2 < 16) { }
+            else {
+                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Beta Offset CSI Part 2={}", __FUNCTION__, static_cast<int>(data->beta_offset_csi_2));
+                return INVALID_FAPI_PDU;
+            }
+
+            next += sizeof(scf_fapi_pusch_uci_t);
+        }
+        if (!pdu_info.transform_precoding && (pdu_info.pdu_bitmap & 0x08)) {
+            const auto* data = aerial::casts::assume_cast<scf_fapi_pusch_dftsofdm_t>(next);
+            if (data->lowPaprGroupNumber < 30) { }
+            else {
+                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Low PAPR Group Number={}", __FUNCTION__, static_cast<int>(data->lowPaprGroupNumber));
+                return INVALID_FAPI_PDU;
+            }
+            // No range specified in FAPI
+            // if (data->lowPaprSequenceNumber < )
+            if (data->ulPtrsSampleDensity < 9) { }
+            else {
+                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid UL PTRS Sample Density={}", __FUNCTION__, static_cast<int>(data->ulPtrsSampleDensity));
+                return INVALID_FAPI_PDU;
+            }
+            if (data->ulPtrsTimeDensityTransformPrecoding < 5) { }
+            else {
+                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid UL PTRS Time Density Transform Precoding={}", __FUNCTION__, static_cast<int>(data->ulPtrsTimeDensityTransformPrecoding));
+                return INVALID_FAPI_PDU;
+            }
+            next += sizeof(scf_fapi_pusch_dftsofdm_t);
+        }
+
+    return VALID_FAPI_PDU;
+}
+
+/**
+ * @brief Checks that a PUSCH PDU holds every section validate_pusch_pdu reads.
+ *
+ * Covers the fixed fields and each optional section that pdu_bitmap advertises
+ * (puschData, puschUci, and dftsOfdm when transform precoding is enabled).
+ *
+ * @param pdu_info  PUSCH PDU body, starting after the generic PDU header.
+ * @param pdu_bytes Bytes available for the body.
+ * @return VALID_FAPI_PDU when every advertised section fits, INVALID_FAPI_PDU otherwise.
+ */
+int validate_pusch_pdu_size(const scf_fapi_pusch_pdu_t& pdu_info, const std::size_t pdu_bytes) noexcept
+{
+    std::size_t needed = sizeof(scf_fapi_pusch_pdu_t);
+    if (pdu_bytes < needed)
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH PDU body {} bytes, fixed fields need {}", __FUNCTION__, pdu_bytes, needed);
+        return INVALID_FAPI_PDU;
+    }
+    if (pdu_info.pdu_bitmap & 0x01)
+    {
+        needed += sizeof(scf_fapi_pusch_data_t);
+    }
+    if (pdu_info.pdu_bitmap & 0x02)
+    {
+        needed += sizeof(scf_fapi_pusch_uci_t);
+    }
+    if (!pdu_info.transform_precoding && (pdu_info.pdu_bitmap & 0x08))
+    {
+        needed += sizeof(scf_fapi_pusch_dftsofdm_t);
+    }
+    if (pdu_bytes < needed)
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH PDU body {} bytes, pdu_bitmap=0x{:X} needs {}", __FUNCTION__, pdu_bytes, static_cast<unsigned>(pdu_info.pdu_bitmap), needed);
+        return INVALID_FAPI_PDU;
+    }
+    return VALID_FAPI_PDU;
+}
+
+/**
  * @brief Validates the UL TTI (Uplink Transmission Time Interval) request
  * 
  * @param msg Reference to the UL TTI request structure to validate
  * @param validate_mask Bit mask indicating which channel types to validate
+ * @param payload_bytes Bytes available from msg.payload to the end of the message
  * @return int Returns VALID_FAPI_PDU if validation passes, INVALID_FAPI_PDU otherwise
- * 
+ *
  * This function validates the UL TTI request by checking:
+ * - every PDU header and pdu_size fits within payload_bytes
+ * - PUSCH PDUs if enabled in validate_mask
  * - SRS PDUs if enabled in validate_mask
  * - PUCCH PDUs if enabled in validate_mask
  * - PRACH PDUs if enabled in validate_mask
  */
-int validate_ul_tti_req(scf_fapi_ul_tti_req_t& msg, uint64_t validate_mask)
+int validate_ul_tti_req(scf_fapi_ul_tti_req_t& msg, uint64_t validate_mask, const std::size_t payload_bytes)
 {
     int ret = VALID_FAPI_PDU;
-    
+
+    uint64_t pusch_mask = 1 << channel_type::PUSCH;
+    pusch_mask = validate_mask & pusch_mask;
+
     uint64_t srs_mask = 1 << channel_type::SRS;
     srs_mask = validate_mask & srs_mask;
     
@@ -607,41 +931,67 @@ int validate_ul_tti_req(scf_fapi_ul_tti_req_t& msg, uint64_t validate_mask)
     uint64_t prach_mask = 1 << channel_type::PRACH;
     prach_mask = validate_mask & prach_mask;
 
-    uint offset = 0;
-    uint16_t msg_len = 0;
-    msg_len += sizeof(scf_fapi_ul_tti_req_t) + sizeof(scf_fapi_header_t);
+    std::size_t offset = 0;
     uint num_pdu_rx = msg.num_pdus;
     uint8_t* data = reinterpret_cast<uint8_t*>(msg.payload);
-    for (uint i = 0 ; i < num_pdu_rx; i++) 
+    for (uint i = 0 ; i < num_pdu_rx; i++)
     {
+        // offset never exceeds payload_bytes: each step below advances by a
+        // pdu_size already checked against the remaining bytes.
+        const std::size_t remaining = payload_bytes - offset;
+        if (remaining < sizeof(scf_fapi_generic_pdu_info_t))
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PDU {} header needs {} bytes, {} remain", __FUNCTION__, i, sizeof(scf_fapi_generic_pdu_info_t), remaining);
+            return INVALID_FAPI_PDU;
+        }
         auto &pdu = *(reinterpret_cast<scf_fapi_generic_pdu_info_t*>(data + offset));
-            
-        if((pdu.pdu_type == UL_TTI_PDU_TYPE_SRS)&&(srs_mask))
+        const std::size_t pdu_size = pdu.pdu_size;
+        if (pdu_size < sizeof(scf_fapi_generic_pdu_info_t) || pdu_size > remaining)
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PDU {} pdu_size={} invalid, {} bytes remain", __FUNCTION__, i, pdu_size, remaining);
+            return INVALID_FAPI_PDU;
+        }
+
+        if((pdu.pdu_type == UL_TTI_PDU_TYPE_PUSCH) && (pusch_mask))
+        {
+            auto &pdu_dat = *reinterpret_cast<scf_fapi_pusch_pdu_t*>(&pdu.pdu_config[0]);
+            ret = validate_pusch_pdu_size(pdu_dat, pdu_size - sizeof(scf_fapi_generic_pdu_info_t));
+            if(ret == INVALID_FAPI_PDU)
+            {
+                return ret;
+            }
+            ret = validate_pusch_pdu(pdu_dat);
+            if(ret == INVALID_FAPI_PDU)
+            {
+                return ret;
+            }
+        } else if((pdu.pdu_type == UL_TTI_PDU_TYPE_SRS) && (srs_mask))
         {
             auto &pdu_dat = *reinterpret_cast<scf_fapi_srs_pdu_t*>(&pdu.pdu_config[0]);
-            auto ret = validate_srs_pdu(pdu_dat);
+            ret = validate_srs_pdu(pdu_dat);
             if(ret == INVALID_FAPI_PDU)
             {
                 return ret;
             }
-        } else if ((pdu.pdu_type == UL_TTI_PDU_TYPE_PUCCH)&&(pucch_mask)) {
+        } else if ((pdu.pdu_type == UL_TTI_PDU_TYPE_PUCCH) && (pucch_mask)) {
             auto &pdu_dat = *reinterpret_cast<scf_fapi_pucch_pdu_t*>(&pdu.pdu_config[0]);
-            auto ret = validate_pucch_pdu(pdu_dat);
+            ret = validate_pucch_pdu(pdu_dat);
             if(ret == INVALID_FAPI_PDU)
             {
                 return ret;
             }
-        } else if ((pdu.pdu_type == UL_TTI_PDU_TYPE_PRACH)&&(prach_mask)) {
+        } else if ((pdu.pdu_type == UL_TTI_PDU_TYPE_PRACH) && (prach_mask)) {
             auto &pdu_dat = *reinterpret_cast<scf_fapi_prach_pdu_t*>(&pdu.pdu_config[0]);
-            auto ret = validate_prach_pdu(pdu_dat);
+            ret = validate_prach_pdu(pdu_dat);
             if(ret == INVALID_FAPI_PDU)
             {
                 return ret;
             }
-        } else {
-            continue;
         }
-        offset += pdu.pdu_size;
+        // Advance past every PDU. A clear mask bit skips the check, not the PDU,
+        // otherwise the walk re-reads the first unchecked PDU and never reaches
+        // a later channel whose bit is set.
+        offset += pdu_size;
     }
     return ret;
 }
@@ -755,13 +1105,13 @@ int validate_ul_dl_bfw_cvi_req(scf_fapi_ul_bfw_cvi_request_t& msg, uint8_t is_ul
                     return INVALID_FAPI_PDU;
                 }
 
-                if(bfw_config_start.rnti > 65535)
+                if(bfw_config_start.rnti > std::numeric_limits<uint16_t>::max())
                 {
                     NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "BFW PDU rnti {} out of range", static_cast<uint16_t>(bfw_config_start.rnti));
                     return INVALID_FAPI_PDU;
                 }
 
-                if(bfw_config_start.pduIndex > 65535)
+                if(bfw_config_start.pduIndex > std::numeric_limits<uint16_t>::max())
                 {
                     NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "BFW PDU pduIndex {} out of range", static_cast<uint16_t>(bfw_config_start.pduIndex));
                     return INVALID_FAPI_PDU;
@@ -812,18 +1162,18 @@ int validate_ul_dl_bfw_cvi_req(scf_fapi_ul_bfw_cvi_request_t& msg, uint8_t is_ul
  * 
  * This function checks if the number of PUSCH PDUs is within the maximum supported limit
  */
-int validate_pusch_pdu_l1_limits(const scf_fapi_pusch_pdu_t& pdu, nv::pusch_limit_error_t& error)
+int validate_pusch_pdu_l1_limits([[maybe_unused]] const scf_fapi_pusch_pdu_t& pdu, nv::pusch_limit_error_t& error)
 {
-    // NVLOGD_FMT(TAG, "validate_pusch_pdu_l1_limits: before error.parsed={}, error.errors={}, MAX_N_TBS_SUPPORTED={}", error.parsed, error.errors, MAX_N_TBS_SUPPORTED);
+    // NVLOGD_FMT(TAG, "validate_pusch_pdu_l1_limits: before accepted_count={}, rejected_count={}, MAX_PUSCH_UE_PER_TTI={}", error.accepted_count, error.rejected_count, MAX_PUSCH_UE_PER_TTI);
 
     auto value = VALID_FAPI_PDU;
-    if (error.parsed < MAX_N_TBS_SUPPORTED) {
-        error.parsed++;
+    if (error.accepted_count < MAX_PUSCH_UE_PER_TTI) {
+        error.accepted_count++;
     } else {
-        error.errors++;
+        error.rejected_count++;
         value = INVALID_FAPI_PDU;
     }
-    // NVLOGD_FMT(TAG, "validate_pusch_pdu_l1_limits: error.parsed={}, error.errors={}, MAX_N_TBS_SUPPORTED={}", error.parsed, error.errors, MAX_N_TBS_SUPPORTED);
+    // NVLOGD_FMT(TAG, "validate_pusch_pdu_l1_limits: accepted_count={}, rejected_count={}, MAX_PUSCH_UE_PER_TTI={}", error.accepted_count, error.rejected_count, MAX_PUSCH_UE_PER_TTI);
 
     return value;
 }
@@ -837,7 +1187,7 @@ int validate_pusch_pdu_l1_limits(const scf_fapi_pusch_pdu_t& pdu, nv::pusch_limi
  * 
  * This function checks if the number of SRS PDUs is within the maximum supported limit
  */
-int validate_srs_pdu_l1_limits(const scf_fapi_srs_pdu_t& pdu, nv::srs_limit_error_t& error)
+int validate_srs_pdu_l1_limits([[maybe_unused]] const scf_fapi_srs_pdu_t& pdu, nv::srs_limit_error_t& error)
 {
     // Check if SRS count is within limit
     if (error.parsed < slot_command_api::MAX_SRS_PDU_PER_SLOT) {
@@ -864,12 +1214,18 @@ int validate_srs_pdu_l1_limits(const scf_fapi_srs_pdu_t& pdu, nv::srs_limit_erro
  * - Format 3
  * - Format 4
  */
-int validate_pucch_pdu_l1_limits(const scf_fapi_pucch_pdu_t& pdu, nv::pucch_limit_error_t& error)
+int validate_pucch_pdu_l1_limits(const scf_fapi_pucch_pdu_t& pdu, slot_command_api::pucch_capacity cap, nv::pucch_limit_error_t& error)
 {
     int ret = VALID_FAPI_PDU;
+    // Per-run validation counts parsed PDUs against the configured aggregate
+    // capacity (shared pool across all cells). There is no per-cell heuristic;
+    // per-cell fairness is scheduler policy. 0 capacity means the format is
+    // disabled, so any PDU of that format is rejected.
+    const std::size_t capacity = slot_command_api::detail::pucch_uci_capacity(
+        pdu.format_type, cap);
     switch (pdu.format_type) {
         case UL_TTI_PUCCH_FORMAT_0:
-            if (error.pf0_parsed < CUPHY_PUCCH_F0_MAX_UCI_PER_GRP * CUPHY_PUCCH_F0_MAX_GRPS) {
+            if (error.pf0_parsed < capacity) {
                 error.pf0_parsed++;
             } else {
                 error.pf0_errors++;
@@ -877,7 +1233,7 @@ int validate_pucch_pdu_l1_limits(const scf_fapi_pucch_pdu_t& pdu, nv::pucch_limi
             }
             break;
         case UL_TTI_PUCCH_FORMAT_1:
-            if (error.pf1_parsed < CUPHY_PUCCH_F1_MAX_UCI_PER_GRP * CUPHY_PUCCH_F1_MAX_GRPS) {
+            if (error.pf1_parsed < capacity) {
                 error.pf1_parsed++;
             } else {
                 error.pf1_errors++;
@@ -886,7 +1242,7 @@ int validate_pucch_pdu_l1_limits(const scf_fapi_pucch_pdu_t& pdu, nv::pucch_limi
             break;
 
         case UL_TTI_PUCCH_FORMAT_2:
-            if (error.pf2_parsed < CUPHY_PUCCH_F2_MAX_UCI) {
+            if (error.pf2_parsed < capacity) {
                 error.pf2_parsed++;
             } else {
                 error.pf2_errors++;
@@ -895,7 +1251,7 @@ int validate_pucch_pdu_l1_limits(const scf_fapi_pucch_pdu_t& pdu, nv::pucch_limi
             break;
 
         case UL_TTI_PUCCH_FORMAT_3:
-            if (error.pf3_parsed < CUPHY_PUCCH_F3_MAX_UCI) {
+            if (error.pf3_parsed < capacity) {
                 error.pf3_parsed++;
             } else {
                 error.pf3_errors++;
@@ -903,9 +1259,10 @@ int validate_pucch_pdu_l1_limits(const scf_fapi_pucch_pdu_t& pdu, nv::pucch_limi
             }
             break;
 
-        // TODO: Add support for PUCCH format 4 using CUPHY_PUCCH_F3_MAX_UCI PF3 limits for PF4
+        // F4 uses its own configured aggregate total (nMaxF4Ucis); it does not
+        // reuse F3 capacity.
         case UL_TTI_PUCCH_FORMAT_4:
-            if (error.pf4_parsed < CUPHY_PUCCH_F3_MAX_UCI) {
+            if (error.pf4_parsed < capacity) {
                 error.pf4_parsed++;
             } else {
                 error.pf4_errors++;
@@ -929,7 +1286,7 @@ int validate_pucch_pdu_l1_limits(const scf_fapi_pucch_pdu_t& pdu, nv::pucch_limi
  * 
  * This function checks if the number of PRACH PDUs is within the maximum supported limit
  */
-int validate_prach_pdu_l1_limits(const scf_fapi_prach_pdu_t& pdu, nv::prach_limit_error_t& error)
+int validate_prach_pdu_l1_limits([[maybe_unused]] const scf_fapi_prach_pdu_t& pdu, nv::prach_limit_error_t& error)
 {
     // Check if PRACH count is within limit
     if (error.parsed < MAX_PRACH_MAX_OCCASIONS_PER_CELL) {
@@ -960,8 +1317,8 @@ error_pair check_ul_tti_l1_limit_errors(const nv::slot_limit_cell_error_t& cell_
     uint64_t error_mask = 0;
 
     // Check PUSCH errors
-    if (group_error.pusch_errors.errors > 0) {
-        total_errors += group_error.pusch_errors.errors;
+    if (group_error.pusch_errors.rejected_count > 0) {
+        total_errors += group_error.pusch_errors.rejected_count;
         error_mask |= SCF_FAPI_PUSCH_L1_LIMIT_EXCEEDED;
     }
 
@@ -979,7 +1336,8 @@ error_pair check_ul_tti_l1_limit_errors(const nv::slot_limit_cell_error_t& cell_
 
     // Check PUCCH errors
     if (group_error.pucch_errors.pf0_errors > 0 || group_error.pucch_errors.pf1_errors > 0 || group_error.pucch_errors.pf2_errors > 0 || group_error.pucch_errors.pf3_errors > 0 || group_error.pucch_errors.pf4_errors > 0) {
-        total_errors += group_error.pucch_errors.pf0_errors + group_error.pucch_errors.pf1_errors + group_error.pucch_errors.pf2_errors + group_error.pucch_errors.pf3_errors + group_error.pucch_errors.pf4_errors;
+        // Five uint8_t counts promote to a non-negative int sum.
+        total_errors += static_cast<uint32_t>(group_error.pucch_errors.pf0_errors + group_error.pucch_errors.pf1_errors + group_error.pucch_errors.pf2_errors + group_error.pucch_errors.pf3_errors + group_error.pucch_errors.pf4_errors);
         error_mask |= SCF_FAPI_PUCCH_L1_LIMIT_EXCEEDED;
     }
 

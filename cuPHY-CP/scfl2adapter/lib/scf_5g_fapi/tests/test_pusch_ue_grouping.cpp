@@ -34,7 +34,9 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "aerial/casts/casts.hpp"  // aerial::casts::assume_cast
@@ -46,6 +48,8 @@
 #include "nv_phy_limit_errors.hpp"
 #include "nv_phy_mac_transport.hpp"
 #include "scf_5g_fapi.h"
+#include "ulpi_profile.hpp"
+#include "slot_command/slot_command_test_layout.hpp"
 
 // ---------------------------------------------------------------------------
 // Mock CellView (satisfies scf_5g_fapi::CellView)
@@ -95,6 +99,13 @@ struct MockUlModuleView final
     int32_t carrier_id_val_{0};
     uint16_t phy_cell_id_val_{0};
     bool enable_weighted_avg_cfo_{false};
+    bool fapi_pusch_check_enabled_{false};
+    mutable int error_ind_count_{0};
+    mutable scf_fapi_message_id_e error_ind_msg_id_{};
+    mutable scf_fapi_error_codes_t error_ind_code_{};
+    mutable uint16_t error_ind_sfn_{0};
+    mutable uint16_t error_ind_slot_{0};
+    scf_5g_fapi::PuschUlpiUeIdConfig ulpi_ueid_cfg_{};
     uint8_t lbrm_{0};
 
     // Per-cell overrides keyed by logical cell id.  When a key is absent the scalar
@@ -111,7 +122,7 @@ struct MockUlModuleView final
     ::ru_type ru_type_{OTHER_MODE};
     slot_command_api::bfw_coeff_mem_info_t* bfw_coeff_mem_info_{nullptr};
 
-    mutable slot_command_api::slot_command     slot_cmd_{};
+    mutable slot_command_api::slot_command slot_cmd_{slot_command_api::make_test_slot_command_layout()};
     mutable slot_command_api::cell_sub_command cell_sub_cmd_{};
     // Distinct from cell_sub_cmd_.sym_prb_info(): in fapi_to_cplane_direct mode the
     // parser redirects the FH PRB/symbol fill to this UL Order scratch, so the two
@@ -157,6 +168,22 @@ struct MockUlModuleView final
     [[nodiscard]] const float& dtx_thresholds_pusch() const noexcept { return dtx_pusch_; }
     [[nodiscard]] bool enable_weighted_avg_cfo() const noexcept { return enable_weighted_avg_cfo_; }
 
+    /**
+     * @param[in] channel Channel whose mask bit is tested.
+     * @return true when the test enabled the PUSCH bit and channel is PUSCH.
+     * @return false otherwise. The return value must be checked.
+     */
+    [[nodiscard]] bool fapi_channel_check_enabled(slot_command_api::channel_type channel) const noexcept
+    {
+        return channel == slot_command_api::channel_type::PUSCH && fapi_pusch_check_enabled_;
+    }
+
+    [[nodiscard]] scf_5g_fapi::PuschUlpiUeIdConfig
+    pusch_ulpi_ueid_config(uint32_t) const noexcept
+    {
+        return ulpi_ueid_cfg_;
+    }
+
     [[nodiscard]] nv::phy_mac_transport& transport(int) const noexcept
     {
         // The UL concept requires transport() (used by the SRS path); PUSCH tests
@@ -194,10 +221,17 @@ struct MockUlModuleView final
     [[nodiscard]] uint8_t indication_instances_per_slot(uint32_t) const noexcept { return 0u; }
 
     void send_fapi_error_indication(uint32_t,
-                                    scf_fapi_message_id_e,
-                                    scf_fapi_error_codes_t,
-                                    uint16_t,
-                                    uint16_t) const noexcept {}
+                                    scf_fapi_message_id_e msg_id,
+                                    scf_fapi_error_codes_t error_code,
+                                    uint16_t sfn,
+                                    uint16_t slot) const noexcept
+    {
+        ++error_ind_count_;
+        error_ind_msg_id_ = msg_id;
+        error_ind_code_ = error_code;
+        error_ind_sfn_ = sfn;
+        error_ind_slot_ = slot;
+    }
 
     [[nodiscard]] bool    srs_enabled() const noexcept { return false; }
     [[nodiscard]] ru_type ru(uint32_t)  const noexcept { return ru_type_; }
@@ -228,12 +262,26 @@ struct MockUlModuleView final
     {
         return cell_view_;
     }
+
+    // ULSlotProcessor<V> also holds a PrachPduParser<V>, which requires
+    // PrachModuleView<V>. PUSCH tests never call these accessors.
+    nv::phy_config           phy_config_obj_{};
+    nv::prach_addln_config_t addln_config_obj_{};
+
+    [[nodiscard]] const nv::phy_config& phy_config(uint32_t) const noexcept { return phy_config_obj_; }
+    [[nodiscard]] const nv::prach_addln_config_t& prach_addln_config(uint32_t) const noexcept
+    {
+        return addln_config_obj_;
+    }
+    [[nodiscard]] bool is_fapi_to_cplane_direct() const noexcept { return fapi_to_cplane_direct_enabled_; }
 };
 
 static_assert(scf_5g_fapi::UlModuleView<MockUlModuleView>,
               "MockUlModuleView must satisfy UlModuleView");
 static_assert(scf_5g_fapi::PuschModuleView<MockUlModuleView>,
               "MockUlModuleView must satisfy PuschModuleView");
+static_assert(scf_5g_fapi::PrachModuleView<MockUlModuleView>,
+              "MockUlModuleView must satisfy PrachModuleView");
 
 // ---------------------------------------------------------------------------
 // Helper: build a minimal scf_fapi_pusch_pdu_t
@@ -884,20 +932,45 @@ TEST_F(PuschParseTest, Capacity_DropsPduWhenUesAtMax)
 {
     setup_cell();
 
-    // Identical allocation -> all UEs land in one group; fills nUes to MAX.
-    const auto body = body_with_alloc(2u, 12u, 0u, 50u);
-    for (int i = 0; i < slot_command_api::MAX_PUSCH_UE_PER_TTI; ++i)
+    // Spread UEs across groups so the per-group limit does not mask the slot-wide limit.
+    for (int ue_idx = 0; ue_idx < slot_command_api::MAX_PUSCH_UE_PER_TTI; ++ue_idx)
     {
-        EXPECT_TRUE(parse(body)) << "UE " << i << " should be accepted";
+        const auto group_idx = static_cast<uint16_t>(
+            ue_idx / slot_command_api::MAX_PUSCH_UES_PER_GROUP);
+        EXPECT_TRUE(parse(body_with_alloc(2u, 12u, group_idx, 1u)))
+            << "UE " << ue_idx << " should be accepted";
     }
 
     auto* p = params();
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(static_cast<int>(p->cell_grp_info.nUes), slot_command_api::MAX_PUSCH_UE_PER_TTI);
 
-    // One more must be dropped by the nUes capacity guard.
-    EXPECT_FALSE(parse(body));
+    const auto next_group_idx = static_cast<uint16_t>(
+        p->cell_grp_info.nUeGrps);
+    EXPECT_FALSE(parse(body_with_alloc(2u, 12u, next_group_idx, 1u)));
     EXPECT_EQ(static_cast<int>(p->cell_grp_info.nUes), slot_command_api::MAX_PUSCH_UE_PER_TTI);
+}
+
+TEST_F(PuschParseTest, Capacity_DropsPduWhenUesPerGroupAtMax)
+{
+    setup_cell();
+
+    // Identical allocation -> all UEs land in one group; fill that group's capacity.
+    const auto body = body_with_alloc(2u, 12u, 0u, 50u);
+    for (int i = 0; i < slot_command_api::MAX_PUSCH_UES_PER_GROUP; ++i)
+    {
+        EXPECT_TRUE(parse(body)) << "UE " << i << " should be accepted";
+    }
+
+    auto* p = params();
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(static_cast<int>(p->cell_grp_info.nUes), slot_command_api::MAX_PUSCH_UES_PER_GROUP);
+    EXPECT_EQ(static_cast<int>(p->ue_grp_info[0].nUes), slot_command_api::MAX_PUSCH_UES_PER_GROUP);
+
+    // One more must be dropped by the per-group capacity guard.
+    EXPECT_FALSE(parse(body));
+    EXPECT_EQ(static_cast<int>(p->cell_grp_info.nUes), slot_command_api::MAX_PUSCH_UES_PER_GROUP);
+    EXPECT_EQ(static_cast<int>(p->ue_grp_info[0].nUes), slot_command_api::MAX_PUSCH_UES_PER_GROUP);
 }
 
 TEST_F(PuschParseTest, Capacity_DropsPduWhenGroupsAtMax)
@@ -929,6 +1002,276 @@ TEST_F(PuschParseTest, Capacity_DropsPduWhenGroupsAtMax)
     EXPECT_EQ(static_cast<int>(p->cell_grp_info.nUeGrps), slot_command_api::MAX_PUSCH_UE_GROUPS);
     EXPECT_EQ(static_cast<int>(p->cell_grp_info.nUes),    slot_command_api::MAX_PUSCH_UE_PER_TTI);
 }
+
+// ---------------------------------------------------------------------------
+// L1-limit admission
+//
+// Under the slot's admission, a message admits its first PUSCH PDUs up to its
+// quota, within the cell group's capacity, and the cell's UL_TTI report counts
+// the rest. The PDUs are spread over UE groups so that only admission limits
+// them.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr auto PUSCH_CAPACITY = static_cast<uint16_t>(scf_5g_fapi::PuschL1Limit::CAPACITY);
+
+struct PuschAdmissionCase final
+{
+    const char*                               name{};        //!< Test case name.
+    bool                                      enabled{true}; //!< Whether the slot is under L1-limit admission.
+    uint16_t                                  planned{}; //!< PUSCH PDUs the message's counts declare.
+    uint16_t                                  pdus{};    //!< PUSCH PDUs the message carries.
+    uint16_t                                  ues{};     //!< UEs expected in the slot command.
+    std::vector<std::pair<int32_t, uint16_t>> drops;     //!< (cell, dropped) of each report.
+    bool field_check{}; //!< FAPI field check on: the first PDU (non-zero RNTI) fails it and latches the rest.
+    bool earlier_ulpi_cell{}; //!< An earlier message set up a cell whose ULPI-A UE ids fail every PDU.
+};
+
+/**
+ * Table of PUSCH L1-limit admission cases.
+ *
+ * @return The PUSCH admission cases.
+ */
+std::vector<PuschAdmissionCase> pusch_admission_cases()
+{
+    return {
+        {.name    = "OverTheMessageQuotaIsReported",
+         .planned = 2U,
+         .pdus    = 3U,
+         .ues     = 2U,
+         .drops   = {{0, 1U}}},
+        {.name    = "QuotaCoversEveryPdu",
+         .planned = 3U,
+         .pdus    = 3U,
+         .ues     = 3U},
+        {.name    = "OverTheCellGroupCapacityIsReported",
+         .planned = PUSCH_CAPACITY + 1U,
+         .pdus    = PUSCH_CAPACITY + 1U,
+         .ues     = PUSCH_CAPACITY,
+         .drops   = {{0, 1U}}},
+        {.name    = "ZeroQuotaNeedsNoCell",
+         .planned = 0U,
+         .pdus    = 2U,
+         .ues     = 0U,
+         .drops   = {{0, 2U}}},
+        // With admission off, a zero quota does not stop the cell setup.
+        {.name    = "DisabledSlotAdmitsEveryPdu",
+         .enabled = false,
+         .planned = 0U,
+         .pdus    = 3U,
+         .ues     = 3U},
+        // PDUs discarded by the field check and its latch take no admission
+        // place, so they are not reported as L1-limit drops.
+        {.name        = "FieldCheckRejectsTakeNoPlace",
+         .planned     = 1U,
+         .pdus        = 3U,
+         .ues         = 0U,
+         .field_check = true},
+        // A message that can admit nothing reports its PDUs without reading the
+        // state an earlier message's cell left.
+        {.name              = "ZeroQuotaIgnoresAnEarlierCellsState",
+         .planned           = 0U,
+         .pdus              = 2U,
+         .ues               = 0U,
+         .drops             = {{0, 2U}},
+         .earlier_ulpi_cell = true},
+    };
+}
+
+class PuschL1AdmissionTest : public PuschParseTest,
+                             public ::testing::WithParamInterface<PuschAdmissionCase>
+{
+};
+
+} // namespace
+
+TEST_P(PuschL1AdmissionTest, AdmitsTheMessageQuotaAndReportsTheRest)
+{
+    const auto& c = GetParam();
+    constexpr int32_t CELL = 0;
+    auto slot = std::make_unique<scf_5g_fapi::SlotL1Admission>();
+    slot->begin_slot(c.enabled);
+    nv::NvUlTtiPduCounts counts{};
+    counts.by_type[UL_TTI_NPDUS_IDX_PUSCH] = c.planned;
+    slot->add_ul_tti(/*msg_idx=*/0U, nv::PhyCellId{CELL}, counts, /*prach_capacity=*/0U);
+
+    view_.fapi_pusch_check_enabled_ = c.field_check;
+    if (c.earlier_ulpi_cell)
+    {
+        // Layer bits at the field width leave no UE id, so every check fails.
+        view_.ulpi_ueid_cfg_ = {.enabled = true, .layer_bits = 15U, .max_num_ues = 0U};
+        setup_cell(/*slot=*/0U, /*cell_id=*/1U);
+    }
+    parser_.set_l1_admission(slot->admission<scf_5g_fapi::PuschL1Limit>(nv::PhyCellId{CELL}, /*msg_idx=*/0U));
+    // The cell is set up only for a message that may admit a PUSCH PDU.
+    const bool may_admit = !c.enabled || c.planned > 0U;
+    EXPECT_EQ(parser_.may_admit(), may_admit);
+    if (parser_.may_admit())
+    {
+        setup_cell(/*slot=*/0U, static_cast<uint32_t>(CELL));
+    }
+    for (uint16_t k = 0U; k < c.pdus; ++k)
+    {
+        const auto rb_start = static_cast<uint16_t>(k / slot_command_api::MAX_PUSCH_UES_PER_GROUP);
+        EXPECT_EQ(parse(body_with_alloc(2U, 12U, rb_start, 1U, static_cast<uint16_t>(k + 1U))), !c.field_check)
+            << "PDU " << k;
+    }
+
+    auto* const p = params();
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(p->cell_grp_info.nUes, c.ues);
+    EXPECT_EQ(p->cell_grp_info.nCells, (may_admit ? 1U : 0U) + (c.earlier_ulpi_cell ? 1U : 0U));
+    std::vector<std::pair<int32_t, uint16_t>> drops;
+    slot->for_each_report([&drops](const scf_5g_fapi::L1LimitReport& report) {
+        EXPECT_EQ(report.message_id(), SCF_FAPI_UL_TTI_REQUEST);
+        EXPECT_EQ(report.error_code(), static_cast<uint8_t>(SCF_FAPI_PUSCH_L1_LIMIT_EXCEEDED));
+        drops.emplace_back(report.cell().get(), report.dropped());
+    });
+    EXPECT_EQ(drops, c.drops);
+}
+
+INSTANTIATE_TEST_SUITE_P(Admission, PuschL1AdmissionTest, ::testing::ValuesIn(pusch_admission_cases()),
+                         [](const ::testing::TestParamInfo<PuschAdmissionCase>& param_info) {
+                             return std::string{param_info.param.name};
+                         });
+
+// ---------------------------------------------------------------------------
+// L1-limit admission through ULSlotProcessor
+//
+// The processor sets up the PUSCH cell only for a message that may admit a
+// PUSCH PDU. A message that admits none still dispatches its PDUs, so the
+// cell's UL_TTI report counts each of them.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/** One UL_TTI.request that carries only PUSCH PDUs. */
+struct FapiUlPuschMsg final
+{
+    std::vector<uint8_t> buf;    //!< Serialized UL_TTI.request.
+    nv::phy_mac_msg_desc desc{}; //!< Descriptor of @c buf.
+
+    /**
+     * Builds a UL_TTI.request of @p pdus PUSCH PDUs, each in its own UE group.
+     *
+     * @param[in] cell_id  Logical cell of the message.
+     * @param[in] pdus     PUSCH PDUs the message carries and declares.
+     */
+    FapiUlPuschMsg(const uint32_t cell_id, const uint16_t pdus)
+    {
+        constexpr std::size_t HDR_SZ = sizeof(scf_fapi_header_t) + sizeof(scf_fapi_ul_tti_req_t);
+        buf.resize(HDR_SZ, 0U);
+        for (uint16_t k = 0U; k < pdus; ++k)
+        {
+            // One UE group per PDU, so only admission limits them.
+            const auto body = body_with_alloc(2U, 12U, k, 1U, static_cast<uint16_t>(k + 1U));
+            scf_fapi_generic_pdu_info_t gen{};
+            gen.pdu_type = static_cast<uint16_t>(UL_TTI_PDU_TYPE_PUSCH);
+            gen.pdu_size = static_cast<uint16_t>(sizeof(gen) + body.size());
+            const std::size_t at = buf.size();
+            buf.resize(at + sizeof(gen));
+            std::memcpy(buf.data() + at, &gen, sizeof(gen));
+            buf.insert(buf.end(), body.begin(), body.end());
+        }
+
+        auto* const req = aerial::casts::assume_cast<scf_fapi_ul_tti_req_t>(buf.data() + sizeof(scf_fapi_header_t));
+        req->num_pdus                                = pdus;
+        req->nPDUsOfEachType[UL_TTI_NPDUS_IDX_PUSCH] = pdus;
+
+        desc.msg_buf = buf.data();
+        desc.msg_len = static_cast<int32_t>(buf.size());
+        desc.cell_id = cell_id;
+    }
+};
+
+struct PuschProcessorAdmissionCase final
+{
+    const char*                               name{};           //!< Test case name.
+    bool                                      has_slot{true};   //!< Whether the processor gets a slot admission.
+    bool                                      enabled{true};    //!< Whether the slot is under L1-limit admission.
+    uint16_t                                  planned{};        //!< PUSCH PDUs the planned counts declare.
+    uint16_t                                  pdus{};           //!< PUSCH PDUs the message carries.
+    uint16_t                                  ues{};            //!< UEs expected in the slot command.
+    uint16_t                                  cells{};          //!< PUSCH cells expected in the slot command.
+    std::vector<std::pair<int32_t, uint16_t>> drops;            //!< (cell, dropped) of each report.
+};
+
+/**
+ * Table of ULSlotProcessor PUSCH admission cases.
+ *
+ * @return The processor-level PUSCH admission cases.
+ */
+std::vector<PuschProcessorAdmissionCase> pusch_processor_admission_cases()
+{
+    return {
+        {.name    = "ZeroQuotaSetsUpNoCell",
+         .planned = 0U,
+         .pdus    = 2U,
+         .ues     = 0U,
+         .cells   = 0U,
+         .drops   = {{0, 2U}}},
+        {.name    = "PartialQuotaReportsTheRest",
+         .planned = 1U,
+         .pdus    = 2U,
+         .ues     = 1U,
+         .cells   = 1U,
+         .drops   = {{0, 1U}}},
+        {.name    = "DisabledSlotSetsUpTheCell",
+         .enabled = false,
+         .planned = 0U,
+         .pdus    = 2U,
+         .ues     = 2U,
+         .cells   = 1U},
+        {.name     = "NoSlotAdmissionSetsUpTheCell",
+         .has_slot = false,
+         .pdus     = 2U,
+         .ues      = 2U,
+         .cells    = 1U},
+    };
+}
+
+class PuschProcessorAdmissionTest : public ::testing::TestWithParam<PuschProcessorAdmissionCase>
+{
+};
+
+} // namespace
+
+TEST_P(PuschProcessorAdmissionTest, SetsUpTheCellOnlyWhenAPduMayBeAdmitted)
+{
+    const auto& c = GetParam();
+    constexpr int32_t CELL = 0;
+    MockUlModuleView view{};
+    scf_5g_fapi::ULSlotProcessor<MockUlModuleView> processor{view};
+    const FapiUlPuschMsg msg{static_cast<uint32_t>(CELL), c.pdus};
+
+    auto slot = std::make_unique<scf_5g_fapi::SlotL1Admission>();
+    slot->begin_slot(c.enabled);
+    nv::NvUlTtiPduCounts counts{};
+    counts.by_type[UL_TTI_NPDUS_IDX_PUSCH] = c.planned;
+    slot->add_ul_tti(/*msg_idx=*/0U, nv::PhyCellId{CELL}, counts, /*prach_capacity=*/0U);
+
+    const auto result = processor.process<UL_TTI_PDU_TYPE_PUSCH>(
+        std::span{&msg.desc, 1U}, {}, c.has_slot ? slot.get() : nullptr);
+
+    ASSERT_TRUE(result.has_value());
+    const auto* const p = get_pusch_params(view);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(p->cell_grp_info.nUes, c.ues);
+    EXPECT_EQ(p->cell_grp_info.nCells, c.cells);
+    std::vector<std::pair<int32_t, uint16_t>> drops;
+    slot->for_each_report([&drops](const scf_5g_fapi::L1LimitReport& report) {
+        EXPECT_EQ(report.error_code(), static_cast<uint8_t>(SCF_FAPI_PUSCH_L1_LIMIT_EXCEEDED));
+        drops.emplace_back(report.cell().get(), report.dropped());
+    });
+    EXPECT_EQ(drops, c.drops);
+}
+
+INSTANTIATE_TEST_SUITE_P(Admission, PuschProcessorAdmissionTest,
+                         ::testing::ValuesIn(pusch_processor_admission_cases()),
+                         [](const ::testing::TestParamInfo<PuschProcessorAdmissionCase>& param_info) {
+                             return std::string{param_info.param.name};
+                         });
 
 // ---------------------------------------------------------------------------
 // UE grouping (UG-*) — integration through parse()
@@ -1142,6 +1485,94 @@ TEST_F(PuschParseTest, UeFields_PopulatedFromPdu)
     // Handle list committed in UE order.
     ASSERT_EQ(prm->scf_ul_tti_handle_list.size(), 1u);
     EXPECT_EQ(prm->scf_ul_tti_handle_list[0], p.handle);
+}
+
+TEST_F(PuschParseTest, UeId_DisabledAcceptsPdu)
+{
+    view_.ulpi_ueid_cfg_ = {.enabled = false, .layer_bits = 2u, .max_num_ues = 8u};
+    setup_cell();
+
+    EXPECT_TRUE(parse(body_with_alloc(2u, 12u, 0u, 50u)));
+    auto* prm = params();
+    ASSERT_NE(prm, nullptr);
+    EXPECT_EQ(prm->cell_grp_info.nUes, 1u);
+}
+
+TEST_F(PuschParseTest, UeId_EnabledAcceptsUesWithinCapacity)
+{
+    view_.ulpi_ueid_cfg_ = {.enabled = true, .layer_bits = 2u, .max_num_ues = 8u};
+    setup_cell();
+
+    EXPECT_TRUE(parse(body_with_alloc(2u, 12u, 0u, 50u, 0x1u)));
+    EXPECT_TRUE(parse(body_with_alloc(2u, 12u, 0u, 50u, 0x2u)));
+
+    auto* prm = params();
+    ASSERT_NE(prm, nullptr);
+    EXPECT_EQ(prm->cell_grp_info.nUes, 2u);
+}
+
+TEST_F(PuschParseTest, UeId_RejectsWhenIndexExceedsMaxUes)
+{
+    view_.ulpi_ueid_cfg_ = {.enabled = true, .layer_bits = 2u, .max_num_ues = 1u};
+    setup_cell();
+
+    EXPECT_TRUE(parse(body_with_alloc(2u, 12u, 0u, 50u, 0x1u)));
+    auto* prm = params();
+    ASSERT_NE(prm, nullptr);
+    ASSERT_EQ(prm->cell_grp_info.nUes, 1u);
+    const auto handles = prm->scf_ul_tti_handle_list.size();
+
+    EXPECT_FALSE(parse(body_with_alloc(2u, 12u, 0u, 50u, 0x2u)));
+    EXPECT_EQ(prm->cell_grp_info.nUes, 1u);
+    EXPECT_EQ(prm->scf_ul_tti_handle_list.size(), handles);
+}
+
+TEST_F(PuschParseTest, UeId_RejectsFifteenBitOverflow)
+{
+    // L=14: ue_index 1 gives base 1<<14 = 0x4000, whose layer span 0x4000..0x7FFF reaches the
+    // 0x7FFF non-UE sentinel, so only ue_index 0 fits in the 15-bit field.
+    view_.ulpi_ueid_cfg_ = {.enabled = true, .layer_bits = 14u, .max_num_ues = 0u};
+    setup_cell();
+
+    EXPECT_TRUE(parse(body_with_alloc(2u, 12u, 0u, 50u, 0x1u)));
+    auto* prm = params();
+    ASSERT_NE(prm, nullptr);
+    ASSERT_EQ(prm->cell_grp_info.nUes, 1u);
+
+    EXPECT_FALSE(parse(body_with_alloc(2u, 12u, 0u, 50u, 0x2u)));
+    EXPECT_EQ(prm->cell_grp_info.nUes, 1u);
+}
+
+TEST_F(PuschParseTest, UeId_RejectsLayerBitsAtFieldWidth)
+{
+    view_.ulpi_ueid_cfg_ = {.enabled = true, .layer_bits = 15u, .max_num_ues = 0u};
+    setup_cell();
+
+    EXPECT_FALSE(parse(body_with_alloc(2u, 12u, 0u, 50u)));
+    auto* prm = params();
+    ASSERT_NE(prm, nullptr);
+    EXPECT_EQ(prm->cell_grp_info.nUes, 0u);
+    EXPECT_TRUE(prm->scf_ul_tti_handle_list.empty());
+}
+
+TEST(UlpiBaseUeId, HelperMatchesD1D2)
+{
+    const auto id0 = try_allocate_ulpi_base_ue_id(0, 2, 0);
+    ASSERT_TRUE(id0.has_value());
+    EXPECT_EQ(*id0, 0u);
+
+    const auto id1 = try_allocate_ulpi_base_ue_id(1, 2, 0);
+    ASSERT_TRUE(id1.has_value());
+    EXPECT_EQ(*id1, 4u);
+
+    const auto id_default_l = try_allocate_ulpi_base_ue_id(1, 0, 0);  // configured 0 → L=2
+    ASSERT_TRUE(id_default_l.has_value());
+    EXPECT_EQ(*id_default_l, 4u);
+
+    EXPECT_FALSE(try_allocate_ulpi_base_ue_id(0, 15, 0).has_value());
+    EXPECT_FALSE(try_allocate_ulpi_base_ue_id(1, 2, 1).has_value());
+    EXPECT_FALSE(try_allocate_ulpi_base_ue_id(2, 14, 0).has_value());  // 2<<14 > 0x7FFF
+    EXPECT_FALSE(try_allocate_ulpi_base_ue_id(ULPI_UEID_NON_UE_SENTINEL, 0, 0).has_value());
 }
 
 TEST_F(PuschParseTest, UeFields_LbrmMaxLayersFollowsRxAnt)
@@ -1899,4 +2330,132 @@ TEST_F(PuschParseTest, FhSingleSect_SecondGroupDoesNotDuplicateEntryAtNonZeroSta
     EXPECT_EQ(sp->prbs_size,       1u);  // second group early-outs: only one entry
     EXPECT_EQ(sp->start_symbol_ul, 3u);
     EXPECT_EQ(sp->symbols[3][slot_command_api::channel_type::PUSCH].size(), 1u);
+}
+
+// ---------------------------------------------------------------------------
+// FAPI field-check mask on the store-replay parser
+// ---------------------------------------------------------------------------
+
+/**
+ * Build a PUSCH body that passes validate_pusch_pdu.
+ *
+ * @return The PDU bytes used by the mask-on accept case.
+ */
+[[nodiscard]] std::vector<uint8_t> checker_valid_body()
+{
+    PuschPduParams pdu_params{};
+    pdu_params.rnti = 0;
+    return build_pusch_pdu_body(pdu_params);
+}
+
+TEST_F(PuschParseTest, MaskOff_NonZeroRntiAccepted)
+{
+    view_.fapi_pusch_check_enabled_ = false;
+    setup_cell();
+
+    PuschPduParams pdu_params{};
+    pdu_params.rnti = 80;
+    EXPECT_TRUE(parse(build_pusch_pdu_body(pdu_params)));
+    EXPECT_EQ(params()->cell_grp_info.nUes, 1u);
+    EXPECT_EQ(view_.error_ind_count_, 0);
+}
+
+TEST_F(PuschParseTest, MaskOn_NonZeroRntiDropped)
+{
+    view_.fapi_pusch_check_enabled_ = true;
+    setup_cell();
+
+    PuschPduParams pdu_params{};
+    pdu_params.rnti = 80;
+    EXPECT_FALSE(parse(build_pusch_pdu_body(pdu_params)));
+    EXPECT_EQ(params()->cell_grp_info.nUes, 0u);
+    EXPECT_EQ(params()->cell_grp_info.nUeGrps, 0u);
+}
+
+TEST_F(PuschParseTest, MaskOn_OneErrorIndPerUlTti)
+{
+    view_.fapi_pusch_check_enabled_ = true;
+    scf_fapi_ul_tti_req_t req{};
+    req.sfn = 24;
+    req.slot = 4;
+    parser_.setup_cell(req, 0u);
+
+    PuschPduParams pdu_params{};
+    pdu_params.rnti = 80;
+    const auto body = build_pusch_pdu_body(pdu_params);
+    EXPECT_FALSE(parser_.parse(req.sfn, req.slot, as_pdu(body)));
+    EXPECT_FALSE(parser_.parse(req.sfn, req.slot, as_pdu(body)));
+    EXPECT_EQ(view_.error_ind_count_, 1);
+    EXPECT_EQ(view_.error_ind_msg_id_, SCF_FAPI_UL_TTI_REQUEST);
+    EXPECT_EQ(view_.error_ind_code_, SCF_ERROR_CODE_MSG_SLOT_ERR);
+    EXPECT_EQ(view_.error_ind_sfn_, req.sfn);
+    EXPECT_EQ(view_.error_ind_slot_, req.slot);
+}
+
+TEST_F(PuschParseTest, MaskOn_LatchResetsOnNextSetupCell)
+{
+    view_.fapi_pusch_check_enabled_ = true;
+    setup_cell();
+
+    PuschPduParams pdu_params{};
+    pdu_params.rnti = 80;
+    const auto body = build_pusch_pdu_body(pdu_params);
+    EXPECT_FALSE(parse(body));
+    EXPECT_EQ(view_.error_ind_count_, 1);
+
+    setup_cell();
+    EXPECT_FALSE(parse(body));
+    EXPECT_EQ(view_.error_ind_count_, 2);
+}
+
+TEST_F(PuschParseTest, MaskOn_ValidPduAccepted)
+{
+    view_.fapi_pusch_check_enabled_ = true;
+    setup_cell();
+
+    EXPECT_TRUE(parse(checker_valid_body()));
+    EXPECT_EQ(params()->cell_grp_info.nUes, 1u);
+    EXPECT_EQ(view_.error_ind_count_, 0);
+}
+
+TEST_F(PuschParseTest, MaskOn_PrefixBeforeRejectionStaysCommitted)
+{
+    view_.fapi_pusch_check_enabled_ = true;
+    setup_cell();
+
+    PuschPduParams bad_params{};
+    bad_params.rnti = 80;
+    EXPECT_TRUE(parse(checker_valid_body()));
+    EXPECT_FALSE(parse(build_pusch_pdu_body(bad_params)));
+    EXPECT_FALSE(parse(checker_valid_body()));
+    EXPECT_EQ(params()->cell_grp_info.nUes, 1u);
+    EXPECT_EQ(view_.error_ind_count_, 1);
+    EXPECT_TRUE(parser_.fapi_config_check_rejected());
+}
+
+TEST_F(PuschParseTest, MaskOn_ArmValidateStateClearsLatch)
+{
+    view_.fapi_pusch_check_enabled_ = true;
+    setup_cell();
+
+    PuschPduParams bad_params{};
+    bad_params.rnti = 80;
+    EXPECT_FALSE(parse(build_pusch_pdu_body(bad_params)));
+    EXPECT_TRUE(parser_.fapi_config_check_rejected());
+
+    parser_.arm_validate_state(0u);
+    EXPECT_FALSE(parser_.fapi_config_check_rejected());
+}
+
+TEST_F(PuschParseTest, MaskOn_LaterPduNotParsed)
+{
+    view_.fapi_pusch_check_enabled_ = true;
+    setup_cell();
+
+    PuschPduParams bad{};
+    bad.rnti = 80;
+    EXPECT_FALSE(parse(build_pusch_pdu_body(bad)));
+    EXPECT_FALSE(parse(checker_valid_body()));
+    EXPECT_EQ(params()->cell_grp_info.nUes, 0u);
+    EXPECT_EQ(view_.error_ind_count_, 1);
 }

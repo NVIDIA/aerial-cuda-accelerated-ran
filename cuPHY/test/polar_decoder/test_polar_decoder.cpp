@@ -68,12 +68,74 @@ enum class LLRPattern {
 
 // Tree type patterns
 enum class TreePattern {
-    STANDARD,      // Standard frozen/info/mixed pattern
-    COMPLEX,       // Complex mix with all types
-    INFO_HEAVY,    // Many info bits
-    MINIMAL,       // Minimal pattern for small sizes
-    ALTERNATING    // Alternating pattern
+    STANDARD,           // Standard frozen/info/mixed pattern
+    COMPLEX,            // Complex mix with all types
+    INFO_HEAVY,         // Many info bits
+    MINIMAL,            // Minimal pattern for small sizes
+    ALTERNATING,        // Alternating pattern
+    FROZEN_HALF_INFO_HALF // Lower half frozen, upper half info: the SC-list
+                          // traversal decodes [0,N/2) as one stage-(n-1) R0 node
+                          // (no path split, numPaths stays 1) then hits [N/2,N)
+                          // as a single stage-(n-1) rate-1 node while numPaths==1,
+                          // which is the only shape that reaches the R1_decoder
+                          // keep-all branch at numPath==1. Used by the
+                          // R1_decoder child-slot regression test.
 };
+
+// ---------------------------------------------------------------------------
+// Small host-side polar helpers used only by the R1_decoder child-slot
+// regression test (see TEST_F R1Decoder_NumPathOne_KeepAll... below).
+// These mirror the uplink/UCI conventions the decoder assumes:
+//   - natural (non-bit-reversed) Arikan butterfly  d = u * G_N, G2=[1 0;1 1]
+//   - gCRC11 = D^11+D^10+D^9+D^5+1, MSB-first, init 0, appended after payload
+//   - LLR > 0  <=>  bit == 0
+// The transform is involutory, so the same butterfly encodes u->codeword and,
+// in the decoder, maps a node's codeword estimate back to u.
+// ---------------------------------------------------------------------------
+
+/**
+ * In-place natural-order Arikan butterfly transform for polar encoding.
+ *
+ * The transform is involutory, so it maps message bits u to the codeword and,
+ * applied again, maps a node's codeword estimate back to u.
+ *
+ * @param[in,out] x Bits in natural order; overwritten in place with the transform result.
+ * @param[in] N Transform length (power of two).
+ */
+static inline void PolarButterflyEncodeInPlace(std::vector<uint8_t>& x, const uint32_t N)
+{
+    for(uint32_t s = 1; s < N; s <<= 1) {
+        for(uint32_t start = 0; start < N; start += 2 * s) {
+            for(uint32_t k = 0; k < s; k++) {
+                x[start + k] = static_cast<uint8_t>(x[start + k] ^ x[start + k + s]);
+            }
+        }
+    }
+}
+
+/**
+ * Compute MSB-first gCRC11 (3GPP TS 38.212) over the payload bits.
+ *
+ * @param[in] payload Message bits MSB-first (payload[0] is the most-significant bit).
+ * @return The 11 CRC bits MSB-first.
+ */
+static inline std::vector<uint8_t> PolarCrc11(const std::vector<uint8_t>& payload)
+{
+    // gCRC11 = x^11+x^10+x^9+x^5+1. Feedback taps below x^11 are x^10,x^9,x^5,x^0,
+    // i.e. bits x^10..x^0 = 110 0010 0001b = 0x621.
+    constexpr uint32_t GEN = 0x621u;
+    uint32_t reg = 0;
+    const size_t A = payload.size();
+    for(size_t i = 0; i < A + 11; i++) {
+        const uint32_t bit = (i < A) ? (payload[i] & 1u) : 0u;
+        const uint32_t top = (reg >> 10) & 1u;
+        reg = ((reg << 1) | bit) & 0x7FFu;      // 11-bit shift register (x^10..x^0)
+        if(top) { reg ^= (GEN & 0x7FFu); }
+    }
+    std::vector<uint8_t> crc(11);
+    for(uint32_t i = 0; i < 11; i++) { crc[i] = static_cast<uint8_t>((reg >> (10 - i)) & 1u); }
+    return crc;
+}
 
 // Test fixture for Polar Decoder testing
 class PolarDecoderTest : public ::testing::Test {
@@ -284,6 +346,16 @@ protected:
                     types[N_tree + i] = static_cast<uint8_t>((i & 1) ? 0 : 1); // 1,0,1,0,...
                 }
                 break;
+
+            case TreePattern::FROZEN_HALF_INFO_HALF:
+                // Lower half frozen (type 0), upper half info (type 1). The node
+                // covering [0,N/2) is a uniform stage-(n-1) R0 node and [N/2,N) a
+                // uniform stage-(n-1) rate-1 node; their common parent (the root)
+                // is mixed, so the SC-list opList visits exactly these two nodes.
+                for(uint16_t i = 0; i < N_tree; i++) {
+                    types[N_tree + i] = static_cast<uint8_t>((i < N_tree / 2) ? 0 : 1);
+                }
+                break;
         }
 
         // Derive internal node types bottom-up:
@@ -299,7 +371,7 @@ protected:
         // the compCwTreeTypes device kernel (see polar_op_list_host.hpp).
         {
             using Layout = cuphy::polar::PolarCwTreeLayout;
-            const std::vector<uint8_t> scOpList  = cuphy::polar::buildPolarOpList(types.data(), N_tree);
+            const std::vector<uint8_t> scOpList  = cuphy::polar::buildPolarListOpList(types.data(), N_tree);
             const std::vector<uint8_t> fssOpList = cuphy::polar::buildPolarFssOpList(types.data(), N_tree);
             std::copy(scOpList.begin(),  scOpList.end(),  types.begin() + static_cast<std::ptrdiff_t>(Layout::scOpListOffset(N_tree)));
             std::copy(fssOpList.begin(), fssOpList.end(), types.begin() + static_cast<std::ptrdiff_t>(Layout::fssOpListOffset(N_tree)));
@@ -1015,8 +1087,234 @@ TEST_F(PolarDecoderTest, ErrorHandlingTest) {
     EXPECT_GT(alignBytes, 0);
 }
 
-// GT-12744 / review C-2 + B-8 part 2: validate that the compCwTreeTypes device
-// kernel emits the same SC and fast-SSC operation lists as the shared host
+// Regression: R1_decoder keep-all child-slot mapping at numPath==1.
+//
+// The list decoder's R1_decoder keep-all branch (4*numPath <= LIST_SZ) must copy
+// candidate word `j` of path `p` into logical child slot `j*numPath + p` so that
+// downstream (content-addressed by CRC) reads it. The seemingly equivalent
+// `2*j + p` agrees only when numPath==2; at numPath==1 it scatters the 4
+// candidates to slots 0,2,4,6 while the surviving logical paths 0..3 read slots
+// 0,1,2,3 -- so candidates 2 (flip 2nd-weakest) and 3 (flip both) are dropped and
+// paths 1,3 read never-written words.
+//
+// This vector makes candidate 3 (flip BOTH least-reliable node LLRs) the unique
+// CRC-valid answer, so a correct decoder recovers the payload and a decoder with
+// the old slot mapping loses it (drops slot 6 / reads garbage at slot 3):
+//   - Tree: N=128, lower half frozen, upper half a single stage-6 rate-1 node.
+//     The frozen half decodes as one R0 node without splitting paths, so the
+//     rate-1 node is reached with numPaths==1 -> keep-all branch.
+//   - The frozen-half channel LLRs are set to 0, so the G-combine collapses to
+//     node_LLR[i] = L[i] + L[N/2+i] = L[N/2+i]; we place evidence directly in the
+//     node domain. Two node positions are given weak, sign-inverted LLRs so the
+//     ML hard decision is wrong at both and only flipping both recovers the word.
+//   - LIST_SZ=8 keeps the buggy writes in-bounds, isolating the failure to the
+//     mis-mapping (not an OOB) so the assertion is a clean output check.
+TEST_F(PolarDecoderTest, R1Decoder_NumPathOne_KeepAll_RecoversFlipBothCandidate) {
+    constexpr uint16_t N_cw     = 128;
+    constexpr uint8_t  nCrcBits = 11;
+    constexpr uint16_t A_cw     = 53;                       // K_cw = 64 = the info half
+    constexpr uint16_t K_cw     = static_cast<uint16_t>(A_cw + nCrcBits);
+    static_assert(K_cw == N_cw / 2, "info half must carry exactly K_cw bits");
+
+    PolarTestConfig cfg = {
+        "R1 numPath==1 keep-all (flip-both)", // description
+        1,                                    // nPolCws
+        1,                                    // nPolLists (overridden per decode below)
+        N_cw,                                  // N_cw
+        A_cw,                                  // A_cw
+        nCrcBits,                              // nCrcBits
+        1,                                    // nCbsInUciSeg
+        false,                                // enableAsync
+        false,                                // zeroInsertFlag
+        0,                                    // exitFlag
+        0,                                    // en_CrcStatus
+        CUPHY_STATUS_SUCCESS                  // expectedStatus
+    };
+
+    // --- Build the transmitted info word u_local = [payload | crc] (natural order).
+    std::vector<uint8_t> payload(A_cw);
+    for(uint16_t i = 0; i < A_cw; i++) { payload[i] = static_cast<uint8_t>((i * 5u + 1u) & 1u); }
+    const std::vector<uint8_t> crc = PolarCrc11(payload);
+
+    constexpr uint16_t nodeN = N_cw / 2;                    // size of the rate-1 node
+    std::vector<uint8_t> uLocal(nodeN, 0);
+    for(uint16_t i = 0; i < A_cw; i++)     { uLocal[i]         = payload[i]; }
+    for(uint16_t i = 0; i < nCrcBits; i++) { uLocal[A_cw + i]  = crc[i];     }
+
+    // Node codeword dR = butterfly(uLocal); the decoder hard-decides this then
+    // maps back to uLocal via the same (involutory) butterfly.
+    std::vector<uint8_t> dR = uLocal;
+    PolarButterflyEncodeInPlace(dR, nodeN);
+
+    // Two least-reliable node positions get weak, SIGN-INVERTED LLRs so the ML
+    // decision is wrong at both; only candidate 3 (flip both) yields dR again.
+    constexpr uint16_t iA = 3;   // becomes shLrbIdx0 (weakest, |0.4|)
+    constexpr uint16_t iB = 9;   // becomes shLrbIdx1 (2nd weakest, |0.6|)
+    static_assert(iA < nodeN && iB < nodeN && iA != iB, "distinct in-node indices");
+
+    std::vector<float> nodeLLR(nodeN);
+    for(uint16_t i = 0; i < nodeN; i++) {
+        const float correctSign = (dR[i] == 0) ? +1.0f : -1.0f; // LLR>0 <=> bit 0
+        float mag  = 8.0f;
+        float sign = correctSign;
+        if(i == iA) { mag = 0.4f; sign = -correctSign; }
+        else if(i == iB) { mag = 0.6f; sign = -correctSign; }
+        nodeLLR[i] = sign * mag;
+    }
+
+    // Channel LLR buffer (length 2*N_cw). Received LLRs live in [N_cw, 2*N_cw).
+    // Frozen half -> 0 (collapses the G-combine); info half -> node LLRs.
+    std::vector<__half> hLLRs(2u * N_cw, __float2half(0.0f));
+    for(uint16_t i = 0; i < nodeN; i++) {
+        hLLRs[N_cw + nodeN + i] = __float2half(nodeLLR[i]);
+    }
+    // Decode hLLRs with the given list size; returns the CRC error flag.
+    auto decodeWithListSize = [&](uint8_t nPolLists) -> uint8_t {
+        cfg.nPolLists = nPolLists;
+        SetupTestConfiguration(cfg);
+        // Custom tree types (frozen lower half, info upper half) + matching opLists.
+        SetupTreeTypes(cfg, TreePattern::FROZEN_HALF_INFO_HALF);
+        EXPECT_EQ(cudaSuccess, cudaMemcpy(cwTreeLLRsAddrs[0], hLLRs.data(),
+                                          2u * static_cast<size_t>(N_cw) * sizeof(__half),
+                                          cudaMemcpyHostToDevice));
+        EXPECT_EQ(CUPHY_STATUS_SUCCESS, RunPolarDecoder(cfg));
+        uint8_t crcErr = 0xFF;
+        EXPECT_EQ(cudaSuccess, cudaMemcpy(&crcErr, polCrcErrorFlags, sizeof(uint8_t), cudaMemcpyDeviceToHost));
+        return crcErr;
+    };
+
+    // Premise of the regression: the single-pass SC decode must FAIL CRC (its ML
+    // decision is wrong at iA and iB). Assert it rather than assume it -- if a
+    // later change lets the SC pass recover the payload on its own, the list
+    // decoder is never entered and the keep-all branch below stops being covered
+    // while this test still passes.
+    ASSERT_NE(0u, decodeWithListSize(1)) << "SC-only decode unexpectedly succeeded; this vector no "
+                                            "longer reaches the list decoder, so the keep-all "
+                                            "branch is not covered";
+
+    // With list decoding enabled the flip-both candidate must recover `payload`.
+    EXPECT_EQ(0u, decodeWithListSize(8)) << "list decoder failed to recover the flip-both candidate "
+                                            "(regression: R1_decoder keep-all dropped candidate 3 at numPath==1)";
+
+    const uint32_t outWords = (A_cw + 31u) / 32u;
+    std::vector<uint32_t> hEst(outWords, 0u);
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(hEst.data(), polCbEstAddrs[0], outWords * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    for(uint16_t i = 0; i < A_cw; i++) {
+        EXPECT_EQ(payload[i], GetWordBit(hEst.data(), i)) << "payload bit mismatch at " << i;
+    }
+
+    FreeTestData();
+}
+
+// Regression: R1_decoder's hard-decision packing at list size 2.
+//
+// The R1 scan packs VEC decisions per lane into ONE 32-bit word at bit offset
+// `iBase & 31`, so a round must not cover more than a word: VEC * TSZ <= 32,
+// with TSZ = 32 / LIST_SZ. At LIST_SZ == 2 the tile is 16 lanes wide, so a
+// fixed VEC = 4 made a round span 64 bits: lanes 8..15 wrapped in that shift and
+// aliased lanes 0..7, and `baseW[base >> 5]` skipped every odd word. Nodes of
+// 64+ bits therefore decoded from corrupt hard decisions (shorter ones leave the
+// high lanes with nothing valid to contribute, which is why the other list-size-2
+// fixture, on the same N_cw, never saw it -- it only checks a status code).
+//
+// Same tree as the keep-all fixture above (N=128, frozen lower half, upper half
+// one stage-6 rate-1 node), so the node is exactly 64 bits = the smallest size
+// that triggers the aliasing. Exactly ONE node position gets a weak,
+// sign-inverted LLR, so:
+//   - the single-pass SC decode is wrong at that position and fails CRC, which
+//     is what gets the list decoder entered at all; and
+//   - of the four R1 candidates the two cheapest are {no flip, flip weakest},
+//     so the correct word survives a list that keeps only 2 -- unlike the
+//     flip-both vector above, whose answer is the most expensive candidate.
+TEST_F(PolarDecoderTest, R1Decoder_ListSizeTwo_PacksWholeNodeWords) {
+    constexpr uint16_t N_cw     = 128;
+    constexpr uint8_t  nCrcBits = 11;
+    constexpr uint16_t A_cw     = 53;                       // K_cw = 64 = the info half
+    constexpr uint16_t K_cw     = static_cast<uint16_t>(A_cw + nCrcBits);
+    static_assert(K_cw == N_cw / 2, "info half must carry exactly K_cw bits");
+    static_assert(N_cw / 2 >= 64, "node must be >= 64 bits to trigger the aliasing");
+
+    PolarTestConfig cfg = {
+        "R1 packing at list size 2",          // description
+        1,                                    // nPolCws
+        1,                                    // nPolLists (overridden per decode below)
+        N_cw,                                  // N_cw
+        A_cw,                                  // A_cw
+        nCrcBits,                              // nCrcBits
+        1,                                    // nCbsInUciSeg
+        false,                                // enableAsync
+        false,                                // zeroInsertFlag
+        0,                                    // exitFlag
+        0,                                    // en_CrcStatus
+        CUPHY_STATUS_SUCCESS                  // expectedStatus
+    };
+
+    std::vector<uint8_t> payload(A_cw);
+    for(uint16_t i = 0; i < A_cw; i++) { payload[i] = static_cast<uint8_t>((i * 7u + 3u) & 1u); }
+    const std::vector<uint8_t> crc = PolarCrc11(payload);
+
+    constexpr uint16_t nodeN = N_cw / 2;
+    std::vector<uint8_t> uLocal(nodeN, 0);
+    for(uint16_t i = 0; i < A_cw; i++)     { uLocal[i]         = payload[i]; }
+    for(uint16_t i = 0; i < nCrcBits; i++) { uLocal[A_cw + i]  = crc[i];     }
+
+    std::vector<uint8_t> dR = uLocal;
+    PolarButterflyEncodeInPlace(dR, nodeN);
+
+    // iA is the weakest position AND the only wrong one -> "flip iA" is the
+    // second-cheapest candidate and the CRC-valid one. iB is merely the
+    // second-weakest (correct sign) so the (value,index) ordering is unambiguous.
+    constexpr uint16_t iA = 40;  // >= 32: its word is the one the old packing dropped
+    constexpr uint16_t iB = 5;
+    static_assert(iA < nodeN && iB < nodeN && iA != iB, "distinct in-node indices");
+
+    std::vector<float> nodeLLR(nodeN);
+    for(uint16_t i = 0; i < nodeN; i++) {
+        const float correctSign = (dR[i] == 0) ? +1.0f : -1.0f; // LLR>0 <=> bit 0
+        float mag  = 8.0f;
+        float sign = correctSign;
+        if(i == iA)      { mag = 0.4f; sign = -correctSign; }   // weakest AND wrong
+        else if(i == iB) { mag = 0.6f; }                        // weakest-but-one, correct
+        nodeLLR[i] = sign * mag;
+    }
+
+    std::vector<__half> hLLRs(2u * N_cw, __float2half(0.0f));
+    for(uint16_t i = 0; i < nodeN; i++) {
+        hLLRs[N_cw + nodeN + i] = __float2half(nodeLLR[i]);
+    }
+
+    auto decodeWithListSize = [&](uint8_t nPolLists) -> uint8_t {
+        cfg.nPolLists = nPolLists;
+        SetupTestConfiguration(cfg);
+        SetupTreeTypes(cfg, TreePattern::FROZEN_HALF_INFO_HALF);
+        EXPECT_EQ(cudaSuccess, cudaMemcpy(cwTreeLLRsAddrs[0], hLLRs.data(),
+                                          2u * static_cast<size_t>(N_cw) * sizeof(__half),
+                                          cudaMemcpyHostToDevice));
+        EXPECT_EQ(CUPHY_STATUS_SUCCESS, RunPolarDecoder(cfg));
+        uint8_t crcErr = 0xFF;
+        EXPECT_EQ(cudaSuccess, cudaMemcpy(&crcErr, polCrcErrorFlags, sizeof(uint8_t), cudaMemcpyDeviceToHost));
+        return crcErr;
+    };
+
+    // Premise: SC alone must fail, otherwise the list decoder is never entered.
+    ASSERT_NE(0u, decodeWithListSize(1)) << "SC-only decode unexpectedly succeeded; this vector no "
+                                            "longer reaches the list decoder";
+
+    EXPECT_EQ(0u, decodeWithListSize(2)) << "list size 2 failed to recover the payload "
+                                            "(regression: R1 scan packed a 64-bit round into one word)";
+
+    const uint32_t outWords = (A_cw + 31u) / 32u;
+    std::vector<uint32_t> hEst(outWords, 0u);
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(hEst.data(), polCbEstAddrs[0], outWords * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    for(uint16_t i = 0; i < A_cw; i++) {
+        EXPECT_EQ(payload[i], GetWordBit(hEst.data(), i)) << "payload bit mismatch at " << i;
+    }
+
+    FreeTestData();
+}
+
+// Validate that the compCwTreeTypes device kernel emits the same SC and
+// fast-SSC operation lists as the shared host
 // reference (polar_op_list_host.hpp). The other fixtures feed a host-built
 // opList to the decoder and never check the device kernel's own [2N,3N)/[3N,4N)
 // output; this closes that gap across a range of (N_cw, K_cw) that exercise the
@@ -1097,7 +1395,7 @@ TEST_F(PolarDecoderTest, CompCwTreeTypes_DeviceOpListMatchesHostReference) {
 
         // Host reference opLists computed from the device's OWN tree types [0,2N),
         // then byte-compared against the device's emitted [2N,3N)/[3N,4N) regions.
-        const std::vector<uint8_t> hostSc  = cuphy::polar::buildPolarOpList(devOut.data(), c.N_cw);
+        const std::vector<uint8_t> hostSc  = cuphy::polar::buildPolarListOpList(devOut.data(), c.N_cw);
         const std::vector<uint8_t> hostFss = cuphy::polar::buildPolarFssOpList(devOut.data(), c.N_cw);
         ASSERT_LE(hostSc.size(),  static_cast<size_t>(c.N_cw));
         ASSERT_LE(hostFss.size(), static_cast<size_t>(c.N_cw));

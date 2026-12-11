@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,8 +18,34 @@
 #include "ch_est_graph_mgr.hpp"
 #include "cuphy.hpp"
 #include "cuphy_utils.hpp"
+#include "cuphy_err.hpp"
+
+#include <array>
 
 namespace ch_est {
+
+template <std::size_t N_PTR_ARGS>
+CUDA_KERNEL_NODE_PARAMS emptyKernelNodeParams()
+{
+    static_assert(N_PTR_ARGS >= 1, "Use cuphySetEmptyKernelNodeParams for kernels without arguments");
+    static std::array<void*, N_PTR_ARGS> nullArgs{};
+    static std::array<void*, N_PTR_ARGS> kernelParams = [] {
+        std::array<void*, N_PTR_ARGS> ptrs{};
+        for(std::size_t i = 0; i < N_PTR_ARGS; ++i)
+        {
+            ptrs[i] = &nullArgs[i];
+        }
+        return ptrs;
+    }();
+    CUDA_KERNEL_NODE_PARAMS nodeParams{};
+    CUPHY_CHECK(cuphySetGenericEmptyKernelNodeParams(&nodeParams,
+                                                    static_cast<int>(N_PTR_ARGS),
+                                                    kernelParams.data()));
+    return nodeParams;
+}
+
+template CUDA_KERNEL_NODE_PARAMS emptyKernelNodeParams<1>();
+template CUDA_KERNEL_NODE_PARAMS emptyKernelNodeParams<2>();
 
 void addKernelImpl(CUgraphNode                     nodes[],
                    const std::size_t               nMaxChEstHetCfgs,
@@ -28,7 +54,7 @@ void addKernelImpl(CUgraphNode                     nodes[],
                    std::vector<CUgraphNode>&       nextNodeDeps,
                    const CUDA_KERNEL_NODE_PARAMS&  nodeParams)
 {
-    for(int hetCfgIdx = 0; hetCfgIdx < nMaxChEstHetCfgs; ++hetCfgIdx)
+    for(std::size_t hetCfgIdx = 0; hetCfgIdx < nMaxChEstHetCfgs; ++hetCfgIdx)
     {
         CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&nodes[hetCfgIdx], graph,
             currNodeDeps.data(), currNodeDeps.size(),
@@ -44,7 +70,7 @@ void addChestKernelImpl(CUgraphNode                     nodes[][CUPHY_PUSCH_RX_C
                         std::vector<CUgraphNode>&       nextNodeDeps,
                         const CUDA_KERNEL_NODE_PARAMS&  nodeParams)
 {
-    for(int32_t chEstTimeInstIdx = 0; chEstTimeInstIdx < CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST; ++chEstTimeInstIdx)
+    for(std::size_t chEstTimeInstIdx = 0; chEstTimeInstIdx < CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST; ++chEstTimeInstIdx)
     {
         addKernelImpl(nodes[chEstTimeInstIdx],
                       nMaxChEstHetCfgs,
@@ -71,10 +97,12 @@ void addChestKernelImpl(CUgraphNode                     nodes[][CUPHY_PUSCH_RX_C
             currNodeDeps = nextNodeDeps;
             nextNodeDeps.clear();
 
+            // The Filter kernels take (StatDescr*, DynDescr*).
+            CUDA_KERNEL_NODE_PARAMS filterNodeParams = emptyKernelNodeParams<2>();
             addSecondaryKernelNodeToGraph(graph,
                                           currNodeDeps,
                                           nextNodeDeps,
-                                          nodeParams);
+                                          filterNodeParams);
         }
     }
 
@@ -92,8 +120,9 @@ void addChestKernelImpl(CUgraphNode                     nodes[][CUPHY_PUSCH_RX_C
 
     void ChestSubSlotNodes::setNodeStatus(ChestCudaUtils::DisableAllNodes disableAllNodes,
                                           CUgraphExec graphExec) {
-        const int nCfgs = disableAllNodes == ChestCudaUtils::DisableAllNodes::TRUE ? 0 : m_cfgs0Slot.nCfgs;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs, m_nMaxChEstHetCfgs, m_cfgs0Slot.cfgs,
+        const auto nCfgs = disableAllNodes == ChestCudaUtils::DisableAllNodes::TRUE ? 0U : m_cfgs0Slot.nCfgs;
+        cuphy_utils::setHetCfgNodeStatus(gsl_lite::narrow<int>(nCfgs),
+                                         gsl_lite::narrow<int>(m_nMaxChEstHetCfgs), m_cfgs0Slot.cfgs,
                                          m_nodesEnabled, m_nodes, graphExec);
 
         if(m_chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST)
@@ -106,8 +135,9 @@ void addChestKernelImpl(CUgraphNode                     nodes[][CUPHY_PUSCH_RX_C
 
     void ChestSubSlotNodes::setSecondaryNodeStatus(ChestCudaUtils::DisableAllNodes disableAllNodes,
                                                    CUgraphExec graphExec) {
-        const int nCfgs = disableAllNodes == ChestCudaUtils::DisableAllNodes::TRUE ? 0 : m_cfgs0Slot.nCfgs;
-        cuphy_utils::setHetCfgNodeStatusSecond(nCfgs, m_nMaxChEstHetCfgs, m_cfgs0Slot.cfgs,
+        const auto nCfgs = disableAllNodes == ChestCudaUtils::DisableAllNodes::TRUE ? 0U : m_cfgs0Slot.nCfgs;
+        cuphy_utils::setHetCfgNodeStatusSecond(gsl_lite::narrow<int>(nCfgs),
+                                               gsl_lite::narrow<int>(m_nMaxChEstHetCfgs), m_cfgs0Slot.cfgs,
                                                m_secondNodesEnabled, m_secondNodes, graphExec);
     }
 
@@ -115,21 +145,30 @@ void addChestKernelImpl(CUgraphNode                     nodes[][CUPHY_PUSCH_RX_C
                                           std::vector<CUgraphNode> &currNodeDeps,
                                           std::vector<CUgraphNode> &nextNodeDeps,
                                           CUDA_KERNEL_NODE_PARAMS &nodeParams) {
-        addChestKernelImpl(m_chEstNodes,
-                           m_nMaxChEstHetCfgs,
-                           graph,
-                           currNodeDeps,
-                           nextNodeDeps,
-                           nodeParams);
+        if(chEstPreUsesFusedWorkList(m_chEstAlgo))
+        {
+            // The main graph executes either the ordinary full-slot launch (region zero) or the
+            // post-sub-slot remainder launch (region one), never both. One physical node bank can
+            // therefore be updated from the selected launch region at setup time.
+            addKernelImpl(m_chEstNodes[0], m_nMaxChEstHetCfgs, graph,
+                          currNodeDeps, nextNodeDeps, nodeParams);
+        }
+        else
+        {
+            addChestKernelImpl(m_chEstNodes, m_nMaxChEstHetCfgs, graph,
+                               currNodeDeps, nextNodeDeps, nodeParams);
+        }
 
         if(m_chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST)
         {
             currNodeDeps = nextNodeDeps;
             nextNodeDeps.clear();
+            // The Filter kernels take (StatDescr*, DynDescr*).
+            CUDA_KERNEL_NODE_PARAMS filterNodeParams = emptyKernelNodeParams<2>();
             addSecondaryKernelNodeToGraph(graph,
                                           currNodeDeps,
                                           nextNodeDeps,
-                                          nodeParams);
+                                          filterNodeParams);
         }
     }
 
@@ -147,15 +186,31 @@ void addChestKernelImpl(CUgraphNode                     nodes[][CUPHY_PUSCH_RX_C
 
     void ChestNodes::setNodeStatus(ChestCudaUtils::DisableAllNodes disableAllNodes,
                                    CUgraphExec graphExec) {
-        const uint32_t startChEstInstIdx =
-                (m_earlyHarqModeEnabled && m_chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST) ?
-                1 : 0;
-        for (int32_t chEstTimeInstIdx = startChEstInstIdx;
-             chEstTimeInstIdx < CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST; ++chEstTimeInstIdx) {
-            const int nCfgs = disableAllNodes == ChestCudaUtils::DisableAllNodes::TRUE ? 0 : m_chEstLaunchCfgs[chEstTimeInstIdx].nCfgs;
-            cuphy_utils::setHetCfgNodeStatus(nCfgs, m_nMaxChEstHetCfgs, m_chEstLaunchCfgs[chEstTimeInstIdx].cfgs,
-                                             m_chEstNodesEnabled[chEstTimeInstIdx],
-                                             m_chEstNodes[chEstTimeInstIdx], graphExec);
+        if(chEstPreUsesFusedWorkList(m_chEstAlgo))
+        {
+            const bool disableNodes =
+                disableAllNodes == ChestCudaUtils::DisableAllNodes::TRUE;
+            gsl_Expects(disableNodes || chEstPreFullSlotLaunchIdxIsValid(m_fullSlotPreLaunchIdx));
+            const uint32_t preLaunchIdx = disableNodes ? 0u : m_fullSlotPreLaunchIdx;
+            const auto nCfgs = disableNodes ? 0U : m_chEstLaunchCfgs[preLaunchIdx].nCfgs;
+            cuphy_utils::setHetCfgNodeStatus(gsl_lite::narrow<int>(nCfgs),
+                                             gsl_lite::narrow<int>(m_nMaxChEstHetCfgs),
+                                             m_chEstLaunchCfgs[preLaunchIdx].cfgs,
+                                             m_chEstNodesEnabled[0], m_chEstNodes[0], graphExec);
+        }
+        else
+        {
+            for(uint32_t chEstTimeInstIdx = 0;
+                chEstTimeInstIdx < CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST; ++chEstTimeInstIdx)
+            {
+                const auto nCfgs = disableAllNodes == ChestCudaUtils::DisableAllNodes::TRUE ?
+                                      0U : m_chEstLaunchCfgs[chEstTimeInstIdx].nCfgs;
+                cuphy_utils::setHetCfgNodeStatus(gsl_lite::narrow<int>(nCfgs),
+                                                 gsl_lite::narrow<int>(m_nMaxChEstHetCfgs),
+                                                 m_chEstLaunchCfgs[chEstTimeInstIdx].cfgs,
+                                                 m_chEstNodesEnabled[chEstTimeInstIdx],
+                                                 m_chEstNodes[chEstTimeInstIdx], graphExec);
+            }
         }
 
         if(m_chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST)
@@ -168,32 +223,12 @@ void addChestKernelImpl(CUgraphNode                     nodes[][CUPHY_PUSCH_RX_C
 
     void ChestNodes::setSecondaryNodeStatus(ChestCudaUtils::DisableAllNodes disableAllNodes,
                                             CUgraphExec graphExec) {
-        for (int32_t chEstTimeInstIdx = 0; chEstTimeInstIdx < CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST; ++chEstTimeInstIdx) {
-            const int nCfgs = disableAllNodes == ChestCudaUtils::DisableAllNodes::TRUE ? 0 : m_chEstLaunchCfgs[chEstTimeInstIdx].nCfgs;
-            cuphy_utils::setHetCfgNodeStatusSecond(nCfgs, m_nMaxChEstHetCfgs, m_chEstLaunchCfgs[chEstTimeInstIdx].cfgs,
+        for (std::size_t chEstTimeInstIdx = 0; chEstTimeInstIdx < CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST; ++chEstTimeInstIdx) {
+            const auto nCfgs = disableAllNodes == ChestCudaUtils::DisableAllNodes::TRUE ? 0U : m_chEstLaunchCfgs[chEstTimeInstIdx].nCfgs;
+            cuphy_utils::setHetCfgNodeStatusSecond(gsl_lite::narrow<int>(nCfgs),
+                                                   gsl_lite::narrow<int>(m_nMaxChEstHetCfgs), m_chEstLaunchCfgs[chEstTimeInstIdx].cfgs,
                                                    m_chEstSecondNodesEnabled[chEstTimeInstIdx],
                                                    m_chEstSecondNodes[chEstTimeInstIdx], graphExec);
-        }
-    }
-
-    void ChestNodes::disableNodes0Slot(CUgraphExec graph) {
-        const uint32_t startChEstInstIdx =
-            (m_earlyHarqModeEnabled && m_chEstAlgo==PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST) ?
-            1 : 0;
-
-        if (startChEstInstIdx != 1)
-        {
-            return;
-        }
-
-        // disable channel estimation kernel nodes for instance index 0
-        for(int hetCfgIdx = 0; hetCfgIdx < m_nMaxChEstHetCfgs; ++hetCfgIdx)
-        {
-            if (m_chEstNodesEnabled[0][hetCfgIdx] != 0)
-            {
-                m_chEstNodesEnabled[0][hetCfgIdx] = 0;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph, m_chEstNodes[0][hetCfgIdx], 0));
-            }
         }
     }
 

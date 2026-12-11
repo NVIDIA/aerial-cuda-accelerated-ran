@@ -38,7 +38,7 @@ Environment Variables:
   cuBB_SDK:           Path to cuBB SDK (default: /opt/nvidia/cuBB/)
   CUMAC_SIM_SLOTS:    Simulation slots for -t (default 1000)
   CUMAC_TEST_TIMEOUT: Per-combination timeout in seconds (default 3600)
-  CUBB_BUILD_TIMEOUT: cuBB build timeout in seconds when build.<arch> is missing (default 7200)
+  CUBB_BUILD_TIMEOUT: 64TR build timeout in seconds when the executable is missing (default 7200)
 
 Output Files:
 - cumac_64tr_chanmodel_combinations.csv: Generated test combinations
@@ -89,8 +89,8 @@ def get_cubb_sdk_path():
     return cubb_sdk
 
 
-# Timeout (seconds) for the cuBB SDK build that runs when build.<arch> is
-# missing; a full build is slow. Overridable via env CUBB_BUILD_TIMEOUT.
+# Timeout (seconds) for building the missing 64TR executable.
+# Overridable via env CUBB_BUILD_TIMEOUT.
 CUBB_BUILD_TIMEOUT = int(os.environ.get("CUBB_BUILD_TIMEOUT", "7200"))
 
 # Timeout (seconds) for the one-off matplotlib install done when the container
@@ -107,14 +107,10 @@ def get_cubb_build_dir():
 
 
 def ensure_cubb_build():
-    """Build the cuBB SDK if the arch-specific build.<arch> folder is missing.
-
-    The test executable lives under build.<arch>/; if that folder does not
-    exist yet, run $cuBB_SDK/testBenches/phase4_test_scripts/build_aerial_sdk.sh
-    (from the SDK root) before executing any test.
-    """
+    """Build the 64TR scheduler executable if it is missing from build.<arch>."""
     build_dir = get_cubb_build_dir()
-    if os.path.isdir(build_dir):
+    test_executable = f"{build_dir}/cuMAC/examples/multiCellMuMimoScheduler/multiCellMuMimoScheduler"
+    if os.path.isfile(test_executable) and os.access(test_executable, os.X_OK):
         return
 
     cubb_sdk = get_cubb_sdk_path()
@@ -122,10 +118,12 @@ def ensure_cubb_build():
     if not os.path.exists(build_script):
         raise FileNotFoundError(f"cuBB build script not found: {build_script}")
 
-    print(f"Build folder {build_dir} not found; building cuBB via {build_script} ...")
-    logging.info("Building cuBB SDK (missing %s) via %s", build_dir, build_script)
-    subprocess.run(["bash", build_script], cwd=cubb_sdk,
+    print(f"64TR executable {test_executable} not available; building via {build_script} ...")
+    logging.info("Building 64TR executable (missing %s) via %s", test_executable, build_script)
+    subprocess.run(["bash", build_script, "--targets", "multiCellMuMimoScheduler"], cwd=cubb_sdk,
                    check=True, timeout=CUBB_BUILD_TIMEOUT)
+    if not os.path.isfile(test_executable) or not os.access(test_executable, os.X_OK):
+        raise RuntimeError(f"64TR build did not produce an executable: {test_executable}")
 
 
 def ensure_matplotlib() -> None:
@@ -499,9 +497,9 @@ def update_chanmodel_config_file(combo) -> None:
         # channel model (nested)
         f".channel_config.fading_type = {combo['fading_type']}",
         # isd / optional_pl_ind are not swept - re-pin to the config.yaml
-        # defaults so a value written by an older sweep run can never leak in
-        # (isd is ignored for UMa anyway).
-        ".channel_config.system_level.isd = 1732.0",
+        # defaults so a value written by an older sweep run can never leak in.
+        # -1 selects the scenario default (UMA 500 m, UMI 200 m, RMA 1732 m).
+        ".channel_config.system_level.isd = -1.0",
         f".channel_config.system_level.ut_drop_option = {combo['ut_drop_option']}",
         ".channel_config.system_level.optional_pl_ind = 0",
         f".channel_config.simulation.run_mode = {combo['run_mode']}",
@@ -656,7 +654,7 @@ def execute_chanmodel_combinations(combinations, results_file=CHANMODEL_RESULTS_
     """
     log_dir = setup_logging(log_dir)
 
-    # Build the cuBB SDK once up front if build.<arch> is missing. Doing it here
+    # Build the 64TR executable once up front if it is missing. Doing it here
     # (not inside run_chanmodel_test) means a build failure aborts the whole run
     # rather than being retried - and timed out - for every combination.
     ensure_cubb_build()
@@ -883,7 +881,7 @@ def main():
             print("Environment variables:")
             print("  CUMAC_SIM_SLOTS    Simulation slots for -t (default 1000; ticket default 10000)")
             print("  CUMAC_TEST_TIMEOUT Per-combination timeout in seconds (default 3600)")
-            print("  CUBB_BUILD_TIMEOUT cuBB build timeout (s) when build.<arch> is missing (default 7200)")
+            print("  CUBB_BUILD_TIMEOUT 64TR build timeout (s) when the executable is missing (default 7200)")
 
             sys.exit(0)
         else:

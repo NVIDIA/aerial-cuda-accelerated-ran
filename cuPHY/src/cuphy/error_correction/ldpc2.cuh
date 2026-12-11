@@ -2055,12 +2055,6 @@ struct codewords_per_CTA<__half2>
 ////////////////////////////////////////////////////////////////////////
 // get_num_LLRs()
 // Returns the number of valid LLRs for a given LDPC configuration.
-inline
-__device__ int get_num_LLRs(const LDPC_kernel_params& params)
-{
-    // Precomputed in LDPC_kernel_params constructor
-    return params.Z_var;
-}
 
 inline
 __device__ int get_num_LLRs(const cuphyLDPCDecodeDesc_t& decodeDesc)
@@ -2071,12 +2065,6 @@ __device__ int get_num_LLRs(const cuphyLDPCDecodeDesc_t& decodeDesc)
 ////////////////////////////////////////////////////////////////////////
 // get_num_output_bits()
 // Returns the number of output bits for a given LDPC configuration.
-inline
-__device__ int get_num_output_bits(const LDPC_kernel_params& params)
-{
-    // Precomputed in LDPC_kernel_params constructor
-    return params.KbZ;
-}
 
 inline
 __device__ int get_num_output_bits(const cuphyLDPCDecodeDesc_t& decodeDesc)
@@ -2189,6 +2177,54 @@ inline
 bool is_partial_from_token(tb_token t)
 {
     return (t & 0x04000000);
+}
+
+////////////////////////////////////////////////////////////////////////
+// find_block_tb_token_serial()
+// The multi-TB token, computed without a warp primitive, for kernels
+// launched with blockDim.x == Z. A lifting with Z % 32 != 0 leaves one
+// SHORT final warp, and the warp scan the all-warp forms use is invalid
+// there twice over: it passes a full 32-lane mask to __ballot_sync /
+// __shfl_sync (and to warp_exclusive_scan's __shfl_up_sync) when fewer
+// lanes participate, and it distributes TB i onto lane i, so a warp holding
+// fewer lanes than num_tbs cannot see the whole list.
+//
+// Every step of that scan is reproduced, including its behaviour when no
+// prefix exceeds decode_index (tb = 31, read with lane 31's prefix and
+// codeword count), so the two forms agree bit-for-bit.
+//
+// ALGO 103/201 do not need this: find_block_tb_token_allwarp() answers the
+// same question with a uniform binary search. Band decoders that implement
+// soft outputs cannot borrow that search, because it repurposes the
+// llr_output[] fields those outputs need -- which is why this serial form
+// exists and why all three of them share it.
+template <int CW_PER_CTA>
+__device__ __forceinline__
+tb_token find_block_tb_token_serial(const cuphyLDPCDecodeDesc_t& decode_desc,
+                                    unsigned int                 decode_index)
+{
+    unsigned int tb        = CUPHY_LDPC_DECODE_DESC_MAX_TB - 1;
+    int          prefix    = 0; // exclusive block prefix at the current entry
+    int          tb_prefix = 0; // ... and at the selected one
+    int          tb_num_cw = 0;
+    #pragma unroll 1
+    for(int i = 0; i < CUPHY_LDPC_DECODE_DESC_MAX_TB; ++i)
+    {
+        if(prefix > static_cast<int>(decode_index))
+        {
+            tb = static_cast<unsigned int>(i - 1);
+            break;
+        }
+        const int entry_num_cw = (i < decode_desc.num_tbs)
+                                     ? decode_desc.llr_input[i].num_codewords
+                                     : 0;
+        tb_prefix = prefix;
+        tb_num_cw = entry_num_cw;
+        prefix += (entry_num_cw + CW_PER_CTA - 1) / CW_PER_CTA;
+    }
+    const unsigned int offset  = (decode_index - static_cast<unsigned int>(tb_prefix)) * CW_PER_CTA;
+    const bool         partial = ((offset + CW_PER_CTA) > static_cast<unsigned int>(tb_num_cw));
+    return to_token<CW_PER_CTA>(tb, offset, partial);
 }
 
 #if 0

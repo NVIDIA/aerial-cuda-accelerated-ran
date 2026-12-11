@@ -233,7 +233,7 @@ pucchF2RxKernel(pucchF2RxDynDescr_t* pDynDescr)
     constexpr int LOCAL_GROUP = 0;
 
     // UCI data for this group
-    auto uci_data = &pDynDescr->uciPrms[uci_num];
+    auto uci_data = &pDynDescr->uciEntries[uci_num].params;
 
     // cell idx
     int16_t cellIdx  = uci_data->cellIdx;
@@ -688,7 +688,7 @@ pucchF2RxKernel(pucchF2RxDynDescr_t* pDynDescr)
         int idx = i >> 5;   //i / 32;
         int off = i & 0x1F; //i % 32;
         __half *scrm = reinterpret_cast<__half *>(&uci_scrmLLR[0]) + i;
-        pDynDescr->pDescramLLRaddrs[uci_num][i] = __hmul((__half)(1 - 2 * ((uci_data->randomSeqScrm[idx] & (1U << off)) > 0)), *scrm);
+        pDynDescr->uciEntries[uci_num].pDescramLLRaddr[i] = __hmul((__half)(1 - 2 * ((uci_data->randomSeqScrm[idx] & (1U << off)) > 0)), *scrm);
     }
 
     if( cta.thread_rank() == 0)
@@ -712,7 +712,7 @@ using namespace pucch_F2;
   CUDA_CHECK(cudaMemcpyToSymbolAsync(d_W4, W4, sizeof(W4), 0, cudaMemcpyHostToDevice, strm));
  }
 
-pucchF2Rx::pucchF2Rx(cudaStream_t strm)
+pucchF2Rx::pucchF2Rx(uint16_t nMaxUcis, cudaStream_t strm) : m_nMaxUcis(nMaxUcis)
 {
    {
       std::lock_guard<std::mutex> lockGaurdConstMemInit(m_mutexConstMemInit);
@@ -779,10 +779,10 @@ void pucchF2Rx::setup(cuphyTensorPrm_t*          pDataRx, // input slot buffer
                       cudaStream_t               strm)                      // stream to perform copy
 {
     pCpuDynDesc->pCellPrms = pCmnCellPrms;
-    if(CUPHY_PUCCH_F2_MAX_UCI < nF2Ucis)
+    if(m_nMaxUcis < nF2Ucis)
     {
-        NVLOGE_FMT(NVLOG_PUCCH, AERIAL_CUPHY_EVENT, "Number of PF2 UCIs {} is more than max allocation ({}).  Dropping additional UCIs.",nF2Ucis,CUPHY_PUCCH_F2_MAX_UCI);
-        nF2Ucis = CUPHY_PUCCH_F2_MAX_UCI;
+        NVLOGE_FMT(NVLOG_PUCCH, AERIAL_CUPHY_EVENT, "Number of PF2 UCIs {} is more than max allocation ({}).  Dropping additional UCIs.",nF2Ucis,m_nMaxUcis);
+        nF2Ucis = m_nMaxUcis;
     }
     pCpuDynDesc->numUcis      = nF2Ucis;
     pCpuDynDesc->enableUlRxBf = enableUlRxBf;
@@ -794,38 +794,38 @@ void pucchF2Rx::setup(cuphyTensorPrm_t*          pDataRx, // input slot buffer
     for(int uciIdx = 0; uciIdx < nF2Ucis; ++uciIdx)
     {
         uint16_t cellIdx                              = pF2UciPrms[uciIdx].cellPrmDynIdx;
-        pCpuDynDesc->uciPrms[uciIdx].freqHopFlag      = pF2UciPrms[uciIdx].freqHopFlag;
+        pCpuDynDesc->uciEntries[uciIdx].params.freqHopFlag      = pF2UciPrms[uciIdx].freqHopFlag;
         uint8_t  nSym                                 = pF2UciPrms[uciIdx].nSym;
-        pCpuDynDesc->uciPrms[uciIdx].nSym             = nSym;
+        pCpuDynDesc->uciEntries[uciIdx].params.nSym             = nSym;
         uint8_t  prbSize                              = pF2UciPrms[uciIdx].prbSize;
-        pCpuDynDesc->uciPrms[uciIdx].prbSize          = prbSize;
-        pCpuDynDesc->uciPrms[uciIdx].startSym         = pF2UciPrms[uciIdx].startSym;
-        pCpuDynDesc->uciPrms[uciIdx].bwpStart         = pF2UciPrms[uciIdx].bwpStart;
-        pCpuDynDesc->uciPrms[uciIdx].startPrb         = pF2UciPrms[uciIdx].startPrb;
-        pCpuDynDesc->uciPrms[uciIdx].secondHopPrb     = pF2UciPrms[uciIdx].secondHopPrb;
-        pCpuDynDesc->uciPrms[uciIdx].noiseVar         = 0.01;
-        pCpuDynDesc->uciPrms[uciIdx].uciOutputIdx     = pF2UciPrms[uciIdx].uciOutputIdx;
-        pCpuDynDesc->uciPrms[uciIdx].rnti             = pF2UciPrms[uciIdx].rnti;
-        pCpuDynDesc->uciPrms[uciIdx].dataScramblingId = pF2UciPrms[uciIdx].dataScramblingId;
-        pCpuDynDesc->uciPrms[uciIdx].DmrsScramblingId = pF2UciPrms[uciIdx].DmrsScramblingId;
+        pCpuDynDesc->uciEntries[uciIdx].params.prbSize          = prbSize;
+        pCpuDynDesc->uciEntries[uciIdx].params.startSym         = pF2UciPrms[uciIdx].startSym;
+        pCpuDynDesc->uciEntries[uciIdx].params.bwpStart         = pF2UciPrms[uciIdx].bwpStart;
+        pCpuDynDesc->uciEntries[uciIdx].params.startPrb         = pF2UciPrms[uciIdx].startPrb;
+        pCpuDynDesc->uciEntries[uciIdx].params.secondHopPrb     = pF2UciPrms[uciIdx].secondHopPrb;
+        pCpuDynDesc->uciEntries[uciIdx].params.noiseVar         = 0.01;
+        pCpuDynDesc->uciEntries[uciIdx].params.uciOutputIdx     = pF2UciPrms[uciIdx].uciOutputIdx;
+        pCpuDynDesc->uciEntries[uciIdx].params.rnti             = pF2UciPrms[uciIdx].rnti;
+        pCpuDynDesc->uciEntries[uciIdx].params.dataScramblingId = pF2UciPrms[uciIdx].dataScramblingId;
+        pCpuDynDesc->uciEntries[uciIdx].params.DmrsScramblingId = pF2UciPrms[uciIdx].DmrsScramblingId;
         uint16_t E_seg1                               = nSym * prbSize * 16;
-        pCpuDynDesc->uciPrms[uciIdx].E_seg1           = E_seg1;
+        pCpuDynDesc->uciEntries[uciIdx].params.E_seg1           = E_seg1;
 
         float extDTXthreshold = pF2UciPrms[uciIdx].DTXthreshold;
 
         if(extDTXthreshold == CUPHY_DEFAULT_EXT_DTX_THRESHOLD)
         {
-            pCpuDynDesc->uciPrms[uciIdx].DTXthreshold = defF2DTXthreshold;
+            pCpuDynDesc->uciEntries[uciIdx].params.DTXthreshold = defF2DTXthreshold;
         }
         else
         {
-            pCpuDynDesc->uciPrms[uciIdx].DTXthreshold = extDTXthreshold;
+            pCpuDynDesc->uciEntries[uciIdx].params.DTXthreshold = extDTXthreshold;
         }
 
         // cell index
-        pCpuDynDesc->uciPrms[uciIdx].cellIdx = cellIdx;
+        pCpuDynDesc->uciEntries[uciIdx].params.cellIdx = cellIdx;
         
-        pCpuDynDesc->uciPrms[uciIdx].nUplinkStreams = pF2UciPrms[uciIdx].nUplinkStreams;
+        pCpuDynDesc->uciEntries[uciIdx].params.nUplinkStreams = pF2UciPrms[uciIdx].nUplinkStreams;
 
         //
         maxPrbSize = (maxPrbSize > prbSize) ? maxPrbSize : prbSize;
@@ -846,7 +846,7 @@ void pucchF2Rx::setup(cuphyTensorPrm_t*          pDataRx, // input slot buffer
     }
     for(int uciIdx = 0; uciIdx < nF2Ucis; ++uciIdx)
     {
-        pCpuDynDesc->pDescramLLRaddrs[uciIdx] = pDescramLLRaddrs[uciIdx];
+        pCpuDynDesc->uciEntries[uciIdx].pDescramLLRaddr = pDescramLLRaddrs[uciIdx];
     }
     pCpuDynDesc->pDTXflags = pDTXflags;
     pCpuDynDesc->pSinr     = pSinr;
@@ -859,10 +859,14 @@ void pucchF2Rx::setup(cuphyTensorPrm_t*          pDataRx, // input slot buffer
     pucchF2KernelArgs_t& kernelArgs = m_kernelArgs;
     kernelArgs.pDynDescr            = reinterpret_cast<pucchF2RxDynDescr_t*>(pGpuDynDesc);
 
-    // Optional descriptor copy to GPU memory
+    // Optional descriptor copy to GPU memory. The FAM descriptor is copied as
+    // header + numUcis entries (not sizeof(pucchF2RxDynDescr_t), which only
+    // covers the header).
     if(enableCpuToGpuDescrAsyncCpy)
     {
-      cudaMemcpyAsync(pGpuDynDesc, pCpuDynDesc, sizeof(pucchF2RxDynDescr_t), cudaMemcpyHostToDevice, strm);
+      const size_t descrBytes = offsetof(pucchF2RxDynDescr_t, uciEntries) +
+                                static_cast<size_t>(nF2Ucis) * sizeof(pucchF2UciEntry_t);
+      CUDA_CHECK(cudaMemcpyAsync(pGpuDynDesc, pCpuDynDesc, descrBytes, cudaMemcpyHostToDevice, strm));
     }
 
     // select kernel (includes launch geometry). Populate launchCfg.
@@ -871,8 +875,10 @@ void pucchF2Rx::setup(cuphyTensorPrm_t*          pDataRx, // input slot buffer
     pLaunchCfg->kernelNodeParamsDriver.kernelParams = &(pLaunchCfg->kernelArgs[0]);
 }
 
-void pucchF2Rx::getDescrInfo(size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)
+
+void pucchF2Rx::getDescrInfo(uint16_t nMaxUcis, size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)
 {
-   dynDescrSizeBytes  = sizeof(pucchF2RxDynDescr_t);
+   dynDescrSizeBytes  = offsetof(pucchF2RxDynDescr_t, uciEntries) +
+                       static_cast<size_t>(nMaxUcis) * sizeof(pucchF2UciEntry_t);
    dynDescrAlignBytes = alignof(pucchF2RxDynDescr_t);
 }

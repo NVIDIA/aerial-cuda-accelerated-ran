@@ -77,6 +77,7 @@ show_usage() {
   echo "  --build_dir <build-path>  Specify the relative path to build directory. (default: "$BUILD_DIR")"
   echo "  --config_dir <path>       Specify the path to the directory containing config files. (default: "\$cuBB_SDK")"
   echo "                            the testBenches scripts will modify configuration files and write output files to this location"
+  echo "  --mig-profile 1g.16gb     Wait for the DU's MIG instance of this profile and run test_mac on it"
   echo "  --timeout <seconds>       Kill test_mac after seconds"
   echo "  --gdb_script <script>     Specify the gdb script to use."
   echo "  --ml2 <0|1>               Select Multi-L2 instance: 0 for first instance (ML2_CELL_MASK0), 1 for second (ML2_CELL_MASK1 + TESTMAC1_YAML)"
@@ -106,10 +107,16 @@ CONFIG_YAML=()
 ML2_INSTANCE=""
 RU_EMULATOR_HOST=""
 CHANNELS_ARG=""
+MIG_PROFILE=""
 
 # Parse additional options
 while [[ $# -gt 0 ]]; do
   case $1 in
+    --mig-profile)
+      [[ "${2:-}" == "1g.16gb" ]] || { echo "Unsupported MIG profile" >&2; exit 1; }
+      MIG_PROFILE="$2"
+      shift 2
+      ;;
     --build_dir=*)
       BUILD_DIR="${1#*=}"
       shift
@@ -239,6 +246,16 @@ while [[ ! -v TEST_CONFIG_DONE ]]; do
     [ -f $TEST_CONFIG_FILE ] && source $TEST_CONFIG_FILE
 done
 
+source "$SCRIPT_DIR/select_du_gpu.sh"
+select_du_gpu || exit 1
+
+# The DU creates the MIG instance; test_mac must not touch the GPU before then.
+if [[ -n "$MIG_PROFILE" ]]; then
+    source "$SCRIPT_DIR/du_mig.sh"
+    du_mig_await || exit 1
+    du_mig_point_testmac_at "$TESTMAC_YAML" || exit 1
+fi
+
 # Apply Multi-L2 configuration if --ml2 option is specified
 if [[ -n "$ML2_INSTANCE" ]]; then
     if [[ "$MULTI_L2" == false ]]; then
@@ -337,6 +354,9 @@ print_command() {
     printf '%q ' "$@"
     echo
 }
+
+# Same PCI-bus ordinals as cuphycontroller and the MPS daemon.
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
 #-------------------------------------------------------------------------------------------------------
 if [[ "$CONTROLLER_MODE" == *nrSim_SCF* ]]; then

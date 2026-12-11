@@ -30,48 +30,10 @@
 namespace ldpc2
 {
 
-#if defined(LDPC2_A202_TAIL_PACKED2) && LDPC2_A202_TAIL_PACKED2
-////////////////////////////////////////////////////////////////////////
-// cC2V_storage_x2_tail_packed
-// 2-word pre-norm packed compressed C2V storage for the ALGO202 deep
-// tail rows 19/20 (see the c2v_storage_prenorm_packed trait machinery
-// in ldpc2_c2v_x2.cuh): the whole record round trip is ONE LDS.64 +
-// ONE STS.64 per row per iteration. The 4-arg constructor receives the
-// finalize()-captured PRE-NORM signed E5M5 magnitudes (low 5 bits per
-// half zero by construction) plus the argmin index pair and per-edge
-// signs word, and folds index+signs into the free low bits; the
-// norm-aware from-storage constructor reconstructs the normalized
-// values with finalize()'s exact __hmul2/__hsub2 sequence, so the APP
-// trajectory stays bit-identical. Requires row degree <= 7 (rows
-// 19/20: degree 6) and argmin index <= 7.
-struct cC2V_storage_x2_tail_packed
-{
-    word_t a; // pre-norm signed min0 | idx(3b @ 2..0) | signs e0..e1 (@ 4..3)
-    word_t b; // pre-norm signed min1 | signs e2..e6 (@ 4..0)
-    //------------------------------------------------------------------
-    typedef signs_pair_low_degree signs_pair_t;
-    // Trait tag: selects the pre-norm capture / pack / norm-aware
-    // reconstruction paths in cC2V_row_context (ldpc2_c2v_x2.cuh).
-    typedef void prenorm_packed_tag;
-    //------------------------------------------------------------------
-    cC2V_storage_x2_tail_packed() = default;
-    //------------------------------------------------------------------
-    // Pack from pre-norm signed E5M5 magnitudes + argmin index pair +
-    // signs word (sign of edge e at bit 6+e / 22+e). Lossless for row
-    // degree <= 7: index fits 3 bits, signs e0..e1 -> a bits 4..3,
-    // signs e2..e6 -> b bits 4..0.
-    __device__
-    cC2V_storage_x2_tail_packed(word_t              pn_m0,
-                                word_t              pn_m1,
-                                word_t              m0_index,
-                                const signs_pair_t& s_pair)
-    {
-        a.u32 = pn_m0.u32 | (m0_index.u32 & 0x00070007u) |
-                ((s_pair.signs_0_9 >> 3) & 0x00180018u);
-        b.u32 = pn_m1.u32 | ((s_pair.signs_0_9 >> 8) & 0x001F001Fu);
-    }
-};
-#endif // LDPC2_A202_TAIL_PACKED2
+// cC2V_storage_x2_tail_packed, which ALGO202's tail rows use, now lives in
+// ldpc2_c2v_x2.cuh next to the trait machinery it depends on, so that a
+// decoder on the other base graph can use it too (ALGO 212). It is still
+// gated on LDPC_MICRO_PACK_ARGMIN, which every TU that instantiates it sets.
 
 ////////////////////////////////////////////////////////////////////////
 // bg1_noncore_urd()
@@ -135,11 +97,17 @@ static_assert(bg1_tail_urd(19) == update_row_degree<1, 19>::value, "tail URD mis
 static_assert(bg1_tail_urd(20) == update_row_degree<1, 20>::value, "tail URD mismatch (row 20)");
 
 ////////////////////////////////////////////////////////////////////////
+// "Word plane": the tail is a [W][Z] array of word_t -- W words per
+// thread, Z threads. A plane is one row of it, at base + plane*Z + z, so
+// the Z threads reading it hit consecutive addresses. W words per thread
+// and W planes are the same W.
+//
 // bg1_a202_tail_words_row() / bg1_a202_tail_eoff()
 // ALGO202 tail-row storage form (per ROW, identical at every p -- the
 // kernel stays a single shared runtime-p body): rows 14..18 hold their
-// C2V EXPANDED (URD per-edge message words); rows 19..20 keep the
-// 3-word COMPRESSED min-sum record. The two deepest rows stay
+// C2V EXPANDED (one word per updated edge); rows 19..20 get a 3-word
+// slot holding a COMPRESSED min-sum record -- 2 words of it once
+// LDPC2_A202_TAIL_PACKED2 is on. The two deepest rows stay
 // compressed so the region can also carry the 6-word extension-column
 // SURVIVAL strip (below) inside the same 39-word budget -- the
 // measured re-adjudication outcome: giving rows 19/20 the expanded
@@ -360,21 +328,8 @@ struct bg1_preload_mask2 : bg1_preload_mask2_impl<PREV2, PREV1, CUR, 0, row_degr
 // shifts are 0 in every lifting set. The check is here so that stays
 // verified rather than remembered.)
 
-// nr_is_lifting(): the standard's own legality rule, Z = a*2^j with
-// a in {2,3,5,7,9,11,13,15} -- so band edges stay derived (OBJECTIVES O4)
-// instead of hand-listed.
-constexpr bool nr_is_lifting(int Z)
-{
-    const int a_vals[8] = {2, 3, 5, 7, 9, 11, 13, 15};
-    for(int i = 0; i < 8; ++i)
-    {
-        for(int z = a_vals[i]; z <= 384; z *= 2)
-        {
-            if(z == Z) { return true; }
-        }
-    }
-    return false;
-}
+// nr_is_lifting() moved to nrLDPC_templates.cuh: it is a 38.212 fact, not a
+// property of the split-band cache, and ALGO 203 needs it without this header.
 
 // One lifting. Non-liftings have no descriptor table and can never be
 // dispatched, so there is nothing to prove for them.
@@ -403,21 +358,21 @@ struct bg1_bidiag_carry_ok_at<Z, true>
         (vnode_shift<1, ILS, 2, 18>::value % Z == vnode_shift<1, ILS, 3, 18>::value % Z);
 };
 
-// The zone, walked in steps of 32. These kernels launch blockDim.x == Z
-// and their band gate requires Z % 32 == 0 (the all-warps hard-output
-// writer's precondition), so a multiple of 32 that is also a legal lifting
-// is exactly the set the gate admits -- the proof and the runtime gate
-// range over the same Z by construction rather than by agreement.
+// The zone, walked in steps of 4. Every 38.212 lifting >= 32 is a multiple
+// of 4 (a * 2^j reaches 32 only from j >= 2), and non-liftings are true
+// above, so a step of 4 visits every Z these kernels can be launched at and
+// nothing else. Do not widen the step: 32 walks straight past the liftings
+// that the remainder-aware output writer admits.
 template <int Z_LO, int Z_HI>
 struct bg1_bidiag_carry_ok_zone
 {
     // Without this the recursion below runs away on a mis-specified zone
     // instead of failing, and the diagnostic would be a template depth
     // limit rather than the actual mistake.
-    static_assert(Z_LO < Z_HI && ((Z_HI - Z_LO) % 32) == 0,
-                  "zone must be a non-empty range of multiples of 32 (Z_LO <= Z_HI)");
+    static_assert(Z_LO < Z_HI && ((Z_HI - Z_LO) % 4) == 0,
+                  "zone must be a non-empty range of multiples of 4 (Z_LO <= Z_HI)");
     static constexpr bool value = bg1_bidiag_carry_ok_at<Z_LO>::value &&
-                                  bg1_bidiag_carry_ok_zone<Z_LO + 32, Z_HI>::value;
+                                  bg1_bidiag_carry_ok_zone<Z_LO + 4, Z_HI>::value;
 };
 
 template <int Z_HI>
@@ -452,24 +407,23 @@ template <int   BG_,
           // the degree-1 extension columns' APP is LOOP-INVARIANT (staged
           // once, never written back), yet in the baseline layout those
           // (p-4) columns occupy up to 26112 B (p21) of the shared budget
-          // that deep p exhausts, purely to be re-read, while DRAM/L2 sit
-          // at ~10%/~4% utilization. With EXT_GLOBAL the shared APP
-          // buffer holds only the 26 read/write columns; iteration 0
-          // reads the values from a TRANSIENT staging strip inside the
-          // (dead until first store) tail C2V region, rows below
-          // EXT_CACHE_ROWS capture them in registers, and the deeper
-          // (runtime-conditional) rows re-materialize the value from the
-          // global channel-LLR streams each later iteration --
-          // BIT-IDENTICAL to the staged value (same PRMT lane merge,
-          // same clamp_signed op on the same __float2half2_rn constant).
-          bool  EXT_GLOBAL = false,
+          // that deep p exhausts, purely to be re-read. With EXT_IN_TAIL
+          // the shared APP buffer holds only the 26 read/write columns
+          // and those values move to the tail region: iteration 0 stages
+          // them into a TRANSIENT strip inside the (dead until first
+          // store) tail C2V slots, rows below EXT_CACHE_ROWS capture them
+          // in registers, and the deeper (runtime-conditional) rows read
+          // them from six permanent survival planes at the top of that
+          // region, one LDS per row per iteration. Nothing is re-read
+          // from global memory inside the decode loop.
+          bool  EXT_IN_TAIL = false,
           // ALGO202 tail-row storage form: when true, tail rows store
           // their C2V EXPANDED as the URD reconstructed per-edge message
           // words at fixed URD-prefix offsets (bg1_a202_tail_eoff), so
           // the next iteration's subtract is a bare __hsub2 with no
           // per-edge decompress and no stored-signs scan accumulation.
           // BIT-IDENTICAL APP trajectory (see tail_row_expanded); fits at
-          // every p in the zone only because EXT_GLOBAL freed the
+          // every p in the zone only because EXT_IN_TAIL freed the
           // extension columns' bytes.
           bool  TAIL_EXP = false,
           // RUNTIME lifting size. false --
@@ -484,7 +438,8 @@ template <int   BG_,
           // Bottom of the Z zone, for the compile-time proofs below. Defaults
           // to Z_FIXED, i.e. the single-lifting form, so instantiations that
           // do not opt into RT_Z prove exactly what they proved before.
-          int   Z_MIN_ = Z_FIXED>
+          int   Z_MIN_ = Z_FIXED,
+          bool  MIXED_Z = false>
 struct c2v_cache_split_band
 {
     //------------------------------------------------------------------
@@ -493,9 +448,11 @@ struct c2v_cache_split_band
     // in this struct goes through it so the two variants cannot disagree,
     // and so a runtime-Z address generator can never be paired with
     // compile-time-384 strides (which would index past the APP image).
-    static __device__ __forceinline__ int ZSTRIDE()
+    int logical_z_;
+    __device__ __forceinline__ int ZSTRIDE() const
     {
-        if constexpr(RT_Z) { return static_cast<int>(blockDim.x); }
+        if constexpr(MIXED_Z) { return logical_z_; }
+        else if constexpr(RT_Z) { return static_cast<int>(blockDim.x); }
         else               { return Z_FIXED; }
     }
 
@@ -531,39 +488,32 @@ struct c2v_cache_split_band
                   "compressed tail assumes register rows 4..13 (tail rows 14..MAX-1)");
     static_assert(EXT_CACHE_ROWS >= NUM_REG_C2V_NODES,
                   "register rows 4..NUM_REG-1 always use the extension cache");
-    static_assert(!EXT_GLOBAL || (HAS_TAIL && TAIL_EXP && MAX_PARITY_NODES == 21),
+    static_assert(!EXT_IN_TAIL || (HAS_TAIL && TAIL_EXP && MAX_PARITY_NODES == 21),
                   "extension relocation is implemented for the ALGO202 expanded-tail layout only");
-    static_assert(!TAIL_EXP || EXT_GLOBAL,
+    static_assert(!TAIL_EXP || EXT_IN_TAIL,
                   "the expanded tail's shared budget requires the relocated extension columns");
 
     // Core rows go to shmem when storage exceeds min-sum size (4 words)
     static constexpr bool CORE_IN_SHMEM = (sizeof(c2v_storage_core_t) > 4 * sizeof(word_t));
 
     //------------------------------------------------------------------
-    // c2v_cache_split_band() (legacy tensor interface params)
-    __device__
-    c2v_cache_split_band(char*                     smem,
-                         const LDPC_kernel_params& params)
-    {
-        init_reg_c2v();
-        setup_shmem_addresses(smem, params.Z_var * sizeof(app_t));
-    }
     //------------------------------------------------------------------
     // c2v_cache_split_band() (transport-block interface params)
     __device__
     c2v_cache_split_band(char*                              smem,
                          const cuphyLDPCDecodeConfigDesc_t& params)
     {
+        if constexpr(MIXED_Z) logical_z_ = params.Z;
         init_reg_c2v();
         const int Kb            = (1 == BG_) ? 22 : 10;
-        // EXT_GLOBAL: the shared APP buffer holds only the 26 read/write
+        // EXT_IN_TAIL: the shared APP buffer holds only the 26 read/write
         // columns (info + core parity); the tail region starts at a
         // COMPILE-TIME offset independent of the runtime p.
-        const int NUM_VAR_NODES = EXT_GLOBAL ? (Kb + 4) : (Kb + params.num_parity_nodes);
+        const int NUM_VAR_NODES = EXT_IN_TAIL ? (Kb + 4) : (Kb + params.num_parity_nodes);
         setup_shmem_addresses(smem, params.Z * NUM_VAR_NODES * sizeof(app_t));
     }
     //------------------------------------------------------------------
-    // ext_staged() (EXT_GLOBAL only)
+    // ext_staged() (EXT_IN_TAIL only)
     // Read row CHECK_IDX's loop-invariant extension value from the plane
     // the entry stager wrote (see bg1_a202_ext_stage_plane): one LDS off
     // the tail base at a compile-time offset -- exactly as cheap as the
@@ -787,9 +737,9 @@ struct c2v_cache_split_band
             {
                 // Remaining words; capture the loop-invariant extension
                 // APP for later iterations, as in process_row(). Under
-                // EXT_GLOBAL the extension value comes from the transient
+                // EXT_IN_TAIL the extension value comes from the transient
                 // staging plane (the extension column has no APP slot).
-                if constexpr (EXT_GLOBAL)
+                if constexpr (EXT_IN_TAIL)
                 {
                     app[URD] = ext_staged<CHECK_IDX>();
                     load_app_masked<CHECK_IDX, (REM_MASK & ((1u << URD) - 1u))>(app, app_addr, smem_offset);
@@ -891,11 +841,11 @@ struct c2v_cache_split_band
     // words per row per thread regardless of row degree.
     // Compressed-record word offset: the baseline dense 3-word packing,
     // or the row's slot in the mixed expanded/compressed ALGO202 layout
-    // (bg1_a202_tail_eoff) under EXT_GLOBAL.
+    // (bg1_a202_tail_eoff) under EXT_IN_TAIL.
     template <int CHECK_IDX>
     static constexpr int tail_comp_woff()
     {
-        return EXT_GLOBAL ? bg1_a202_tail_eoff(CHECK_IDX)
+        return EXT_IN_TAIL ? bg1_a202_tail_eoff(CHECK_IDX)
                           : TAIL_WORDS_PER_ROW * (CHECK_IDX - NUM_REG_C2V_NODES);
     }
     template <int CHECK_IDX, class TSt>
@@ -1026,7 +976,7 @@ struct c2v_cache_split_band
         // Ext prefetch is meaningful only for the survival-strip rows
         // (>= EXT_CACHE_ROWS); ext-cached rows read a register anyway.
         return (0 != ((TAIL_PF_EXT_ROWS >> CHECK_IDX) & 1u)) &&
-               (CHECK_IDX >= EXT_CACHE_ROWS) && EXT_GLOBAL;
+               (CHECK_IDX >= EXT_CACHE_ROWS) && EXT_IN_TAIL;
     }
     //------------------------------------------------------------------
     // tail_prefetch()
@@ -1098,7 +1048,7 @@ struct c2v_cache_split_band
     // Row APP loads shared by both tail forms: updated columns from the
     // shared APP image; the extension value from the register cache
     // (ext-cached rows after iteration 0), the iteration-0 staging plane
-    // (EXT_GLOBAL first iteration), the survival plane (EXT_GLOBAL
+    // (EXT_IN_TAIL first iteration), the survival plane (EXT_IN_TAIL
     // deeper rows on warm iterations -- or the ext_pf_ pipeline register
     // when TAIL_PF prefetched it a row early), or the shared APP slot
     // (original layout).
@@ -1110,7 +1060,7 @@ struct c2v_cache_split_band
     {
         constexpr int  URD        = update_row_degree<BG, CHECK_IDX>::value;
         constexpr bool EXT_CACHED = (CHECK_IDX < EXT_CACHE_ROWS);
-        if constexpr (IS_FIRST && !EXT_GLOBAL)
+        if constexpr (IS_FIRST && !EXT_IN_TAIL)
         {
             c2v_t c2v;
             c2v.template load_app<CHECK_IDX>(app, app_addr, smem_offset);
@@ -1128,7 +1078,7 @@ struct c2v_cache_split_band
                 // survival-plane value; see tail_prefetch).
                 app[URD] = ext_pf_;
             }
-            else if constexpr (EXT_GLOBAL && (IS_FIRST || !EXT_CACHED))
+            else if constexpr (EXT_IN_TAIL && (IS_FIRST || !EXT_CACHED))
             {
                 // Staging plane (iteration 0) / survival plane (deep rows,
                 // every iteration): the same compile-time-mapped word.
@@ -1138,7 +1088,7 @@ struct c2v_cache_split_band
             {
                 app[URD] = noncore_ext_[CHECK_IDX - 4];
             }
-            else if constexpr (!EXT_GLOBAL)
+            else if constexpr (!EXT_IN_TAIL)
             {
                 app[URD] = smem_address_as<word_t>(smem_offset + app_addr[URD]);
             }
@@ -1500,11 +1450,11 @@ struct c2v_cache_split_band
             if constexpr (IS_FIRST)
             {
                 // Full load (extension included -- from the staging plane
-                // under EXT_GLOBAL); capture the loop-invariant extension
+                // under EXT_IN_TAIL); capture the loop-invariant extension
                 // APP for later iterations. The row processor never
                 // modifies app[URD], so capturing it after compute is
                 // equivalent to before.
-                if constexpr (EXT_GLOBAL)
+                if constexpr (EXT_IN_TAIL)
                 {
                     app[URD] = ext_staged<CHECK_IDX>();
                     #pragma unroll

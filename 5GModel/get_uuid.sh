@@ -16,7 +16,7 @@
 # limitations under the License.
 
 
-# Script to print UUID for 5GModel in aerial_sdk
+# Script to print the test-vector source UUID for the reference models in aerial_sdk
 
 SCRIPT=$(readlink -f $0)
 SCRIPT_DIR=$(dirname $SCRIPT)
@@ -34,5 +34,7 @@ non_uuid="${non_uuid}|5GModel/nr_matlab/CompilerSDKOutput"
 non_uuid="${non_uuid}|5GModel/nr_matlab/scripts"
 non_uuid="${non_uuid}|5GModel/documents"
 non_uuid="${non_uuid}|5GModel/(.*/)?internal/"
+non_uuid="${non_uuid}|simulators/lls/(.*/)?internal/"
+non_uuid="${non_uuid}|/fern/"
 
-find 5GModel -type f -exec md5sum {} \; | egrep -v "$non_uuid" | sort -fid -k 2 | md5sum - | awk '{ print $1 }'
+find 5GModel simulators/lls -type f -exec md5sum {} \; | egrep -v "$non_uuid" | sort -fid -k 2 | md5sum - | awk '{ print $1 }'

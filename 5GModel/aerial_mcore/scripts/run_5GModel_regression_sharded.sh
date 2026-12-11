@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,7 +19,7 @@
 set -e
 
 # Configure channels
-channels=("ssb" "pdcch" "pdsch" "csirs" "dlmix" "prach" "pucch" "pusch" "srs" "ulmix" "bfw" "cuPHY-CP_TVs" "perf_TVs" "cfgTemplate" "launchPatternFile" "CfgTV_nvbug")
+channels=("ssb" "pdcch" "pdsch" "csirs" "dlmix" "prach" "pucch" "pusch" "srs" "ulmix" "bfw" "cuPHY-CP_TVs" "cfgTemplate" "launchPatternFile" "CfgTV_nvbug")
 
 # Switch to PROJECT_ROOT directory
 SCRIPT=$(readlink -f $0)

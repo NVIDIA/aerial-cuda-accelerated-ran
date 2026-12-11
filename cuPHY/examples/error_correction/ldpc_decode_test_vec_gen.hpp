@@ -71,6 +71,7 @@ struct test_vec_gen_params
     float           SNR;
     bool            puncture;
     uint32_t        crc_type;
+    int             Kb = 0; // Information columns with Z and nparity; 0 uses the 38.212 value for Z.
 };
 
 ////////////////////////////////////////////////////////////////////////

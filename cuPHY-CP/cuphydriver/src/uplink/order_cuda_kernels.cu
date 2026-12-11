@@ -24,7 +24,12 @@
 #include "gpu_fixed.h"  //Compression Decompression repo
 #include "nvlog.hpp"
 #include "order_kernel_functions.hpp"
+#include "order_kernel_ulpia_params.hpp"
+#include "ulpia_cplane_rx.hpp"
+#include "ulpia_st9_rx.hpp"
+#include "ulpia_st10_rx.hpp"
 #include "cuda_driver_utils/cuda_driver_utils.hpp"
+#include "cuda_driver_utils/cuda_graph_utils.hpp"
 
 #pragma nv_diag_suppress 177 // warning #177-D: variable "wqe_id" was declared but never referenced
 #pragma nv_diag_suppress 550 // #550-D: variable "wqe_id_last" was set but never used
@@ -80,6 +85,20 @@ __device__ __forceinline__ uint16_t get_eaxc_index(uint16_t* eAxC_map, int eAxC_
     }
 
     return 0;
+}
+
+// Returns -1 when eAxC_id is not in eAxC_map; used by paths that must discard unknown eAxCs.
+__device__ __forceinline__ int get_eaxc_index_signed(uint16_t* eAxC_map, int eAxC_num, uint16_t eAxC_id)
+{
+    for(int i = 0; i < eAxC_num; i++)
+    {
+        if(eAxC_map[i] == eAxC_id)
+        {
+            return i;
+        }
+    }
+
+    return -1;
 }
 
 // CWE-787 mitigation for the O-RAN U-plane copy/decompress paths below.
@@ -1081,7 +1100,8 @@ __global__ void order_kernel_doca_single(
                 }
             }
 
-                if(pcap_capture_enable && (pcap_capture_cell_bitmask & (cell_idx_mask)) != 0)
+                if(pcap_capture_enable && pcap_buffer_cell != nullptr && pcap_buffer_ts_cell != nullptr
+                    && (pcap_capture_cell_bitmask & (cell_idx_mask)) != 0)
                 {
                     start_pcap_pkt_offset = pcap_pkt_num_total;
                 }
@@ -1124,7 +1144,8 @@ __global__ void order_kernel_doca_single(
     					rx_timestamp = out_attr_sh[pkt_idx].timestamp_ns;
 
                         // Store received packets in buffer
-                        if(pcap_capture_enable && (pcap_capture_cell_bitmask & (cell_idx_mask)) != 0)
+                        if(pcap_capture_enable && pcap_buffer_cell != nullptr && pcap_buffer_ts_cell != nullptr
+                    && (pcap_capture_cell_bitmask & (cell_idx_mask)) != 0)
                         {
                             uint32_t offset = (start_pcap_pkt_offset + pkt_idx) % MAX_PKTS_PER_PCAP_BUFFER;
                             uint8_t* pkt_dst_buf = pcap_buffer_cell+((offset)*(max_pkt_size));
@@ -1873,6 +1894,47 @@ __global__ void receive_kernel_for_test_bench(
         } 
 }
 
+
+
+
+// Helper: given a pre-built node_params, either update the graph node and launch
+// the graph (if graph_exec is non-null) or fall back to cuLaunchKernel.
+// Encapsulates the repeated if(graph_exec)/else pattern across all order kernel launch functions.
+// Returns 0 on success, -1 on failure.
+static int launch_kernel_or_graph(
+    CUfunction func,
+    int gridX, int gridY, int gridZ,
+    int blockX, int blockY, int blockZ,
+    unsigned int sharedMemBytes,
+    void** args,
+    cudaStream_t stream,
+    CUgraphExec graph_exec,
+    CUgraphNode graph_node)
+{
+    if (graph_exec != nullptr) {
+        auto node_params = make_kernel_node_params(func,
+            static_cast<unsigned int>(gridX), static_cast<unsigned int>(gridY), static_cast<unsigned int>(gridZ),
+            static_cast<unsigned int>(blockX), static_cast<unsigned int>(blockY), static_cast<unsigned int>(blockZ),
+            sharedMemBytes, args);
+        MemtraceDisableScope md;
+        CUresult cuResult = cuGraphExecNodeSetParams(graph_exec, graph_node, &node_params);
+        CUDA_DRIVER_CHECK_NON_FATAL(cuResult);
+        if (cuResult != CUDA_SUCCESS) return -1;
+        cuResult = cuGraphLaunch(graph_exec, stream);
+        CUDA_DRIVER_CHECK_NON_FATAL(cuResult);
+        if (cuResult != CUDA_SUCCESS) return -1;
+    } else {
+        MemtraceDisableScope md;
+        CUresult cuResult = cuLaunchKernel(func,
+            gridX, gridY, gridZ,
+            blockX, blockY, blockZ,
+            sharedMemBytes, stream, args, nullptr);
+        CUDA_DRIVER_CHECK_NON_FATAL(cuResult);
+        if (cuResult != CUDA_SUCCESS) return -1;
+    }
+    return 0;
+}
+
 int launch_receive_kernel_for_test_bench(
 	CUfunction func,
 	cudaStream_t stream,
@@ -1914,7 +1976,9 @@ int launch_receive_kernel_for_test_bench(
 	uint16_t	prach_section_id_2,
 	uint16_t	prach_section_id_3,
     int*                   srs_prb_x_slot,
-	uint8_t num_order_cells
+	uint8_t num_order_cells,
+    CUgraphExec graph_exec,
+    CUgraphNode graph_node
     )
     {
 	int cudaBlocks = (num_order_cells);
@@ -1940,14 +2004,7 @@ int launch_receive_kernel_for_test_bench(
         &srs_prb_x_slot
     };
 
-    CUresult cuResult = cuLaunchKernel(func,
-        cudaBlocks, 1, 1,
-        numThreads, 1, 1,
-        0, stream,
-        args, nullptr);
-    CUDA_DRIVER_CHECK(cuResult);
-
-    return 0;
+    return launch_kernel_or_graph(func, cudaBlocks, 1, 1, numThreads, 1, 1, 0, args, stream, graph_exec, graph_node);
 }
 
 __device__ __forceinline__ void order_kernel_doca_receive_packets_subSlot(
@@ -2065,7 +2122,11 @@ struct doca_gpu_dev_eth_rxq_attr *out_attr_sh
                 }
                 for(uint32_t idx=0;idx<ORAN_PUSCH_SYMBOLS_X_SLOT;idx++)
                 {
-                    DOCA_GPUNETIO_VOLATILE(sym_ord_done_sig_arr[idx])=(uint32_t)SYM_RX_TIMEOUT;
+                    // Leave SYM_RX_DONE in place. Completion only publishes DONE from NOT_DONE,
+// and a later reader of pSymRxStatus must not see that symbol downgraded.
+atomicCAS(reinterpret_cast<unsigned int*>(&sym_ord_done_sig_arr[idx]),
+          static_cast<unsigned int>(SYM_RX_NOT_DONE),
+          static_cast<unsigned int>(SYM_RX_TIMEOUT));
                 }
                                     
                 DOCA_GPUNETIO_VOLATILE(*exit_cond_d_cell) = ORDER_KERNEL_EXIT_TIMEOUT_RX_PKT;
@@ -2087,7 +2148,11 @@ struct doca_gpu_dev_eth_rxq_attr *out_attr_sh
                 }
                 for(uint32_t idx=0;idx<ORAN_PUSCH_SYMBOLS_X_SLOT;idx++)
                 {
-                    DOCA_GPUNETIO_VOLATILE(sym_ord_done_sig_arr[idx])=(uint32_t)SYM_RX_TIMEOUT;
+                    // Leave SYM_RX_DONE in place. Completion only publishes DONE from NOT_DONE,
+// and a later reader of pSymRxStatus must not see that symbol downgraded.
+atomicCAS(reinterpret_cast<unsigned int*>(&sym_ord_done_sig_arr[idx]),
+          static_cast<unsigned int>(SYM_RX_NOT_DONE),
+          static_cast<unsigned int>(SYM_RX_TIMEOUT));
                 }
                                     
                 DOCA_GPUNETIO_VOLATILE(*exit_cond_d_cell) = ORDER_KERNEL_EXIT_TIMEOUT_NO_PKT;
@@ -2123,7 +2188,8 @@ struct doca_gpu_dev_eth_rxq_attr *out_attr_sh
                     blockIdx.x, threadIdx.x, ret, sem_idx_rx);
             }
         }
-            if(pcap_capture_enable && (pcap_capture_cell_bitmask & (cell_idx_mask)) != 0)
+                        if(pcap_capture_enable && pcap_buffer_cell != nullptr && pcap_buffer_ts_cell != nullptr
+                            && (pcap_capture_cell_bitmask & (cell_idx_mask)) != 0)
             {
                 start_pcap_pkt_offset = pcap_pkt_num_total;
             }
@@ -2176,7 +2242,8 @@ struct doca_gpu_dev_eth_rxq_attr *out_attr_sh
                 rx_timestamp = out_attr_sh[pkt_idx].timestamp_ns;
 
                 // Store received packets in buffer
-                if(!ok_tb_enable && pcap_capture_enable && (pcap_capture_cell_bitmask & (cell_idx_mask)) != 0)
+                if(!ok_tb_enable && pcap_capture_enable && pcap_buffer_cell != nullptr && pcap_buffer_ts_cell != nullptr
+                    && (pcap_capture_cell_bitmask & (cell_idx_mask)) != 0)
                 {
                     uint32_t offset = (start_pcap_pkt_offset + pkt_idx) % MAX_PKTS_PER_PCAP_BUFFER;
                     uint8_t* pkt_dst_buf = pcap_buffer_cell+((offset)*(max_pkt_size));
@@ -3434,7 +3501,7 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
     uint64_t pcap_capture_cell_bitmask,
     /* Test bench */
     uint8_t     **tb_fh_buf,
-    uint32_t    max_pkt_size,
+    uint16_t    max_pkt_size, // must match launch arg width (was uint32_t; mismatch → OOB PCAP strides)
     uint32_t*    rx_pkt_num_slot)
 {
     int cell_idx = blockIdx.x;
@@ -3561,6 +3628,14 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
     if(tid == 0){
         if constexpr (srs_enable==ORDER_KERNEL_SRS_ENABLE) {
             DOCA_GPUNETIO_VOLATILE(srs_ordered_prbs_cell[0]) = 0;
+            // Mirror PUSCH/ULPI-A: unhealthy cells must exit before the wait loop so peer
+            // cells are not stalled for the full SRS order timeout (~5ms). Host-side
+            // RU-health handling then forces a synthetic timeout SRS.IND for this cell.
+            const bool cell_healthy = cell_health[cell_idx];
+            if(!cell_healthy)
+            {
+                atomicCAS(exit_cond_d_cell, ORDER_KERNEL_RUNNING, ORDER_KERNEL_EXIT_PRB);
+            }
         } else if constexpr (srs_enable==ORDER_KERNEL_PUSCH_ONLY) {
             DOCA_GPUNETIO_VOLATILE(pusch_ordered_prbs_cell[0]) = 0;
             DOCA_GPUNETIO_VOLATILE(prach_ordered_prbs_cell[0]) = 0;
@@ -3608,7 +3683,7 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
         rx_packets_dropped_count_sh=0;
         if constexpr (!ok_tb_enable)
         {
-            if(pcap_capture_enable)
+            if(pcap_capture_enable && pcap_buffer_index_cell != nullptr)
             {
                 DOCA_GPUNETIO_VOLATILE(pcap_pkt_num_total) = DOCA_GPUNETIO_VOLATILE(*pcap_buffer_index_cell);
                 //printf("BEGIN PCAP OK for Cell %d F%dS%dS%d : pcap_pkt_num_total=%d\n",blockIdx.x,frameId,subframeId,slotId,pcap_pkt_num_total);
@@ -3764,7 +3839,8 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                     // PCAP Capture
                     if constexpr(!ok_tb_enable)
                     {
-                        if(pcap_capture_enable && (pcap_capture_cell_bitmask & cell_idx_mask) != 0)
+                        if(pcap_capture_enable && pcap_buffer_cell != nullptr && pcap_buffer_ts_cell != nullptr &&
+                           (pcap_capture_cell_bitmask & cell_idx_mask) != 0)
                         {
                             uint32_t offset{0};  // Initialize to prevent Coverity warning
                             if(laneId == 0)
@@ -3788,7 +3864,7 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                                 *timestamp_ptr          = rx_timestamp;
                             }
                         }
-                    }                    
+                    }
                 }
 
                 uint8_t frameId_pkt     = oran_umsg_get_frame_id(pkt_thread);
@@ -4112,12 +4188,20 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                     {
                         for(uint32_t idx=0;idx<ORAN_PUSCH_SYMBOLS_X_SLOT;idx++)
                         {
-                            DOCA_GPUNETIO_VOLATILE(sym_ord_done_sig_arr[idx])=(uint32_t)SYM_RX_TIMEOUT;
+                            // Leave SYM_RX_DONE in place. Completion only publishes DONE from NOT_DONE,
+// and a later reader of pSymRxStatus must not see that symbol downgraded.
+atomicCAS(reinterpret_cast<unsigned int*>(&sym_ord_done_sig_arr[idx]),
+          static_cast<unsigned int>(SYM_RX_NOT_DONE),
+          static_cast<unsigned int>(SYM_RX_TIMEOUT));
                         }
                     }
                 }
                 atomicCAS(exit_cond_d_cell, ORDER_KERNEL_RUNNING, ORDER_KERNEL_EXIT_TIMEOUT_RX_PKT);
             } else if ((!first_packet_received) && ((current_time - kernel_start) > timeout_no_pkt_ns)) {
+                // Cell-local no-pkt deadline. Do not exit early from peer completion
+                // here: that would skip rxq_recv below and drop packets already
+                // queued for a slower cell. A cell that must not wait is marked
+                // !cell_health before this loop.
                 if constexpr (srs_enable==ORDER_KERNEL_SRS_ENABLE) {
                     if(timeout_log_enable){
                         if((current_time-DOCA_GPUNETIO_VOLATILE(*order_kernel_last_timeout_error_time_cell))>timeout_log_interval_ns){
@@ -4130,7 +4214,7 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                             current_time,DOCA_GPUNETIO_VOLATILE(*order_kernel_last_timeout_error_time_cell));
                             DOCA_GPUNETIO_VOLATILE(*order_kernel_last_timeout_error_time_cell)=current_time;
                         }
-                    }                    
+                    }
                 }
                 else
                 {
@@ -4151,7 +4235,11 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
                     {
                         for(uint32_t idx=0;idx<ORAN_PUSCH_SYMBOLS_X_SLOT;idx++)
                         {
-                            DOCA_GPUNETIO_VOLATILE(sym_ord_done_sig_arr[idx])=(uint32_t)SYM_RX_TIMEOUT;
+                            // Leave SYM_RX_DONE in place. Completion only publishes DONE from NOT_DONE,
+// and a later reader of pSymRxStatus must not see that symbol downgraded.
+atomicCAS(reinterpret_cast<unsigned int*>(&sym_ord_done_sig_arr[idx]),
+          static_cast<unsigned int>(SYM_RX_NOT_DONE),
+          static_cast<unsigned int>(SYM_RX_TIMEOUT));
                         }
                     }
                 }
@@ -4192,6 +4280,13 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
         __syncthreads();
 
         if (DOCA_GPUNETIO_VOLATILE(rx_pkt_num) == 0) {
+            // Empty recv is not "no later packet can arrive". Keep the cell-local
+            // timeout_no_pkt_ns deadline (checked before recv). Peer completion
+            // must not end this cell's window: IQ can still land before that
+            // deadline. An explicit no-more-input signal is cell_health == false.
+            __syncthreads();
+            if (DOCA_GPUNETIO_VOLATILE(*exit_cond_d_cell) != ORDER_KERNEL_RUNNING)
+                break;
             continue;
         }
 
@@ -4261,7 +4356,7 @@ __global__ void __launch_bounds__(NUM_THREADS,NUM_CTAS_PER_SM) order_kernel_doca
         DOCA_GPUNETIO_VOLATILE(*rx_packets_dropped_count_cell)=rx_packets_dropped_count_sh;
         if constexpr (!ok_tb_enable)
         {
-            if(pcap_capture_enable)
+            if(pcap_capture_enable && pcap_buffer_index_cell != nullptr)
             {
                 DOCA_GPUNETIO_VOLATILE(*pcap_buffer_index_cell) = pcap_pkt_num_total % MAX_PKTS_PER_PCAP_BUFFER;
                 //printf("END PCAP OK for Cell %d F%dS%dS%d : pcap_pkt_num_total=%d\n",blockIdx.x,frameId,subframeId,slotId,pcap_pkt_num_total);
@@ -5823,7 +5918,9 @@ int launch_order_kernel_doca_single_srs(
 	uint32_t*              srs_prb_stride,
 	uint32_t**             srs_ordered_prbs,
     uint8_t*                srs_start_sym,
-	uint8_t num_order_cells
+	uint8_t num_order_cells,
+    CUgraphExec graph_exec,
+    CUgraphNode graph_node
     )
     {
 	int cudaBlocks = (num_order_cells); //# of Thread blocks should be twice the number of cells
@@ -5854,16 +5951,7 @@ int launch_order_kernel_doca_single_srs(
 	    &oran_max_srs_symbols, &srs_prb_stride, &srs_ordered_prbs, &srs_start_sym
 	};
 
-	CUresult cuResult = cuLaunchKernel(func,
-	    cudaBlocks, 1, 1,
-	    256, 1, 1,
-	    0, stream,
-	    args, nullptr);
-	CUDA_DRIVER_CHECK_NON_FATAL(cuResult);
-	if(cuResult != CUDA_SUCCESS)
-	    return -1;
-
-	return 0;
+	return launch_kernel_or_graph(func, cudaBlocks, 1, 1, 256, 1, 1, 0, args, stream, graph_exec, graph_node);
 }
 
 int launch_order_kernel_doca_single_subSlot(
@@ -5984,7 +6072,9 @@ int launch_order_kernel_doca_single_subSlot(
     uint8_t pcap_capture_enable,
     uint64_t pcap_capture_cell_bitmask,
     uint16_t max_pkt_size,
-    uint8_t srs_enable
+    uint8_t srs_enable,
+    CUgraphExec graph_exec,
+    CUgraphNode graph_node
     )
     {
 	int cudaBlocks = (num_order_cells); //# of Thread blocks should be twice the number of cells
@@ -6069,18 +6159,11 @@ int launch_order_kernel_doca_single_subSlot(
             &num_order_cells,
             /* PCAP Capture specific */
             &pcap_buffer, &pcap_buffer_ts, &pcap_buffer_index, &pcap_capture_enable, &pcap_capture_cell_bitmask,
-            /* Test bench values */
+            /* Test bench values — max_pkt_size is uint16_t (matches kernel; do not widen/narrow here) */
             &tb_fh_buf_null, &max_pkt_size, &rx_pkt_num_slot_null
         };
 
-        MemtraceDisableScope md;
-        CUresult cuResult = cuLaunchKernel(pp_func,
-            cudaBlocks, 1, 1,
-            pp_threads, 1, 1,
-            0, stream,
-            pp_args, nullptr);
-        CUDA_DRIVER_CHECK_NON_FATAL(cuResult);
-        if(cuResult != CUDA_SUCCESS)
+        if (launch_kernel_or_graph(pp_func, cudaBlocks, 1, 1, pp_threads, 1, 1, 0, pp_args, stream, graph_exec, graph_node) != 0)
             return -1;
     }
     else if(ul_order_kernel_mode == 1) {
@@ -6111,13 +6194,7 @@ int launch_order_kernel_doca_single_subSlot(
             &pcap_buffer, &pcap_buffer_ts, &pcap_buffer_index, &pcap_capture_enable, &pcap_capture_cell_bitmask, &max_pkt_size
         };
 
-        CUresult cuResult = cuLaunchKernel(func,
-            cudaBlocks * 2, 1, 1,
-            numThreads, 1, 1,
-            0, stream,
-            args, nullptr);
-        CUDA_DRIVER_CHECK_NON_FATAL(cuResult);
-        if(cuResult != CUDA_SUCCESS)
+        if (launch_kernel_or_graph(func, cudaBlocks * 2, 1, 1, numThreads, 1, 1, 0, args, stream, graph_exec, graph_node) != 0)
             return -1;
     }
     else {
@@ -6208,7 +6285,9 @@ int*                   prach_prb_x_symbol,
 int*                   prach_prb_x_symbol_x_antenna,
 uint32_t*              prach_prb_stride,
 uint32_t**             prach_ordered_prbs,
-uint8_t num_order_cells
+uint8_t num_order_cells,
+CUgraphExec graph_exec,
+CUgraphNode graph_node
 )
 {
 	int cudaBlocks = (num_order_cells); //# of Thread blocks should be equal to the num of cells
@@ -6240,16 +6319,7 @@ uint8_t num_order_cells
 	    &prach_b4_symbols_x_slot, &prach_prb_stride, &prach_ordered_prbs, &num_order_cells
 	};
 
-	CUresult cuResult = cuLaunchKernel(func,
-	    cudaBlocks, 1, 1,
-	    256, 1, 1,
-	    0, stream,
-	    args, nullptr);
-	CUDA_DRIVER_CHECK_NON_FATAL(cuResult);
-	if(cuResult != CUDA_SUCCESS)
-	    return -1;
-
-    return 0;
+	return launch_kernel_or_graph(func, cudaBlocks, 1, 1, 256, 1, 1, 0, args, stream, graph_exec, graph_node);
 }
 
 /* OLD VERSION */
@@ -7818,6 +7888,14 @@ void launch_receive_process_kernel_for_test_bench(
         uint32_t* pcap_buffer_index_null = nullptr;
         uint8_t pcap_capture_enable = 0;
         uint64_t pcap_capture_cell_bitmask = 0;
+        if(max_pkt_size > 0xFFFFu)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                       "max_pkt_size {} exceeds uint16_t range", max_pkt_size);
+            return;
+        }
+        // Pingpong kernel takes uint16_t max_pkt_size (launch API width).
+        uint16_t max_pkt_size_u16 = static_cast<uint16_t>(max_pkt_size);
 
         void* pp_args[] = {
             /* DOCA objects */
@@ -7848,7 +7926,7 @@ void launch_receive_process_kernel_for_test_bench(
             /* PCAP Capture specific */
             &pcap_buffer_null, &pcap_buffer_ts_null, &pcap_buffer_index_null, &pcap_capture_enable, &pcap_capture_cell_bitmask,
             /* Test bench values */
-            &tb_fh_buf, &max_pkt_size, &rx_pkt_num_slot
+            &tb_fh_buf, &max_pkt_size_u16, &rx_pkt_num_slot
         };
 
         MemtraceDisableScope md;
@@ -7904,6 +7982,881 @@ void launch_receive_process_kernel_for_test_bench(
 
 #include "cuda_driver_utils/cuda_kernel_utils.cuh"
 
+// Writes one ST9 message of the kernel's slot into the slot's 1/Ree tensor. Called by a whole
+// warp. Lanes stride over (PRB, subcarrier), so consecutive lanes write consecutive subcarriers.
+// The first report of a (layer, PRB) pair wins: a repeated report writes nothing.
+// Each (layer, PRB) pair that is new to the slot adds 1 to st9_prbs, and adds its 1/Ree to the
+// noise sum of the UE group (noise range) that holds the section. A message whose common header
+// cannot be decoded, or whose layer is not in the slot, adds 1 to dropped and writes nothing. A
+// section that cannot be decoded adds 1 to dropped and ends the message; the sections before it
+// stay written.
+__device__ __forceinline__ void ulpia_st9_write_warp(uint8_t* pkt, const int layer_idx,
+                                                     float* __restrict__ reeinv, const uint32_t n_layers,
+                                                     const uint32_t n_dmrs_syms, const float sinr_scale,
+                                                     const uint16_t carrier_num_prb, const uint32_t frame_bytes,
+                                                     uint32_t (*st9_bitmap)[ULPIA_ST9_PRB_BITMAP_WORDS],
+                                                     uint32_t* st9_prbs, uint32_t* dropped,
+                                                     const ulpia_st9_range* noise_ranges, const uint32_t n_noise_ranges,
+                                                     float* noise_sum, uint32_t* noise_pairs, const int laneId)
+{
+    const uint32_t n_sections = ulpia_st9_num_sections(pkt, frame_bytes);
+    if (n_sections == 0 || layer_idx < 0 || (uint32_t)layer_idx >= n_layers ||
+        (uint32_t)layer_idx >= ORDER_KERNEL_ULPIA_MAX_LAYERS)
+    {
+        if (laneId == 0)
+        {
+            atomicAdd(dropped, 1u);
+        }
+        return;
+    }
+    const uint32_t layer     = (uint32_t)layer_idx;
+    uint32_t       offset    = ULPIA_ST9_FIRST_SECTION_OFFSET;
+    uint32_t       new_pairs = 0;
+    for (uint32_t s = 0; s < n_sections; ++s)
+    {
+        ulpia_st9_section section{};
+        if (!ulpia_st9_read_section(pkt, offset, carrier_num_prb, frame_bytes, section))
+        {
+            // Every lane reads the same bytes, so all lanes stop here together.
+            if (laneId == 0)
+            {
+                atomicAdd(dropped, 1u);
+            }
+            break;
+        }
+        // Same on every lane: the whole warp reads the same section.
+        const int range = ulpia_st9_range_of(noise_ranges, n_noise_ranges, section.start_prb, section.num_prb, layer);
+        float    range_sum   = 0.0F;
+        uint32_t range_pairs = 0;
+        // 32 PRBs at a time. First each lane claims one PRB in the bitmap: only the first report of a
+        // (layer, PRB) writes 1/Ree, so a repeated report cannot change the tensor after the noise sum
+        // took the first value. Then the lanes write the claimed PRBs, consecutive lanes on
+        // consecutive subcarriers.
+        for (uint32_t base = 0; base < (uint32_t)section.num_prb; base += 32U)
+        {
+            const uint32_t i        = base + (uint32_t)laneId;
+            const uint32_t prb      = (uint32_t)section.start_prb + i;
+            bool           is_first = false;
+            if (i < (uint32_t)section.num_prb)
+            {
+                const uint32_t bit = 1u << (prb % 32U);
+                is_first           = (atomicOr(&st9_bitmap[layer][prb / 32U], bit) & bit) == 0;
+            }
+            const uint32_t first_mask = __ballot_sync(0xFFFFFFFFU, is_first);
+            if (is_first)
+            {
+                ++new_pairs;
+                range_sum += ulpia_st9_reeinv(
+                    ulpia_st9_sinr_value(pkt, section.sinr_offset + i * ORAN_CMSG_SECT9_SINR_UNCOMPRESSED_SIZE),
+                    sinr_scale);
+                ++range_pairs;
+            }
+            const uint32_t chunk_prbs = min(32U, (uint32_t)section.num_prb - base);
+            for (uint32_t idx = (uint32_t)laneId; idx < chunk_prbs * ULPIA_REEINV_SC_PER_PRB; idx += 32U)
+            {
+                const uint32_t off = idx / ULPIA_REEINV_SC_PER_PRB;
+                if (((first_mask >> off) & 1U) == 0)
+                {
+                    continue;
+                }
+                const uint32_t sc = idx % ULPIA_REEINV_SC_PER_PRB;
+                const uint32_t pi = base + off;
+                const float    value =
+                    ulpia_st9_reeinv(ulpia_st9_sinr_value(pkt, section.sinr_offset + pi * ORAN_CMSG_SECT9_SINR_UNCOMPRESSED_SIZE),
+                                     sinr_scale);
+                for (uint32_t h = 0; h < n_dmrs_syms; ++h)
+                {
+                    reeinv[ulpia_reeinv_index(sc, layer, (uint32_t)section.start_prb + pi, h, n_layers)] = value;
+                }
+            }
+        }
+        if (range >= 0)
+        {
+            for (int lane_mask = 16; lane_mask > 0; lane_mask >>= 1)
+            {
+                range_sum += __shfl_xor_sync(0xFFFFFFFFU, range_sum, lane_mask);
+                range_pairs += __shfl_xor_sync(0xFFFFFFFFU, range_pairs, lane_mask);
+            }
+            if (laneId == 0 && range_pairs != 0)
+            {
+                atomicAdd(&noise_sum[range], range_sum);
+                atomicAdd(&noise_pairs[range], range_pairs);
+            }
+        }
+        offset = section.next_offset;
+    }
+    if (new_pairs != 0)
+    {
+        atomicAdd(st9_prbs, new_pairs);
+    }
+}
+
+// Stores the per-UE values of one ST10 message of the kernel's slot. Called by lane 0 only: the
+// reports are few and variable in length. The first report of a UE in the slot is kept and adds 1
+// to st10_ues; a repeated report is ignored. A message or section that cannot be decoded, or a UE
+// index that is not below n_ues (the cell's PUSCH PDUs of the slot), adds 1 to dropped.
+__device__ __forceinline__ void ulpia_st10_store(uint8_t* pkt, const uint8_t layer_bits, const uint32_t frame_bytes,
+                                                 const uint32_t n_ues, ulpia_st10_ue_meas* __restrict__ st10_meas,
+                                                 uint32_t* st10_bitmap, uint32_t* st10_ues, uint32_t* dropped)
+{
+    const uint32_t n_sections = (ulpia_cplane_msg_end(pkt, frame_bytes) >= ULPIA_ST10_FIRST_SECTION_OFFSET)
+                                    ? oran_cmsg_get_number_of_sections(pkt) : 0U;
+    if (n_sections == 0)
+    {
+        atomicAdd(dropped, 1u);
+        return;
+    }
+    uint32_t offset = ULPIA_ST10_FIRST_SECTION_OFFSET;
+    for (uint32_t s = 0; s < n_sections; ++s)
+    {
+        uint32_t           ue_index    = 0;
+        uint32_t           next_offset = 0;
+        ulpia_st10_ue_meas meas{};
+        if (!ulpia_st10_read_section(pkt, offset, layer_bits, frame_bytes, ue_index, meas, next_offset))
+        {
+            atomicAdd(dropped, 1u);
+            return;
+        }
+        offset = next_offset;
+        // The UE index is the UE's ordinal among the cell's PUSCH PDUs, so a scheduled UE is below
+        // n_ues; a report for another index cannot complete the slot.
+        if (ue_index >= n_ues || ue_index >= ULPIA_ST10_MAX_UES)
+        {
+            atomicAdd(dropped, 1u);
+            continue;
+        }
+        // The bitmap picks one writer: the first report of a UE in the slot is kept and counts
+        // once, and a repeated report is ignored, so two warps never write the same record.
+        const uint32_t bit = 1u << (ue_index % 32U);
+        if ((atomicOr(&st10_bitmap[ue_index / 32U], bit) & bit) == 0)
+        {
+            st10_meas[ue_index] = meas;
+            atomicAdd(st10_ues, 1u);
+        }
+    }
+}
+
+// Per-cell counter pointers that order_kernel_doca_ulpia writes in its end-of-slot flush.
+// The kernel params are host memory (cuMemAllocHost), so each params-> read crosses PCIe. Thread 0
+// reads these pointers into shared memory at the kernel start, before the packets arrive, and not
+// one after another in the flush that PUSCH waits for.
+struct UlpiaFlushPtrs
+{
+    uint32_t* early_rx_packets;
+    uint32_t* on_time_rx_packets;
+    uint32_t* late_rx_packets;
+    uint32_t* rx_packets_count;
+    uint32_t* rx_bytes_count;
+    uint32_t* rx_packets_dropped_count;
+    uint32_t* next_slot_early_rx_packets;
+    uint32_t* next_slot_on_time_rx_packets;
+    uint32_t* next_slot_late_rx_packets;
+    uint32_t* next_slot_rx_packets_count;
+    uint32_t* next_slot_rx_bytes_count;
+};
+
+// ─── ULPI-A reorder kernel ────────────────────────────────────────────────────
+// Receives equalized UL layer IQ from a dedicated ULPI GPUDirect RXQ.
+//
+// Structured after order_kernel_doca_single_subSlot_pingpong, the non-SRS order kernel that
+// PUSCH, PUCCH and PRACH actually run on in this configuration (ul_order_kernel_mode: 0 selects
+// it; mode 1 selects the dual-CTA order_kernel_doca_single_subSlot). The loop shape, the three
+// semaphore cursors and the deferred release are the same as that kernel's; what is specific to
+// ULPI-A is the dedicated RXQ and semaphore, the layer-indexed eAxC map, the Ta4 window and the
+// PRB completion gate.
+//
+// ok_tb_enable=false: live DOCA path; ok_tb_enable=true: TB replay from fh_buf_ok_tb_slot.
+// ST9 of the slot is written to the slot's 1/Ree tensor; ST10 values are stored per UE.
+template <bool ok_tb_enable, int NUM_THREADS, int NUM_CTAS_PER_SM>
+__global__ void __launch_bounds__(NUM_THREADS, NUM_CTAS_PER_SM)
+order_kernel_doca_ulpia(orderKernelConfigParamsUlpia_t* params, int num_cells)
+{
+    int cell_idx = blockIdx.x;
+    if (cell_idx >= num_cells)
+    {
+        return;
+    }
+
+    if (!params->cell_health[cell_idx])
+    {
+        // Signal downstream so the slot does not stall — mirrors the PUSCH order kernel pattern.
+        if (threadIdx.x == 0)
+        {
+            DOCA_GPUNETIO_VOLATILE(*params->order_kernel_exit_cond_d[cell_idx]) = ORDER_KERNEL_EXIT_PRB;
+            DOCA_GPUNETIO_VOLATILE(*params->start_cuphy_d[cell_idx]) = 1;
+        }
+        return;
+    }
+
+    const int laneId = threadIdx.x % 32;
+    const int warpId = threadIdx.x / 32;
+    const int nwarps = blockDim.x / 32;
+
+    // Per-cell config dereferenced once into registers
+    uint32_t* exit_cond_d        = params->order_kernel_exit_cond_d[cell_idx];
+    uint32_t* start_cuphy_d      = params->start_cuphy_d[cell_idx];
+    uint32_t* last_sem_idx_rx_h  = params->last_sem_idx_rx_h[cell_idx];
+    uint32_t* last_sem_idx_ord_h = params->last_sem_idx_order_h[cell_idx];
+    struct doca_gpu_eth_rxq*        rxq = params->rxq_info_gpu[cell_idx];
+    struct doca_gpu_semaphore_gpu*  sem = params->sem_gpu[cell_idx];
+    uint16_t* eAxC_map           = params->ulpia_eAxC_map[cell_idx];
+    int       eAxC_num           = params->ulpia_eAxC_num[cell_idx];
+    uint8_t*  ulpia_buf          = params->ulpia_buffer[cell_idx];
+    uint32_t  expected_prbs      = params->expected_uplane_prbs[cell_idx];
+    uint64_t  ta4_min            = params->ta4_min_ns_ulpia[cell_idx];
+    uint64_t  ta4_max            = params->ta4_max_ns_ulpia[cell_idx];
+    uint64_t  slot_start         = params->slot_start[cell_idx];
+    uint64_t  slot_duration      = params->slot_duration[cell_idx];
+    int       comp_meth          = params->comp_meth[cell_idx];
+    int       bit_width          = params->bit_width[cell_idx];
+    float     beta               = params->beta[cell_idx];
+    // ulpia_prb_x_slot is the slot's scheduled PRB total. It is the completion-gate quantity
+    // (expected_uplane_prbs), not a buffer-geometry one, so it is deliberately not read here.
+    uint32_t  prb_stride         = params->ulpia_prb_stride[cell_idx];
+    uint64_t* ts_earliest_gdr    = params->rx_packets_ts_earliest[cell_idx];
+    uint64_t* ts_latest_gdr      = params->rx_packets_ts_latest[cell_idx];
+    uint64_t* last_timeout_err   = params->order_kernel_last_timeout_error_time[cell_idx];
+    ulpia_cplane_rx_counts* cplane_rx_out  = params->cplane_rx_counts[cell_idx];
+    ulpia_cplane_rx_counts* cplane_rx_next = params->next_slot_cplane_rx_counts[cell_idx];
+    // Only thread 0 writes and reads flush_sh, so no barrier is needed. Shared memory, not
+    // registers, so the receive loop keeps its register budget.
+    __shared__ UlpiaFlushPtrs flush_sh;
+    if (threadIdx.x == 0)
+    {
+        flush_sh.early_rx_packets             = params->early_rx_packets[cell_idx];
+        flush_sh.on_time_rx_packets           = params->on_time_rx_packets[cell_idx];
+        flush_sh.late_rx_packets              = params->late_rx_packets[cell_idx];
+        flush_sh.rx_packets_count             = params->rx_packets_count[cell_idx];
+        flush_sh.rx_bytes_count               = params->rx_bytes_count[cell_idx];
+        flush_sh.rx_packets_dropped_count     = params->rx_packets_dropped_count[cell_idx];
+        flush_sh.next_slot_early_rx_packets   = params->next_slot_early_rx_packets[cell_idx];
+        flush_sh.next_slot_on_time_rx_packets = params->next_slot_on_time_rx_packets[cell_idx];
+        flush_sh.next_slot_late_rx_packets    = params->next_slot_late_rx_packets[cell_idx];
+        flush_sh.next_slot_rx_packets_count   = params->next_slot_rx_packets_count[cell_idx];
+        flush_sh.next_slot_rx_bytes_count     = params->next_slot_rx_bytes_count[cell_idx];
+    }
+    float*         reeinv_ulpia         = params->reeinv_ulpia[cell_idx];
+    const uint32_t reeinv_n_layers    = params->reeinv_n_layers[cell_idx];
+    const uint32_t reeinv_n_dmrs_syms = params->reeinv_n_dmrs_syms[cell_idx];
+    const uint32_t expected_st9_prbs  = params->expected_st9_prbs[cell_idx];
+    const float    st9_sinr_scale     = params->st9_sinr_scale[cell_idx];
+    const uint16_t st9_carrier_prbs   = params->st9_carrier_num_prb[cell_idx];
+    const uint32_t rx_pkt_buf_bytes   = params->rx_pkt_buf_bytes;
+    ulpia_st10_ue_meas* st10_meas         = params->st10_meas[cell_idx];
+    const uint32_t expected_st10_ues  = params->expected_st10_ues[cell_idx];
+    const uint32_t noise_n_ranges     = min(params->noise_n_ranges[cell_idx], ULPIA_NOISE_MAX_RANGES);
+    float*         noise_var_grp      = params->noise_var_grp;
+    const uint8_t  ueid_layer_bits    = params->ueid_layer_bits[cell_idx];
+
+    const uint32_t timeout_no_pkt_ns    = params->timeout_no_pkt_ns[cell_idx];
+    const uint32_t timeout_first_pkt_ns = params->timeout_first_pkt_ns[cell_idx];
+    const uint32_t max_rx_pkts          = params->max_rx_pkts;
+    const uint32_t timeout_log_interval = params->timeout_log_interval_ns;
+    const uint8_t  log_enable           = params->timeout_log_enable;
+    const uint8_t  frameId              = params->frameId;
+    const uint8_t  subframeId           = params->subframeId;
+    const uint8_t  slotId               = params->slotId;
+    const uint16_t sem_order_num        = params->sem_order_num[cell_idx];
+
+    // Three cursors, seeded exactly as the ping-pong kernel seeds its own (all from the same
+    // host value): sem_idx_rx is where a receive stores its batch, sem_idx_ord is where this
+    // kernel consumes, and last_sem_idx_ord is where it releases. Marking an entry DONE frees
+    // its DOCA packet buffer, so the release cursor stops at the first batch belonging to a
+    // later slot and the kernel that owns those packets resumes from it.
+    int sem_idx_rx       = (int)(*last_sem_idx_rx_h);
+    int sem_idx_ord      = (int)(*last_sem_idx_ord_h);
+    int last_sem_idx_ord = (int)(*last_sem_idx_ord_h);
+
+    __shared__ uint32_t ulpia_ordered_prbs;
+    __shared__ uint32_t done_shared_sh;
+    __shared__ bool     sh_have_data_to_process;
+    __shared__ uint32_t rx_pkt_num;
+    __shared__ uint64_t rx_buf_idx;
+    __shared__ uint32_t early_sh, on_time_sh, late_sh;
+    __shared__ uint32_t rx_count_sh, rx_bytes_sh, dropped_sh;
+    __shared__ uint32_t next_slot_early_sh, next_slot_on_time_sh, next_slot_late_sh;
+    __shared__ uint32_t next_slot_rx_count_sh, next_slot_rx_bytes_sh;
+    __shared__ uint64_t ts_earliest_sh, ts_latest_sh;
+    __shared__ uint32_t st9_sh, st10_sh, next_slot_st9_sh, next_slot_st10_sh;
+    // ST9 coverage of the slot: one bit per (layer, PRB), so a repeated report counts once.
+    __shared__ uint32_t st9_prbs_sh;
+    __shared__ uint32_t st9_bitmap[ORDER_KERNEL_ULPIA_MAX_LAYERS][ULPIA_ST9_PRB_BITMAP_WORDS];
+    for (uint32_t w = threadIdx.x; w < ORDER_KERNEL_ULPIA_MAX_LAYERS * ULPIA_ST9_PRB_BITMAP_WORDS; w += blockDim.x)
+    {
+        st9_bitmap[w / ULPIA_ST9_PRB_BITMAP_WORDS][w % ULPIA_ST9_PRB_BITMAP_WORDS] = 0;
+    }
+    // ST10 of the slot: one bit per UE record, and the records start empty in every slot.
+    __shared__ uint32_t st10_ues_sh;
+    __shared__ uint32_t st10_ue_bitmap[ULPIA_ST10_UE_BITMAP_WORDS];
+    // The cell's UE groups and the sums of the 1/Ree values that their ST9 gave this slot.
+    __shared__ ulpia_st9_range noise_ranges_sh[ULPIA_NOISE_MAX_RANGES];
+    __shared__ float           noise_sum_sh[ULPIA_NOISE_MAX_RANGES];
+    __shared__ uint32_t        noise_pairs_sh[ULPIA_NOISE_MAX_RANGES];
+    for (uint32_t w = threadIdx.x; w < ULPIA_ST10_UE_BITMAP_WORDS; w += blockDim.x)
+    {
+        st10_ue_bitmap[w] = 0;
+    }
+    for (uint32_t r = threadIdx.x; r < noise_n_ranges; r += blockDim.x)
+    {
+        noise_ranges_sh[r] = params->noise_ranges[cell_idx][r];
+        noise_sum_sh[r]    = 0.0F;
+        noise_pairs_sh[r]  = 0;
+    }
+    if (st10_meas != nullptr)
+    {
+        for (uint32_t u = threadIdx.x; u < ULPIA_ST10_MAX_UES; u += blockDim.x)
+        {
+            st10_meas[u] = ulpia_st10_ue_meas{};
+        }
+    }
+
+    if (threadIdx.x == 0)
+    {
+        ulpia_ordered_prbs = 0;
+        done_shared_sh     = 1;
+        rx_pkt_num         = 0;
+        // Seed this slot's arrival counters from the PREVIOUS kernel's next-slot counters, as
+        // the ping-pong kernel does. Those packets arrived while the previous kernel was still
+        // resident, were scored by it as belonging to a later slot, and are this slot's. This
+        // kernel consumes them from the semaphore with record_packet_stats false, so it does
+        // not count them a second time -- it inherits the counts instead. Seeding from this
+        // cell's own early/on_time/late instead leaves those packets counted nowhere, which is
+        // what produced slots reporting total=208 of 224 while still passing the PRB gate.
+        early_sh    = DOCA_GPUNETIO_VOLATILE(*params->next_slot_early_rx_packets[cell_idx]);
+        on_time_sh  = DOCA_GPUNETIO_VOLATILE(*params->next_slot_on_time_rx_packets[cell_idx]);
+        late_sh     = DOCA_GPUNETIO_VOLATILE(*params->next_slot_late_rx_packets[cell_idx]);
+        rx_count_sh = DOCA_GPUNETIO_VOLATILE(*params->next_slot_rx_packets_count[cell_idx]);
+        rx_bytes_sh = DOCA_GPUNETIO_VOLATILE(*params->next_slot_rx_bytes_count[cell_idx]);
+        dropped_sh  = 0;
+        // This kernel's own next-slot counters start empty; the epilogue writes them back for
+        // the kernel that follows, so the parameters need no separate clearing here.
+        next_slot_early_sh    = 0;
+        next_slot_on_time_sh  = 0;
+        next_slot_late_sh     = 0;
+        next_slot_rx_count_sh = 0;
+        next_slot_rx_bytes_sh = 0;
+        ts_earliest_sh = 0xFFFFFFFFFFFFFFFFLLU;
+        ts_latest_sh   = 0;
+        // ST9/ST10 counts start the same way, but from the cell-owned carry: each UL slot runs on
+        // a different order entity, so an entity-owned value would not reach the next kernel.
+        st9_sh            = DOCA_GPUNETIO_VOLATILE(cplane_rx_next->st9);
+        st10_sh           = DOCA_GPUNETIO_VOLATILE(cplane_rx_next->st10);
+        next_slot_st9_sh  = 0;
+        next_slot_st10_sh = 0;
+        st9_prbs_sh       = 0;
+        st10_ues_sh       = 0;
+    }
+    __syncthreads();
+
+    const uint64_t timeout_ns   = 100000;
+    // A BLOCK-scope receive is a cooperative call across the whole CTA, so asking for fewer
+    // packets than there are threads under-uses it. Ping-pong applies the same clamp.
+    const uint32_t max_rx_pkts_blk = max(max_rx_pkts, blockDim.x);
+    unsigned long long kernel_start       = __globaltimer();
+    unsigned long long first_packet_start = 0;
+    unsigned long long current_time;
+    uint8_t  first_packet = 0;
+
+    // TB mode: pre-read total captured packet count
+    uint32_t tb_total_pkts = 0;
+    uint32_t tb_pkt_idx    = 0;
+    if constexpr (ok_tb_enable)
+    {
+        if (threadIdx.x == 0)
+        {
+            tb_total_pkts = DOCA_GPUNETIO_VOLATILE(*params->rx_pkt_num_slot[cell_idx]);
+        }
+        __syncthreads();
+    }
+
+    // Two-phase loop, in the same shape as order_kernel_doca_single_subSlot_pingpong: first
+    // drain every semaphore entry that is already READY, then issue exactly one receive. The
+    // drain poll is non-blocking, so a consume cursor pointing at an entry that is not READY
+    // yet falls through to the receive instead of spinning on it. The earlier ULPI-A shape
+    // interleaved the two in a single phase and blocked in the poll, which made the receive
+    // unreachable whenever the cursors were not already aligned.
+    //
+    // Packets left in semaphores by a previous invocation had their arrival statistics recorded
+    // by the kernel that received them, so they are not counted again here -- only their PRBs
+    // are ordered. Same rationale as the ping-pong kernel's flag of the same name. TB replay has
+    // no receive phase to flip it and every replayed packet is new to this kernel, so it starts
+    // true there.
+    bool record_packet_stats = ok_tb_enable;
+
+    // Breaks when *exit_cond_d != ORDER_KERNEL_RUNNING
+    while (1)
+    {
+        // Breaks when no more packet buffers are ready to process. This loop may process
+        // buffers stored in semaphores by a previous order kernel invocation.
+        while (1)
+        {
+            if (threadIdx.x == 0)
+            {
+                if constexpr (ok_tb_enable)
+                {
+                    // TB: replay one pre-captured packet per iteration.
+                    DOCA_GPUNETIO_VOLATILE(rx_pkt_num) = (tb_pkt_idx < tb_total_pkts) ? 1u : 0u;
+                    DOCA_GPUNETIO_VOLATILE(rx_buf_idx) = 0; // unused in TB
+                    // Replay exhausted. Every replayed packet has been drained by now, so the
+                    // ordered PRB count is final: only a complete slot may report EXIT_PRB. A
+                    // truncated capture, or packets rejected by the layer/bounds checks, ends as
+                    // a receive timeout, as the live path would, instead of a false pass.
+                    if (tb_pkt_idx >= tb_total_pkts)
+                    {
+                        DOCA_GPUNETIO_VOLATILE(*exit_cond_d) =
+                            ulpia_slot_complete(DOCA_GPUNETIO_VOLATILE(ulpia_ordered_prbs), expected_prbs,
+                                                DOCA_GPUNETIO_VOLATILE(st9_prbs_sh), expected_st9_prbs,
+                                                DOCA_GPUNETIO_VOLATILE(st10_ues_sh), expected_st10_ues)
+                                ? ORDER_KERNEL_EXIT_PRB
+                                : ORDER_KERNEL_EXIT_TIMEOUT_RX_PKT;
+                    }
+                    sh_have_data_to_process =
+                        (DOCA_GPUNETIO_VOLATILE(rx_pkt_num) > 0) &&
+                        DOCA_GPUNETIO_VOLATILE(*exit_cond_d) == ORDER_KERNEL_RUNNING;
+                }
+                else
+                {
+                    const doca_error_t ret = doca_gpu_dev_semaphore_get_packet_info_status(
+                        sem, sem_idx_ord, DOCA_GPU_SEMAPHORE_STATUS_READY, &rx_pkt_num, &rx_buf_idx);
+                    sh_have_data_to_process =
+                        (ret != DOCA_ERROR_NOT_FOUND) &&
+                        (DOCA_GPUNETIO_VOLATILE(rx_pkt_num) > 0) &&
+                        DOCA_GPUNETIO_VOLATILE(*exit_cond_d) == ORDER_KERNEL_RUNNING;
+                }
+            }
+
+            __syncthreads();
+
+            if (!sh_have_data_to_process)
+            {
+                break;
+            }
+
+            for (uint32_t pkt_idx = warpId; pkt_idx < DOCA_GPUNETIO_VOLATILE(rx_pkt_num); pkt_idx += nwarps)
+            {
+                uint8_t* pkt;
+                uint64_t rx_timestamp = 0;
+
+                if constexpr (ok_tb_enable)
+                    pkt = params->fh_buf_ok_tb_slot[cell_idx] + (tb_pkt_idx + pkt_idx) * params->max_pkt_size;
+                else
+                {
+                    pkt          = (uint8_t*)doca_gpu_dev_eth_rxq_get_pkt_addr(rxq, rx_buf_idx + pkt_idx);
+                    rx_timestamp = doca_gpu_dev_eth_rxq_get_pkt_ts(rxq, rx_buf_idx + pkt_idx);
+                }
+
+                uint8_t frameId_pkt    = oran_umsg_get_frame_id(pkt);
+                uint8_t subframeId_pkt = oran_umsg_get_subframe_id(pkt);
+                uint8_t slotId_pkt     = oran_umsg_get_slot_id(pkt);
+                int32_t full_slot_diff = calculate_slot_difference(frameId, frameId_pkt,
+                                                                   subframeId, subframeId_pkt,
+                                                                   slotId, slotId_pkt);
+
+                // The O-RU's ST9/ST10 come into this queue on the same eAxCs as the U-plane, and
+                // their common header holds frame, subframe and slot at the same offsets. Count
+                // them and skip them: the U-plane path below would read their bytes as IQ. Every
+                // lane of the warp sees the same packet, so the branch is warp-uniform.
+                const ulpia_rx_msg_kind msg_kind = ulpia_classify_rx_msg(pkt);
+                if (msg_kind != ulpia_rx_msg_kind::uplane)
+                {
+                    if (laneId == 0)
+                    {
+                        const ulpia_cplane_rx_counter counter = ulpia_cplane_rx_counter_for(msg_kind, full_slot_diff);
+                        if (record_packet_stats)
+                        {
+                            switch (counter)
+                            {
+                            case ulpia_cplane_rx_counter::st9:            atomicAdd(&st9_sh, 1u);            break;
+                            case ulpia_cplane_rx_counter::st10:           atomicAdd(&st10_sh, 1u);           break;
+                            case ulpia_cplane_rx_counter::next_slot_st9:  atomicAdd(&next_slot_st9_sh, 1u);  break;
+                            case ulpia_cplane_rx_counter::next_slot_st10: atomicAdd(&next_slot_st10_sh, 1u); break;
+                            case ulpia_cplane_rx_counter::dropped:        atomicAdd(&dropped_sh, 1u);        break;
+                            }
+                        }
+                        // A later slot's ST9/ST10 freeze the release cursor, as a later slot's
+                        // U-plane does below: the kernel of that slot must still find this batch.
+                        if (ulpia_cplane_rx_is_later_slot(counter))
+                        {
+                            atomicCAS(&done_shared_sh, 1u, 0u);
+                        }
+                    }
+                    // Decode the slot's own ST9, also when a previous kernel received it
+                    // (record_packet_stats false): this kernel owns the slot's 1/Ree tensor.
+                    if (msg_kind == ulpia_rx_msg_kind::st9 && full_slot_diff == 0 && reeinv_ulpia != nullptr)
+                    {
+                        const int st9_layer = get_eaxc_index_signed(eAxC_map, eAxC_num, oran_umsg_get_flowid(pkt));
+                        ulpia_st9_write_warp(pkt, st9_layer, reeinv_ulpia, reeinv_n_layers, reeinv_n_dmrs_syms,
+                                             st9_sinr_scale, st9_carrier_prbs, rx_pkt_buf_bytes, st9_bitmap,
+                                             &st9_prbs_sh, &dropped_sh, noise_ranges_sh, noise_n_ranges,
+                                             noise_sum_sh, noise_pairs_sh, laneId);
+                    }
+                    if (msg_kind == ulpia_rx_msg_kind::st10 && full_slot_diff == 0 && st10_meas != nullptr && laneId == 0)
+                    {
+                        ulpia_st10_store(pkt, ueid_layer_bits, rx_pkt_buf_bytes, expected_st10_ues, st10_meas,
+                                         st10_ue_bitmap, &st10_ues_sh, &dropped_sh);
+                    }
+                    continue;
+                }
+
+                uint8_t  symbol_id  = oran_umsg_get_symbol_id(pkt);
+                uint64_t sym_offset = (slot_duration * symbol_id) / ORAN_MAX_SYMBOLS;
+
+                if (laneId == 0 && record_packet_stats)
+                {
+                    // Wire bytes for this packet, matching how ping-pong and the SRS kernel
+                    // account them (ORAN_ETH_HDR_SIZE + eCPRI payload).
+                    const uint32_t pkt_bytes =
+                        (uint32_t)ORAN_ETH_HDR_SIZE + (uint32_t)oran_umsg_get_ecpri_payload(pkt);
+
+                    if (full_slot_diff == 0)
+                    {
+                        uint64_t pkt_early = slot_start + ta4_min + sym_offset;
+                        uint64_t pkt_late  = slot_start + ta4_max + sym_offset;
+                        if (rx_timestamp < pkt_early)
+                        {
+                            atomicAdd(&early_sh, 1u);
+                        }
+                        else if (rx_timestamp > pkt_late)
+                        {
+                            atomicAdd(&late_sh, 1u);
+                        }
+                        else
+                        {
+                            atomicAdd(&on_time_sh, 1u);
+                        }
+                        atomicMin((unsigned long long*)&ts_earliest_sh, (unsigned long long)rx_timestamp);
+                        atomicMax((unsigned long long*)&ts_latest_sh,   (unsigned long long)rx_timestamp);
+                        atomicAdd(&rx_count_sh, 1u);
+                        atomicAdd(&rx_bytes_sh, pkt_bytes);
+                    }
+                    else if (full_slot_diff > 0)
+                    {
+                        uint64_t pkt_early = slot_start + slot_duration + ta4_min + sym_offset;
+                        uint64_t pkt_late  = slot_start + slot_duration + ta4_max + sym_offset;
+                        if (rx_timestamp < pkt_early)
+                        {
+                            atomicAdd(&next_slot_early_sh, 1u);
+                        }
+                        else if (rx_timestamp > pkt_late)
+                        {
+                            atomicAdd(&next_slot_late_sh, 1u);
+                        }
+                        else
+                        {
+                            atomicAdd(&next_slot_on_time_sh, 1u);
+                        }
+                        atomicAdd(&next_slot_rx_count_sh, 1u);
+                        atomicAdd(&next_slot_rx_bytes_sh, pkt_bytes);
+                    }
+                    else
+                    {
+                        atomicAdd(&dropped_sh, 1u);
+                    }
+                }
+
+                // This batch carries a later slot's packets, so freeze the release cursor:
+                // the kernel that owns them must find their semaphore entry still READY and
+                // their DOCA buffer intact. Ungated by record_packet_stats -- it is a control
+                // decision, not a statistic -- exactly as in the ping-pong kernel.
+                if (full_slot_diff > 0 && laneId == 0)
+                {
+                    atomicCAS(&done_shared_sh, 1u, 0u);
+                }
+
+                if (full_slot_diff == 0)
+                {
+                    // Layer-indexed ordering: [layer][sym][prb]
+                    uint16_t eaxc_id   = oran_umsg_get_flowid(pkt);
+                    int      layer_idx = get_eaxc_index_signed(eAxC_map, eAxC_num, eaxc_id);
+                    // Two different bounds: eAxC_num is how many entries the map holds (capped
+                    // at MAX_AP_PER_SLOT_SRS when it is built), while ulpia_buf was allocated
+                    // with a layer extent of ORDER_KERNEL_ULPIA_MAX_LAYERS. A profile whose flat eAxC
+                    // list is longer than that -- ulpi_default is 4 groups x 8 = 32 --
+                    // -- yields a layer_idx past the end of the buffer for a perfectly
+                    // well-formed packet, so check the layer extent too.
+                    if (layer_idx < 0 || layer_idx >= (int)ORDER_KERNEL_ULPIA_MAX_LAYERS)
+                    {
+                        // Unknown eAxC from O-RU, or an eAxC that maps past the buffer's layer
+                        // extent — discard; do not index into ulpia_buf.
+                        if (laneId == 0)
+                        {
+                            atomicAdd(&dropped_sh, 1u);
+                        }
+                    }
+                    else
+                    {
+                        uint16_t numPrb = oran_umsg_get_num_prb(pkt);
+                        // O-RAN: numPrb==0 means the full bandwidth; clamp to ORAN_MAX_PRB_X_SLOT
+                        // so the bounds check below can reject it if prb_x_slot < ORAN_MAX_PRB_X_SLOT.
+                        if (numPrb == 0)
+                        {
+                            numPrb = ORAN_MAX_PRB_X_SLOT;
+                        }
+
+                        uint16_t startPrb = (uint16_t)oran_umsg_get_start_prb(pkt);
+
+                        // CWE-787: discard packets whose untrusted symbolId/startPrb/numPrb would
+                        // index past the ULPI-A buffer.
+                        if (ul_oran_offset_in_bounds(pkt, (uint32_t)startPrb, (uint32_t)numPrb,
+                                                     ORAN_PUSCH_SYMBOLS_X_SLOT, (uint32_t)prb_stride))
+                        {
+                            // ORAN_IQ_HDR_SZ only, exactly as the legacy PUSCH path does. Under BFP
+                            // every PRB carries its own 1-byte exponent and decompress_scale_blockFP
+                            // expects to start *on* the first PRB's exponent, so adding the section
+                            // compression header here skips it and the decompressor reads each PRB's
+                            // mantissa bytes as an exponent — producing values quantised to a single
+                            // LSB (~1/128) instead of the real constellation.
+                            uint8_t* pkt_iq = pkt + ORAN_IQ_HDR_SZ;
+                            // Offset into [layer][sym][prb]. Argument order is
+                            // (pkt, flow_index, symbols_x_slot, prbs_per_symbol, prb_size), matching
+                            // the legacy PUSCH call which passes
+                            // (pusch_symbols_x_slot, pusch_prb_x_port_x_symbol, DEFAULT_PRB_STRIDE).
+                            // prb_stride holds PRBs per symbol (ORAN_MAX_PRB, matching the value the
+                            // ULPI-A buffer was allocated with) despite its name; prb_x_slot is
+                            // the slot's scheduled PRB total and is a completion-gate quantity, not a
+                            // geometry one, so it must not appear here. prb_size is the *decompressed*
+                            // __half PRB in bytes (12 RE x 2 x 2 = 48), independent of the 9-bit wire
+                            // width, because decompress_scale_blockFP writes __half into this buffer.
+                            uint8_t* dst = ulpia_buf + oran_get_offset_from_hdr(pkt, layer_idx,
+                                                                                 ORAN_PUSCH_SYMBOLS_X_SLOT,
+                                                                                 (int)prb_stride,
+                                                                                 (int)DEFAULT_PRB_STRIDE);
+
+                            if (comp_meth == (int)aerial_fh::UserDataCompressionMethod::BLOCK_FLOATING_POINT)
+                            {
+                                decompress_scale_blockFP<false>((unsigned char*)pkt_iq, (__half*)dst, beta, numPrb, bit_width, laneId, 32);
+                            }
+                            else
+                            {
+                                decompress_scale_fixed<false>(pkt_iq, (__half*)dst, beta, numPrb, bit_width, laneId, 32);
+                            }
+
+                            if (laneId == 0)
+                            {
+                                atomicAdd(&ulpia_ordered_prbs, (uint32_t)numPrb);
+                            }
+                        }
+                        else if (laneId == 0)
+                        {
+                            // Bounds-rejected: its PRBs never reach ulpia_ordered_prbs, so the slot
+                            // can receive every packet and still miss the completion gate.
+                            atomicAdd(&dropped_sh, 1u);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            // ── AND-gate: all U-Plane PRBs ordered, the slot's ST9 written and ST10 stored ──
+            // Only raises exit_cond; the drain predicate above ends this loop on its next
+            // iteration, exactly as the ping-pong kernel does. Breaking out here instead would
+            // skip the release below and leave the batch just consumed unreleased.
+            if (threadIdx.x == 0 &&
+                ulpia_slot_complete(DOCA_GPUNETIO_VOLATILE(ulpia_ordered_prbs), expected_prbs,
+                                    DOCA_GPUNETIO_VOLATILE(st9_prbs_sh), expected_st9_prbs,
+                                    DOCA_GPUNETIO_VOLATILE(st10_ues_sh), expected_st10_ues))
+            {
+                atomicCAS(exit_cond_d, ORDER_KERNEL_RUNNING, ORDER_KERNEL_EXIT_PRB);
+            }
+
+            // ── Semaphore: release ───────────────────────────────────
+            // The consume cursor always advances; the release cursor advances only while
+            // done_shared_sh is set, so it stops at the first batch carrying a later slot's
+            // packets. Releasing that batch would free its DOCA buffer before the kernel that
+            // owns those packets has read them.
+            if constexpr (!ok_tb_enable)
+            {
+                if (threadIdx.x == 0 && DOCA_GPUNETIO_VOLATILE(done_shared_sh) == 1)
+                {
+                    doca_gpu_dev_semaphore_set_status(sem, last_sem_idx_ord, DOCA_GPU_SEMAPHORE_STATUS_DONE);
+                    last_sem_idx_ord = (last_sem_idx_ord + 1) & (sem_order_num - 1);
+                }
+                sem_idx_ord = (sem_idx_ord + 1) & (sem_order_num - 1);
+            }
+            else
+            {
+                tb_pkt_idx += DOCA_GPUNETIO_VOLATILE(rx_pkt_num);
+            }
+
+            __syncthreads();
+        }
+
+        // ── Timeouts (thread 0 only) ─────────────────────────────────
+        if (threadIdx.x == 0)
+        {
+            current_time = __globaltimer();
+
+            if (first_packet && (current_time - first_packet_start) > (unsigned long long)timeout_first_pkt_ns)
+            {
+                if (log_enable && (current_time - DOCA_GPUNETIO_VOLATILE(*last_timeout_err)) > (unsigned long long)timeout_log_interval)
+                {
+                    printf("%d Cell %d ULPI-A order kernel sem_idx_rx %d last_sem_idx_rx %d sem_idx_order %d "
+                           "last_sem_idx_order %d ULPI-A PRBs %d/%d. Packet receive timeout after %d ns "
+                           "F%dS%dS%d done = %d current_time=%llu,last_timeout_log_time=%llu\n",
+                           __LINE__, cell_idx, sem_idx_rx, (int)DOCA_GPUNETIO_VOLATILE(*last_sem_idx_rx_h),
+                           sem_idx_ord, last_sem_idx_ord,
+                           (int)DOCA_GPUNETIO_VOLATILE(ulpia_ordered_prbs), (int)expected_prbs,
+                           timeout_first_pkt_ns, frameId, subframeId, slotId,
+                           DOCA_GPUNETIO_VOLATILE(done_shared_sh),
+                           current_time, DOCA_GPUNETIO_VOLATILE(*last_timeout_err));
+                    DOCA_GPUNETIO_VOLATILE(*last_timeout_err) = current_time;
+                }
+                atomicCAS(exit_cond_d, ORDER_KERNEL_RUNNING, ORDER_KERNEL_EXIT_TIMEOUT_RX_PKT);
+            }
+            else if (!first_packet && (current_time - kernel_start) > (unsigned long long)timeout_no_pkt_ns)
+            {
+                if (log_enable && (current_time - DOCA_GPUNETIO_VOLATILE(*last_timeout_err)) > (unsigned long long)timeout_log_interval)
+                {
+                    printf("%d Cell %d ULPI-A order kernel sem_idx_rx %d last_sem_idx_rx %d sem_idx_order %d "
+                           "last_sem_idx_order %d ULPI-A PRBs %d/%d. No packet received timeout after %d ns "
+                           "F%dS%dS%d done = %d current_time=%llu,last_timeout_log_time=%llu\n",
+                           __LINE__, cell_idx, sem_idx_rx, (int)DOCA_GPUNETIO_VOLATILE(*last_sem_idx_rx_h),
+                           sem_idx_ord, last_sem_idx_ord,
+                           (int)DOCA_GPUNETIO_VOLATILE(ulpia_ordered_prbs), (int)expected_prbs,
+                           timeout_no_pkt_ns, frameId, subframeId, slotId,
+                           DOCA_GPUNETIO_VOLATILE(done_shared_sh),
+                           current_time, DOCA_GPUNETIO_VOLATILE(*last_timeout_err));
+                    DOCA_GPUNETIO_VOLATILE(*last_timeout_err) = current_time;
+                }
+                atomicCAS(exit_cond_d, ORDER_KERNEL_RUNNING, ORDER_KERNEL_EXIT_TIMEOUT_NO_PKT);
+            }
+
+            DOCA_GPUNETIO_VOLATILE(rx_pkt_num) = 0;
+        }
+
+        __syncthreads();
+
+        if (DOCA_GPUNETIO_VOLATILE(*exit_cond_d) != ORDER_KERNEL_RUNNING)
+        {
+            break;
+        }
+
+        __syncthreads();
+
+        // ── Receive: whole block, EXEC_SCOPE_BLOCK ───────────────────
+        // Issued from every thread with BLOCK scope, as in the ping-pong kernel. Issuing it
+        // from thread 0 with EXEC_SCOPE_THREAD drains far fewer completion entries per call,
+        // so the RX queue backs up and later receives keep returning the queue head.
+        //
+        // out_attr is nullptr and RX_ATTR_NONE is used, again as in ping-pong: per-packet
+        // timestamps are read in the drain phase via doca_gpu_dev_eth_rxq_get_pkt_ts() keyed
+        // on the packet index. A shared out_attr[] array cannot be used because the drain
+        // poll reads whichever entry the consume cursor points at, which is not necessarily
+        // the batch this receive just filled -- timestamps would be attributed to the wrong
+        // packets.
+        if constexpr (!ok_tb_enable)
+        {
+            doca_error_t rret = doca_gpu_dev_eth_rxq_recv<DOCA_GPUNETIO_ETH_EXEC_SCOPE_BLOCK,
+                                                          DOCA_GPUNETIO_ETH_MCST_DISABLED,
+                                                          DOCA_GPUNETIO_ETH_NIC_HANDLER_AUTO,
+                                                          DOCA_GPUNETIO_ETH_RX_ATTR_NONE>(
+                rxq, max_rx_pkts_blk, timeout_ns, &rx_buf_idx, &rx_pkt_num, nullptr);
+
+            __syncthreads();
+
+            if (threadIdx.x == 0)
+            {
+                if (rret != DOCA_SUCCESS)
+                {
+                    doca_gpu_dev_semaphore_set_status(sem, sem_idx_rx, DOCA_GPU_SEMAPHORE_STATUS_ERROR);
+                    atomicCAS(exit_cond_d, ORDER_KERNEL_RUNNING, ORDER_KERNEL_EXIT_ERROR_LEGACY);
+                }
+                else if (DOCA_GPUNETIO_VOLATILE(rx_pkt_num) > 0)
+                {
+                    if (!first_packet)
+                    {
+                        first_packet       = 1;
+                        first_packet_start = __globaltimer();
+                    }
+                    doca_gpu_dev_semaphore_set_packet_info(sem, sem_idx_rx,
+                        DOCA_GPU_SEMAPHORE_STATUS_READY, rx_pkt_num, rx_buf_idx);
+                }
+            }
+
+            __threadfence();
+            __syncthreads();
+
+            if (DOCA_GPUNETIO_VOLATILE(rx_pkt_num) == 0)
+            {
+                continue;
+            }
+
+            // Newly received packets: record their arrival statistics when the drain phase
+            // reaches them.
+            record_packet_stats = true;
+            sem_idx_rx = (sem_idx_rx + 1) & (sem_order_num - 1);
+        }
+
+        __syncthreads();
+    }
+
+    // ── Post-EQ noise per UE group ──────────────────────────────────────
+    // From the cell's ST9 values, for cuPHY's UCI DTX gate and the PE noise report. The sums are
+    // complete: the loop leaves only after the barrier that follows the last decode. A slot that did
+    // not complete gives no value, as its ST9 may be partial.
+    if (noise_var_grp != nullptr)
+    {
+        const bool complete = (DOCA_GPUNETIO_VOLATILE(*exit_cond_d) == ORDER_KERNEL_EXIT_PRB);
+        for (uint32_t r = threadIdx.x; r < noise_n_ranges; r += blockDim.x)
+        {
+            noise_var_grp[noise_ranges_sh[r].ue_grp_idx] =
+                complete ? ulpia_post_eq_noise_var(noise_pairs_sh[r], noise_sum_sh[r]) : 0.0F;
+        }
+    }
+    // Every noise write ends before thread 0 sets start_cuphy_d below.
+    __syncthreads();
+
+    // ── Flush stats to GDR ──────────────────────────────────────────────
+    if (threadIdx.x == 0)
+    {
+        DOCA_GPUNETIO_VOLATILE(*start_cuphy_d) = 1;
+        DOCA_GPUNETIO_VOLATILE(*flush_sh.early_rx_packets)   = early_sh;
+        DOCA_GPUNETIO_VOLATILE(*flush_sh.on_time_rx_packets) = on_time_sh;
+        DOCA_GPUNETIO_VOLATILE(*flush_sh.late_rx_packets)    = late_sh;
+        DOCA_GPUNETIO_VOLATILE(*flush_sh.rx_packets_count)   = rx_count_sh;
+        DOCA_GPUNETIO_VOLATILE(*flush_sh.rx_bytes_count)     = rx_bytes_sh;
+        DOCA_GPUNETIO_VOLATILE(*flush_sh.rx_packets_dropped_count) += dropped_sh;
+        DOCA_GPUNETIO_VOLATILE(*flush_sh.next_slot_early_rx_packets)   = next_slot_early_sh;
+        DOCA_GPUNETIO_VOLATILE(*flush_sh.next_slot_on_time_rx_packets) = next_slot_on_time_sh;
+        DOCA_GPUNETIO_VOLATILE(*flush_sh.next_slot_late_rx_packets)    = next_slot_late_sh;
+        DOCA_GPUNETIO_VOLATILE(*flush_sh.next_slot_rx_packets_count)   = next_slot_rx_count_sh;
+        DOCA_GPUNETIO_VOLATILE(*flush_sh.next_slot_rx_bytes_count)     = next_slot_rx_bytes_sh;
+        DOCA_GPUNETIO_VOLATILE(cplane_rx_out->st9)   = st9_sh;
+        DOCA_GPUNETIO_VOLATILE(cplane_rx_out->st10)  = st10_sh;
+        DOCA_GPUNETIO_VOLATILE(cplane_rx_out->st9_prbs) = st9_prbs_sh;
+        DOCA_GPUNETIO_VOLATILE(cplane_rx_out->st10_ues) = st10_ues_sh;
+        DOCA_GPUNETIO_VOLATILE(cplane_rx_next->st9)  = next_slot_st9_sh;
+        DOCA_GPUNETIO_VOLATILE(cplane_rx_next->st10) = next_slot_st10_sh;
+        // Persist the receive cursor and the RELEASE cursor, as the ping-pong kernel does. The
+        // release cursor is the first entry this kernel did not mark DONE, so the next launch
+        // resumes on the batch whose packets belong to it and re-reads nothing it already owns.
+        DOCA_GPUNETIO_VOLATILE(*last_sem_idx_rx_h)  = (uint32_t)sem_idx_rx;
+        DOCA_GPUNETIO_VOLATILE(*last_sem_idx_ord_h) = (uint32_t)last_sem_idx_ord;
+        if (ts_earliest_sh != 0xFFFFFFFFFFFFFFFFLLU)
+        {
+            DOCA_GPUNETIO_VOLATILE(*ts_earliest_gdr) = ts_earliest_sh;
+        }
+        DOCA_GPUNETIO_VOLATILE(*ts_latest_gdr) = ts_latest_sh;
+    }
+}
+
+int launch_order_kernel_doca_ulpia(
+    CUfunction      func,
+    cudaStream_t    stream,
+    orderKernelConfigParamsUlpia_t* params,
+    int             num_cells)
+{
+    void* args[] = { &params, &num_cells };
+
+    CUresult cuResult = cuLaunchKernel(func,
+        num_cells, 1, 1,
+        ORDER_KERNEL_PINGPONG_NUM_THREADS, 1, 1,
+        0, stream,
+        args, nullptr);
+    CUDA_DRIVER_CHECK_NON_FATAL(cuResult);
+    return (cuResult == CUDA_SUCCESS) ? 0 : -1;
+}
+
 bool init_order_kernel_functions(OrderKernelFunctions& funcs)
 {
     bool ok = true;
@@ -7939,6 +8892,14 @@ bool init_order_kernel_functions(OrderKernelFunctions& funcs)
 
     ok &= resolve_kernel_func<TAG>(&funcs.order_kernel_printf_warmup,
         reinterpret_cast<void*>(order_kernel_printf_warmup), "order_kernel_printf_warmup");
+
+    // ULPI-A kernel instantiations: <ok_tb_enable, threads, ctas>
+    ok &= resolve_kernel_func<TAG>(&funcs.ulpia,
+        reinterpret_cast<void*>(&order_kernel_doca_ulpia<false, ORDER_KERNEL_PINGPONG_NUM_THREADS, 2>),
+        "ulpia<false,THREADS,2>");
+    ok &= resolve_kernel_func<TAG>(&funcs.tb_ulpia,
+        reinterpret_cast<void*>(&order_kernel_doca_ulpia<true, ORDER_KERNEL_PINGPONG_NUM_THREADS, 2>),
+        "ulpia<true,THREADS,2>");
 
     return ok;
 }

@@ -480,13 +480,16 @@ function [srsUeDescriptors, srsUeGroupDescriptors, nComputeBlocks, computeBlockD
                     combSize_check             = (srsUeDescriptors(ueIdx + 1).combSize                 == srsUeDescriptors(firstUeInBlockIdx + 1).combSize);
                     combOffset_check           = (srsUeDescriptors(ueIdx + 1).combOffsets(combIdx + 1) == srsUeDescriptors(firstUeInBlockIdx + 1).combOffsets(firstUeInBlockCombIdx + 1));
                     prgSize_check              = (srsUeDescriptors(ueIdx + 1).prgSize                  == srsUeDescriptors(firstUeInBlockIdx + 1).prgSize);
-                    u_check                    = not(logical(sum(srsUeDescriptors(ueIdx + 1).u - srsUeDescriptors(firstUeInBlockIdx + 1).u)));
-                    q_check                    = not(logical(sum(srsUeDescriptors(ueIdx + 1).q - srsUeDescriptors(firstUeInBlockIdx + 1).q)));
-                    if(nPrbsPerHop_check && ueStartSrsSym_check && hopStartPrb_check && nRepPerHop_check && u_check && q_check && alphaCommon_check && n_SRS_cs_max_check && lowPaprTableIdx_check && lowPaprPrime_check && combSize_check && combOffset_check && prgSize_check)
+                    u_check                    = isequal(srsUeDescriptors(ueIdx + 1).u, srsUeDescriptors(firstUeInBlockIdx + 1).u);
+                    q_check                    = isequal(srsUeDescriptors(ueIdx + 1).q, srsUeDescriptors(firstUeInBlockIdx + 1).q);
+                    hopSymIdxs_check           = isequal(srsUeDescriptors(ueIdx + 1).repSymIdxs(:, hopIdx + 1), srsUeDescriptors(firstUeInBlockIdx + 1).repSymIdxs(:, firstUeInBlockHopIdx + 1));
+                    nAntPorts_check            = (srsUeGroupDescriptors(ueGroupIdx + 1).nAntPorts + nPortsPerComb <= srsUeDescriptors(ueIdx + 1).n_SRS_cs_max);
+                    if(nPrbsPerHop_check && ueStartSrsSym_check && hopStartPrb_check && nRepPerHop_check && hopSymIdxs_check && u_check && q_check && alphaCommon_check && n_SRS_cs_max_check && lowPaprTableIdx_check && lowPaprPrime_check && combSize_check && combOffset_check && prgSize_check && nAntPorts_check)
                         srsUeGroupDescriptors(ueGroupIdx + 1).ueIdxs      = [srsUeGroupDescriptors(ueGroupIdx + 1).ueIdxs ueIdx];
                         srsUeGroupDescriptors(ueGroupIdx + 1).ueCombIdxs  = [srsUeGroupDescriptors(ueGroupIdx + 1).ueCombIdxs combIdx];
                         srsUeGroupDescriptors(ueGroupIdx + 1).nUes        = srsUeGroupDescriptors(ueGroupIdx + 1).nUes + 1;
                         srsUeGroupDescriptors(ueGroupIdx + 1).ueHopIdxs   = [srsUeGroupDescriptors(ueGroupIdx + 1).ueHopIdxs hopIdx];
+                        srsUeGroupDescriptors(ueGroupIdx + 1).ueRepMasks  = [srsUeGroupDescriptors(ueGroupIdx + 1).ueRepMasks (2^srsUeDescriptors(ueIdx + 1).nRepPerHop(hopIdx + 1) - 1)];
                         srsUeGroupDescriptors(ueGroupIdx + 1).nAntPorts   = srsUeGroupDescriptors(ueGroupIdx + 1).nAntPorts + nPortsPerComb;
                         newUeGroupFlag = 0;
                         break;
@@ -498,12 +501,54 @@ function [srsUeDescriptors, srsUeGroupDescriptors, nComputeBlocks, computeBlockD
                     srsUeGroupDescriptors(nUeGroups + 1).ueIdxs        = ueIdx;
                     srsUeGroupDescriptors(nUeGroups + 1).ueCombIdxs    = combIdx;
                     srsUeGroupDescriptors(nUeGroups + 1).ueHopIdxs     = hopIdx;
+                    srsUeGroupDescriptors(nUeGroups + 1).ueRepMasks    = 2^srsUeDescriptors(ueIdx + 1).nRepPerHop(hopIdx + 1) - 1;
                     srsUeGroupDescriptors(nUeGroups + 1).nUes          = 1;
+                    srsUeGroupDescriptors(nUeGroups + 1).nInterfUes    = 0;
                     srsUeGroupDescriptors(nUeGroups + 1).nAntPorts     = nPortsPerComb;
                     nUeGroups = nUeGroups + 1;
                 end
             end
         end
+    end
+
+    % UEs that share only some symbols with a group (e.g. a different symbol count) are in another
+    % group. Add them to the group as interfering UEs so its blocks estimate and subtract their
+    % signal instead of counting it as noise. Each UE is still reported by its own group only.
+    for ueGroupIdx = 0 : (nUeGroups - 1)
+        grp     = srsUeGroupDescriptors(ueGroupIdx + 1);
+        grpUe   = srsUeDescriptors(grp.ueIdxs(1) + 1);
+        grpHop  = grp.ueHopIdxs(1);
+        grpComb = grp.ueCombIdxs(1);
+
+        for otherGroupIdx = 0 : (nUeGroups - 1)
+            if(otherGroupIdx == ueGroupIdx)
+                continue;
+            end
+            other = srsUeGroupDescriptors(otherGroupIdx + 1);
+            for i = 0 : (other.nUes - 1)
+                ueIdx   = other.ueIdxs(i + 1);
+                hopIdx  = other.ueHopIdxs(i + 1);
+                combIdx = other.ueCombIdxs(i + 1);
+                ue      = srsUeDescriptors(ueIdx + 1);
+
+                repMask = srsInterfRepMask(grpUe, grpHop, grpComb, ue, hopIdx, combIdx);
+                if(repMask == 0) || (grp.nAntPorts + ue.nPortsPerComb > grpUe.n_SRS_cs_max)
+                    continue;
+                end
+                % cyclic-shift collision: the ports cannot be separated
+                if any(ismember(ue.portToFoccMap(1 : ue.nPortsPerComb, combIdx + 1), srsGroupCyclicShifts(grp, srsUeDescriptors)))
+                    continue;
+                end
+
+                grp.ueIdxs     = [grp.ueIdxs ueIdx];
+                grp.ueCombIdxs = [grp.ueCombIdxs combIdx];
+                grp.ueHopIdxs  = [grp.ueHopIdxs hopIdx];
+                grp.ueRepMasks = [grp.ueRepMasks repMask];
+                grp.nInterfUes = grp.nInterfUes + 1;
+                grp.nAntPorts  = grp.nAntPorts + ue.nPortsPerComb;
+            end
+        end
+        srsUeGroupDescriptors(ueGroupIdx + 1) = grp;
     end
 
 
@@ -551,6 +596,44 @@ function [srsUeDescriptors, srsUeGroupDescriptors, nComputeBlocks, computeBlockD
             computeBlockDescriptors(nComputeBlocks + 1).blockStartAnt = nRxAnts - nRxAntsInLastBlock;
             nComputeBlocks = nComputeBlocks + 1;
         end
+    end
+end
+
+%%
+% Repetitions of a group (first UE grpUe, hop grpHop, comb grpComb) that the hop/comb of ue also
+% transmits on, as a bit mask (bit r: repetition r). Zero when ue cannot be estimated jointly with
+% the group: different band, comb or base sequence, or no shared symbol.
+function repMask = srsInterfRepMask(grpUe, grpHop, grpComb, ue, hopIdx, combIdx)
+    repMask = 0;
+    if(ue.nPrbsPerHop ~= grpUe.nPrbsPerHop) || (ue.hopStartPrbs(hopIdx + 1) ~= grpUe.hopStartPrbs(grpHop + 1)) || ...
+      (ue.combSize ~= grpUe.combSize) || (ue.combOffsets(combIdx + 1) ~= grpUe.combOffsets(grpComb + 1)) || ...
+      (ue.n_SRS_cs_max ~= grpUe.n_SRS_cs_max) || (ue.lowPaprTableIdx ~= grpUe.lowPaprTableIdx) || ...
+      (ue.lowPaprPrime ~= grpUe.lowPaprPrime) || (ue.alphaCommon ~= grpUe.alphaCommon)
+        return;
+    end
+    ueSyms = ue.repSymIdxs(1 : ue.nRepPerHop(hopIdx + 1), hopIdx + 1);
+    for repIdx = 0 : (grpUe.nRepPerHop(grpHop + 1) - 1)
+        symIdx = grpUe.repSymIdxs(repIdx + 1, grpHop + 1);
+        if ~any(ueSyms == symIdx)
+            continue;
+        end
+        % The block despreads every UE with the group's sequence on this symbol.
+        grpSeqIdx = symIdx - grpUe.repSymIdxs(1, 1);
+        ueSeqIdx  = symIdx - ue.repSymIdxs(1, 1);
+        if(ue.u(ueSeqIdx + 1) ~= grpUe.u(grpSeqIdx + 1)) || (ue.q(ueSeqIdx + 1) ~= grpUe.q(grpSeqIdx + 1))
+            repMask = 0;
+            return;
+        end
+        repMask = repMask + 2^repIdx;
+    end
+end
+
+% Cyclic shifts of all ports in a group, reported and interfering UEs.
+function grpCs = srsGroupCyclicShifts(grp, srsUeDescriptors)
+    grpCs = [];
+    for i = 1 : numel(grp.ueIdxs)
+        ue    = srsUeDescriptors(grp.ueIdxs(i) + 1);
+        grpCs = [grpCs; ue.portToFoccMap(1 : ue.nPortsPerComb, grp.ueCombIdxs(i) + 1)];
     end
 end
 
@@ -669,7 +752,7 @@ function srsRxDatabase = srsRkhsKernel(rkhsCompBlockDescriptor, srsUeDescriptors
     for antIdx = 0 : (nAnt - 1)
         for scIdx = 0 : (nSrsSc - 1)
            ZcScIdx   = scIdx;
-           loadScIdx = scIdx * combSize + combOffset;
+           loadScIdx = 12 * hopStartPrb + scIdx * combSize + combOffset;
 
            for repIdx = 0 : (nRepPerHop - 1)
                symIdx = repSymIdxs(repIdx + 1);
@@ -1028,6 +1111,8 @@ function srsRxDatabase = srsComputeBlock(computeBlockDescriptor, srsUeDescriptor
     % paramaters common to users in compute block:
     ueGroupDescriptor     = srsUeGroupDescriptors(ueGroupIdx + 1);
     nUes                  = ueGroupDescriptor.nUes;
+    nEstUes               = nUes + ueGroupDescriptor.nInterfUes; % reported UEs first, then interfering UEs
+    ueRepMasks            = ueGroupDescriptor.ueRepMasks;
     firstUeInBlockIdx     = ueGroupDescriptor.ueIdxs(1);
     firstUeInBlockCombIdx = ueGroupDescriptor.ueCombIdxs(1);
     firstUeInBlockHopIdx  = ueGroupDescriptor.ueHopIdxs(1);
@@ -1117,11 +1202,19 @@ function srsRxDatabase = srsComputeBlock(computeBlockDescriptor, srsUeDescriptor
     %% STEP 1: Load Rx SRS subcarriers, remove ZC cover-code, average repititions.
     
     rxSrs = zeros(MAX_N_SC, nRxAntSrs);
+    repSpreadEnergy = 0; % spread of the despread repetitions around their mean
+
+    % An interfering UE missing from some repetitions adds to their spread; the noise estimate
+    % then needs the per-repetition values with its signal removed (STEP 6).
+    fullRepMask   = 2^nRepPerHop - 1;
+    partialInterf = any(ueRepMasks(nUes + 1 : nEstUes) ~= fullRepMask);
+    rxSrsRep      = zeros(MAX_N_SC, nRxAntSrs, nRepPerHop);
     
     for antIdx = 0 : (nRxAntSrs - 1)
         for scIdx = 0 : (nSrsScBlock - 1)
            ZcScIdx   = scIdx + nCombScPerPrb * (blockStartPrb - hopStartPrb);
            loadScIdx = N_SC_PER_PRB * blockStartPrb + scIdx * combSize + combOffset;
+           repSumSq  = 0;
 
            for repIdx = 0 : (nRepPerHop - 1)
                symIdx = repSymIdxs(repIdx + 1);
@@ -1145,7 +1238,10 @@ function srsRxDatabase = srsComputeBlock(computeBlockDescriptor, srsUeDescriptor
                
                % remove ZC coverCode and add:
                rxSrs(scIdx + 1, antIdx + 1) = rxSrs(scIdx + 1, antIdx + 1) + conj_r * y;
+               repSumSq = repSumSq + abs(conj_r * y)^2;
+               rxSrsRep(scIdx + 1, antIdx + 1, repIdx + 1) = conj_r * y;
            end
+           repSpreadEnergy = repSpreadEnergy + repSumSq - abs(rxSrs(scIdx + 1, antIdx + 1))^2 / nRepPerHop;
            
            % normalize:
            rxSrs(scIdx + 1, antIdx + 1) = rxSrs(scIdx + 1, antIdx + 1) / nRepPerHop;
@@ -1157,7 +1253,7 @@ function srsRxDatabase = srsComputeBlock(computeBlockDescriptor, srsUeDescriptor
     Hest          = zeros(MAX_N_ANT_PORT, MAX_N_SC, nRxAntSrs);
     antPortOffset = 0;
 
-    for ueInCompBlockIdx = 0 : (nUes - 1)
+    for ueInCompBlockIdx = 0 : (nEstUes - 1)
         ueIdx          = ueGroupDescriptor.ueIdxs(ueInCompBlockIdx + 1);
         combIdx        = ueGroupDescriptor.ueCombIdxs(ueInCompBlockIdx + 1);
         nPortsPerComb  = srsUeDescriptors(ueIdx + 1).nPortsPerComb;
@@ -1198,7 +1294,7 @@ function srsRxDatabase = srsComputeBlock(computeBlockDescriptor, srsUeDescriptor
     avgScCorr     = zeros(MAX_N_ANT_PORT, 1);
     antPortOffset = 0;
 
-    for ueInCompBlockIdx = 0 : (nUes - 1)
+    for ueInCompBlockIdx = 0 : (nEstUes - 1)
         ueIdx          = ueGroupDescriptor.ueIdxs(ueInCompBlockIdx + 1);
         nPortsPerComb  = srsUeDescriptors(ueIdx + 1).nPortsPerComb;
 
@@ -1231,7 +1327,7 @@ function srsRxDatabase = srsComputeBlock(computeBlockDescriptor, srsUeDescriptor
 
     antPortOffset = 0;
 
-    for ueInCompBlockIdx = 0 : (nUes - 1)
+    for ueInCompBlockIdx = 0 : (nEstUes - 1)
         ueIdx          = ueGroupDescriptor.ueIdxs(ueInCompBlockIdx + 1);
         combIdx        = ueGroupDescriptor.ueCombIdxs(ueInCompBlockIdx + 1);
         nPortsPerComb  = srsUeDescriptors(ueIdx + 1).nPortsPerComb;
@@ -1279,6 +1375,7 @@ function srsRxDatabase = srsComputeBlock(computeBlockDescriptor, srsUeDescriptor
     avgSignalEnergyPrb = zeros(N_PRB_PER_COMP_BLK, MAX_N_ANT_PORT);
     avgNoiseEnergy     = 0;
     avgSignalEnergy    = zeros(MAX_N_ANT_PORT, 1);
+    repSpreadEnergyInterf = 0; % repetition spread with the partially present UEs removed
     
     for antIdx = 0 : (nRxAntSrs - 1)
         for scIdx = 0 : (nSrsScBlock - 1)
@@ -1286,9 +1383,12 @@ function srsRxDatabase = srsComputeBlock(computeBlockDescriptor, srsUeDescriptor
             scRxEst     = 0;
             avgHestIdx  = floor(scIdx / (prgSize * nCombScPerPrb));
             prbIdx      = floor(scIdx /  nCombScPerPrb);
+            % Signal of the interfering UEs on each repetition they transmit on. The estimate of
+            % a UE present on k of the n repetitions is k/n of its per-repetition signal.
+            repInterf   = zeros(nRepPerHop, 1);
             
             antPortOffset = 0;
-            for ueInCompBlockIdx = 0 : (nUes - 1)
+            for ueInCompBlockIdx = 0 : (nEstUes - 1)
                 ueIdx          = ueGroupDescriptor.ueIdxs(ueInCompBlockIdx + 1);
                 combIdx        = ueGroupDescriptor.ueCombIdxs(ueInCompBlockIdx + 1);
                 nPortsPerComb  = srsUeDescriptors(ueIdx + 1).nPortsPerComb;
@@ -1297,10 +1397,11 @@ function srsRxDatabase = srsComputeBlock(computeBlockDescriptor, srsUeDescriptor
                 scIdx_global = scIdx * combSize;
                 phase        = exp(1i * phaseRamp(ueInCompBlockIdx + 1) * scIdx_global); 
 
+                ueRxEst = 0;
                 for portIdx = 0 : (nPortsPerComb - 1)
                     % apply fOCC to Hest and update scRxEst:
                     foocIdx = portToFoccMap(portIdx + 1);
-                    scRxEst = scRxEst + FOCC_TABLE(mod(scIdx,FOCC_LENGTH) + 1, foocIdx + 1) * phase * Hest(antPortOffset + portIdx + 1, scIdx + 1, antIdx + 1);
+                    ueRxEst = ueRxEst + FOCC_TABLE(mod(scIdx,FOCC_LENGTH) + 1, foocIdx + 1) * phase * Hest(antPortOffset + portIdx + 1, scIdx + 1, antIdx + 1);
                     
                     % update average Ests:
                     avgHest(antPortOffset + portIdx + 1, avgHestIdx + 1, antIdx + 1) = avgHest(antPortOffset + portIdx + 1, avgHestIdx + 1, antIdx + 1) + Hest(antPortOffset + portIdx + 1, scIdx + 1, antIdx + 1);
@@ -1312,12 +1413,29 @@ function srsRxDatabase = srsComputeBlock(computeBlockDescriptor, srsUeDescriptor
                     avgSignalEnergyPrb(prbIdx + 1, ueInCompBlockIdx + 1) = avgSignalEnergyPrb(prbIdx + 1, ueInCompBlockIdx + 1) + scEnergy;
                     avgSignalEnergy(ueInCompBlockIdx + 1)                = avgSignalEnergy(ueInCompBlockIdx + 1) + scEnergy; 
                 end
+                scRxEst       = scRxEst + ueRxEst;
                 antPortOffset = antPortOffset + nPortsPerComb;
+
+                repMask = ueRepMasks(ueInCompBlockIdx + 1);
+                if partialInterf && (ueInCompBlockIdx >= nUes) && (repMask ~= fullRepMask)
+                    repIdxs            = find(bitget(repMask, 1 : nRepPerHop));
+                    repInterf(repIdxs) = repInterf(repIdxs) + nRepPerHop / numel(repIdxs) * ueRxEst;
+                end
             end
                 
             % update block averaged signal/noise energy:
             avgNoiseEnergy  = avgNoiseEnergy + abs(scRxEst - rxSrs(scIdx + 1, antIdx + 1))^2;
+
+            if partialInterf
+                % The reported and the fully present UEs are common to all repetitions and
+                % cancel in the spread.
+                e = squeeze(rxSrsRep(scIdx + 1, antIdx + 1, :)) - repInterf;
+                repSpreadEnergyInterf = repSpreadEnergyInterf + sum(abs(e).^2) - abs(sum(e))^2 / nRepPerHop;
+            end
         end
+    end
+    if partialInterf
+        repSpreadEnergy = repSpreadEnergyInterf;
     end
     
     % normalize user signal energy:
@@ -1328,12 +1446,6 @@ function srsRxDatabase = srsComputeBlock(computeBlockDescriptor, srsUeDescriptor
         avgSignalEnergy(ueInCompBlockIdx + 1) = avgSignalEnergy(ueInCompBlockIdx + 1) / (nRxAntSrs * nPortsPerComb * nSrsScBlock);
     end
     
-    % debias noise energy:
-    avgNoiseEnergy = noiseEstDebias * nRepPerHop * avgNoiseEnergy / (nRxAntSrs * nSrsScBlock);
-    if((nPortsPerComb ~= 1) && (combSize == 4)) || ((nPortsPerComb == 4) && (combSize == 2))
-        avgNoiseEnergy = max(1e-6, avgNoiseEnergy - mean(avgSignalEnergy(1:nUes))*10^(-3)); % use lower bound 1e-6 to avoid negative avgNoiseEnergy
-    end
-
     
     %% Step 7: calculate correlation w.r.t. cyclic shift in use and not use: sum over, PRB, antenna, cyclic shift
     % Use L2 norm across antennas and compute blocks to reduce dependences
@@ -1360,7 +1472,7 @@ function srsRxDatabase = srsComputeBlock(computeBlockDescriptor, srsUeDescriptor
             ueIdxWithinBlock = 65535;
             normalizer       = 1;
 
-            for i = 0 : (nUes - 1)
+            for i = 0 : (nEstUes - 1)
                 ueIdx   = ueGroupDescriptor.ueIdxs(i + 1);
                 combIdx = ueGroupDescriptor.ueCombIdxs(i + 1);
 
@@ -1379,9 +1491,31 @@ function srsRxDatabase = srsComputeBlock(computeBlockDescriptor, srsUeDescriptor
             corrEnergy = abs(corrRxSrsAllCs(antIdx + 1, csIdx+1))^2;
             if(ueIdxWithinBlock == 65535)
                 avgCsCorrNotUse = avgCsCorrNotUse + corrEnergy / (n_SRS_cs_max - nAntPorts);
-            else
+            elseif(ueIdxWithinBlock < nUes) % interfering UEs: in use, reported by their own group
                 avgCsCorrInUse(ueIdxWithinBlock + 1) = avgCsCorrInUse(ueIdxWithinBlock + 1) + normalizer * corrEnergy;
             end
+        end
+    end
+
+    % noise energy:
+    if(nRepPerHop > 1)
+        % Repetitions see the same channel, so their spread measures noise without the
+        % channel-estimation bias that limits the residual-based estimate at high SNR.
+        % Channel change between repetitions (Doppler) also adds to the spread; the residual
+        % does not see it, so the smaller of the two caps the estimate under fast fading.
+        repNoise       = repSpreadEnergy / ((nRepPerHop - 1) * nRxAntSrs * nSrsScBlock);
+        residualNoise  = noiseEstDebias * nRepPerHop * avgNoiseEnergy / (nRxAntSrs * nSrsScBlock);
+        avgNoiseEnergy = max(1e-6, min(repNoise, residualNoise));
+    else
+        avgNoiseEnergy = noiseEstDebias * avgNoiseEnergy / (nRxAntSrs * nSrsScBlock);
+        if((nAntPorts ~= 1) && (combSize == 4)) || ((nAntPorts == 4) && (combSize == 2))
+            % The leakage correction may not go below the unused cyclic-shift energy, an
+            % independent noise measurement (undefined when every cyclic shift is in use).
+            noiseFloor = 1e-6;
+            if(nAntPorts < n_SRS_cs_max)
+                noiseFloor = max(noiseFloor, min(avgNoiseEnergy, avgCsCorrNotUse));
+            end
+            avgNoiseEnergy = max(noiseFloor, avgNoiseEnergy - mean(avgSignalEnergy(1:nUes))*10^(-3));
         end
     end
 
@@ -1444,6 +1578,7 @@ end
 %% Finalize SRS output
 
 function srsRxDatabase = finalizeSrsOutput(nSrsUes, srsRxDatabase, srsUeDescriptors)
+    global SimCtrl;
     for ueIdx = 0 : (nSrsUes - 1)
         % wideband snr:
         srsRxDatabase{ueIdx + 1}.widebandSnr = 10*log10(srsRxDatabase{ueIdx + 1}.widebandSignalEnergy) - 10*log10(srsRxDatabase{ueIdx + 1}.widebandNoiseEnergy);
@@ -1460,7 +1595,12 @@ function srsRxDatabase = finalizeSrsOutput(nSrsUes, srsRxDatabase, srsUeDescript
         srsRxDatabase{ueIdx + 1}.hopStartPrbs  = srsUeDescriptors(ueIdx + 1).hopStartPrbs;
 
         % check correlation over other CS based on nPortsPerComb
-        srsRxDatabase{ueIdx + 1}.widebandCsCorrRatioDb = 10*log10(srsRxDatabase{ueIdx + 1}.widebandCsCorrUse / srsRxDatabase{ueIdx + 1}.widebandCsCorrNotUse);
+        if SimCtrl.alg.srs_chEst_alg_selector == 1
+            % RKHS does not calculate the MMSE cyclic-shift correlation ratio.
+            srsRxDatabase{ueIdx + 1}.widebandCsCorrRatioDb = 0;
+        else
+            srsRxDatabase{ueIdx + 1}.widebandCsCorrRatioDb = 10*log10(srsRxDatabase{ueIdx + 1}.widebandCsCorrUse / srsRxDatabase{ueIdx + 1}.widebandCsCorrNotUse);
+        end
         
         
         prgSize   = srsRxDatabase{ueIdx + 1}.prgSize;
@@ -1479,7 +1619,6 @@ function srsRxDatabase = finalizeSrsOutput(nSrsUes, srsRxDatabase, srsUeDescript
             srsRxDatabase{ueIdx + 1}.HestToL2 = srsRxDatabase{ueIdx + 1}.HestToL2Inner;
         end
 
-        global SimCtrl;
         if(SimCtrl.alg.srs_chEst_toL2_normalization_algo_selector == 0)
             srsRxDatabase{ueIdx + 1}.HestNormToL2 = srsRxDatabase{ueIdx + 1}.HestToL2*SimCtrl.alg.srs_chEst_toL2_constant_scaler;
         elseif(SimCtrl.alg.srs_chEst_toL2_normalization_algo_selector == 1)
@@ -1544,7 +1683,7 @@ function saveTV_srs(tvDirName, TVname,  SrsParamsList, Xtf_srs, SrsOutputList, c
     % save input buffer:
     % Xtf_srs = reshape(fp16nv(real(Xtf_srs), SimCtrl.fp16AlgoSel) + 1i*fp16nv(imag(Xtf_srs), SimCtrl.fp16AlgoSel), [size(Xtf_srs)]);  % alreayd done in gNBreceiver.m
     
-    hdf5_write_nv(h5File, 'DataRx', complex(single(Xtf_srs)));
+    hdf5_write_nv(h5File, 'DataRx', complex(single(Xtf_srs)), 'fp16');
     
     % Save cuPHY SRS UE paramaters:
     srsUePrms = [];
@@ -1679,30 +1818,17 @@ function saveTV_srs(tvDirName, TVname,  SrsParamsList, Xtf_srs, SrsOutputList, c
         Hest    = ueSrsRx.Hest;
         nameStr = strcat('HestUe',num2str(ueIdx));
         hdf5_write_nv(h5File, nameStr, complex(single(Hest)));
-        % Write to buffer using int8+int8 format
         % Normalization
         HestNorm = Hest / max(abs(Hest(:)));
-        % Convert to int8
-        Hest16bit_R = real(HestNorm) * 128;
-        Hest16bit_I = imag(HestNorm) * 128;
-        nameStr = strcat('Hest_16bitR_Ue',num2str(ueIdx));
-        hdf5_write_nv(h5File, nameStr, int8(Hest16bit_R));
-        nameStr = strcat('Hest_16bitI_Ue',num2str(ueIdx));
-        hdf5_write_nv(h5File, nameStr, int8(Hest16bit_I));
-        % Normalization - same as int8
         % Convert to int32
         Hest32bit_R = real(HestNorm) * 32768;
         Hest32bit_I = imag(HestNorm) * 32768;
         nameStr = strcat('Hest_32bitR_Ue',num2str(ueIdx));
         hdf5_write_nv(h5File, nameStr, int16(Hest32bit_R));
         nameStr = strcat('Hest_32bitI_Ue',num2str(ueIdx));
-        hdf5_write_nv(h5File, nameStr, int16(Hest32bit_I));        
+        hdf5_write_nv(h5File, nameStr, int16(Hest32bit_I));
 
         % SRS ChEst report to L2:
-        HestToL2 = ueSrsRx.HestToL2;
-        nameStr  = strcat('HestToL2Ue',num2str(ueIdx));
-        hdf5_write_nv(h5File, nameStr, complex(single(HestToL2)));
-        
         HestNormToL2 = ueSrsRx.HestNormToL2;
         nameStr  = strcat('HestNormToL2Ue',num2str(ueIdx));
         hdf5_write_nv(h5File, nameStr, complex(int16(HestNormToL2)));

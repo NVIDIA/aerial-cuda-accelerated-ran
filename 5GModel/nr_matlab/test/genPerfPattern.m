@@ -13,15 +13,18 @@
 % See the License for the specific language governing permissions and
 % limitations under the License.
 
-function [perfResults, dlmix_cmds, ulmix_cmds, bfw_cmds] = genPerfPattern(caseSet, channelSet, exec_cmd)
+function [perfResults, dlmix_cmds, ulmix_cmds, bfw_cmds] = genPerfPattern(caseSet, channelSet, exec_cmd, num_cells)
 % GENPERFPATTERN Generates TV commands for a given pattern set and channel set
 %   caseSet: 'full', 'compact', 'selected', or numeric array (e.g., [59, 59.3, 60, ...])
 %            'selected' is the same as 'compact'
 %   channelSet: 'ulmix', 'allUL', 'dlmix', 'allDL', 'launchPatternFile', 'bfw', or 'allChannels'
 %              'allUL'/ 'allDL' will generate BFW while 'ulmix'/ 'dlmix' will not
-%   exec_cmd: Optional parameter to control command execution (default: 0)
+%   exec_cmd: Optional parameter to control command execution (default: 1)
 %             If 0, only prints commands without execution
 %             If non-zero, executes the commands
+%   num_cells: Optional positive integer cell count for single-band patterns.
+%              Omitted or [] uses each pattern's compact_cells. Counts above
+%              config_cells are rejected before generating any files.
 %   Returns: perfResults struct with fields for DLMIX, ULMIX, BFW results and totals
 %            dlmix_cmds, ulmix_cmds, bfw_cmds as cell arrays of strings
 
@@ -36,6 +39,12 @@ elseif nargin < 2
     exec_cmd = 1;
 elseif nargin < 3
     exec_cmd = 1;
+end
+if nargin < 4 || isempty(num_cells)
+    num_cells = [];
+else
+    validateattributes(num_cells, {'numeric'}, ...
+        {'scalar', 'real', 'finite', 'integer', 'positive'}, mfilename, 'num_cells');
 end
 
 validChannels = {'ulmix', 'allUL', 'dlmix', 'allDL', 'launchPatternFile', 'bfw', 'allChannels'};
@@ -117,6 +126,13 @@ else
     error('caseSet must be a string or numeric array');
 end
 
+% Validate the whole request before executing commands for any pattern.
+for i = 1:length(patterns)
+    if ~perfPatternTvYaml('base_tv_only', patterns{i})
+        perfPatternTvYaml('validate_cell_count', patterns{i}, num_cells);
+    end
+end
+
 for i = 1:length(patterns)
     pattern_str = patterns{i};
     pattern_num = perfPatternTvYaml('pattern_number', pattern_str);
@@ -128,11 +144,11 @@ for i = 1:length(patterns)
     end
 
     if perfPatternTvYaml('poc2_pattern', pattern_str)
-        lp_cmd = sprintf('genLP_POC2(%.10g)', pattern_num);
+        lp_cmd = sprintf('genLP_POC2(%.10g, %s, true)', pattern_num, mat2str(num_cells));
     else
         lp_cmd = '';
     end
-    [dlmix_cmd, ulmix_cmd, bfw_cmd] = perfPatternTvYaml('genperf_commands', pattern_str);
+    [dlmix_cmd, ulmix_cmd, bfw_cmd] = perfPatternTvYaml('genperf_commands', pattern_str, num_cells);
     % Store commands
     dlmix_cmds{end+1} = dlmix_cmd;
     ulmix_cmds{end+1} = ulmix_cmd;

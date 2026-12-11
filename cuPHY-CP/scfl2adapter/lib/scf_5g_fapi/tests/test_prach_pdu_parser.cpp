@@ -44,6 +44,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "scf_5g_fapi_prach_pdu_parser.hpp"
 #include "scf_5g_fapi_prach_slot_builder.hpp"
@@ -52,6 +56,7 @@
 #include "nv_phy_config_option.hpp"
 #include "nv_phy_limit_errors.hpp"        // nv::slot_limit_cell_error_t (mock field)
 #include "scf_5g_fapi.h"
+#include "slot_command/slot_command_test_layout.hpp"
 
 namespace
 {
@@ -85,6 +90,11 @@ static_assert(scf_5g_fapi::CellView<MockCellView>,
 
 struct MockUlModuleView final
 {
+    MockUlModuleView()
+    {
+        phy_config_obj_.prach_config_.num_prach_fd_occasions = nv::NV_MAX_PRACH_FD_OCCASION_NUM;
+    }
+
     // Configurable flags — defaults are deliberately minimal so each test can
     // toggle only what it exercises.
     bool    bf_enabled_      {false};
@@ -92,7 +102,7 @@ struct MockUlModuleView final
     int     static_pusch_slot_{-1};
     uint8_t lbrm_            {0};
 
-    mutable slot_command_api::slot_command     slot_cmd_{};
+    mutable slot_command_api::slot_command slot_cmd_{slot_command_api::make_test_slot_command_layout()};
     mutable slot_command_api::cell_sub_command cell_sub_cmd_{};
     mutable nv::phy_config_option              config_opt_{};
     // dtx_ / dtx_pusch_ are returned by const-ref — no `mutable` needed.
@@ -299,7 +309,7 @@ struct PrachPduParams
  */
 [[nodiscard]] scf_fapi_prach_pdu_t make_prach_pdu(const PrachPduParams& p) noexcept
 {
-    // Designated initializers for the top-level aggregate (CLAUDE.md §1.11).
+    // Designated initializers for the top-level aggregate.
     // The single nested-struct field (beam_index.dig_bf_interfaces) is set
     // after the aggregate brace-init to avoid coupling this test to the
     // declaration order of scf_fapi_rx_beamforming_t's members.
@@ -455,14 +465,101 @@ TEST(PrachPduParser, SetupCellBindsLogicalCarrierIndexToLookups)
 }
 
 // ---------------------------------------------------------------------------
-// L1-limit validation is deferred (TODO in parser body).
-// When re-enabled, add a test here that exercises the path:
+// Group G — L1-limit admission
 //
-//   * Construct a PDU that triggers validate_prach_pdu_l1_limits → INVALID_FAPI_PDU
-//   * EXPECT_FALSE(parser.parse(...))
-//   * EXPECT_NE(v.cell_limit_errors_.error_mask & SCF_FAPI_PRACH_L1_LIMIT_EXCEEDED, 0u)
-//   * Assert prach_params untouched
+// Under the slot's admission, a cell admits PRACH PDUs up to its configured
+// occasions, capped at MAX_PRACH_MAX_OCCASIONS_PER_CELL, and reports the rest
+// in its UL_TTI report. A PDU without occasions takes no capacity.
 // ---------------------------------------------------------------------------
+
+namespace
+{
+
+constexpr auto PRACH_CELL_MAX = static_cast<uint16_t>(slot_command_api::MAX_PRACH_MAX_OCCASIONS_PER_CELL);
+
+struct PrachAdmissionCase final
+{
+    const char*                               name{};      //!< Test case name.
+    bool                                      enabled{true}; //!< Whether the slot is under L1-limit admission.
+    uint16_t                                  capacity{};  //!< The cell's configured FD occasions.
+    std::vector<uint8_t>                      ocas;        //!< num_prach_ocas of each PRACH PDU of the message.
+    uint16_t                                  occasions{}; //!< Occasions expected in the slot command.
+    std::vector<std::pair<int32_t, uint16_t>> drops;       //!< (cell, dropped) of each report.
+};
+
+/**
+ * Table of PRACH L1-limit admission cases.
+ *
+ * @return The PRACH admission cases.
+ */
+std::vector<PrachAdmissionCase> prach_admission_cases()
+{
+    return {
+        {.name      = "OverTheConfiguredOccasionsIsReported",
+         .capacity  = 2U,
+         .ocas      = {1U, 1U, 1U},
+         .occasions = 2U,
+         .drops     = {{0, 1U}}},
+        {.name      = "PduWithoutOccasionsTakesNoCapacity",
+         .capacity  = 2U,
+         .ocas      = {0U, 1U, 1U},
+         .occasions = 2U},
+        {.name      = "CapacityIsCappedAtTheCellMaximum",
+         .capacity  = PRACH_CELL_MAX + 1U,
+         .ocas      = std::vector<uint8_t>(PRACH_CELL_MAX + 1U, 1U),
+         .occasions = PRACH_CELL_MAX,
+         .drops     = {{0, 1U}}},
+        {.name      = "DisabledSlotAdmitsEveryPdu",
+         .enabled   = false,
+         .capacity  = 2U,
+         .ocas      = {1U, 1U, 1U},
+         .occasions = 3U},
+    };
+}
+
+class PrachL1AdmissionTest : public testing::TestWithParam<PrachAdmissionCase> {};
+
+} // namespace
+
+TEST_P(PrachL1AdmissionTest, AdmitsUpToTheCellCapacityAndReportsTheRest)
+{
+    const auto& c = GetParam();
+    MockUlModuleView v;
+    v.is_fapi_to_cplane_direct_value_ = true;
+    scf_5g_fapi::PrachPduParser parser{v};
+
+    constexpr int32_t CELL = 0;
+    auto slot = std::make_unique<scf_5g_fapi::SlotL1Admission>();
+    slot->begin_slot(c.enabled);
+    nv::NvUlTtiPduCounts counts{};
+    counts.by_type[UL_TTI_NPDUS_IDX_PRACH] = static_cast<uint16_t>(c.ocas.size());
+    slot->add_ul_tti(/*msg_idx=*/0U, nv::PhyCellId{CELL}, counts, c.capacity);
+
+    parser.setup_cell(static_cast<uint32_t>(CELL));
+    parser.set_l1_admission(slot->admission<scf_5g_fapi::PrachL1Limit>(nv::PhyCellId{CELL}, /*msg_idx=*/0U));
+    for (const uint8_t ocas : c.ocas)
+    {
+        PrachPduParams p{};
+        p.num_prach_ocas = ocas;
+        EXPECT_TRUE(parser.parse(/*sfn=*/0U, /*slot=*/0U, make_prach_pdu(p)));
+    }
+
+    auto* const params = v.slot_cmd_.cell_groups.get_prach_params();
+    ASSERT_NE(params, nullptr);
+    EXPECT_EQ(params->nOccasion, c.occasions);
+    std::vector<std::pair<int32_t, uint16_t>> drops;
+    slot->for_each_report([&drops](const scf_5g_fapi::L1LimitReport& report) {
+        EXPECT_EQ(report.message_id(), SCF_FAPI_UL_TTI_REQUEST);
+        EXPECT_EQ(report.error_code(), static_cast<uint8_t>(SCF_FAPI_PRACH_L1_LIMIT_EXCEEDED));
+        drops.emplace_back(report.cell().get(), report.dropped());
+    });
+    EXPECT_EQ(drops, c.drops);
+}
+
+INSTANTIATE_TEST_SUITE_P(Admission, PrachL1AdmissionTest, testing::ValuesIn(prach_admission_cases()),
+                         [](const testing::TestParamInfo<PrachAdmissionCase>& param_info) {
+                             return std::string{param_info.param.name};
+                         });
 
 // ---------------------------------------------------------------------------
 // Helpers — build the cell-config inputs to compute_prach_params
@@ -496,6 +593,7 @@ namespace
     cfg.prach_config_.start_ro_index       = p.start_ro_index;
     cfg.prach_config_.prach_scs            = p.prach_scs;
     cfg.prach_config_.prach_seq_length     = p.prach_seq_length;
+    cfg.prach_config_.num_prach_fd_occasions = nv::NV_MAX_PRACH_FD_OCCASION_NUM;
     // freqOffset for the configured frequency-domain slot. Test cases that
     // care about freq_offset set k1 explicitly; default is 0. Guard against
     // OutOfRangeNumRa guard tests that intentionally set num_ra past the
@@ -506,6 +604,28 @@ namespace
         cfg.prach_config_.root_sequence[p.num_ra].freqOffset = p.k1;
     }
     return cfg;
+}
+
+TEST(PrachComputeGuards, NumRaMustSelectAnOccasionConfiguredForTheCell)
+{
+    using scf_5g_fapi::prach::PrachError;
+    const PrachPduParams params{};
+    auto phy = make_phy_config(params);
+    phy.prach_config_.num_prach_fd_occasions = 2;
+    auto pdu = make_prach_pdu(params);
+    const auto addln = make_addln(params);
+    pdu.num_ra = 1;
+    EXPECT_TRUE(scf_5g_fapi::prach::compute_prach_params(pdu, phy, addln, false).has_value());
+    for(const uint8_t index : {uint8_t{2}, uint8_t{7}})
+    {
+        pdu.num_ra = index;
+        const auto result = scf_5g_fapi::prach::compute_prach_params(pdu, phy, addln, false);
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), PrachError::OutOfRangeNumRa);
+    }
+    phy.prach_config_.num_prach_fd_occasions = 0;
+    pdu.num_ra = 0;
+    EXPECT_FALSE(scf_5g_fapi::prach::compute_prach_params(pdu, phy, addln, false).has_value());
 }
 
 /**
@@ -809,6 +929,37 @@ namespace
 }
 } // namespace
 
+TEST(BuildContextFlags, DefaultConstructionDisablesEveryFeature)
+{
+    constexpr scf_5g_fapi::prach::BuildContextFlags flags{};
+    static_assert(!flags.bf_enabled());
+    static_assert(!flags.mmimo_enabled());
+    static_assert(!flags.fapi_to_cplane_direct());
+}
+
+TEST(BuildContextFlags, PreservesEveryBooleanCombination)
+{
+    constexpr uint8_t BF_ENABLED            = uint8_t{1} << 0U;
+    constexpr uint8_t MMIMO_ENABLED         = uint8_t{1} << 1U;
+    constexpr uint8_t FAPI_TO_CPLANE_DIRECT = uint8_t{1} << 2U;
+
+    for (uint8_t bits = 0U; bits < 8U; ++bits)
+    {
+        SCOPED_TRACE(static_cast<unsigned>(bits));
+        const bool bf_enabled            = (bits & BF_ENABLED) != 0U;
+        const bool mmimo_enabled         = (bits & MMIMO_ENABLED) != 0U;
+        const bool fapi_to_cplane_direct = (bits & FAPI_TO_CPLANE_DIRECT) != 0U;
+        const scf_5g_fapi::prach::BuildContextFlags flags{
+            scf_5g_fapi::prach::BfEnabled{bf_enabled},
+            scf_5g_fapi::prach::MmimoEnabled{mmimo_enabled},
+            scf_5g_fapi::prach::FapiToCplaneDirect{fapi_to_cplane_direct}};
+
+        EXPECT_EQ(flags.bf_enabled(), bf_enabled);
+        EXPECT_EQ(flags.mmimo_enabled(), mmimo_enabled);
+        EXPECT_EQ(flags.fapi_to_cplane_direct(), fapi_to_cplane_direct);
+    }
+}
+
 TEST(ApplyPrachToSlotCommand, HappyPathPopulatesRachAndSlotInfo)
 {
     const PrachPduParams p{
@@ -832,7 +983,7 @@ TEST(ApplyPrachToSlotCommand, HappyPathPopulatesRachAndSlotInfo)
     const auto computed = scf_5g_fapi::prach::compute_prach_params(pdu, phy, addln, false);
     ASSERT_TRUE(computed.has_value());
 
-    slot_command_api::cell_group_command group{};
+    slot_command_api::cell_group_command group{slot_command_api::make_test_slot_command_layout()};
     slot_command_api::cell_sub_command   cell{};
     const auto slot_ind = make_slot_ind(/*sfn=*/123u, /*slot=*/4u);
 
@@ -875,7 +1026,7 @@ TEST(ApplyPrachToSlotCommand, MmimoPropagatesUplinkStreams)
                                                                    /*mmimo_enabled=*/true);
     ASSERT_TRUE(computed.has_value());
 
-    slot_command_api::cell_group_command group{};
+    slot_command_api::cell_group_command group{slot_command_api::make_test_slot_command_layout()};
     slot_command_api::cell_sub_command   cell{};
     const auto slot_ind = make_slot_ind(0u, 0u);
 
@@ -898,7 +1049,7 @@ TEST(ApplyPrachToSlotCommand, ReturnsFalseAtCapacity)
     const auto computed = scf_5g_fapi::prach::compute_prach_params(pdu, phy, addln, false);
     ASSERT_TRUE(computed.has_value());
 
-    slot_command_api::cell_group_command group{};
+    slot_command_api::cell_group_command group{slot_command_api::make_test_slot_command_layout()};
     slot_command_api::cell_sub_command   cell{};
     const auto slot_ind = make_slot_ind(0u, 0u);
 
@@ -935,7 +1086,7 @@ TEST(PopulateSlotCommand, HappyPathProducesOneOccasion)
     const auto phy   = make_phy_config(p);
     const auto addln = make_addln(p);
 
-    slot_command_api::cell_group_command group{};
+    slot_command_api::cell_group_command group{slot_command_api::make_test_slot_command_layout()};
     slot_command_api::cell_sub_command   cell{};
     const auto slot_ind = make_slot_ind(0u, 0u);
 
@@ -948,9 +1099,7 @@ TEST(PopulateSlotCommand, HappyPathProducesOneOccasion)
         .slot_detail            = nullptr,
         .cell_index             = 0,
         .ru                     = OTHER_MODE,
-        .bf_enabled             = false,
-        .mmimo_enabled          = false,
-        .fapi_to_cplane_direct  = true,
+        .flags                  = {scf_5g_fapi::prach::BfEnabled{false}, scf_5g_fapi::prach::MmimoEnabled{false}, scf_5g_fapi::prach::FapiToCplaneDirect{true}},
     };
 
     ASSERT_TRUE(scf_5g_fapi::prach::populate_slot_command(ctx, pdu));
@@ -973,7 +1122,7 @@ TEST(PopulateSlotCommand, GuardFailurePropagatesAsFalse)
     const auto phy   = make_phy_config(p);
     const auto addln = make_addln(p);
 
-    slot_command_api::cell_group_command group{};
+    slot_command_api::cell_group_command group{slot_command_api::make_test_slot_command_layout()};
     slot_command_api::cell_sub_command   cell{};
     const auto slot_ind = make_slot_ind(0u, 0u);
 
@@ -986,9 +1135,7 @@ TEST(PopulateSlotCommand, GuardFailurePropagatesAsFalse)
         .slot_detail            = nullptr,
         .cell_index             = 0,
         .ru                     = OTHER_MODE,
-        .bf_enabled             = false,
-        .mmimo_enabled          = false,
-        .fapi_to_cplane_direct  = true,
+        .flags                  = {scf_5g_fapi::prach::BfEnabled{false}, scf_5g_fapi::prach::MmimoEnabled{false}, scf_5g_fapi::prach::FapiToCplaneDirect{true}},
     };
 
     EXPECT_FALSE(scf_5g_fapi::prach::populate_slot_command(ctx, pdu));
@@ -1003,9 +1150,9 @@ TEST(PopulateSlotCommand, GuardFailurePropagatesAsFalse)
 // ---------------------------------------------------------------------------
 // MR 3c — apply_prach_fh_to_sym_prb_info + direct C-plane order metadata
 //
-// Group F-direct  : ctx.fapi_to_cplane_direct = true  → sym_prb_info appended
+// Group F-direct  : ctx.flags.fapi_to_cplane_direct() = true  → sym_prb_info appended
 //                                                       once per occasion
-// Group F-legacy  : ctx.fapi_to_cplane_direct = false → same sym_prb_info fill
+// Group F-legacy  : ctx.flags.fapi_to_cplane_direct() = false → same sym_prb_info fill
 // Group F-fh-fields: direct call to apply_prach_fh_to_sym_prb_info verifies
 //                    per-occasion common fields (freqOffset, numSymbols,
 //                    direction, filterIndex) plus the bf_enabled and
@@ -1021,7 +1168,7 @@ TEST(PopulateSlotCommand, DirectModePopulatesSymPrbInfoForOrderKernel)
     const auto phy   = make_phy_config(p);
     const auto addln = make_addln(p);
 
-    slot_command_api::cell_group_command group{};
+    slot_command_api::cell_group_command group{slot_command_api::make_test_slot_command_layout()};
     slot_command_api::cell_sub_command   cell{};
     const auto slot_ind = make_slot_ind(0u, 0u);
 
@@ -1034,9 +1181,7 @@ TEST(PopulateSlotCommand, DirectModePopulatesSymPrbInfoForOrderKernel)
         .slot_detail            = nullptr,
         .cell_index             = 0,
         .ru                     = OTHER_MODE,
-        .bf_enabled             = false,
-        .mmimo_enabled          = false,
-        .fapi_to_cplane_direct  = true,
+        .flags                  = {scf_5g_fapi::prach::BfEnabled{false}, scf_5g_fapi::prach::MmimoEnabled{false}, scf_5g_fapi::prach::FapiToCplaneDirect{true}},
     };
 
     ASSERT_TRUE(scf_5g_fapi::prach::populate_slot_command(ctx, pdu));
@@ -1070,7 +1215,7 @@ TEST(PopulateSlotCommand, LegacyModePopulatesSymPrbInfoPerOccasion)
     const auto phy   = make_phy_config(p);
     const auto addln = make_addln(p);
 
-    slot_command_api::cell_group_command group{};
+    slot_command_api::cell_group_command group{slot_command_api::make_test_slot_command_layout()};
     slot_command_api::cell_sub_command   cell{};
     const auto slot_ind = make_slot_ind(0u, 0u);
 
@@ -1083,9 +1228,7 @@ TEST(PopulateSlotCommand, LegacyModePopulatesSymPrbInfoPerOccasion)
         .slot_detail            = nullptr,
         .cell_index             = 0,
         .ru                     = OTHER_MODE,
-        .bf_enabled             = false,
-        .mmimo_enabled          = false,
-        .fapi_to_cplane_direct  = false,
+        .flags                  = {scf_5g_fapi::prach::BfEnabled{false}, scf_5g_fapi::prach::MmimoEnabled{false}, scf_5g_fapi::prach::FapiToCplaneDirect{false}},
     };
 
     ASSERT_TRUE(scf_5g_fapi::prach::populate_slot_command(ctx, pdu));
@@ -1115,7 +1258,7 @@ TEST(PopulateSlotCommand, LegacyModeFhCapacityOverflowReturnsFalse)
     const auto phy   = make_phy_config(p);
     const auto addln = make_addln(p);
 
-    slot_command_api::cell_group_command group{};
+    slot_command_api::cell_group_command group{slot_command_api::make_test_slot_command_layout()};
     slot_command_api::cell_sub_command   cell{};
     const auto slot_ind = make_slot_ind(0u, 0u);
 
@@ -1132,9 +1275,7 @@ TEST(PopulateSlotCommand, LegacyModeFhCapacityOverflowReturnsFalse)
         .slot_detail            = nullptr,
         .cell_index             = 0,
         .ru                     = OTHER_MODE,
-        .bf_enabled             = false,
-        .mmimo_enabled          = false,
-        .fapi_to_cplane_direct  = false,    // legacy mode → FH-shell runs
+        .flags                  = {scf_5g_fapi::prach::BfEnabled{false}, scf_5g_fapi::prach::MmimoEnabled{false}, scf_5g_fapi::prach::FapiToCplaneDirect{false}},  // legacy mode → FH-shell runs
     };
 
     EXPECT_FALSE(scf_5g_fapi::prach::populate_slot_command(ctx, pdu));
@@ -1165,7 +1306,7 @@ TEST(PopulateSlotCommand, LegacyModeBfEnabledPopulatesSymPrbInfoPerOccasion)
     const auto phy   = make_phy_config(p);
     const auto addln = make_addln(p);
 
-    slot_command_api::cell_group_command group{};
+    slot_command_api::cell_group_command group{slot_command_api::make_test_slot_command_layout()};
     slot_command_api::cell_sub_command   cell{};
     const auto slot_ind = make_slot_ind(0u, 0u);
 
@@ -1178,9 +1319,7 @@ TEST(PopulateSlotCommand, LegacyModeBfEnabledPopulatesSymPrbInfoPerOccasion)
         .slot_detail            = nullptr,
         .cell_index             = 0,
         .ru                     = OTHER_MODE,
-        .bf_enabled             = true,     // exercise the bf branch
-        .mmimo_enabled          = false,
-        .fapi_to_cplane_direct  = false,
+        .flags                  = {scf_5g_fapi::prach::BfEnabled{true}, scf_5g_fapi::prach::MmimoEnabled{false}, scf_5g_fapi::prach::FapiToCplaneDirect{false}},  // exercise the bf branch
     };
 
     ASSERT_TRUE(scf_5g_fapi::prach::populate_slot_command(ctx, pdu));

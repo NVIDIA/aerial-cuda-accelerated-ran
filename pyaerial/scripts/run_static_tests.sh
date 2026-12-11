@@ -29,15 +29,22 @@ source "${SCRIPT_DIR}/_env.sh"
 
 echo "${SCRIPT} starting..."
 
+# Keep the wheel tooling under the same checks as the Python API. Other legacy
+# scripts have separate callers and are outside this packaging lane.
+WHEEL_SCRIPTS=(scripts/check_wheel.py scripts/check_companion_wheel.py scripts/wheel_notices.py)
+WHEEL_TESTS=(scripts/tests)
+
 echo "pyAerial: Static analysis with flake8..."
-"${PYTHON}" -m flake8 --color=always --config=./scripts/.flake8 ./src/aerial ./tests
+"${PYTHON}" -m flake8 --color=always --config=./scripts/.flake8 ./src/aerial ./tests \
+    "${WHEEL_SCRIPTS[@]}" "${WHEEL_TESTS[@]}"
 echo "Success."
 
 echo "pyAerial: Static analysis with pylint..."
-"${PYTHON}" -m pylint --output-format=colorized --rcfile scripts/.pylintrc ./src/aerial
+"${PYTHON}" -m pylint --output-format=colorized --rcfile scripts/.pylintrc ./src/aerial \
+    "${WHEEL_SCRIPTS[@]}"
 
 echo "pyAerial: Static type checking..."
-"${PYTHON}" -m mypy --color-output src/aerial \
+"${PYTHON}" -m mypy --color-output src/aerial "${WHEEL_SCRIPTS[@]}" "${WHEEL_TESTS[@]}" \
     --no-incremental \
     --disallow-incomplete-defs \
     --disallow-untyped-defs \
@@ -48,6 +55,7 @@ echo pyAerial: Verify docstring coverage...
 pushd src > /dev/null
 "${PYTHON}" -m interrogate -vv --omit-covered-files
 popd > /dev/null
+"${PYTHON}" -m interrogate -vv --fail-under=100 "${WHEEL_SCRIPTS[@]}" "${WHEEL_TESTS[@]}"
 
 # Finished
 echo $SCRIPT finished with success.

@@ -477,8 +477,8 @@ void SendCPlaneUnitTest::Setup(int cell_index)
                 dbt_data = reinterpret_cast<uint16_t*>(dbt_wt_data);
             }
 
-            int rc = fh_proxy_->storeDBTPdu(0, data_buf.get());
-            if (rc != 0) {
+            const auto stored = fh_proxy_->storeDBTPdu(0, std::span<const uint8_t>{static_cast<const uint8_t*>(data_buf.get()), size});
+            if (!stored) {
                 throw std::runtime_error("storeDBTPdu failed");
             }
             NVLOGD_FMT(TAG_UNIT_TB_COMMON, "Debug: SendCPlaneUnitTest DBT setup completed numDigBeams:{} numTXRUs:{}", numDigBeams, numTXRUs);

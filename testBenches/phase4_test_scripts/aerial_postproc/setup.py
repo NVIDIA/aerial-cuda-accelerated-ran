@@ -29,7 +29,7 @@ setup(
     version='1.0.0',
     description='Aerial Post Processing - Performance analysis and log processing tools',
     packages=find_packages(),
-    python_requires='>=3.8,<3.11',
+    python_requires='>=3.12,<3.13',
     install_requires=parse_requirements(
         Path(__file__).parent / 'requirements.txt'
     ),

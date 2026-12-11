@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -174,9 +174,9 @@ pbch_sb = mean(pbch_sd_allAnt, 2);
 % descramble
 pbch_des = pbch_descrambling(pbch_sb,E,N_id,L_max,block_idx);
 
-% TBD: Need to replace 5GToolBox function nrBCHDecode
 L = 8;
-[scrblk,errFlag,rxtrblk,rxSFN4lsb,rxHRF,rxKssb] = nrBCHDecode(pbch_des, L, L_max, N_id);
+[scrblk,errFlag,rxtrblk,rxSFN4lsb,rxHRF,rxKssb] = ...
+    bchDecoder(pbch_des, L, L_max, N_id);
 
 pbch_payload = rxtrblk';
 
@@ -195,18 +195,19 @@ SSTxParams = formatU32Struct(SSTxParams, singleField);
 h5File  = H5F.create([tvDirName filesep TVname '.h5'], 'H5F_ACC_TRUNC', 'H5P_DEFAULT', 'H5P_DEFAULT');
 hdf5_write_nv(h5File, 'SSTxParams', SSTxParams);
 hdf5_write_nv(h5File, 'x_mib', uint32(pbch_payload'));
-hdf5_write_nv(h5File, 'X_tf', single(Xtf));
 hdf5_write_nv(h5File, 'PM_W', single(PM_W));
 
 global SimCtrl
 bypassComp = SimCtrl.genTV.bypassComp;
 if ~bypassComp
     [cSamples_uint8, X_tf_fp16] = oranCompress(Xtf, 0); % generate ORAN compressed samples
-    hdf5_write_nv(h5File, 'X_tf_fp16', X_tf_fp16, 'fp16');
     for k=1:length(SimCtrl.oranComp.iqWidth)
         hdf5_write_nv(h5File, ['X_tf_cSamples_bfp',num2str(SimCtrl.oranComp.iqWidth(k))], uint8(cSamples_uint8{k}));
     end
+else
+    X_tf_fp16 = complex(single(Xtf));
 end
+hdf5_write_nv(h5File, 'X_tf_fp16', X_tf_fp16, 'fp16');
 H5F.close(h5File);
 
 return

@@ -16,10 +16,124 @@
  */
 
 #include "config_parser.hpp"
+#include "mlbf/mlbf_mi_ingress.hpp"
+#include "ulpi_profile_parse.hpp"
 #include "yaml_sdk_version.hpp"
+
+#include <array>
+#include <climits>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #define TAG (NVLOG_TAG_BASE_RU_EMULATOR + 2) // "RU.PARSER"
 #define TAG_TV_CONFIGS (NVLOG_TAG_BASE_RU_EMULATOR + 7) // "RU.TV_CONFIGS"
+
+namespace {
+
+// The RU builds ST9 in the one SINR format that the profile parser accepts.
+static_assert(ULPI_SINR_PER_PRB == oran_cmsg_sect9_sinr_values_per_prb(RU_ULPI_ST9_NUM_SINR_PER_PRB_CODE),
+              "RU ST9 values per PRB must match the profile");
+static_assert(ULPI_SINR_COMPRESSION_METHOD == ULPI_COMP_METH_NO_COMPRESSION &&
+                  ULPI_SINR_BITWIDTH == CHAR_BIT * ORAN_CMSG_SECT9_SINR_UNCOMPRESSED_SIZE,
+              "RU ST9 values are uncompressed 16-bit sinrValues");
+static_assert(ULPI_SINR_SLOT_MASK == 0x1, "RU sends one ST9 report per allocation, at its first symbol");
+// Each RRM measurement of the profile is the measTypeId of its ST10 report.
+static_assert(static_cast<uint8_t>(ulpi_rrm_meas::ue_tae) == ORAN_CMSG_MEAS_TYPE_UE_TAE &&
+                  static_cast<uint8_t>(ulpi_rrm_meas::ue_layer_power) == ORAN_CMSG_MEAS_TYPE_UE_LAYER_POWER &&
+                  static_cast<uint8_t>(ulpi_rrm_meas::ue_freq_offset) == ORAN_CMSG_MEAS_TYPE_UE_FREQ_OFFSET,
+              "profile RRM measurements must be the ST10 measTypeIds");
+
+[[nodiscard]] ulpi_st10_reports ulpi_st10_reports_from_profile(const std::vector<ulpi_rrm_meas>& rrm_meas_enabled)
+{
+    ulpi_st10_reports reports{};
+    for(const ulpi_rrm_meas meas : rrm_meas_enabled)
+    {
+        // Every profile RRM measurement is a UE report the RU sends (static_asserts above).
+        [[maybe_unused]] const bool known = reports.add(static_cast<uint8_t>(meas));
+    }
+    return reports;
+}
+
+void apply_ulpi_profile_to_ru_config(const ulpi_profile_config& profile, ru_ulpi_a_config& cfg)
+{
+    cfg.enabled = RE_ENABLED;
+    cfg.ueid_layer_bits_configured = profile.ueid_layer_bits_configured;
+    cfg.max_num_ues_supported = profile.max_num_ues_supported;
+    cfg.ta4_min_ns_ulpia = profile.ta4_min_ns_ulpia;
+    cfg.ta4_max_ns_ulpia = profile.ta4_max_ns_ulpia;
+    cfg.ta4_min_ns_ulpia_2g = profile.ta4_min_ns_ulpia_2g;
+    cfg.ta4_max_ns_ulpia_2g = profile.ta4_max_ns_ulpia_2g;
+    cfg.sinr_reporting_enabled = profile.sinr_reporting_enabled;
+    cfg.sinr_reference_level_db = profile.sinr_reference_level_config;
+    cfg.st10_reports = ulpi_st10_reports_from_profile(profile.rrm_meas_enabled);
+    cfg.rx_eaxc_id_groups.clear();
+    cfg.rx_eaxc_id_groups.reserve(profile.rx_eaxc_id_groups.size());
+    for(const ulpi_eaxc_group& group : profile.rx_eaxc_id_groups)
+    {
+        cfg.rx_eaxc_id_groups.emplace_back(group.representative_rx_eaxc_id, group.member_rx_eaxc_id);
+    }
+}
+
+[[nodiscard]] bool ulpi_profiles_file_exists(const char* dir, const char* filename, std::string& out_path)
+{
+    std::array<char, MAX_PATH_LEN> buf{};
+    get_full_path_file(buf.data(), dir, filename, CONFIG_CUBB_ROOT_DIR_RELATIVE_NUM);
+    out_path = buf.data();
+    std::error_code fs_error;
+    const bool present = std::filesystem::is_regular_file(out_path, fs_error);
+    if(fs_error && (fs_error != std::errc::no_such_file_or_directory))
+    {
+        do_throw(sb() << "Failed to access ULPI-A profiles file " << out_path << ": "
+                      << fs_error.message() << "\n");
+    }
+    return present;
+}
+
+void load_shared_ulpi_profiles(const yaml::node& top, std::vector<ulpi_profile_config>& profiles)
+{
+    profiles.clear();
+    if(!top.has_key(YAML_ULPI_PROFILES_FILENAME.data()))
+    {
+        return;
+    }
+
+    const std::string filename = static_cast<std::string>(top[YAML_ULPI_PROFILES_FILENAME.data()]);
+    std::string profiles_path;
+    const bool found_controller =
+        ulpi_profiles_file_exists(CONFIG_CUPHYCONTROLLER_YAML_FILE_PATH, filename.c_str(), profiles_path);
+    if(!found_controller)
+    {
+        const std::string controller_path = profiles_path;
+        const bool found_ru =
+            ulpi_profiles_file_exists(CONFIG_RE_YAML_FILE_PATH, filename.c_str(), profiles_path);
+        if(!found_ru)
+        {
+            NVLOGW_FMT(TAG,
+                       "ULPI-A profiles file {} named by YAML key {} is not present under {} or {}; continuing with no profiles loaded",
+                       filename,
+                       YAML_ULPI_PROFILES_FILENAME,
+                       controller_path,
+                       profiles_path);
+            return;
+        }
+    }
+
+    if(parse_ulpi_profiles_file(profiles_path.c_str(), profiles) != 0)
+    {
+        do_throw(sb() << "Failed to parse ULPI-A profiles from " << profiles_path << "\n");
+    }
+
+    std::string profile_names;
+    for(const ulpi_profile_config& profile : profiles)
+    {
+        profile_names += (profile_names.empty() ? "" : ", ") + profile.name;
+    }
+    NVLOGC_FMT(TAG, "ULPI-A: {} profile(s) available from {}: {}", profiles.size(), profiles_path, profile_names);
+}
+
+} // namespace
 
 void RU_Emulator::set_default_configs()
 {
@@ -27,6 +141,7 @@ void RU_Emulator::set_default_configs()
     opt_dl_up_sanity_check = 1;
     opt_max_sect_stats = 0;
     opt_bfw_dl_validation = 1;
+    opt_mlbfw = false;
     opt_bfw_ul_validation = 1;
     opt_beamid_validation = RE_DISABLED;
     opt_sectionid_validation = RE_DISABLED;
@@ -64,6 +179,15 @@ void RU_Emulator::set_default_configs()
     opt_prb_dup_check = RE_DISABLED;
     opt_mod_comp_enabled = RE_DISABLED;
     opt_non_mod_comp_enabled = RE_DISABLED;
+    ulpi_a_cfg_ = {};
+    ulpi_a_cfg_.enabled = RE_DISABLED;
+    ulpi_a_cfg_.ueid_layer_bits_configured = 2;
+    ulpi_a_cfg_.max_num_ues_supported = 32;
+    ulpi_a_cfg_.ta4_min_ns_ulpia = 823000;
+    ulpi_a_cfg_.ta4_max_ns_ulpia = 1240000;
+    ulpi_a_cfg_.ta4_min_ns_ulpia_2g = 571000;
+    ulpi_a_cfg_.ta4_max_ns_ulpia_2g = 1440000;
+    ulpi_a_cfg_.port_reduced_dmrs_forwarding = 1;
 
     opt_enable_dl_proc_mt=0;
     opt_beamforming = RE_DISABLED;
@@ -105,6 +229,7 @@ void RU_Emulator::set_default_configs()
     opt_srs_pacing_eaxcids_per_tx_window = 4;
     opt_srs_pacing_eaxcids_per_symbol = 64;
     num_srs_txqs = 0;
+    num_ulpi_txqs = 0;
     opt_ecpri_hdr_cfg_test = 0;
     dl_cores_per_cell = 1;
     csi_rs_optimized_validation = 0;
@@ -121,6 +246,7 @@ void usage(std::string prog)
     printf("Options:\n");
     printf("  --channels <channel_names>  Specify channels to enable\n");
     printf("  --config <yaml_file>        Specify config YAML file\n");
+    printf("  --mlbfw                     Select MLBF DL MI validation (requires bfwMlUeGrp references)\n");
     printf("  --tv <path>                 Specify test vector base path\n");
     printf("  --lp <path>                 Specify launch pattern base path\n");
     printf("  --help, -h                  Show this help message\n");
@@ -212,6 +338,10 @@ void RU_Emulator::get_args(int argc, char ** argv)
             {
                 do_throw(sb() << "No channels specified\n");
             }
+        }
+        else if(std::string_view(argv[i]) == "--mlbfw")
+        {
+            opt_mlbfw = true;
         }
         else if(strncmp(argv[i], "--config", strlen("--config")) == 0 && i < argc - 1)
         {
@@ -338,17 +468,21 @@ void RU_Emulator::parse_yaml(std::string yaml_file)
         do_throw(sb() << "YAML config file not found at " << yaml_file_full_path << "\n");
     }
 
-    yaml::node root = doc.root();
+    yaml::node top = doc.root();
+    yaml::node root = top;
     try
     {
-        aerial::check_yaml_version(root, yaml_file_full_path);
-        root = root[YAML_RU_EMULATOR];
+        aerial::check_yaml_version(top, yaml_file_full_path);
+        root = top[YAML_RU_EMULATOR];
     }
         catch(const std::exception& e)
     {
         re_info("{}", e.what());
         do_throw(sb() << "No RU Emulator configs found\n");
     }
+
+    std::vector<ulpi_profile_config> ulpi_profiles;
+    load_shared_ulpi_profiles(top, ulpi_profiles);
 
     try
     {
@@ -435,6 +569,7 @@ void RU_Emulator::parse_yaml(std::string yaml_file)
     try_yaml_assign_int(root, YAML_SPLIT_SRS_TXQ, opt_split_srs_txq);
     try_yaml_assign_int(root, YAML_UL_ONLY, opt_ul_only);
     try_yaml_assign_int(root, YAML_ENABLE_PRECOMPUTED_TX, opt_enable_precomputed_tx);
+    try_yaml_assign_int(root, YAML_PRACH_INTERLEAVE_UL_TX, opt_prach_interleave_ul_tx);
     try_yaml_assign_int(root, YAML_ENABLE_SRS_EAXCID_PACING, opt_enable_srs_eaxcid_pacing);
     
     // SRS Pacing parameters
@@ -443,7 +578,62 @@ void RU_Emulator::parse_yaml(std::string yaml_file)
     try_yaml_assign_int(root, YAML_SRS_PACING_S5_SRS_SYMBOLS, opt_srs_pacing_s5_srs_symbols);
     try_yaml_assign_int(root, YAML_SRS_PACING_EAXCIDS_PER_TX_WINDOW, opt_srs_pacing_eaxcids_per_tx_window);
     try_yaml_assign_int(root, YAML_SRS_PACING_EAXCIDS_PER_SYMBOL, opt_srs_pacing_eaxcids_per_symbol);
-    
+
+    // ULPI-A (DMRS-BF-EQ). Shared groups / UE ID / Ta4 come from ulpi_profiles.yaml.
+    // Each cell_configs[].ulpi_profile names that file the same way cuphycontroller cells do.
+    // The optional ru_emulator.ulpi_a block holds RU-only knobs applied to every cell.
+    if(root.has_key(YAML_ULPI_A_ENABLED.data()))
+    {
+        do_throw(sb() << "YAML key '" << YAML_ULPI_A_ENABLED << "' has been removed; set '"
+                      << YAML_ULPI_PROFILE << "' on each cell (use '" << ULPI_PROFILE_DISABLED
+                      << "' to disable ULPI-A)\n");
+    }
+    if(root.has_key(YAML_ULPI_PROFILE.data()))
+    {
+        do_throw(sb() << "YAML key '" << YAML_ULPI_PROFILE
+                      << "' belongs on each cell_configs entry, not under ru_emulator "
+                      << "(same layout as cuphycontroller)\n");
+    }
+
+    if(root.has_key(YAML_ULPI_A.data()))
+    {
+        auto ulpi_node = root[YAML_ULPI_A.data()];
+        static constexpr std::array PROFILE_OWNED_KEYS{
+            YAML_ULPI_A_RX_EAXC_ID_GROUP,
+            YAML_ULPI_A_UEID_LAYER_BITS,
+            YAML_ULPI_A_MAX_NUM_UES,
+            YAML_ULPI_A_TA4_MIN_NS,
+            YAML_ULPI_A_TA4_MAX_NS,
+            YAML_ULPI_A_TA4_MIN_NS_2G,
+            YAML_ULPI_A_TA4_MAX_NS_2G,
+            YAML_ULPI_A_ENABLED,
+            YAML_ULPI_PROFILE,
+            YAML_ULPI_A_SINR_PER_PRB,
+            YAML_ULPI_A_SINR_SLOT_MASK,
+            YAML_ULPI_A_ST9_UNCOMPRESSED,
+            YAML_ULPI_A_ST10_ENABLED,
+            YAML_ULPI_A_ST10_UNCOMPRESSED,
+            YAML_ULPI_SINR_REPORTING_ENABLED,
+            YAML_ULPI_SINR_COMPRESSION_METHOD,
+            YAML_ULPI_SINR_BITWIDTH,
+            YAML_ULPI_SINR_SLOT_MASK,
+            YAML_ULPI_RRM_MEAS_ENABLED,
+        };
+        for(std::string_view key : PROFILE_OWNED_KEYS)
+        {
+            if(ulpi_node.has_key(key.data()))
+            {
+                do_throw(sb() << "YAML key 'ulpi_a." << key
+                              << "' is not an RU-only knob; use per-cell '" << YAML_ULPI_PROFILE
+                              << "' and the file named by '" << YAML_ULPI_PROFILES_FILENAME << "'\n");
+            }
+        }
+
+        int port_red = ulpi_a_cfg_.port_reduced_dmrs_forwarding;
+        try_yaml_assign_int(ulpi_node, YAML_ULPI_A_PORT_REDUCED_DMRS, port_red);
+        ulpi_a_cfg_.port_reduced_dmrs_forwarding = port_red;
+    }
+
     // Calculate num_srs_txqs based on configuration
     if (opt_enable_srs_eaxcid_pacing == RE_ENABLED)
     {
@@ -530,6 +720,7 @@ void RU_Emulator::parse_yaml(std::string yaml_file)
     oran_timing_info.dl_u_plane_window_size = 51;
     oran_timing_info.ul_u_plane_tx_offset = 50;
     oran_timing_info.ul_u_plane_tx_offset_srs = 621;
+    oran_timing_info.ul_u_plane_tx_offset_ulpia = 1190;
 
     try
     {
@@ -542,6 +733,7 @@ void RU_Emulator::parse_yaml(std::string yaml_file)
         try_yaml_assign_int(oran_node, "dl_u_plane_window_size", oran_timing_info.dl_u_plane_window_size);
         try_yaml_assign_int(oran_node, "ul_u_plane_tx_offset", oran_timing_info.ul_u_plane_tx_offset);
         try_yaml_assign_int(oran_node, "ul_u_plane_tx_offset_srs", oran_timing_info.ul_u_plane_tx_offset_srs);
+        try_yaml_assign_int(oran_node, "ul_u_plane_tx_offset_ulpia", oran_timing_info.ul_u_plane_tx_offset_ulpia);
     }
         catch(const std::exception& e)
     {
@@ -785,9 +977,36 @@ void RU_Emulator::parse_yaml(std::string yaml_file)
 
     try
     {
-        yaml_assign_cell_configs(root, cell_configs, opt_num_cells, opt_launch_pattern_file);
+        yaml_assign_cell_configs(root, cell_configs, opt_num_cells, ulpi_profiles, ulpi_a_cfg_);
+        int ulpi_enabled_cells = 0;
+        int ulpi_st9_cells = 0;
+        ulpi_st10_reports st10_reports{};
         for (auto &cc : cell_configs)
         {
+            if (cc.ulpi_a.enabled)
+            {
+                ++ulpi_enabled_cells;
+                if(cc.ulpi_a.sinr_reporting_enabled)
+                {
+                    ++ulpi_st9_cells;
+                }
+                st10_reports.include(cc.ulpi_a.st10_reports);
+                const auto& st10 = cc.ulpi_a.st10_reports;
+                re_cons("ULPI-A cell '{}': {} group(s), L={}, Ta4_up=[{},{}] ns, U-plane offset {} us, "
+                        "ST9 {} (reference level {} dB), ST10 {}{}{}{}",
+                        cc.name,
+                        cc.ulpi_a.rx_eaxc_id_groups.size(),
+                        cc.ulpi_a.ueid_layer_bits_configured,
+                        cc.ulpi_a.ta4_min_ns_ulpia,
+                        cc.ulpi_a.ta4_max_ns_ulpia,
+                        oran_timing_info.ul_u_plane_tx_offset_ulpia,
+                        cc.ulpi_a.sinr_reporting_enabled ? "on" : "off",
+                        cc.ulpi_a.sinr_reference_level_db,
+                        st10.any() ? "" : "off",
+                        st10.ue_tae ? "TAE " : "",
+                        st10.ue_layer_power ? "LAYER-POWER " : "",
+                        st10.ue_freq_offset ? "FREQ-OFFSET" : "");
+            }
             if (cc.dl_comp_meth == aerial_fh::UserDataCompressionMethod::MODULATION_COMPRESSION)
             {
                 opt_mod_comp_enabled = RE_ENABLED;
@@ -796,6 +1015,70 @@ void RU_Emulator::parse_yaml(std::string yaml_file)
             {
                 opt_non_mod_comp_enabled = RE_ENABLED;
             }
+        }
+        // Keep emulator-wide ulpi_a_cfg_.enabled as "any cell enabled" for TV load paths,
+        // sinr_reporting_enabled as "any cell sends ST9" and st10_reports as the cells' union.
+        ulpi_a_cfg_.enabled = (ulpi_enabled_cells > 0) ? RE_ENABLED : RE_DISABLED;
+        ulpi_a_cfg_.sinr_reporting_enabled = (ulpi_st9_cells > 0);
+        ulpi_a_cfg_.st10_reports = st10_reports;
+
+        // Size the association ring once, here, rather than growing it by push_back on the
+        // C-plane receive path. It fills to ULPI_ASSOC_STORE_CAPACITY before it starts
+        // wrapping, and every reallocation on the way copies the live entries -- each one a
+        // ulpi_user_group_assoc holding three vectors -- while the association mutex is held.
+        if(ulpi_a_cfg_.enabled == RE_ENABLED)
+        {
+            ulpi_assoc_store_.reserve(ULPI_ASSOC_STORE_CAPACITY);
+        }
+        // ULPI-A gets its own per-symbol TX queues rather than sharing legacy's. Sharing
+        // puts the equalized U-plane burst in the same queues as PUCCH/PRACH and delays
+        // them (measured: legacy on-time fell from 99.8% to 52% on PUCCH-heavy slots).
+        // Hardware pacing holds a packet until its tx_window and the two offsets differ by
+        // more than a slot (1190 vs 280 us), so a later-enqueued but earlier-due PUCCH/PRACH
+        // packet would be stuck behind a held ULPI-A one.
+        //
+        // Two banks of 14, by launch-pattern slot parity, exactly as legacy does
+        // (get_txq_index). The queues are shared by every cell, and each cell's core enqueues
+        // on its own schedule, so enqueue order across cells is not TX-time order: a core
+        // running ahead can queue slot N+1's symbol s (due 500 us later) before a core
+        // running behind has queued slot N's symbol s. Pacing then holds every slot-N packet
+        // behind it for a whole slot, on every cell. Measured on GH200 at 20 cells with one
+        // bank: single-cell late UEs and occasional all-cell ULPI-A order-kernel timeouts,
+        // with the missing packets arriving after the kernel had exited. With a bank per
+        // parity, adjacent slots never share a queue.
+        //
+        // The per-peer cap is kMaxTxqUplanePerPeer (128, aerial-fh-driver defaults.hpp) and
+        // legacy takes 28. Split SRS queues take more (32 with the SRS pacing of the phase-4
+        // mMIMO patterns), which still leaves room for both banks. Otherwise fall back to one
+        // bank and say so; without room for one bank, stop: the symbols would need queues the
+        // peer does not have (ulpi_num_txqs()).
+        constexpr int kMaxTxqUplanePerPeer = 128;
+        const int legacy_and_srs_txqs =
+            2 * ORAN_ALL_SYMBOLS + (opt_split_srs_txq ? num_srs_txqs : 0);
+        const std::optional<int> ulpi_txqs = ulpi_num_txqs(legacy_and_srs_txqs, kMaxTxqUplanePerPeer);
+        if(ulpi_enabled_cells == 0)
+        {
+            num_ulpi_txqs = 0;
+        }
+        else if(!ulpi_txqs.has_value())
+        {
+            do_throw(sb() << "ULPI-A: " << legacy_and_srs_txqs << " legacy/SRS TX queues leave no "
+                          << "room for the " << ORAN_ALL_SYMBOLS << " ULPI-A TX queues (cap "
+                          << kMaxTxqUplanePerPeer << ")\n");
+        }
+        else
+        {
+            num_ulpi_txqs = *ulpi_txqs;
+            if(num_ulpi_txqs < 2 * static_cast<int>(ORAN_ALL_SYMBOLS))
+            {
+                re_warn("ULPI-A: {} legacy/SRS TX queues leave no room for a second ULPI-A bank "
+                        "(cap {}); adjacent ULPI-A slots share queues and can delay each other",
+                        legacy_and_srs_txqs, kMaxTxqUplanePerPeer);
+            }
+        }
+        if(ulpi_enabled_cells > 0)
+        {
+            re_cons("ULPI-A enabled on {} of {} cell(s)", ulpi_enabled_cells, opt_num_cells);
         }
     }
     catch(const std::exception& e)
@@ -1349,6 +1632,20 @@ void RU_Emulator::apply_configs()
         opt_bfw_dl_validation = RE_DISABLED;
     }
 
+    if(opt_mlbfw)
+    {
+        if(!ru::mlbf::valid_configuration(opt_mlbfw, opt_enable_mmimo, opt_dl_enabled,
+            opt_pdsch_validation == RE_ENABLED, !bfw_dl_object.tv_names.empty()))
+        {
+            do_throw("--mlbfw requires mMIMO, DL enabled, PDSCH validation enabled, and scheduled DL BFW TVs");
+        }
+        // The algorithm selection also selects its correctness check, even if a
+        // legacy RU YAML disabled coefficient comparison for ML runs.
+        opt_bfw_dl_validation = RE_ENABLED;
+        bfw_ext11_validation_[DIRECTION_DOWNLINK] = &RU_Emulator::verify_extType11_mi;
+        bfw_dl_observation_ = &RU_Emulator::observe_mlbf_cplane;
+    }
+
     if(bfw_ul_object.tv_names.size() == 0)
     {
         re_cons("No BFW UL TVs provided, disabling BFW UL Validation\n");
@@ -1365,6 +1662,12 @@ void RU_Emulator::verify_configs()
     {
         do_throw(sb() << "opt_num_cells (" << opt_num_cells
                        << ") out of valid range [1, " << MAX_CELLS_PER_SLOT << "]\n");
+    }
+
+    if (opt_prach_interleave_ul_tx != RE_DISABLED && opt_prach_interleave_ul_tx != RE_ENABLED)
+    {
+        do_throw(sb() << YAML_PRACH_INTERLEAVE_UL_TX << " (" << opt_prach_interleave_ul_tx
+                       << ") must be 0 or 1\n");
     }
 
     int pdsch_slots = 0;
@@ -1721,6 +2024,7 @@ void RU_Emulator::print_configs()
     NVLOGI_FMT(TAG, "\tmMIMO : {}", opt_enable_mmimo == RE_ENABLED ? "ENABLED" : "DISABLED");
     NVLOGI_FMT(TAG, "\tMin UL Cores Per Cell (mMIMO): {}", opt_min_ul_cores_per_cell_mmimo);
     NVLOGI_FMT(TAG, "\tPre-computed TX : {}", opt_enable_precomputed_tx == RE_ENABLED ? "ENABLED" : "DISABLED");
+    NVLOGI_FMT(TAG, "\tPRACH interleave UL TX (non-mMIMO) : {}", opt_prach_interleave_ul_tx == RE_ENABLED ? "ENABLED" : "DISABLED");
     NVLOGI_FMT(TAG, "\tBeam forming : {}", opt_enable_beam_forming == RE_ENABLED ? "ENABLED" : "DISABLED");
     NVLOGI_FMT(TAG, "\tCPlane Worker Tracing : {}", opt_enable_cplane_worker_tracing == RE_ENABLED ? "ENABLED" : "DISABLED");
     NVLOGI_FMT(TAG, "\tDL Drop packet every 10 seconds: {}", opt_drop_packet_every_ten_secs == RE_ENABLED ? "ENABLED" : "DISABLED");
@@ -1751,7 +2055,7 @@ void RU_Emulator::print_configs()
         NVLOGI_FMT(TAG_TV_CONFIGS, "\t{}", tv.c_str());
         NVLOGI_FMT(TAG_TV_CONFIGS, "\t\tnumPDUs {}", tv_info.pdu_infos.size());
         print_pdu_configs(tv_info, channel_type_t::PUSCH);
-        NVLOGI_FMT(TAG_TV_CONFIGS, "\t\tnumSections {}", tv_info.numSections);
+        NVLOGI_FMT(TAG_TV_CONFIGS, "\t\tnum_sections {}", tv_info.num_sections);
     }
     NVLOGI_FMT(TAG_TV_CONFIGS, "\tPRACH TVs:");
     for (int i = 0; i < prach_object.tv_names.size(); ++i)
@@ -1987,6 +2291,7 @@ void RU_Emulator::print_configs()
     NVLOGI_FMT(TAG, "\t\t\tdl_u_plane_window_size: {}", oran_timing_info.dl_u_plane_window_size);
     NVLOGI_FMT(TAG, "\t\t\tul_u_plane_offset: {}", oran_timing_info.ul_u_plane_tx_offset);
     NVLOGI_FMT(TAG, "\t\t\tul_u_plane_offset_srs: {}", oran_timing_info.ul_u_plane_tx_offset_srs);
+    NVLOGI_FMT(TAG, "\t\t\tul_u_plane_offset_ulpia: {}", oran_timing_info.ul_u_plane_tx_offset_ulpia);
 
     NVLOGI_FMT(TAG, "\t\t{}", "ORAN beam id info:");
     NVLOGI_FMT(TAG, "\t\t\tstatic_beam_id_start: {}", oran_beam_id_info.static_beam_id_start);
@@ -2119,7 +2424,11 @@ void RU_Emulator::cell_configs_from_lp_yaml(std::string lp_yaml_file)
     }
 
 }
-void yaml_assign_cell_configs(yaml::node root, std::vector<struct cell_config>& cell_configs, int& num_cells, std::string lp_yaml_file)
+void yaml_assign_cell_configs(yaml::node root,
+                              std::vector<struct cell_config>& cell_configs,
+                              int& num_cells,
+                              const std::vector<ulpi_profile_config>& ulpi_profiles,
+                              const ru_ulpi_a_config& ulpi_defaults)
 {
     yaml::node cell_list = root[YAML_CELL_CONFIGS];
     std::string name;
@@ -2197,6 +2506,37 @@ void yaml_assign_cell_configs(yaml::node root, std::vector<struct cell_config>& 
         cc.peer_index = static_cast<int>(cell_list[i]["peer"]);
         cc.nic_index = static_cast<int>(cell_list[i]["nic"]);
         cc.vlan = static_cast<int>(cell_list[i][YAML_VLAN]) | (static_cast<int>(cell_list[i][YAML_PCP]) << 13);
+
+        // Per-cell ULPI-A profile (same key as cuphycontroller cells).
+        {
+            const char* profile_name = nullptr;
+            std::string profile_name_storage;
+            if(cell_list[i].has_key(YAML_ULPI_PROFILE.data()))
+            {
+                profile_name_storage = static_cast<std::string>(cell_list[i][YAML_ULPI_PROFILE.data()]);
+                profile_name = profile_name_storage.c_str();
+            }
+            ulpi_cell_state resolved{};
+            if(resolve_ulpi_cell_profile(profile_name, ulpi_profiles, resolved) != 0)
+            {
+                do_throw(sb() << "Failed to resolve YAML key: " << YAML_ULPI_PROFILE
+                              << " for cell '" << name << "'\n");
+            }
+            cc.ulpi_a = ulpi_defaults;
+            cc.ulpi_a.enabled = RE_DISABLED;
+            cc.ulpi_a.rx_eaxc_id_groups.clear();
+            if(resolved.ulpi_flags == ULPI_FLAGS_ENABLED)
+            {
+                apply_ulpi_profile_to_ru_config(*resolved.ulpi_profile, cc.ulpi_a);
+                // Preserve RU-only knobs from the emulator-wide defaults.
+                cc.ulpi_a.port_reduced_dmrs_forwarding = ulpi_defaults.port_reduced_dmrs_forwarding;
+                if(cc.ulpi_a.rx_eaxc_id_groups.empty())
+                {
+                    do_throw(sb() << "Cell '" << name << "' " << YAML_ULPI_PROFILE
+                                  << " is enabled but the selected profile has no rx-eaxc-id-group\n");
+                }
+            }
+        }
 
         if (cc.dl_comp_meth == aerial_fh::UserDataCompressionMethod::BLOCK_FLOATING_POINT)
         {
@@ -2420,18 +2760,18 @@ void try_yaml_assign_float(yaml::node& parent, std::string key, float& dest)
     }
 }
 
-void try_yaml_assign_int(yaml::node& parent, std::string key, int& dest)
+void try_yaml_assign_int(yaml::node& parent, std::string_view key, int& dest)
 {
+    const std::string key_str{key};
     try
     {
-        int tmp = static_cast<int>(parent[key.c_str()]);
-        dest = tmp;
+        dest = static_cast<int>(parent[key_str.c_str()]);
         return;
     }
     catch(const std::exception& e)
     {
         re_info("{}", e.what());
-        re_cons("Keeping default {} = {}", key.c_str(), dest);
+        re_cons("Keeping default {} = {}", key_str, dest);
         return;
     }
 }

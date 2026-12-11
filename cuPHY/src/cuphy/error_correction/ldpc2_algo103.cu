@@ -160,16 +160,6 @@ bg1_z384_p4_x2::bg1_z384_p4_x2(ldpc::decoder& dec)
 }
 ////////////////////////////////////////////////////////////////////////
 // bg1_z384_p4_x2::decode()
-cuphyStatus_t bg1_z384_p4_x2::decode(ldpc::decoder&,
-                                      LDPC_output_t&,
-                                      const_tensor_pair&,
-                                      const cuphy_optional<tensor_pair>&,
-                                      const cuphyLDPCDecodeConfigDesc_t&,
-                                      cudaStream_t)
-{
-    DEBUG_PRINTF("ldpc2::bg1_z384_p4_x2::decode() tensor interface is unsupported\n");
-    return CUPHY_STATUS_NOT_SUPPORTED;
-}
 ////////////////////////////////////////////////////////////////////////
 // bg1_z384_p4_x2::decode_tb()
 cuphyStatus_t bg1_z384_p4_x2::decode_tb(ldpc::decoder&               dec,
@@ -199,21 +189,10 @@ cuphyStatus_t bg1_z384_p4_x2::decode_tb(ldpc::decoder&               dec,
         const uint32_t SHMEM_SIZE = get_shmem_launch_required(ALGO103_PARITY);
 
         DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_algo103_tb, blkDim, SHMEM_SIZE);
-        ldpc2_BG1_algo103_tb<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(indexedDecodeDesc);
-        s = CUPHY_STATUS_SUCCESS;
+        s = launch_kernel_driver(ldpc2_BG1_algo103_tb, grdDim, blkDim, SHMEM_SIZE, strm, indexedDecodeDesc);
     }
 
-    if(CUPHY_STATUS_SUCCESS != s)
-    {
-        return s;
-    }
-
-#if CUPHY_DEBUG
-    cudaDeviceSynchronize();
-#endif
-    cudaError_t e = cudaGetLastError();
-    DEBUG_PRINTF("CUDA STATUS (%s:%i): %s\n", __FILE__, __LINE__, cudaGetErrorString(e));
-    return (e == cudaSuccess) ? CUPHY_STATUS_SUCCESS : CUPHY_STATUS_INTERNAL_ERROR;
+    return LDPC_DEBUG_SYNC(s);
 }
 ////////////////////////////////////////////////////////////////////////
 // bg1_z384_p4_x2::get_workspace_size()

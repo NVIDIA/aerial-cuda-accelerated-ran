@@ -15,12 +15,6 @@
 
 cmake_minimum_required(VERSION 3.25 FATAL_ERROR)
 
-# cplane_test_bench requires the aerial-framework CPlaneGenerator.
-if(NOT AERIAL_FRAMEWORK_AVAILABLE)
-    message(STATUS "cplane_test_bench: skipped (aerial-framework not available)")
-    return()
-endif()
-
 # Check for cuBB_SDK environment variable
 if (DEFINED ENV{cuBB_SDK})
     set(CUBB_HOME $ENV{cuBB_SDK})
@@ -47,6 +41,20 @@ target_compile_definitions(cplane_test_bench
     PRIVATE
         ${HDF5_DEFINITIONS}
 )
+
+# ru_emulator_wrapper.cpp is the only TU here that includes ru_emulator.hpp, so it must
+# match the cell ceiling ru_emulator_common was built with; a mismatch shows up as an
+# undefined reference to RU_Emulator methods taking FssPdschPrbSeenArray. Scoped to this
+# source rather than the target: the remaining TUs link testmac_core and slot_command,
+# which are built at cuphy.h's default ceiling.
+if(ENABLE_20C AND NOT ENABLE_64C)
+    if(NOT ACAR_RU_EMULATOR_MAX_CELLS)
+        message(FATAL_ERROR "ACAR_RU_EMULATOR_MAX_CELLS is unset; cuPHY-CP/ru-emulator "
+                            "must be configured before cuPHY-CP/tests")
+    endif()
+    set_property(SOURCE ru_emulator_wrapper.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+        MAX_CELLS_PER_SLOT_OVERRIDE=${ACAR_RU_EMULATOR_MAX_CELLS})
+endif()
 
 # Dependencies — ensure libraries are built first.
 add_dependencies(cplane_test_bench oran app_config nvlog aerial-fh perf_metrics)
@@ -93,15 +101,15 @@ target_compile_options(cplane_test_bench PRIVATE -Wno-unknown-pragmas)
 # Include directories
 # Non-owned headers — SYSTEM to suppress warnings
 target_include_directories(cplane_test_bench SYSTEM PRIVATE
-    ${CUBB_HOME}/cuPHY-CP/tests/
-    ${CUBB_HOME}/cuPHY-CP/scfl2adapter/lib/scf_5g_fapi
-    ${CUBB_HOME}/cuPHY-CP/testMAC/testMAC
-    ${CUBB_HOME}/cuPHY-CP/ru-emulator/ru_emulator
-    ${CUBB_HOME}/cuPHY-CP/cuphydriver/include
-    ${CUBB_HOME}/cuPHY-CP/cuphycontroller/include
-    ${CUBB_HOME}/cuPHY-CP/compression_decompression/comp_decomp_lib/include
-    ${CUBB_HOME}/cuPHY/src
-    ${CUBB_HOME}/cuPHY/src/cuphy_channels
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/tests/
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/scfl2adapter/lib/scf_5g_fapi
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/testMAC/testMAC
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/ru-emulator/ru_emulator
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/cuphydriver/include
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/cuphycontroller/include
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/compression_decompression/comp_decomp_lib/include
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/src
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/src/cuphy_channels
     ${HDF5_INCLUDE_DIRS}
 )
 

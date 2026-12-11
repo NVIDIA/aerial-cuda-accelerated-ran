@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,6 +18,7 @@
 #include "cuphy.hpp"
 
 #include "ch_est_stream.hpp"
+#include "ch_est_utils.hpp"
 
 namespace ch_est {
 void launchKernelsImpl(const cudaStream_t                                            stream,
@@ -37,6 +38,22 @@ void launchKernelsImpl(const cudaStream_t                                       
     }
 }
 
+void launchFullSlotKernelsImpl(const cudaStream_t                                   stream,
+                               const gsl_lite::span<const cuphyPuschRxChEstLaunchCfgs_t> launchCfgs,
+                               const cuphyPuschChEstAlgoType_t                      chEstAlgo,
+                               const std::uint32_t                                  fullSlotPreLaunchIdx)
+{
+    if(chEstPreUsesFusedWorkList(chEstAlgo))
+    {
+        gsl_Expects(chEstPreFullSlotLaunchIdxIsValid(fullSlotPreLaunchIdx));
+        launchKernelsImpl(stream, launchCfgs, fullSlotPreLaunchIdx);
+    }
+    else
+    {
+        launchKernelsImpl(stream, launchCfgs);
+    }
+}
+
 void launchKernels0SlotImpl(const cudaStream_t                                            stream,
                             const gsl_lite::span<const cuphyPuschRxChEstLaunchCfgs_t>          launchCfgs,
                             const CUDA_KERNEL_NODE_PARAMS cuphyPuschRxChEstLaunchCfg_t::* kernelDriver)
@@ -51,16 +68,13 @@ void launchKernels0SlotImpl(const cudaStream_t                                  
 }
 
 void ChestStream::launchKernels(cudaStream_t stream) {
-    // If early HARQ is enabled, then we already ran the first channel estimation kernel on the
-    // first DMRS symbol. When using delay estimation, this will have already accumulated contributions
-    // from the first DMRS symbol, so we skip the first symbol here. We still run all of the second kernels
-    // because the second kernel on the first DMRS symbol will now use delay estimations accumulated over
-    // all DMRS symbols whereas the kernel that ran in early HARQ only used the first DMRS symbol.
-    const uint32_t startChEstInstIdx =
-            (m_earlyHarqModeEnabled && m_chEstAlgo==PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST) ?
-            1 : 0;
+    // After a sub-slot launch, the full-slot pre-kernel launch covers only the remaining time
+    // instances, so time 0 is not estimated (or accumulated into the delay estimate) twice. We still
+    // run all of the second kernels because the second kernel on the first DMRS symbol will now use
+    // delay estimations accumulated over all DMRS symbols whereas the kernel that ran in the sub-slot
+    // only used the first DMRS symbol.
     /////////////////////////////////// full-slot processing ////////////////////////////////////////////
-    launchKernelsImpl(stream, m_chEstLaunchCfgs, startChEstInstIdx);
+    launchFullSlotKernelsImpl(stream, m_chEstLaunchCfgs, m_chEstAlgo, m_fullSlotPreLaunchIdx);
     if(m_chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST)
     {
         launchSecondaryKernels(stream);

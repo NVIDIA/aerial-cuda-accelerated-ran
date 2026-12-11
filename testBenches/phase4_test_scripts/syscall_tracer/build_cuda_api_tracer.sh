@@ -27,7 +27,6 @@ gcc -shared -fPIC -O2 -Wall -o libcuda_api_tracer.so cuda_api_tracer.c -ldl
 
 if [ -f libcuda_api_tracer.so ]; then
     echo "Built successfully: $SCRIPT_DIR/libcuda_api_tracer.so"
-    file libcuda_api_tracer.so
 else
     echo "Build failed" >&2
     exit 1

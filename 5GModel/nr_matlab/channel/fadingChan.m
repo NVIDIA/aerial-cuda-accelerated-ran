@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -35,8 +35,8 @@ chanMatrix = Chan.chanMatrix;
 
 % Apply channel filtering
 rxSampSum = zeros(Nout, lenSamp);
-for idxIn = 1:Nin
-    for idxOut = 1:Nout
+for idxOut = 1:Nout
+    for idxIn = 1:Nin
         inBuff = zeros(1, lenFir-1);        
         for idxBatch = 1:Nbatch
             startSamp = (idxBatch-1)*NbatchSamp+1;
@@ -46,8 +46,8 @@ for idxIn = 1:Nin
                 idxBatch+startBatch), [1, lenFir]);
             [sampOut, outBuff] = filter(chanBatch, 1, sampIn, inBuff);
             inBuff = outBuff;
-            rxSampSum(idxOut,startSamp:endSamp) = ...
-                rxSampSum(idxOut,startSamp:endSamp) + sampOut;
+            rxSampSum(idxOut, startSamp:endSamp) = ...
+                rxSampSum(idxOut, startSamp:endSamp) + sampOut;
         end
     end
 end

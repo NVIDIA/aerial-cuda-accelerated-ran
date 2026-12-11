@@ -141,11 +141,11 @@ if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test/CMakeLists.txt)
 endif()
 
 # ----------------------------------------------------------------------
-# build gpu3gppchan library from testBenches/gpu3GPPChan/src if it does not exist
+# build gpu3gppchan library from simulators/channels/gpu3GPPChan/src if it does not exist
 if (NOT TARGET gpu3gppchan)
-    add_subdirectory(../testBenches/gpu3GPPChan/src examples/gpu3GPPChan/src)
+    add_subdirectory(../simulators/channels/gpu3GPPChan/src examples/gpu3GPPChan/src)
 endif()
-set(GPU3GPPCHAN_SRC_INCLUDE_DIR ../testBenches/gpu3GPPChan/src)
+set(GPU3GPPCHAN_SRC_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../simulators/channels/gpu3GPPChan/src")
 
 # Add a target to build all cuMAC examples with a single command.
 # This assumes that targets named 'cellAssociate' and 'channInput' are defined

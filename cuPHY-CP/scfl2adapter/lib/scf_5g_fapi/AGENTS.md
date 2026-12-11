@@ -57,7 +57,7 @@ the 10.04-gated code and its tests, use a preset that sets `SCF_FAPI_10_04=ON`
 (this auto-enables `SCF_FAPI_10_04_SRS`):
 
 ```bash
-cmake --build <build-dir> --target scf_5g_fapi -- -v -j32
+cmake --build <build-dir> --target scf_5g_fapi -- -v
 ```
 
 Outputs:

@@ -1,0 +1,160 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ULPI-A (DMRS-BF-EQ) PUSCH profiles, shared by every cuphycontroller configuration.
+#
+# A cuphycontroller_*.yaml opts in by naming this file in its top-level ulpi_profiles_filename key;
+# a configuration that omits that key parses with no ULPI-A available to any cell. A cell enables
+# ULPI-A by setting ulpi_profile to one of the names below; omit that key or set ulpi_disabled
+# for legacy PUSCH. ulpi_disabled is a reserved sentinel and is not a profile in this file.
+#
+# Keys that have an O-RAN M-plane counterpart use that parameter name verbatim, hyphens included,
+# so the DU/RU provisioning pair stays auditable and a later NETCONF move is mechanical.
+# There is no M-plane in this phase, so the O-RU must be provisioned separately with the same
+# values; nothing cross-checks the two, and a mismatch is not detectable on the DU side.
+
+ulpi_profiles:
+  # Aligned to "Table A.3.1.8-1: NR TDD IOT M-MIMO Profile 5"
+  # (O-RAN IOT R005 v16.00 - DMRS-BF-EQ-Base, delay set DS-D1).
+  - name: ulpi_default
+
+    # eAxC grouping (M-plane: o-ran-uplane-conf, section 15.12). At most 4 groups.
+    # The representative is port-list entry 1 and is therefore NOT repeated in member-rx-eaxc-id;
+    # the port list is [representative, members...] and portListIndex is its 1-based position.
+    # Each group's port list must not exceed 8 entries, so 1 representative + 7 members.
+    # IDs are decimal, matching the sibling eAxC_id_* keys in the cell configurations. The 96-127
+    # range starts one past the 64TR SRS block: cuphycontroller_P5G_MMIMO.yaml assigns
+    # eAxC_id_srs 32-95, and no other key there exceeds 31.
+    rx-eaxc-id-group:
+      - representative-rx-eaxc-id: 96
+        member-rx-eaxc-id: [97, 98, 99, 100, 101, 102, 103]
+      - representative-rx-eaxc-id: 104
+        member-rx-eaxc-id: [105, 106, 107, 108, 109, 110, 111]
+      - representative-rx-eaxc-id: 112
+        member-rx-eaxc-id: [113, 114, 115, 116, 117, 118, 119]
+      - representative-rx-eaxc-id: 120
+        member-rx-eaxc-id: [121, 122, 123, 124, 125, 126, 127]
+
+    # UE ID encoding. L=2 gives a 13-bit UE index and covers the 1-4 layers per UE that FAPI
+    # admits. max-num-ues-supported x 2^L must fit the 15-bit ST5 ueId field.
+    ueid-layer-bits-configured: 2
+    max-num-ues-supported: 32
+
+    # Equalization scaling. The '-config' keys are the O-DU's target values; the O-RU reports the
+    # achieved values back as the '-used' twins, which are not configurable here.
+    equalization-data-scaling: SCALING-F-1
+    eq-scale-offset-config: 0.0
+    sinr-reference-level-config: 0.0
+
+    # Equalized U-plane format, separate from the per-cell ul_iq_data_fmt.
+    # compression-method uses the same integer encoding as dl_iq_data_fmt/ul_iq_data_fmt comp_meth
+    # (1 = BFP), rather than the M-plane enum token, so the existing validation applies.
+    iq-bitwidth: 9
+    compression-method: 1
+
+    # Ta4 reception windows, delay set DS-D1. Pending confirmation against IOT R005 v16.00.
+    Ta4_min_ns_ulpia: 823000       # Ta4_up: U-plane + ST9
+    Ta4_max_ns_ulpia: 1240000
+    # Ta4_2g: ST10 collect. DS-D1 gives 571000-1440000, wider than Ta4_up at both ends. This release
+    # collects ST10 in the Ta4_up window, so the O-RU must send it there; the keys stay separate so
+    # the wider window can be set later without a code change.
+    Ta4_min_ns_ulpia_2g: 823000
+    Ta4_max_ns_ulpia_2g: 1240000
+    # Order kernel launches at T0 + this offset. Required: the profile parser rejects 0.
+    ul_order_kernel_launch_ulpia_ns: 1000000
+
+    # Post-equalization SINR (Section Type 9) and RRM measurements (Section Type 10) from the O-RU.
+    # ULPI-A always runs with both; there is no switch. Section Type 10 carries MEAS-UE-TAE,
+    # MEAS-UE-LAYER-POWER and MEAS-UE-FREQ-OFFSET. The O-DU decodes one SINR format: uncompressed
+    # (sinr-compression-method 0, same encoding as compression-method), 16-bit values, sinr-block-size
+    # not configured, one value per PRB, and one report per allocation (sinr-slot-mask 1).
+    sinr-compression-method: 0
+    sinr-bitwidth: 16
+    sinr-per-prb: 1
+    sinr-slot-mask: 1
+
+  # 4T4R profile for phase-4 profiling. Four receive antennas means a single port-list group of
+  # four entries, against the 64TR profile's four groups of eight.
+  - name: ulpi_4t4r_phase4
+
+    # One group of 4: representative 96 plus three members. The 96-99 range clears the eAxC IDs
+    # used by the 4T4R cell configurations, whose highest is the PRACH entry at 15.
+    rx-eaxc-id-group:
+      - representative-rx-eaxc-id: 96
+        member-rx-eaxc-id: [97, 98, 99]
+
+    # L=2 as above. A 4T4R cell carries fewer simultaneous UEs than 64TR, so the UE table is
+    # smaller; 16 x 2^2 = 64 still fits the 15-bit ueId field with room to spare.
+    ueid-layer-bits-configured: 2
+    max-num-ues-supported: 16
+
+    equalization-data-scaling: SCALING-F-1
+    eq-scale-offset-config: 0.0
+    sinr-reference-level-config: 0.0
+
+    iq-bitwidth: 9
+    compression-method: 1
+
+    # Ta4 windows carried over from the 64TR profile. These are transport-delay budgets rather than
+    # antenna-count dependent, but they have not been measured on a 4T4R bench.
+    Ta4_min_ns_ulpia: 823000
+    Ta4_max_ns_ulpia: 1240000
+    Ta4_min_ns_ulpia_2g: 823000    # ST10 in the Ta4_up window this release, as above
+    Ta4_max_ns_ulpia_2g: 1240000
+    # Order kernel launches at T0 + this offset. Required: the profile parser rejects 0.
+    ul_order_kernel_launch_ulpia_ns: 1000000
+
+    # Section Type 9 and 10, as above.
+    sinr-compression-method: 0
+    sinr-bitwidth: 16
+    sinr-per-prb: 1
+    sinr-slot-mask: 1
+
+  # 64TR profile for phase-4 MU-MIMO runs with one SDMA user group per slot, for example launch
+  # pattern 79 (one group of 8 one-layer UEs). The O-DU maps the first 8 eAxC IDs of a profile, so
+  # this profile has only ulpi_default's first group of eight.
+  - name: ulpi_64tr_phase4
+
+    # One group of 8: representative 96 plus seven members. The 96-103 range clears the eAxC IDs
+    # of the 64TR cell configurations: 0-95 in cuphycontroller_P5G_MMIMO.yaml, and 32512 and up
+    # as test_config.sh sets them.
+    rx-eaxc-id-group:
+      - representative-rx-eaxc-id: 96
+        member-rx-eaxc-id: [97, 98, 99, 100, 101, 102, 103]
+
+    # L=2 as above; 32 x 2^2 = 128 fits the 15-bit ueId field.
+    ueid-layer-bits-configured: 2
+    max-num-ues-supported: 32
+
+    equalization-data-scaling: SCALING-F-1
+    eq-scale-offset-config: 0.0
+    sinr-reference-level-config: 0.0
+
+    iq-bitwidth: 9
+    compression-method: 1
+
+    # Ta4 windows as in ulpi_default.
+    Ta4_min_ns_ulpia: 823000
+    Ta4_max_ns_ulpia: 1240000
+    Ta4_min_ns_ulpia_2g: 823000    # ST10 in the Ta4_up window this release, as above
+    Ta4_max_ns_ulpia_2g: 1240000
+    # Order kernel launches at T0 + this offset. Required: the profile parser rejects 0.
+    ul_order_kernel_launch_ulpia_ns: 1000000
+
+    # Section Type 9 and 10, as above.
+    sinr-compression-method: 0
+    sinr-bitwidth: 16
+    sinr-per-prb: 1
+    sinr-slot-mask: 1

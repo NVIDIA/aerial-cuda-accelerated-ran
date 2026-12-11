@@ -32,5 +32,6 @@ target_compile_options(test_polar_decoder PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:
                        -lineinfo
                        >)
 add_test(NAME test_polar_decoder COMMAND test_polar_decoder)
+cuphy_label_gpu_tests(test_polar_decoder)
 
 #                        --keep

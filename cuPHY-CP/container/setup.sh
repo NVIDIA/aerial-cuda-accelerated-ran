@@ -16,11 +16,11 @@
 # limitations under the License.
 
 if [ ! -v AERIAL_VERSION_TAG ]; then
-   AERIAL_VERSION_TAG="26-2-cubb"
+   AERIAL_VERSION_TAG="26-3-cubb"
 fi
 
 if [ ! -v AERIAL_REPO ]; then
-   AERIAL_REPO=nvcr.io/nvidia/aerial/
+   AERIAL_REPO=
 fi
 
 if [ ! -v AERIAL_IMAGE_NAME ]; then

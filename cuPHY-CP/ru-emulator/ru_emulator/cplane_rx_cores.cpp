@@ -16,12 +16,17 @@
  */
 
 #include "ru_emulator.hpp"
+#include "mlbf/mlbf_mi_ingress.hpp"
 #include "nvlog.h"
 #include "shm_logger.h"
 #include "perf_metrics/perf_metrics_accumulator.hpp"
 #include "utils.hpp"
 #include <atomic>
 #include <array>
+#include <algorithm>
+#include <vector>
+#include <optional>
+#include <type_traits>
 // #define RU_EM_UL_TIMERS_ENABLE 1
 
 #define HALFBW (-(100 * 1000)/2)
@@ -30,6 +35,32 @@
 
 #undef TAG_TX_TIMINGS_SUM
 #define TAG_TX_TIMINGS_SUM (NVLOG_TAG_BASE_RU_EMULATOR + 6) // "RU.TX_TIMINGS_SUM"
+
+namespace {
+/// Times one ULPI-A TX step into the C-plane worker profiler. The profiler is only
+/// non-null when enable_cplane_worker_tracing is set (reported on RU.CP_WORKER_TRACING at INFO),
+/// so with tracing off this is a null check and nothing else. Every name used must be
+/// pre-registered in the tx_slot_profiler constructor in cplane_core().
+class UlpiProfileScope final
+{
+public:
+    UlpiProfileScope(perf_metrics::PerfMetricsAccumulator* profiler, const char* name)
+        : profiler_(profiler), name_(name)
+    {
+        if(profiler_) { profiler_->startSection(name_); }
+    }
+    ~UlpiProfileScope()
+    {
+        if(profiler_) { profiler_->stopSection(name_); }
+    }
+    UlpiProfileScope(const UlpiProfileScope&)            = delete;
+    UlpiProfileScope& operator=(const UlpiProfileScope&) = delete;
+
+private:
+    perf_metrics::PerfMetricsAccumulator* profiler_;
+    const char*                           name_;
+};
+} // namespace
 
 /**
  * @brief Validate beam IDs in a C-plane message against expected values from test vectors.
@@ -399,6 +430,12 @@ void RU_Emulator::increment_section_rx_counter(oran_c_plane_info_t& c_plane_info
             {
                 continue;
             }
+            // Sections rejected by the ST1 PRB-span guard (or earlier parse/verify)
+            // must not credit PRBs — no U-plane packet was prepared for them.
+            if (section_info.error_status)
+            {
+                continue;
+            }
             // Resolve per-section tv_object when sections carry different channel types.
             auto* tv_object = c_plane_info.is_mixed_channel ? section_info.tv_object : c_plane_info.tv_object;
             if (!tv_object) {
@@ -421,6 +458,7 @@ void RU_Emulator::increment_section_rx_counter(oran_c_plane_info_t& c_plane_info
             {
                 numPrb = cell_configs[cell_index].ru_type == ru_type::SINGLE_SECT_MODE ? (int)tv_object->tv_info[section_info.tv_index].numPrb : std::min((int)tv_object->tv_info[section_info.tv_index].numPrb, cell_configs[cell_index].ulGridSize);
             }
+            // FSS already validated at C-plane parse (subframeId/slotId bounds).
             int counter_index = c_plane_info.fss.subframeId * ORAN_MAX_SLOT_ID + c_plane_info.fss.slotId;
 
             ++tv_object->c_plane_rx[cell_index];
@@ -454,7 +492,11 @@ void RU_Emulator::increment_section_rx_counter(oran_c_plane_info_t& c_plane_info
                 if (prev_count < expected && (prev_count + numPrb) >= expected)
                 {
                     tv_object->prb_rx_counters[cell_index][counter_index].store(0, std::memory_order_release);
-                    complete = true;
+                    // store(0) lets a later section in this same slot cross expected_prbs
+                    // again. Credit each (frameId, subframe, slot) once.
+                    const uint16_t frame = c_plane_info.fss.frameId;
+                    complete = tv_object->prb_rx_credited_frame[cell_index][counter_index].exchange(
+                                   frame, std::memory_order_relaxed) != frame;
                 }
             }
             if(complete)
@@ -475,6 +517,12 @@ void RU_Emulator::increment_section_rx_counter_v2(oran_c_plane_info_t& c_plane_i
         for(int sec = 0; sec < c_plane_info.numberOfSections; ++sec)
         {
             auto& section_info = c_plane_info.section_infos[sec];
+            // Sections rejected by the ST1 PRB-span guard (or earlier parse/verify)
+            // must not credit PRBs — no U-plane packet was prepared for them.
+            if (section_info.error_status)
+            {
+                continue;
+            }
             // Resolve per-section tv_object when sections carry different channel types.
             auto* tv_object = c_plane_info.is_mixed_channel ? section_info.tv_object : c_plane_info.tv_object;
             if (!tv_object) {
@@ -490,8 +538,8 @@ void RU_Emulator::increment_section_rx_counter_v2(oran_c_plane_info_t& c_plane_i
             {
                 numPrb = cell_configs[cell_index].ru_type == ru_type::SINGLE_SECT_MODE ? (int)tv_object->tv_info[section_info.tv_index].numPrb : std::min((int)tv_object->tv_info[section_info.tv_index].numPrb, cell_configs[cell_index].ulGridSize);
             }
-            int counter_index = c_plane_info.fss.subframeId * ORAN_MAX_SLOT_ID +
-                    c_plane_info.fss.slotId;
+            // FSS already validated at C-plane parse (subframeId/slotId bounds).
+            int counter_index = c_plane_info.fss.subframeId * ORAN_MAX_SLOT_ID + c_plane_info.fss.slotId;
 
             ++tv_object->c_plane_rx[cell_index];
             ++tv_object->c_plane_rx_tot[cell_index];
@@ -528,7 +576,11 @@ void RU_Emulator::increment_section_rx_counter_v2(oran_c_plane_info_t& c_plane_i
                 if (prev_count < expected && (prev_count + numPrb) >= expected)
                 {
                     tv_object->prb_rx_counters[cell_index][counter_index].store(0, std::memory_order_release);
-                    complete = true;
+                    // store(0) lets a later section in this same slot cross expected_prbs
+                    // again. Credit each (frameId, subframe, slot) once.
+                    const uint16_t frame = c_plane_info.fss.frameId;
+                    complete = tv_object->prb_rx_credited_frame[cell_index][counter_index].exchange(
+                                   frame, std::memory_order_relaxed) != frame;
                 }
             }
             if (complete)
@@ -774,6 +826,86 @@ void RU_Emulator::precompute_ul_tx_cache()
             total_entries, lp_size, num_cells);
 }
 
+void RU_Emulator::mark_st1_oob_prb_sections(oran_c_plane_info_t& c_plane_info, int cell_index)
+{
+    if (c_plane_info.section_type != ORAN_CMSG_SECTION_TYPE_1 || !c_plane_info.valid_eaxcId)
+    {
+        return;
+    }
+
+    for (int sec = 0; sec < c_plane_info.section_infos_size; ++sec)
+    {
+        auto& section_info = c_plane_info.section_infos[sec];
+        if (section_info.error_status)
+        {
+            continue;
+        }
+
+        auto* sec_tv_object = c_plane_info.is_mixed_channel ? section_info.tv_object : c_plane_info.tv_object;
+        if (!sec_tv_object)
+        {
+            continue;
+        }
+
+        const auto sec_channel =
+            c_plane_info.is_mixed_channel ? section_info.channel_type : c_plane_info.channel_type;
+        // TX path skips the span reject when forcing blank U-plane; match that.
+        if (should_zero_uplane(static_cast<uint8_t>(cell_index), sec_channel, c_plane_info.fss))
+        {
+            continue;
+        }
+
+        if (c_plane_info.launch_pattern_slot >= sec_tv_object->launch_pattern.size())
+        {
+            continue;
+        }
+        auto& lp_map = sec_tv_object->launch_pattern[c_plane_info.launch_pattern_slot];
+        auto lp_it = lp_map.find(cell_index);
+        if (lp_it == lp_map.end())
+        {
+            continue;
+        }
+        const int tv_index = lp_it->second;
+        if (tv_index < 0 || tv_index >= static_cast<int>(sec_tv_object->tv_info.size()))
+        {
+            continue;
+        }
+
+        uint16_t numPrbc = section_info.numPrbc;
+        if (numPrbc == 0)
+        {
+            numPrbc = cell_configs[cell_index].ru_type == ru_type::SINGLE_SECT_MODE
+                          ? cell_configs[cell_index].ulGridSize
+                          : static_cast<uint16_t>(std::min(
+                                static_cast<int>(sec_tv_object->tv_info[tv_index].numPrb),
+                                cell_configs[cell_index].ulGridSize));
+        }
+
+        const auto loaded_idx =
+            cell_configs[cell_index].ul_comp_meth == aerial_fh::UserDataCompressionMethod::NO_COMPRESSION
+                ? FIXED_POINT_16_BITS
+                : cell_configs[cell_index].ul_bit_width;
+        if (tv_index >= static_cast<int>(sec_tv_object->slots[loaded_idx].size()))
+        {
+            continue;
+        }
+        auto& slot = sec_tv_object->slots[loaded_idx][tv_index];
+
+        const int start_sym = c_plane_info.startSym;
+        const int end_sym = std::min(start_sym + static_cast<int>(section_info.numSymbol),
+                                     static_cast<int>(ORAN_ALL_SYMBOLS));
+        for (int sym = start_sym; sym < end_sym; ++sym)
+        {
+            if (!slot_prb_in_range(slot, c_plane_info.eaxcId_index, sym,
+                                   section_info.startPrbc, numPrbc))
+            {
+                section_info.error_status = -1;
+                break;
+            }
+        }
+    }
+}
+
 inline void RU_Emulator::update_ul_throughput_counters(oran_c_plane_info_t& c_plane_info, uint16_t cell_index)
 {
     if (cell_configs[cell_index].ru_type == ru_type::SINGLE_SECT_MODE)
@@ -843,31 +975,37 @@ inline void RU_Emulator::update_ul_throughput_counters(oran_c_plane_info_t& c_pl
  *  entries in @p slot_tx.  Section-type-1 entries (PUSCH/PUCCH/SRS) are
  *  looked up in precomputed_tx_cache[launch_pattern_slot][cell] for a
  *  matching PrecomputedEaxcTx (by channel_type and eaxcId_index); matched
- *  entries are collected into a fixed-size buffer, unmatched entries are
+ *  entries are collected into a buffer sized to the batch capacity, so
+ *  none overflow into the legacy path; unmatched entries are
  *  sent immediately via the appropriate legacy handler.  Section-type-3
- *  (PRACH) entries are tracked in a separate buffer when mMIMO is on so
- *  they can be enqueued per-symbol in Phase 2; if the buffer overflows
- *  (>= kMaxPrachCpis), the CPI falls back to immediate per-symbol
- *  handle_sect3_c_plane() send + bookkeeping (analogous to ST1's
- *  send_via_legacy fallback) so PRACH is never silently dropped.
- *  Non-mMIMO leaves PRACH to the caller post-loop (handle_sect3_c_plane_v2).
+ *  (PRACH) entries are tracked in a separate buffer, sized to the batch
+ *  capacity, so every PRACH CPI is enqueued per-symbol in Phase 2 and
+ *  never ahead of earlier buffered symbols.
+ *  Non-mMIMO also collects PRACH here, preserving its per-CPI counters.
+ *  With prach_interleave_ul_tx disabled (default), non-mMIMO sends the
+ *  collected PRACH via handle_sect3_c_plane_v2() right after the ST1
+ *  sweep (before Phase 3 logging / Phase 4 Ext11 verify) so FMTLOG and
+ *  Ext11 work cannot delay the PRACH TX window.
  *
  *  **Phase 2 – Mode-dependent transmit ordering.**  When mMIMO is
- *  enabled, uses sym-outer / CPI-inner ordering matching legacy
- *  tx_slot(enable_mmimo=true) so all channel types (PUSCH, PUCCH, SRS,
- *  PRACH) for a given symbol are sent before the next symbol.  PRACH is
- *  enqueued via handle_sect3_c_plane(...,sym) immediately after the ST1
- *  inner pass for the same symbol so PRACH and its PUSCH/PUCCH peers
- *  share the same TXQ window.  When mMIMO is disabled, uses CPI-outer /
- *  sym-inner ordering matching legacy handle_sect1_c_plane_v2() which
- *  completes all symbols per CPI.  Each CPI is prepared and sent
+ *  enabled, uses sym-outer / CPI-inner ordering so all channel types for a
+ *  given symbol are sent before the next symbol.  PRACH is enqueued via
+ *  handle_sect3_c_plane(...,sym) *before* the ST1 inner pass for that
+ *  symbol: 64TR ST1 work on the same worker was pushing
+ *  ulutx_prach_ontime_percentage past threshold when PRACH waited behind
+ *  every matched ST1 CPI. PRACH and PUSCH/PUCCH still share the same
+ *  per-symbol TXQ window. When prach_interleave_ul_tx is enabled,
+ *  non-mMIMO batches containing PRACH use this ordering too, so early
+ *  PRACH symbols do not wait for all ST1 symbols. Other non-mMIMO batches
+ *  retain CPI-outer / sym-inner ordering. Each CPI is prepared and sent
  *  individually (no cross-CPI batching) to keep NIC TX burst sizes small.
  *
  *  **Phase 3 – Deferred counter update.**  After all symbols are sent,
  *  accumulates u_plane_tx / u_plane_tx_tot on each matched ST1 CPI's
  *  tv_object, logs TAG_TX_TIMINGS_SUM, and calls
- *  update_ul_throughput_counters().  For mMIMO, also updates PRACH
- *  bookkeeping (u_plane_tx, c_plane_rx += ORAN_ALL_SYMBOLS - startSym,
+ *  update_ul_throughput_counters(). Also updates PRACH
+ *  bookkeeping (u_plane_tx, c_plane_rx once per CPI for non-mMIMO or
+ *  ORAN_ALL_SYMBOLS - startSym times for mMIMO,
  *  section_rx_counters with throughput_slot_counters/total_slot_counters
  *  threshold check on num_valid_PRACH_flows) for each tracked ST3 CPI.
  *
@@ -924,20 +1062,25 @@ int RU_Emulator::tx_slot_precomputed(slot_tx_info& slot_tx, int cell_index,
         PrecomputedEaxcTx* match;
         size_t             nb_tx;
     };
-    constexpr int kMaxMatchedCpis = 32;
+    // Sized to the batch capacity so every matched CPI goes through the
+    // Phase 2 ordering; an immediate all-symbol fallback would run ahead of
+    // PRACH symbols in the interleaved pass.
+    constexpr int kMaxMatchedCpis = CPLANE_DEQUEUE_BURST_SIZE;
+    static_assert(std::extent_v<decltype(slot_tx_info::c_plane_infos)> <= kMaxMatchedCpis);
     CPlaneInfoMatch matched_buf[kMaxMatchedCpis];
     int num_matched = 0;
 
-    // PRACH (Section Type 3) tracking for mMIMO interleaved-per-symbol enqueue.
-    // PRACH is not precomputed (per-RX freqOffset / prach_pdu_index lookup
-    // must happen at RX time), but we still call handle_sect3_c_plane(...,sym)
-    // inside the Phase 2 sym-outer loop so PRACH packets land on TXQ[14+sym]
-    // in the same symbol as their PUSCH/PUCCH peers, matching legacy
-    // tx_slot() mMIMO ordering. Non-mMIMO continues to handle ST3 in the
-    // caller post-loop via handle_sect3_c_plane_v2().
-    constexpr int kMaxPrachCpis = 8;
-    int    prach_idx_buf[kMaxPrachCpis] = {};
-    size_t prach_nb_tx[kMaxPrachCpis]   = {};
+    // PRACH is prepared from live C-plane information. mMIMO always
+    // interleaves it with ST1 by symbol; non-mMIMO does so only when
+    // prach_interleave_ul_tx is enabled. PUSCH/PUCCH and PRACH share TX times
+    // and TXQs, so finishing every ST1 symbol first delays early PRACH symbols.
+    // Sized to the batch capacity so every PRACH CPI goes through the
+    // symbol-ordered pass; an immediate fallback would run ahead of earlier
+    // buffered symbols.
+    constexpr int kMaxPrachCpis = CPLANE_DEQUEUE_BURST_SIZE;
+    static_assert(std::extent_v<decltype(slot_tx_info::c_plane_infos)> <= kMaxPrachCpis);
+    int    prach_idx_buf[kMaxPrachCpis];
+    size_t prach_nb_tx[kMaxPrachCpis];
     int num_prach = 0;
 
     /// Fallback: transmit one C-Plane info entry through the legacy
@@ -959,25 +1102,26 @@ int RU_Emulator::tx_slot_precomputed(slot_tx_info& slot_tx, int cell_index,
         return nb;
     };
 
-    /// PRACH per-CPI counter bookkeeping for the mMIMO precomputed path.
-    /// Mirrors the legacy tx_slot() mMIMO ST3 block (Phase 2 per-symbol
-    /// u_plane_tx/c_plane_rx accumulation + Phase 3 section_rx_counters
-    /// atomic update). Shared by the Phase 3 buffered path and the
-    /// kMaxPrachCpis-overflow fallback so counter semantics stay identical.
-    auto prach_bookkeeping_mmimo = [&](oran_c_plane_info_t& cpi, size_t prach_tx)
+    // Preserve the mode-specific per-CPI accounting. Non-mMIMO counts one
+    // C-plane RX per CPI; mMIMO counts each
+    // symbol at or after the original C-plane start symbol.
+    auto prach_bookkeeping = [&](oran_c_plane_info_t& cpi, size_t prach_tx)
     {
         total_tx += prach_tx;
         auto& tv_object = cpi.tv_object;
         tv_object->u_plane_tx[cell_index]     += prach_tx;
         tv_object->u_plane_tx_tot[cell_index] += prach_tx;
 
-        const int n = ORAN_ALL_SYMBOLS - cpi.startSym;
+        const int n = opt_enable_mmimo ? ORAN_ALL_SYMBOLS - cpi.startSym : 1;
         tv_object->c_plane_rx[cell_index]     += n;
         tv_object->c_plane_rx_tot[cell_index] += n;
 
         if (cpi.valid_eaxcId)
         {
+            // FSS already validated at C-plane parse (subframeId/slotId bounds).
             int counter_index = cpi.fss.subframeId * ORAN_MAX_SLOT_ID + cpi.fss.slotId;
+            // Select completion from fetch_add's previous value so two workers
+            // that cross the threshold cannot both credit the same slot.
             const uint16_t prev_count = tv_object->section_rx_counters[cell_index][counter_index].fetch_add(
                 1, std::memory_order_acq_rel);
             const uint16_t new_count = prev_count + 1;
@@ -990,26 +1134,11 @@ int RU_Emulator::tx_slot_precomputed(slot_tx_info& slot_tx, int cell_index,
             }
             else if (new_count > expected_count)
             {
-                re_warn("Section counter overflow: cell_index={}, counter_index={}, new_count={}, expected_count={}",
+                re_dbg("Section counter overflow: cell_index={}, counter_index={}, new_count={}, expected_count={}",
                         cell_index, counter_index, new_count, expected_count);
                 tv_object->section_rx_counters[cell_index][counter_index].store(0, std::memory_order_release);
             }
         }
-    };
-
-    /// PRACH overflow fallback for the mMIMO precomputed path.
-    /// Mirrors send_via_legacy() (ST1 overflow) but for ST3: enqueues the
-    /// CPI synchronously via handle_sect3_c_plane(...,sym) for each symbol
-    /// at/after startSym, then runs the same counter bookkeeping as the
-    /// buffered path. Used when num_prach >= kMaxPrachCpis so a CPI is
-    /// still sent (with worse interleaving than buffered) instead of being
-    /// silently dropped. Only valid when opt_enable_mmimo is true.
-    auto send_prach_via_legacy_mmimo = [&](oran_c_plane_info_t& cpi)
-    {
-        size_t nb = 0;
-        for (int sym = cpi.startSym; sym < ORAN_ALL_SYMBOLS; ++sym)
-            nb += handle_sect3_c_plane(cpi, cell_index, timers, txqs, tx_request, sym);
-        prach_bookkeeping_mmimo(cpi, nb);
     };
 
     for (int i = 0; i < slot_tx.c_plane_infos_size; ++i)
@@ -1018,33 +1147,18 @@ int RU_Emulator::tx_slot_precomputed(slot_tx_info& slot_tx, int cell_index,
         if (c_plane_info.dir == DIRECTION_DOWNLINK)
             continue;
 
-        // ST3 (PRACH): collect for in-Phase-2 per-symbol enqueue when mMIMO
-        // is on. For non-mMIMO, leave the caller post-loop to handle it.
+        // Collect PRACH for the per-symbol loop in both modes.
         if (c_plane_info.section_type == ORAN_CMSG_SECTION_TYPE_3)
         {
-            if (opt_enable_mmimo)
-            {
-                if (num_prach < kMaxPrachCpis)
-                {
-                    prach_idx_buf[num_prach] = i;
-                    prach_nb_tx[num_prach]   = 0;
-                    ++num_prach;
-                }
-                else
-                {
-                    // Multiple C-plane worker threads can hit this branch
-                    // concurrently (utils.hpp: tx_slot_precomputed runs on
-                    // multiple threads per cell), so use an atomic
-                    // test-and-set to ensure exactly one thread emits the
-                    // warning over the process lifetime.
-                    static std::atomic<bool> warned{false};
-                    if (!warned.exchange(true, std::memory_order_relaxed)) {
-                        re_warn("Precomputed TX PRACH-CPI overflow ({}/{}), falling back to legacy",
-                                num_prach, kMaxPrachCpis);
-                    }
-                    send_prach_via_legacy_mmimo(c_plane_info);
-                }
-            }
+            prach_idx_buf[num_prach] = i;
+            prach_nb_tx[num_prach]   = 0;
+            ++num_prach;
+            continue;
+        }
+
+        // ST5 (ULPI-A) is sent by tx_slot_ulpi(), which the caller runs after PRACH.
+        if(c_plane_info.section_type == ORAN_CMSG_SECTION_TYPE_5)
+        {
             continue;
         }
 
@@ -1057,8 +1171,10 @@ int RU_Emulator::tx_slot_precomputed(slot_tx_info& slot_tx, int cell_index,
         }
 
         int lp_slot = c_plane_info.launch_pattern_slot;
-        if (lp_slot >= (int)precomputed_tx_cache.size() ||
-            cell_index >= (int)precomputed_tx_cache[lp_slot].size())
+        if (lp_slot < 0 ||
+            lp_slot >= static_cast<int>(precomputed_tx_cache.size()) ||
+            cell_index < 0 ||
+            cell_index >= static_cast<int>(precomputed_tx_cache[lp_slot].size()))
         {
             send_via_legacy(c_plane_info);
             continue;
@@ -1083,20 +1199,7 @@ int RU_Emulator::tx_slot_precomputed(slot_tx_info& slot_tx, int cell_index,
             continue;
         }
 
-        if (num_matched < kMaxMatchedCpis)
-        {
-            matched_buf[num_matched++] = {.c_plane_info_idx = i, .match = match, .nb_tx = 0};
-        }
-        else
-        {
-            // Same concurrent-worker rationale as the ST3 overflow above.
-            static std::atomic<bool> warned{false};
-            if (!warned.exchange(true, std::memory_order_relaxed)) {
-                re_warn("Precomputed TX matched-CPI overflow ({}/{}), falling back to legacy",
-                        num_matched, kMaxMatchedCpis);
-            }
-            send_via_legacy(c_plane_info);
-        }
+        matched_buf[num_matched++] = {.c_plane_info_idx = i, .match = match, .nb_tx = 0};
     }
 
     // --- Phase 2: Transmit matched CPIs with mode-appropriate ordering ---
@@ -1130,7 +1233,9 @@ int RU_Emulator::tx_slot_precomputed(slot_tx_info& slot_tx, int cell_index,
             auto& dst = uplane_msg.section_infos[uplane_msg.section_num++];
 
             uint16_t prb_idx = section_info.startPrbc;
-            if (c_plane_info.eaxcId_index >= 0 &&
+            const bool force_zero = should_zero_uplane((uint8_t)cell_index, c_plane_info.channel_type, c_plane_info.fss);
+            if (!force_zero &&
+                c_plane_info.eaxcId_index >= 0 &&
                 c_plane_info.eaxcId_index < (int)slot_data.ptrs.size() &&
                 sym < (int)slot_data.ptrs[c_plane_info.eaxcId_index].size() &&
                 prb_idx < (int)slot_data.ptrs[c_plane_info.eaxcId_index][sym].size())
@@ -1227,25 +1332,28 @@ int RU_Emulator::tx_slot_precomputed(slot_tx_info& slot_tx, int cell_index,
         }
     };
 
-    if (opt_enable_mmimo)
+    const bool interleave_prach = opt_enable_mmimo || opt_prach_interleave_ul_tx == RE_ENABLED;
+
+    if (opt_enable_mmimo || (interleave_prach && num_prach > 0))
     {
-        // sym-outer, CPI-inner — matches legacy mMIMO tx_slot() so all
-        // channel types (PUSCH/PUCCH/SRS first, then PRACH) for a given
-        // symbol are sent before the next symbol. This keeps PRACH enqueued
-        // on TXQ[14+sym] in the same window as its PUSCH/PUCCH peers.
+        // sym-outer, CPI-inner. PRACH before ST1 within each symbol so 64TR
+        // ST1 prepare/send cannot steal the PRACH TX window
+        // (ulutx_prach_ontime_percentage on F08_69 slots 5/15/25/35).
         for (int sym = 0; sym < ORAN_ALL_SYMBOLS; ++sym)
         {
-            for (int mc = 0; mc < num_matched; ++mc)
-                send_one_cpi_symbol(mc, sym);
-
             for (int p = 0; p < num_prach; ++p)
             {
                 auto& prach_cpi = slot_tx.c_plane_infos[prach_idx_buf[p]];
-                if (prach_cpi.startSym > sym)
+                // mMIMO retains its C-plane start-symbol gate. For non-mMIMO,
+                // the handler uses the TV start/end, as the former v2 path did.
+                if (opt_enable_mmimo && prach_cpi.startSym > sym)
                     continue;
                 prach_nb_tx[p] += handle_sect3_c_plane(prach_cpi, cell_index,
                                                        timers, txqs, tx_request, sym);
             }
+
+            for (int mc = 0; mc < num_matched; ++mc)
+                send_one_cpi_symbol(mc, sym);
         }
     }
     else
@@ -1255,6 +1363,16 @@ int RU_Emulator::tx_slot_precomputed(slot_tx_info& slot_tx, int cell_index,
         for (int mc = 0; mc < num_matched; ++mc)
             for (int sym = 0; sym < ORAN_ALL_SYMBOLS; ++sym)
                 send_one_cpi_symbol(mc, sym);
+
+        // Send PRACH immediately after ST1. TIMINGS_SUM / Ext11 verify must not
+        // sit between them: FMTLOG and Ext11 work on this worker push
+        // ulutx_prach_ontime_percentage past threshold on PRACH slots (5/15/25).
+        for (int p = 0; p < num_prach; ++p)
+        {
+            auto& cpi = slot_tx.c_plane_infos[prach_idx_buf[p]];
+            const size_t nb = handle_sect3_c_plane_v2(cpi, cell_index, timers, txqs, tx_request);
+            prach_bookkeeping(cpi, nb);
+        }
     }
 
     // --- Phase 3: Deferred counter updates ---
@@ -1280,50 +1398,183 @@ int RU_Emulator::tx_slot_precomputed(slot_tx_info& slot_tx, int cell_index,
         update_ul_throughput_counters(c_plane_info, cell_index);
     }
 
-    // PRACH bookkeeping for mMIMO precomputed path (mirrors legacy tx_slot()
-    // ST3 block at cplane_rx_cores.cpp:3509-3582 and the previous caller-side
-    // post-loop). c_plane_rx is incremented once per symbol where startSym
-    // <= sym, i.e. (ORAN_ALL_SYMBOLS - startSym) times per CPI. The same
-    // counter logic is reused via prach_bookkeeping_mmimo() by the
-    // kMaxPrachCpis-overflow fallback in Phase 1.
-    if (opt_enable_mmimo)
+    if (interleave_prach)
     {
         for (int p = 0; p < num_prach; ++p)
         {
             auto& cpi = slot_tx.c_plane_infos[prach_idx_buf[p]];
-            prach_bookkeeping_mmimo(cpi, prach_nb_tx[p]);
+            prach_bookkeeping(cpi, prach_nb_tx[p]);
         }
     }
 
-    // --- Phase 4: BFW extension verification ---
-    for (int i = 0; i < slot_tx.c_plane_infos_size; ++i)
+    // --- Phase 4: BFW extension verification (after UL U-plane TX) ---
+    // Skip the whole sweep when UL BFW validation is off: verify_extType11
+    // would early-return per section, but walking every CPI still costs on
+    // the C-plane worker before it returns to RX (hurts ULC headroom).
+    if (opt_bfw_ul_validation != 0)
     {
-        auto& c_plane_info = slot_tx.c_plane_infos[i];
-        if (opt_enable_mmimo)
+        for (int i = 0; i < slot_tx.c_plane_infos_size; ++i)
         {
-            if (c_plane_info.dir == DIRECTION_DOWNLINK)
-                continue;
-            for (auto section_idx = 0; section_idx < c_plane_info.section_infos_size; section_idx++)
+            auto& c_plane_info = slot_tx.c_plane_infos[i];
+            if (opt_enable_mmimo)
             {
-                auto& section_info = c_plane_info.section_infos[section_idx];
-                if (section_info.ext_infos_size > 0)
+                if (c_plane_info.dir == DIRECTION_DOWNLINK)
+                    continue;
+                for (auto section_idx = 0; section_idx < c_plane_info.section_infos_size; section_idx++)
                 {
-                    verify_extensions(c_plane_info, section_info, cell_index);
+                    auto& section_info = c_plane_info.section_infos[section_idx];
+                    if (section_info.ext_infos_size > 0)
+                    {
+                        verify_extensions(c_plane_info, section_info, cell_index);
+                    }
                 }
             }
-        }
-        else
-        {
-            for (auto section_idx = 0; section_idx < c_plane_info.section_infos_size; section_idx++)
+            else
             {
-                auto& section_info = c_plane_info.section_infos[section_idx];
-                if (section_info.ext11_ptr != nullptr)
+                for (auto section_idx = 0; section_idx < c_plane_info.section_infos_size; section_idx++)
                 {
-                    verify_extType11(section_info.ext11_ptr, c_plane_info, section_info, cell_index);
+                    auto& section_info = c_plane_info.section_infos[section_idx];
+                    if (section_info.ext11_ptr != nullptr)
+                    {
+                        verify_extType11(section_info.ext11_ptr, c_plane_info, section_info, cell_index);
+                    }
                 }
             }
         }
     }
+
+    return total_tx;
+}
+
+int RU_Emulator::tx_slot_ulpi(slot_tx_info& slot_tx, int cell_index,
+                              tx_symbol_timers& timers,
+                              aerial_fh::TxqHandle* txqs,
+                              aerial_fh::TxRequestHandle* tx_request,
+                              perf_metrics::PerfMetricsAccumulator* profiler)
+{
+    if(!cell_configs[cell_index].ulpi_a.enabled)
+    {
+        return 0;
+    }
+
+    const UlpiProfileScope total_scope(profiler, "ulpi_total");
+    int total_tx = 0;
+
+    // Ta4 is defined per symbol, so every section's symbol-s U-plane has to leave inside
+    // symbol s's window. Emitting one ST5 CPI's whole 14 symbols before starting the next
+    // (CPI-outer order) pushes the later CPIs' low symbols past windows that closed while
+    // the earlier CPIs were still draining, so they arrive late at the O-DU however early
+    // the slot's transmission starts. Buffer the CPIs, then send sym-outer, CPI-inner.
+    // One CPI per scheduled PUSCH PDU.
+    // Sized to the largest dequeue, so one dequeue is always one slot-ordered pass: a smaller
+    // buffer would have to drain early, splitting the slot grouping and the per-slot
+    // throughput credit across passes.
+    constexpr int kMaxUlpiCpis = CPLANE_DEQUEUE_BURST_SIZE;
+    int ulpi_idx_buf[kMaxUlpiCpis] = {};
+    int num_ulpi = 0;
+
+    auto account = [&](oran_c_plane_info_t& cpi, size_t nb)
+    {
+        total_tx += static_cast<int>(nb);
+        if(cpi.tv_object != nullptr)
+        {
+            cpi.tv_object->u_plane_tx[cell_index]     += nb;
+            cpi.tv_object->u_plane_tx_tot[cell_index] += nb;
+        }
+    };
+
+    // Every CPI prepares its symbol-s packets into one batch, which then leaves in a single
+    // send: one TX-queue lock per symbol instead of one per CPI and symbol. The queues are
+    // shared by all cells, so on a ULPI-A slot, when every cell sends the same symbol at once,
+    // the per-CPI sends made lock waiting the largest single cost of the RU's slot handling.
+    UlpiTxBatch batch{};
+    auto flush_batch = [&]()
+    {
+        struct ul_tv_object* const tv = batch.tv_object;
+        const size_t nb = ulpi_flush_tx_batch(cell_index, txqs, tx_request, batch, profiler);
+        total_tx += static_cast<int>(nb);
+        if(tv != nullptr)
+        {
+            tv->u_plane_tx[cell_index]     += nb;
+            tv->u_plane_tx_tot[cell_index] += nb;
+        }
+    };
+
+    // A dequeue can hold more than one slot's ST5 (see ulpi_order_cpis_by_slot()), so send one
+    // slot at a time, earliest first, each in symbol-major order.
+    const std::span<const oran_c_plane_info_t> cpis(slot_tx.c_plane_infos,
+                                                    static_cast<std::size_t>(slot_tx.c_plane_infos_size));
+    auto drain_ulpi = [&]()
+    {
+    const std::span<int> ulpi_idx(ulpi_idx_buf, static_cast<std::size_t>(num_ulpi));
+    ulpi_order_cpis_by_slot(ulpi_idx, cpis);
+
+    for(std::size_t run_begin = 0; run_begin < ulpi_idx.size();)
+    {
+        const std::span<const int> remaining = std::span<const int>(ulpi_idx).subspan(run_begin);
+        const std::span<const int> slot_run  = remaining.first(ulpi_slot_run_length(remaining, cpis));
+        run_begin += slot_run.size();
+        const int slot_tx_before = total_tx;
+
+        for(int sym = 0; sym < ORAN_ALL_SYMBOLS; ++sym)
+        {
+            for(const int cpi_index : slot_run)
+            {
+                auto& ulpi_cpi = slot_tx.c_plane_infos[cpi_index];
+                // Sent packets are credited to one TV object per send.
+                if(batch.prepared > 0 && batch.tv_object != ulpi_cpi.tv_object)
+                {
+                    flush_batch();
+                }
+                const int nb = handle_sect5_c_plane(ulpi_cpi, cell_index, timers, txqs, tx_request,
+                                                    sym, profiler, &batch);
+                account(ulpi_cpi, static_cast<size_t>(nb));
+            }
+            flush_batch();
+        }
+
+        // Credit the slot's PUSCH throughput once, as update_ul_throughput_counters() does for a
+        // completed ST1 slot. The ST1 PRB-count path does not apply: ST5 arrives on the
+        // representative eAxC only, so it never reaches the per-flow PRB total. A slot's ST5
+        // sections can be sent over more than one call, so credit each slot only once per cell.
+        if(total_tx > slot_tx_before)
+        {
+            const auto& first_cpi = slot_tx.c_plane_infos[slot_run.front()];
+            struct ul_tv_object* const tv = first_cpi.tv_object;
+            const uint32_t slot_key = ((static_cast<uint32_t>(first_cpi.fss.frameId) << 16) |
+                                       (static_cast<uint32_t>(first_cpi.fss.subframeId) << 8) |
+                                       static_cast<uint32_t>(first_cpi.fss.slotId)) + 1U;
+            if(tv != nullptr &&
+               ulpi_tput_last_slot_[cell_index].exchange(slot_key, std::memory_order_relaxed) != slot_key)
+            {
+                // Checked lookup: operator[] would insert a default and credit TV 0 on a miss.
+                const int tv_index = ulpi_lookup_launch_pattern_tv(
+                    tv->launch_pattern, first_cpi.launch_pattern_slot, cell_index);
+                if(tv_index >= 0 && tv_index < static_cast<int>(tv->tv_info.size()))
+                {
+                    ++tv->throughput_slot_counters[cell_index];
+                    ++tv->total_slot_counters[cell_index];
+                    tv->throughput_counters[cell_index] += tv->tv_info[tv_index].tb_size;
+                }
+            }
+        }
+    }
+    num_ulpi = 0;
+    };
+
+    for(int i = 0; i < std::min(slot_tx.c_plane_infos_size, kMaxUlpiCpis); ++i)
+    {
+        auto& c_plane_info = slot_tx.c_plane_infos[i];
+        if(c_plane_info.dir == DIRECTION_DOWNLINK ||
+           c_plane_info.section_type != ORAN_CMSG_SECTION_TYPE_5)
+        {
+            continue;
+        }
+
+        ulpi_idx_buf[num_ulpi] = i;
+        ++num_ulpi;
+    }
+    drain_ulpi();
 
     return total_tx;
 }
@@ -2335,7 +2586,8 @@ void RU_Emulator::validate_dl_beamid_non_csirs(const std::vector<uint16_t>* non_
  * @param[in] msg_info Message receive information for logging
  * @param[in,out] fss_pdsch_prb_seen Array of nested maps tracking PRB usage for mMIMO
  */
-void RU_Emulator::verify_dl_cplane_content(oran_c_plane_info_t& c_plane_info,
+__attribute__((noinline))
+[[nodiscard]] bool RU_Emulator::verify_dl_cplane_content(oran_c_plane_info_t& c_plane_info,
                                      const int cell_index,
                                      uint8_t* mbuf_payload,
                                      aerial_fh::MsgReceiveInfo& msg_info,
@@ -2344,7 +2596,11 @@ void RU_Emulator::verify_dl_cplane_content(oran_c_plane_info_t& c_plane_info,
     
     find_DL_eAxC_index(c_plane_info, cell_configs[cell_index]);
 
-    if (opt_enable_mmimo && fss_pdsch_prb_seen[cell_index][c_plane_info.eaxcId_index].find(c_plane_info.fss.frameId) == fss_pdsch_prb_seen[cell_index][c_plane_info.eaxcId_index].end())
+    if (opt_enable_mmimo && c_plane_info.valid_eaxcId &&
+        c_plane_info.eaxcId_index >= 0 &&
+        c_plane_info.eaxcId_index < static_cast<int>(MAX_AP_PER_SLOT) &&
+        fss_pdsch_prb_seen[cell_index][c_plane_info.eaxcId_index].find(c_plane_info.fss.frameId) ==
+            fss_pdsch_prb_seen[cell_index][c_plane_info.eaxcId_index].end())
     {
         fss_pdsch_prb_seen[cell_index][c_plane_info.eaxcId_index].clear();
     }
@@ -2364,7 +2620,7 @@ void RU_Emulator::verify_dl_cplane_content(oran_c_plane_info_t& c_plane_info,
             error_dl_section_counters[cell_index] += c_plane_info.numberOfSections;
             total_dl_section_counters[cell_index] += c_plane_info.numberOfSections;
             re_warn("DL C-plane section type error: %d (cell %d)", (int)c_plane_info.section_type, cell_index);
-            return;
+            return true;
         }
         else
         {
@@ -2430,15 +2686,21 @@ void RU_Emulator::verify_dl_cplane_content(oran_c_plane_info_t& c_plane_info,
                 if (opt_dlc_tb)
                 {
                     section_info.error_status = -1;
-                    re_warn("DL C-plane: static beam id in section header not seen in SE11 bundle (cell %d, beam %d)", cell_index, section_info.beamId);
+                    re_dbg("DL C-plane: static beam id in section header not seen in SE11 bundle (cell {}, beam {})",
+                           cell_index, section_info.beamId);
                     continue;
                 }
-                else
-                {
-                    do_throw(sb() << "Static beam id in section header, but not seen in SE11 bundle before" << "\n");
-                }
+                re_dbg("DL C-plane: static beam id in section header not seen in SE11 bundle (cell {}, beam {})",
+                       cell_index, section_info.beamId);
+                section_info.error_status = -1;
+                return false;
             }
-            next += verify_extensions(c_plane_info, section_info, cell_index);
+            const int ext_len = verify_extensions(c_plane_info, section_info, cell_index);
+            if (ext_len < 0)
+            {
+                return false;
+            }
+            next += ext_len;
         }
 
         if (opt_prb_dup_check == RE_ENABLED && c_plane_info.valid_eaxcId &&
@@ -2662,6 +2924,7 @@ void RU_Emulator::verify_dl_cplane_content(oran_c_plane_info_t& c_plane_info,
             }
         }
     }
+    return true;
 }
 
 /**
@@ -2681,7 +2944,7 @@ void RU_Emulator::verify_dl_cplane_content(oran_c_plane_info_t& c_plane_info,
  * @param[in] mbuf_payload Pointer to the message buffer payload
  * @param[in,out] slot_tx Slot transmission info for UL counter tracking
  */
-void RU_Emulator::verify_ul_cplane_content(oran_c_plane_info_t& c_plane_info,
+[[nodiscard]] bool RU_Emulator::verify_ul_cplane_content(oran_c_plane_info_t& c_plane_info,
                                            const int cell_index,
                                            uint8_t* mbuf_payload,
                                            slot_tx_info& slot_tx)
@@ -2719,6 +2982,220 @@ void RU_Emulator::verify_ul_cplane_content(oran_c_plane_info_t& c_plane_info,
             }
         }
         break;
+        case ORAN_CMSG_SECTION_TYPE_5:
+        {
+            const auto& ulpi_cfg = cell_configs[cell_index].ulpi_a;
+            const auto* grp = ulpi_find_group_by_representative(ulpi_cfg, c_plane_info.eaxcId);
+            if(grp == nullptr)
+            {
+                const std::lock_guard<aerial_fh::FHMutex> lock(ulpi_assoc_mtx_);
+                ++ulpi_diags_.invalid_member_eaxc;
+                re_warn("ULPI-A ST5 on non-representative eAxC {} (cell {})", c_plane_info.eaxcId, cell_index);
+                if(opt_dlc_tb)
+                {
+                    error_ul_section_counters[cell_index] += c_plane_info.numberOfSections;
+                    total_ul_section_counters[cell_index] += c_plane_info.numberOfSections;
+                    return true;
+                }
+             
+                re_warn("UL C-plane packet dropped: ULPI-A ST5 eAxC {} is not a configured representative",
+                        c_plane_info.eaxcId);
+                return false;
+            }
+
+            uint8_t section_start_sym = c_plane_info.startSym;
+            for(int sec_idx = 0; sec_idx < c_plane_info.section_infos_size; ++sec_idx)
+            {
+                auto& section_info = c_plane_info.section_infos[sec_idx];
+                if(sec_idx > 0 && section_info.symInc != 0)
+                {
+                    section_start_sym = static_cast<uint8_t>(
+                        section_start_sym +
+                        c_plane_info.section_infos[sec_idx - 1].numSymbol);
+                }
+                const uint8_t* se10_body = nullptr;
+                size_t se10_body_len = 0;
+                const uint8_t* se24_body = nullptr;
+                size_t se24_body_len = 0;
+                bool saw_se10 = false;
+                bool saw_se24 = false;
+
+                for(int e = 0; e < section_info.ext_infos_size; ++e)
+                {
+                    auto& ext = section_info.ext_infos[e];
+                    const uint8_t et = ext.ext_type;
+                    if(et == ORAN_CMSG_SECTION_EXT_TYPE_10)
+                    {
+                        saw_se10 = true;
+                        // ext_ptr points at oran_cmsg_ext_hdr; body follows.
+                        se10_body = ext.ext_ptr + sizeof(oran_cmsg_ext_hdr);
+                        se10_body_len = (ext.ext_len > sizeof(oran_cmsg_ext_hdr))
+                                          ? (ext.ext_len - sizeof(oran_cmsg_ext_hdr)) : 0;
+                    }
+                    else if(et == ORAN_CMSG_SECTION_EXT_TYPE_24)
+                    {
+                        saw_se24 = true;
+                        se24_body = ext.ext_ptr + sizeof(oran_cmsg_ext_hdr);
+                        se24_body_len = (ext.ext_len > sizeof(oran_cmsg_ext_hdr))
+                                          ? (ext.ext_len - sizeof(oran_cmsg_ext_hdr)) : 0;
+                    }
+                }
+
+                // Decode, validate and build the association with no lock held. Every UL core
+                // receives its cell's ST5 in the same T1a C-plane window, so running this under the
+                // emulator-wide ulpi_assoc_mtx_ (with the heap allocations of the layer/expect
+                // vectors inside it) serialised all UL cores once per section per slot. FHMutex is
+                // an unfair spin lock, so the same cores lost every slot and their PUCCH/PRACH ST1,
+                // which is sent only after the whole dequeue is parsed, went out late. Diagnostics
+                // go to a local copy that is merged below; only the ring insert needs the lock.
+                ulpi_a_diag_counters  local_diags{};
+                ulpi_user_group_assoc assoc{};
+                const bool built = [&]() -> bool {
+                    if(!saw_se10)
+                    {
+                        NVLOGW_FMT(TAG_TX_TIMINGS,
+                                   "[ULPI-A] ST5 parse: cell={} sec={} missing SE10 — section skipped",
+                                   cell_index, sec_idx);
+                        ++local_diags.missing_se10;
+                        return false;
+                    }
+                    if(!saw_se24)
+                    {
+                        NVLOGW_FMT(TAG_TX_TIMINGS,
+                                   "[ULPI-A] ST5 parse: cell={} sec={} missing SE24 — section skipped",
+                                   cell_index, sec_idx);
+                        ++local_diags.missing_se24;
+                        return false;
+                    }
+                    ulpi_se10_decoded se10{};
+                    ulpi_se24_decoded se24{};
+                    if(ulpi_decode_se10(se10_body, se10_body_len, section_info.ueId, *grp,
+                                        ulpi_cfg.ueid_layer_bits_configured, se10, &local_diags) != 0)
+                    {
+                        return false;
+                    }
+                    // SE10 decoded above fixes the entry count, so the decoder never has to guess
+                    // whether a trailing zero octet is padding or a real continuation entry.
+                    if(ulpi_decode_se24(se24_body, se24_body_len, se24, &local_diags,
+                                        se10.members.size()) != 0)
+                    {
+                        return false;
+                    }
+                    if(ulpi_validate_odu_contract(section_info.ueId, section_info.ef, se10, se24, *grp,
+                                                  ulpi_cfg.ueid_layer_bits_configured, &local_diags) != 0)
+                    {
+                        return false;
+                    }
+
+                    assoc.fss.frameId    = c_plane_info.fss.frameId;
+                    assoc.fss.subframeId = c_plane_info.fss.subframeId;
+                    assoc.fss.slotId     = c_plane_info.fss.slotId;
+                    assoc.representative_eaxc = c_plane_info.eaxcId;
+                    assoc.section_id = section_info.section_id;
+                    assoc.filter_index = ulpi_cplane_filter_index(mbuf_payload[ORAN_CMSG_HDR_OFFSET]);
+                    assoc.se10 = se10;
+                    assoc.se24 = se24;
+                    if(ulpi_build_layer_assoc(section_info.section_id,
+                                              section_info.startPrbc, section_info.numPrbc,
+                                              section_start_sym, section_info.numSymbol,
+                                              section_info.rb, section_info.symInc,
+                                              se10, se24, ulpi_cfg.ueid_layer_bits_configured,
+                                              assoc.layers, &local_diags) != 0)
+                    {
+                        return false;
+                    }
+
+                    // Cross-check each layer against PUSCH TV metadata when available.
+                    if(c_plane_info.tv_object != nullptr &&
+                       c_plane_info.launch_pattern_slot < c_plane_info.tv_object->launch_pattern.size() &&
+                       c_plane_info.tv_object->launch_pattern[c_plane_info.launch_pattern_slot].contains(cell_index))
+                    {
+                        const int tv_idx = c_plane_info.tv_object->launch_pattern[c_plane_info.launch_pattern_slot].at(cell_index);
+                        if(tv_idx >= 0 && tv_idx < static_cast<int>(c_plane_info.tv_object->tv_info.size()))
+                        {
+                            std::vector<ulpi_pusch_tv_layer_expect> expects;
+                            const auto& tv = c_plane_info.tv_object->tv_info[tv_idx];
+                            for(size_t pdu_idx = 0; pdu_idx < tv.pdu_infos.size(); ++pdu_idx)
+                            {
+                                const auto& pdu = tv.pdu_infos[pdu_idx];
+                                ulpi_pusch_tv_layer_expect exp{};
+                                exp.ue_index = pdu.ue_index;
+                                exp.start_prb = pdu.startPrb;
+                                exp.num_prb = pdu.numPrb;
+                                exp.start_sym = pdu.startSym;
+                                exp.num_sym = pdu.numSym;
+                                exp.dmrs_symbol_mask = pdu.dmrs_symbol_mask;
+                                exp.scrambling = pdu.scrambling_id;
+                                exp.nscid = pdu.n_scid;
+                                exp.cdm_without_data = pdu.cdm_groups_no_data;
+                                exp.transform_precoding = pdu.transform_precoding;
+                                exp.dmrs_ports = pdu.dmrsPorts;
+                                exp.section_id = pdu.section_id;
+                                exp.section_id_present = pdu.section_id_present;
+                                exp.pdu_index = static_cast<int>(pdu_idx);
+                                // One expect per DMRS port, with the O-DU's layer numbering.
+                                ulpi_append_pdu_layer_expects(exp, expects);
+                            }
+                            for(auto& layer : assoc.layers)
+                            {
+                                layer.tv_index = tv_idx;
+                                if(!expects.empty())
+                                {
+                                    if(ulpi_match_layer_to_tv(layer, expects, &local_diags) != 0)
+                                    {
+                                        // Diags already updated; keep association but flag unmatched.
+                                        layer.matched = false;
+                                    }
+                                }
+                                else
+                                {
+                                    // No enriched TV metadata yet — accept association without match.
+                                    layer.matched = true;
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }();
+                if(!built)
+                {
+                    section_info.error_status = 1;
+                }
+
+                // Allocate the shared association before taking the lock, and release the ring
+                // entry it replaces after dropping it, so the critical section is the insert only.
+                std::shared_ptr<const ulpi_user_group_assoc> published =
+                    built ? std::make_shared<const ulpi_user_group_assoc>(std::move(assoc)) : nullptr;
+                std::shared_ptr<const ulpi_user_group_assoc> evicted;
+                {
+                    const std::lock_guard<aerial_fh::FHMutex> lock(ulpi_assoc_mtx_);
+                    ulpi_merge_diag_counters(ulpi_diags_, local_diags);
+                    if(built)
+                    {
+                        const uint64_t generation = ulpi_assoc_next_generation_++;
+                        if(ulpi_assoc_store_.size() < ULPI_ASSOC_STORE_CAPACITY)
+                        {
+                            section_info.ulpi_assoc_index =
+                                static_cast<int>(ulpi_assoc_store_.size());
+                            ulpi_assoc_store_.push_back({std::move(published), generation});
+                        }
+                        else
+                        {
+                            section_info.ulpi_assoc_index =
+                                static_cast<int>(ulpi_assoc_next_index_);
+                            auto& ring_slot = ulpi_assoc_store_[ulpi_assoc_next_index_];
+                            evicted = std::move(ring_slot.association);
+                            ring_slot = {std::move(published), generation};
+                            ulpi_assoc_next_index_ =
+                                (ulpi_assoc_next_index_ + 1U) % ULPI_ASSOC_STORE_CAPACITY;
+                        }
+                        section_info.ulpi_assoc_generation = generation;
+                        ++ulpi_diags_.st5_accepted;
+                    }
+                }
+            }
+        }
+        break;
         default:
         {
             if (opt_dlc_tb)
@@ -2726,11 +3203,13 @@ void RU_Emulator::verify_ul_cplane_content(oran_c_plane_info_t& c_plane_info,
                 error_ul_section_counters[cell_index] += c_plane_info.numberOfSections;
                 total_ul_section_counters[cell_index] += c_plane_info.numberOfSections;
                 re_warn("UL C-plane section type not supported: %d (cell %d)", (int)c_plane_info.section_type, cell_index);
-                return;
+                return true;
             }
             else
             {
-                do_throw(sb() << "Section type not supported: "<< (int)c_plane_info.section_type);
+                re_warn("UL C-plane packet dropped: section type {} not supported",
+                        static_cast<int>(c_plane_info.section_type));
+                return false;
             }
         }
         break;
@@ -2738,11 +3217,17 @@ void RU_Emulator::verify_ul_cplane_content(oran_c_plane_info_t& c_plane_info,
 
     c_plane_info.verification_section_start = get_ns();
 
+    // sid_real_ul() false rejects this CPI. Returning true would leave it in
+    // slot_tx.c_plane_infos, and a later valid UL packet would transmit it.
     if (unlikely(opt_sectionid_validation == RE_ENABLED) && !sid_real_ul(c_plane_info, cell_index))
-        return;
-
+        return false;
     ++slot_tx.ul_c_plane_infos_size;
     c_plane_info.verification_section_end = get_ns();
+
+    // Mark OOB ST1 PRB spans before opt_dlc_tb accounting. increment_section_rx_counter
+    // credits prb/throughput counters; a later error_status from handle_sect1_c_plane
+    // only skips tx_symbol and cannot subtract those credits.
+    mark_st1_oob_prb_sections(c_plane_info, cell_index);
 
     if (opt_dlc_tb)
     {
@@ -2752,7 +3237,10 @@ void RU_Emulator::verify_ul_cplane_content(oran_c_plane_info_t& c_plane_info,
             auto &section_info = c_plane_info.section_infos[section_idx];
             if (section_info.ext_infos_size > 0)
             {
-                verify_extensions(c_plane_info, section_info, cell_index);
+                if (verify_extensions(c_plane_info, section_info, cell_index) < 0)
+                {
+                    return false;
+                }
             }
 
             if (section_info.error_status)
@@ -2902,6 +3390,7 @@ void RU_Emulator::verify_ul_cplane_content(oran_c_plane_info_t& c_plane_info,
             }
         }
     }
+    return true;
 }
 
 bool RU_Emulator::c_plane_channel_type_checking(oran_c_plane_info_t &c_plane_info, uint16_t cell_index, struct ul_tv_object& tv_obj)
@@ -2985,6 +3474,73 @@ static inline uint64_t fine_timers_get_ns()
     return get_ns();
 #endif
     return 0;
+}
+
+bool RU_Emulator::should_zero_uplane(uint8_t cell_index, ul_channel ch, const struct fssId& fss)
+{
+    const int idx = static_cast<int>(ch);
+    if (idx < 0 || idx >= MAX_UL_CHANNELS || cell_index >= MAX_CELLS_PER_SLOT)
+    {
+        return false;
+    }
+
+    const uint32_t new_key = fss_to_key(fss);
+    auto& key_atom = ul_zero_uplane_fss_key_[cell_index];
+    auto& active = ul_zero_uplane_slot_active_[cell_index][idx];
+    auto& enabled = ul_pkts_zero_uplane_test[cell_index][idx].enabled;
+
+    // Unlocked fast path: no mutex in the common not-armed case. The locked
+    // arming path below publishes active=true BEFORE clearing enabled, so an
+    // unlocked reader can never observe (enabled==false && active==false)
+    // while an arm is in flight; the enabled==false branch re-checks active
+    // to pair with that release sequence.
+    if (key_atom.load(std::memory_order_acquire) == new_key)
+    {
+        if (active.load(std::memory_order_acquire))
+        {
+            return true;
+        }
+        if (!enabled.load(std::memory_order_acquire))
+        {
+            return active.load(std::memory_order_acquire);
+        }
+        // Arm pending: fall through to consume it under the slot mutex.
+    }
+
+    const std::lock_guard<aerial_fh::FHMutex> lock(ul_zero_uplane_mtx_[cell_index]);
+    const uint32_t cur_key = key_atom.load(std::memory_order_relaxed);
+    if (cur_key != new_key)
+    {
+        // Reject delayed workers for an older FSS so they cannot clear a newer
+        // slot's blanking state after the one-shot arm was already consumed.
+        if (!fss_key_is_forward(cur_key, new_key))
+        {
+            return false;
+        }
+        for (int ch_idx = 0; ch_idx < MAX_UL_CHANNELS; ++ch_idx)
+        {
+            ul_zero_uplane_slot_active_[cell_index][ch_idx].store(false, std::memory_order_relaxed);
+        }
+        key_atom.store(new_key, std::memory_order_release);
+    }
+
+    // Consume a pending one-shot arm. Publish active=true BEFORE consuming
+    // enabled so the unlocked fast path never sees (enabled==false &&
+    // active==false) for an in-flight arm. The consume is a compare-exchange,
+    // not a blind store: the OAM thread rearms enabled=true without holding
+    // this mutex, so only a true->false transition may be written. A rearm
+    // landing before the CAS is consumed by this worker (blanking is already
+    // published, so the request still takes effect); one landing after the
+    // CAS survives for a later slot. It is never silently overwritten.
+    if (enabled.load(std::memory_order_relaxed))
+    {
+        active.store(true, std::memory_order_release);
+        bool expected = true;
+        enabled.compare_exchange_strong(expected, false, std::memory_order_acq_rel);
+        NVLOGC_FMT(NVLOG_TAG_BASE_RU_EMULATOR, "Zero U-plane active for cell {} channel {} ({}) F{}S{}S{}",
+                   cell_index, idx, ul_channel_to_string(ch), fss.frameId, fss.subframeId, fss.slotId);
+    }
+    return active.load(std::memory_order_relaxed);
 }
 
 bool RU_Emulator::check_if_drop(uint16_t cell_id, ul_channel ch, const struct fssId& fss)
@@ -3251,7 +3807,21 @@ int RU_Emulator::handle_sect1_c_plane(oran_c_plane_info_t &c_plane_info, uint16_
             }
 
             auto loaded_idx = cell_configs[cell_index].ul_comp_meth == aerial_fh::UserDataCompressionMethod::NO_COMPRESSION ? FIXED_POINT_16_BITS : cell_configs[cell_index].ul_bit_width;
-            tx_symbol(sec_tv_object->slots[loaded_idx][section_info.tv_index], tx_symbol_info, sec_tv_object->blank_prbs.get(), timers, ORAN_CMSG_SECTION_TYPE_1, uplane_msg);
+            auto& slot = sec_tv_object->slots[loaded_idx][section_info.tv_index];
+            // Defense in depth: mark_st1_oob_prb_sections() already sets
+            // error_status before opt_dlc_tb accounting. Keep this guard so
+            // tx_symbol()'s .at() cannot throw on the production path where
+            // accounting runs after TX.
+            if (section_info.error_status ||
+                (tx_symbol_info.valid_eaxcId &&
+                 !should_zero_uplane(static_cast<uint8_t>(cell_index), sec_channel, tx_symbol_info.fss) &&
+                 !slot_prb_in_range(slot, tx_symbol_info.eaxcId_index, sym,
+                                    tx_symbol_info.startPrbc, tx_symbol_info.numPrbc)))
+            {
+                section_info.error_status = -1;
+                continue;
+            }
+            tx_symbol(slot, tx_symbol_info, sec_tv_object->blank_prbs.get(), timers, ORAN_CMSG_SECTION_TYPE_1, uplane_msg);
             ++num_tx_pkts;
 
             if (num_tx_pkts >= MAX_NUM_PACKETS_PER_C_PLANE)
@@ -3487,8 +4057,7 @@ int RU_Emulator::handle_sect3_c_plane(oran_c_plane_info_t& c_plane_info, uint16_
             }
         }
         tx_symbol_info.valid_eaxcId  = (found && c_plane_info.valid_eaxcId);
-        if(!found)
-            re_warn("Section type 3 frequency offset {} received does not match the startPrb of the TVs in this launch pattern, sending all zeros", tx_symbol_info.freqOffset);
+        // No re_warn on the PRACH TX path: FMTLOG allocates and late-enqueues U-plane.
 #if 0
         re_cons("SEC3 SYM {}: F{}S{}S{} eAxC {} sec_id {} startPrbc {} numPrbc {} freqOffset {}", sym,
                     tx_symbol_info.fss.frameId,
@@ -3551,6 +4120,799 @@ int RU_Emulator::handle_sect3_c_plane(oran_c_plane_info_t& c_plane_info, uint16_
                     num_tx_pkts,
                     current_nb_tx,
                     txq_index);
+    }
+    return nb_tx;
+}
+
+namespace {
+
+struct UlpiIqSource final
+{
+    Slot* slot_ptr{nullptr};
+    uint8_t iq_sym{0};
+    uint8_t iq_stream{0};
+};
+
+[[nodiscard]] UlpiIqSource ulpi_select_iq_source(int sym, size_t layer_index,
+                                                const ulpi_layer_assoc& layer,
+                                                Slot* eq_slot, Slot* ant_slot,
+                                                bool port_reduced_dmrs)
+{
+    UlpiIqSource out{};
+
+    // Index X_ULPIA_input by the absolute symbol, NOT by ulpi_abs_sym_to_eq_data_idx()'s
+    // DMRS-skipping data index.
+    //
+    // cuPHY consumes pTX_ULPIA as a 14-symbol tensor laid out exactly like X_ULPIA_input, and the
+    // O-DU's order kernel writes each packet at its ORAN symbolId. So for the tensor to come
+    // out right, the packet labelled symbol s has to carry X_ULPIA_input[s]. Packing here
+    // instead made symbol s carry X_ULPIA_input[s - dmrs_before(s)], which shifted the tensor by
+    // one symbol per DMRS symbol crossed (measured: DU S0->TV 0, S6->TV 5, S13->TV 11) and
+    // failed every TB CRC while the IQ values themselves were byte-correct.
+    //
+    // Phase 1a bring-up shortcut: it makes the ORAN symbolId double as a tensor index. A real
+    // O-RU emits true symbol ids, so the DMRS-aware packing has to move to the O-DU order
+    // kernel (it needs dmrsSymLocBmsk) before this is deployable.
+    //
+    // The TV's layer axis is the user group's layers, so index it by the group layer, not by
+    // the UE's own layer: in an SDMA group every one-layer UE has layer 0.
+    const bool sym_in_alloc = (sym >= layer.start_sym) &&
+                              (sym < static_cast<int>(layer.start_sym) + layer.num_symbol);
+    const uint8_t group_layer = ulpi_group_layer(layer);
+    if(sym_in_alloc && eq_slot != nullptr &&
+       static_cast<size_t>(group_layer) < eq_slot->ptrs.size() &&
+       static_cast<size_t>(sym) < eq_slot->ptrs[group_layer].size())
+    {
+        out.slot_ptr = eq_slot;
+        out.iq_sym = static_cast<uint8_t>(sym);
+        out.iq_stream = group_layer;
+        return out;
+    }
+    if(!sym_in_alloc && port_reduced_dmrs && ant_slot != nullptr)
+    {
+        // Outside the allocation: forward port-reduced antenna IQ (O-DU ignores it).
+        out.slot_ptr = ant_slot;
+        out.iq_sym = static_cast<uint8_t>(sym);
+        out.iq_stream = static_cast<uint8_t>(layer_index);
+        return out;
+    }
+    if(eq_slot == nullptr && ant_slot != nullptr)
+    {
+        // No X_ULPIA: fall back to antenna domain for all symbols.
+        out.slot_ptr = ant_slot;
+        out.iq_sym = static_cast<uint8_t>(sym);
+        out.iq_stream = static_cast<uint8_t>(layer_index);
+        return out;
+    }
+    return out;
+}
+
+} // namespace
+
+int RU_Emulator::handle_sect5_c_plane(oran_c_plane_info_t& c_plane_info, uint16_t cell_index,
+                                      tx_symbol_timers& timers, aerial_fh::TxqHandle* txqs,
+                                      aerial_fh::TxRequestHandle* tx_request, int sym,
+                                      perf_metrics::PerfMetricsAccumulator* profiler,
+                                      UlpiTxBatch* batch)
+{
+    const ru_ulpi_a_config& ulpi_cfg = cell_configs[cell_index].ulpi_a;
+    if(!ulpi_cfg.enabled || !c_plane_info.tv_object)
+    {
+        NVLOGW_FMT(TAG_TX_TIMINGS,
+                   "[ULPI-A] handle_sect5_c_plane: cell={} early exit enabled={} tv_object_null={}",
+                   cell_index, ulpi_cfg.enabled,
+                   (c_plane_info.tv_object == nullptr));
+        return 0;
+    }
+
+    size_t nb_tx = 0;
+    // Without a caller batch, prepare into a local one and send it before returning.
+    UlpiTxBatch  local_batch{};
+    UlpiTxBatch& tx_batch = (batch != nullptr) ? *batch : local_batch;
+    const int    uplane_prepared_before = tx_batch.uplane_prepared();
+    tx_symbol_helper tx_symbol_info{};
+    tx_symbol_info.cell_index = cell_index;
+    tx_symbol_info.fss.frameId = c_plane_info.fss.frameId;
+    tx_symbol_info.fss.subframeId = c_plane_info.fss.subframeId;
+    tx_symbol_info.fss.slotId = c_plane_info.fss.slotId;
+    tx_symbol_info.channel_type = ul_channel::PUSCH;
+    tx_symbol_info.startSym = static_cast<uint8_t>(sym);
+    tx_symbol_info.iq_sym_idx = tx_symbol_helper::IQ_SYM_IDX_INVALID;
+    tx_symbol_info.tv_object = c_plane_info.tv_object;
+
+    // Equalized IQ takes the cell's general UL format, same expression as the antenna path
+    // below: with ul_bit_width 9 the wire carries BFP9, so ship the pre-packed
+    // X_ULPIA_input_cSamples_bfp9 slot rather than the fp16 one. Sending fp16 (48 B/PRB) under
+    // a BFP9 header (28 B/PRB) makes the O-DU decompress misaligned payload and fail CRC.
+    // Fall back to the uncompressed fp16 slot only when the packed slot is absent.
+    const int ant_fmt = cell_configs[cell_index].ul_comp_meth == aerial_fh::UserDataCompressionMethod::NO_COMPRESSION
+                            ? FIXED_POINT_16_BITS
+                            : cell_configs[cell_index].ul_bit_width;
+    const int eq_fmt = ant_fmt;
+
+    for(int sec = 0; sec < c_plane_info.numberOfSections; ++sec)
+    {
+        auto& section_info = c_plane_info.section_infos[sec];
+        if(section_info.ulpi_assoc_index < 0)
+        {
+            NVLOGW_FMT(TAG_TX_TIMINGS,
+                       "[ULPI-A] handle_sect5: cell={} sym={} sec={} ulpi_assoc_index<0 (SE10/SE24 parse failed?)",
+                       cell_index, sym, sec);
+            const std::lock_guard<aerial_fh::FHMutex> lock(ulpi_assoc_mtx_);
+            ++ulpi_diags_.association_miss;
+            continue;
+        }
+
+        // Association, TV and IQ-slot lookup; ends before the layers are sent.
+        std::optional<UlpiProfileScope> lookup_scope;
+        lookup_scope.emplace(profiler, "ulpi_assoc");
+
+        // Reuse the cached association when its generation still matches. handle_sect5_c_plane
+        // runs once per symbol, but the association only changes when the C-plane rewrites it,
+        // so this turns 14 locked deep copies per section per slot into one.
+        //
+        // The cache is thread_local, not a member: assign_ul_cells_to_cores() gives the same
+        // start_cell_index to several cores when there are more UL cores than cells, so two
+        // workers can be in here for the same cell_index at once. A shared per-cell cache
+        // would then race, and a concurrent resize() would dangle the assoc_copy reference
+        // taken below. Per-thread storage removes the sharing instead of adding a lock, which
+        // is the whole point of the cache.
+        thread_local std::array<std::vector<UlpiAssocCacheEntry>, MAX_CELLS_PER_SLOT>
+            ulpi_assoc_cache;
+        if(static_cast<size_t>(cell_index) >= ulpi_assoc_cache.size())
+        {
+            continue;
+        }
+        auto& cell_cache = ulpi_assoc_cache[cell_index];
+        const auto assoc_idx = static_cast<size_t>(section_info.ulpi_assoc_index);
+        if(assoc_idx >= cell_cache.size())
+        {
+            cell_cache.resize(assoc_idx + 1);
+        }
+        auto& cache_entry = cell_cache[assoc_idx];
+
+        // The cache is thread_local and so shared by every RU_Emulator instance; each instance's
+        // ring restarts at index 0 / generation 1, so the entry must also name its owner. The
+        // owner is a per-lifetime id, not `this`: a new instance at a reused address must miss.
+        if(!cache_entry.valid || cache_entry.owner != ulpi_instance_id_ ||
+           cache_entry.generation != section_info.ulpi_assoc_generation)
+        {
+            // Under the lock only take a reference to the published association; the reference
+            // this cache entry held before is released after the lock is dropped.
+            std::shared_ptr<const ulpi_user_group_assoc> fresh;
+            uint64_t fresh_generation = 0;
+            {
+                const std::lock_guard<aerial_fh::FHMutex> lock(ulpi_assoc_mtx_);
+                if(assoc_idx >= ulpi_assoc_store_.size())
+                {
+                    ++ulpi_diags_.association_miss;
+                    continue;
+                }
+                const auto& association_slot = ulpi_assoc_store_[assoc_idx];
+                if(association_slot.generation != section_info.ulpi_assoc_generation ||
+                   !association_slot.association)
+                {
+                    ++ulpi_diags_.association_miss;
+                    continue;
+                }
+                fresh            = association_slot.association;
+                fresh_generation = association_slot.generation;
+            }
+            cache_entry.association = std::move(fresh);
+            cache_entry.generation  = fresh_generation;
+            cache_entry.owner       = ulpi_instance_id_;
+            cache_entry.valid       = true;
+        }
+        const ulpi_user_group_assoc& assoc_copy = *cache_entry.association;
+
+        const uint8_t section_start_sym = assoc_copy.layers.empty()
+                                              ? c_plane_info.startSym
+                                              : assoc_copy.layers.front().start_sym;
+        if(sym < section_start_sym ||
+           sym >= static_cast<int>(section_start_sym) + section_info.numSymbol)
+        {
+            continue;
+        }
+
+        int tv_index = -1;
+        if(!assoc_copy.layers.empty() && assoc_copy.layers[0].tv_index >= 0)
+        {
+            tv_index = assoc_copy.layers[0].tv_index;
+        }
+        else
+        {
+            // Non-mutating map lookup — operator[] would insert a default 0.
+            tv_index = ulpi_lookup_launch_pattern_tv(
+                c_plane_info.tv_object->launch_pattern, c_plane_info.launch_pattern_slot,
+                cell_index);
+            if(tv_index < 0)
+            {
+                NVLOGW_FMT(TAG_TX_TIMINGS,
+                           "[ULPI-A] handle_sect5: cell={} sym={} sec={} tv_index lookup failed (lp_slot={})",
+                           cell_index, sym, sec, c_plane_info.launch_pattern_slot);
+                const std::lock_guard<aerial_fh::FHMutex> lock(ulpi_assoc_mtx_);
+                ++ulpi_diags_.association_miss;
+                continue;
+            }
+        }
+
+        const ul_tv_info* tv_info = nullptr;
+        int eq_slot_index = -1;
+        if(tv_index >= 0 &&
+           tv_index < static_cast<int>(c_plane_info.tv_object->tv_info.size()))
+        {
+            tv_info = &c_plane_info.tv_object->tv_info[static_cast<size_t>(tv_index)];
+            eq_slot_index = tv_info->eq_slot_index;
+        }
+
+        Slot* eq_slot = nullptr;
+        if(eq_slot_index >= 0 &&
+           eq_slot_index < static_cast<int>(c_plane_info.tv_object->eq_slots[eq_fmt].size()) &&
+           !c_plane_info.tv_object->eq_slots[eq_fmt][static_cast<size_t>(eq_slot_index)].ptrs.empty())
+        {
+            eq_slot = &c_plane_info.tv_object->eq_slots[eq_fmt][static_cast<size_t>(eq_slot_index)];
+            static std::atomic<bool> eq_fmt_ok_warned{false};
+            if(!eq_fmt_ok_warned.exchange(true, std::memory_order_relaxed))
+            {
+                NVLOGI_FMT(TAG_TX_TIMINGS,
+                           "[ULPI-A] eq_slot fmt={} (cell ul_bit_width) nLayers={} nSym={} nPrb={}",
+                           eq_fmt, eq_slot->ptrs.size(),
+                           eq_slot->ptrs.empty() ? 0 : eq_slot->ptrs[0].size(),
+                           (eq_slot->ptrs.empty() || eq_slot->ptrs[0].empty())
+                               ? 0 : eq_slot->ptrs[0][0].size());
+            }
+        }
+        else if(eq_slot_index >= 0 &&
+                eq_slot_index < static_cast<int>(c_plane_info.tv_object->eq_slots[BFP_NO_COMPRESSION].size()))
+        {
+            // TV has no packed slot at the cell's wire format; fall back to fp16 so the slot
+            // still transmits. Payload width will not match the C-plane header, so this is a
+            // degraded path, not a correct one. Warn once: silently shipping the wrong PRB
+            // width looks identical to a working run until the O-DU fails every TB CRC.
+            static std::atomic<bool> eq_fmt_warned{false};
+            if(!eq_fmt_warned.exchange(true, std::memory_order_relaxed))
+            {
+                NVLOGW_FMT(TAG_TX_TIMINGS,
+                           "[ULPI-A] eq_slot fmt {} empty, falling back to fp16 "
+                           "(X_ULPIA_input_cSamples_bfp{} missing?) — payload width will not "
+                           "match the C-plane header",
+                           eq_fmt, eq_fmt);
+            }
+            eq_slot = &c_plane_info.tv_object->eq_slots[BFP_NO_COMPRESSION][static_cast<size_t>(eq_slot_index)];
+        }
+
+        Slot* ant_slot = nullptr;
+        if(ant_fmt < IQ_DATA_FMT_MAX &&
+           tv_index < static_cast<int>(c_plane_info.tv_object->slots[ant_fmt].size()))
+        {
+            ant_slot = &c_plane_info.tv_object->slots[ant_fmt][tv_index];
+        }
+        else if(tv_index < static_cast<int>(c_plane_info.tv_object->slots[BFP_NO_COMPRESSION].size()))
+        {
+            ant_slot = &c_plane_info.tv_object->slots[BFP_NO_COMPRESSION][tv_index];
+        }
+
+        if(eq_slot == nullptr && ant_slot == nullptr)
+        {
+            const std::lock_guard<aerial_fh::FHMutex> lock(ulpi_assoc_mtx_);
+            ++ulpi_diags_.invalid_payload_shape;
+            continue;
+        }
+        lookup_scope.reset();
+
+        nb_tx += ulpi_tx_assoc_layers(c_plane_info, cell_index, timers, txqs, tx_request, sym,
+                                      profiler, section_info, assoc_copy, eq_slot, ant_slot,
+                                      tx_symbol_info, tx_batch);
+        const UlpiProfileScope st9_st10_scope(profiler, "ulpi_st9_st10");
+        nb_tx += ulpi_tx_st9_for_section(c_plane_info, cell_index, txqs, tx_request, sym, profiler,
+                                         assoc_copy, tv_info, tx_batch);
+        nb_tx += ulpi_tx_st10_for_section(c_plane_info, cell_index, txqs, tx_request, sym, profiler,
+                                          section_info, assoc_copy, tv_info, tx_batch);
+    }
+
+    if(batch == nullptr)
+    {
+        nb_tx += ulpi_flush_tx_batch(cell_index, txqs, tx_request, local_batch, profiler);
+    }
+
+    // Nothing sent by this call and no U-plane it added to the caller's batch (ST9/ST10 not counted).
+    const bool added_to_batch = (batch != nullptr) && (tx_batch.uplane_prepared() != uplane_prepared_before);
+    if(!added_to_batch)
+    {
+        const uint16_t log_cell   = cell_index;
+        const uint8_t  log_frame  = tx_symbol_info.fss.frameId;
+        const uint8_t  log_sf     = tx_symbol_info.fss.subframeId;
+        const uint8_t  log_slot   = tx_symbol_info.fss.slotId;
+        const int      log_sym    = sym;
+        const int      log_nb_tx  = static_cast<int>(nb_tx);
+        if(log_nb_tx == 0)
+        {
+            NVLOGW_FMT(TAG_TX_TIMINGS, "[ULPI-A] UL U-Plane NOT sent: cell={} F{}S{}S{} sym={} (no layers matched)",
+                       log_cell, log_frame, log_sf, log_slot, log_sym);
+        }
+    }
+    return static_cast<int>(nb_tx);
+}
+
+size_t RU_Emulator::ulpi_tx_assoc_layers(oran_c_plane_info_t& c_plane_info, uint16_t cell_index,
+                                         tx_symbol_timers& timers, aerial_fh::TxqHandle* txqs,
+                                         aerial_fh::TxRequestHandle* tx_request, int sym,
+                                         perf_metrics::PerfMetricsAccumulator* profiler,
+                                         const oran_c_plane_section_info_t& section_info,
+                                         const ulpi_user_group_assoc& assoc_copy,
+                                         Slot* eq_slot, Slot* ant_slot,
+                                         tx_symbol_helper& tx_symbol_info,
+                                         UlpiTxBatch& batch)
+{
+    const ru_ulpi_a_config& ulpi_cfg = cell_configs[cell_index].ulpi_a;
+    size_t nb_tx = 0;
+
+    for(size_t li = 0; li < assoc_copy.layers.size(); ++li)
+    {
+        const auto& layer = assoc_copy.layers[li];
+        const UlpiIqSource iq = ulpi_select_iq_source(
+            sym, li, layer, eq_slot, ant_slot, ulpi_cfg.port_reduced_dmrs_forwarding);
+        if(iq.slot_ptr == nullptr)
+        {
+            // DMRS without port-reduced forwarding, or shape miss.
+            continue;
+        }
+
+        if(iq.iq_stream >= iq.slot_ptr->ptrs.size() ||
+           iq.iq_sym >= iq.slot_ptr->ptrs[iq.iq_stream].size())
+        {
+            const std::lock_guard<aerial_fh::FHMutex> lock(ulpi_assoc_mtx_);
+            ++ulpi_diags_.invalid_payload_shape;
+            continue;
+        }
+
+        // Per-layer header fields, TX time and flow binding; ends before the IQ copy.
+        std::optional<UlpiProfileScope> setup_scope;
+        setup_scope.emplace(profiler, "ulpi_layer_setup");
+
+        // One U-plane message per layer eAxC (ST1 packet model).
+        aerial_fh::UPlaneMsgMultiSectionSendInfo uplane_msg = {};
+        if(opt_ecpri_hdr_cfg_test)
+        {
+            uplane_msg.ecpri_hdr_cfg = &ecpri_hdr_cfg;
+        }
+
+        tx_symbol_info.section_id = layer.section_id;
+        tx_symbol_info.startPrbc = layer.start_prbc;
+        tx_symbol_info.numPrbc = layer.num_prbc ? layer.num_prbc
+            : static_cast<uint16_t>(cell_configs[cell_index].ulGridSize);
+        tx_symbol_info.rb = layer.rb;
+        tx_symbol_info.symInc = layer.sym_inc;
+        tx_symbol_info.reMask = section_info.reMask;
+        tx_symbol_info.ef = 0;
+        tx_symbol_info.beamId = 0;
+        tx_symbol_info.eaxcId = layer.eaxc_id;
+        tx_symbol_info.eaxcId_index = 0;
+        tx_symbol_info.valid_eaxcId = true;
+        tx_symbol_info.iq_sym_idx = iq.iq_sym;
+        tx_symbol_info.iq_stream_idx = iq.iq_stream;
+        const UlpiTxTarget target = ulpi_tx_target(c_plane_info, sym, li);
+        tx_symbol_info.tx_time = target.tx_time;
+
+        // Bind FH U-Plane TX flow by layer eAxC (ULPI port list), not IQ stream index.
+        bool flow_bound = false;
+        if(cell_index < ulpi_peer_flow_map_.size())
+        {
+            auto fit = ulpi_peer_flow_map_[cell_index].find(layer.eaxc_id);
+            if(fit != ulpi_peer_flow_map_[cell_index].end())
+            {
+                uplane_msg.flow = fit->second;
+                flow_bound = true;
+            }
+        }
+        // Keep the configured classic-flow index separate from the IQ stream.
+        // The ULPI flow handle above remains authoritative when one exists.
+        {
+            auto it = std::find(cell_configs[cell_index].eAxC_UL.begin(),
+                                cell_configs[cell_index].eAxC_UL.end(),
+                                layer.eaxc_id);
+            if(it != cell_configs[cell_index].eAxC_UL.end())
+            {
+                const auto flow_idx = static_cast<size_t>(it - cell_configs[cell_index].eAxC_UL.begin());
+                if(flow_idx < ul_peer_flow_map[cell_index].size())
+                {
+                    tx_symbol_info.eaxcId_index = static_cast<uint8_t>(flow_idx);
+                    if(!flow_bound)
+                    {
+                        uplane_msg.flow = ul_peer_flow_map[cell_index][flow_idx];
+                        flow_bound = true;
+                    }
+                }
+            }
+        }
+        if(!flow_bound)
+        {
+            const std::lock_guard<aerial_fh::FHMutex> lock(ulpi_assoc_mtx_);
+            ++ulpi_diags_.invalid_member_eaxc;
+            NVLOGW_FMT(NVLOG_TAG_BASE_RU_EMULATOR,
+                       "ULPI-A: no FH U-Plane flow for eAxC {} cell {} (check add_flows)",
+                       layer.eaxc_id, cell_index);
+            continue;
+        }
+
+        setup_scope.reset();
+
+        auto* const bound_flow = uplane_msg.flow;
+        {
+            const UlpiProfileScope tx_symbol_scope(profiler, "ulpi_tx_symbol");
+            tx_symbol(*iq.slot_ptr, tx_symbol_info, c_plane_info.tv_object->blank_prbs.get(),
+                      timers, ORAN_CMSG_SECTION_TYPE_1, uplane_msg);
+        }
+        // tx_symbol() fills ST1 IQ from eaxcId_index via ul_peer_flow_map; restore
+        // the ULPI-bound flow so ST5 layers stay on their member eAxC.
+        uplane_msg.flow = bound_flow;
+
+        // Hand the per-symbol transmit time to the NIC, exactly as the legacy ST1 path does
+        // (see ulpi_tx_target()).
+        uplane_msg.tx_window.tx_window_start = target.tx_window_start;
+
+        if(profiler)
+        {
+            profiler->startSection("ulpi_prepare");
+        }
+        nb_tx += ulpi_batch_make_room(cell_index, txqs, tx_request, c_plane_info, sym, target, batch,
+                                      profiler);
+        aerial_fh::prepare_uplane_with_preallocated_tx_request(
+            peer_list[cell_index], &uplane_msg, tx_complete_notification, tx_request, target.txq_index);
+        if(profiler)
+        {
+            profiler->stopSection("ulpi_prepare");
+        }
+        batch.add(target, c_plane_info, UlpiTxMsgKind::Uplane);
+    }
+    return nb_tx;
+}
+
+UlpiTxTarget RU_Emulator::ulpi_tx_target(const oran_c_plane_info_t& c_plane_info, int sym,
+                                         size_t layer_index) const
+{
+    UlpiTxTarget target{};
+    target.tx_time = calculate_tx_time(
+        c_plane_info.slot_t0, c_plane_info.tx_offset, ul_channel::PUSCH, sym,
+        static_cast<int16_t>(layer_index), opt_tti_us, 0,
+        c_plane_info.launch_pattern_slot, srs_s3_info, srs_s4_info, srs_s5_info,
+        opt_srs_pacing_eaxcids_per_symbol, opt_srs_pacing_eaxcids_per_tx_window);
+
+    // The NIC gets the per-symbol transmit time, exactly as the legacy ST1 path gives it. tx_time
+    // is on the same 14-symbol basis as legacy; without it the NIC sends each packet as soon as
+    // it is enqueued, so the slot's burst arrives as fast as the queue drains instead of
+    // following the intended symbol ramp. Measured: arrival spread of 893 us at the median
+    // and 1567 us at p90 against a 464 us nominal ramp, worsening with cell count.
+    // On CX-6 the window is set only with accurate TX scheduling.
+    if(!is_cx6_nic || opt_afh_accu_tx_sched_res_ns != 0)
+    {
+        target.tx_window_start = target.tx_time;
+    }
+
+    // Dedicated ULPI-A queue range, above the 28 legacy queues and any SRS queues. ULPI-A
+    // must not share legacy's queues: hardware pacing holds a packet until its tx_window,
+    // and the two TX offsets differ by more than a slot, so a later-enqueued but
+    // earlier-due PUCCH/PRACH packet would be stuck behind a held ULPI-A one. One queue
+    // per symbol, so each symbol's burst stays independent, and (when num_ulpi_txqs
+    // allows) a bank per launch-pattern slot parity, as legacy does, so adjacent slots
+    // never share a queue -- see num_ulpi_txqs in config_parser.cpp.
+    const int ulpi_bank = (num_ulpi_txqs >= 2 * ORAN_ALL_SYMBOLS)
+                              ? (c_plane_info.launch_pattern_slot & 1) * ORAN_ALL_SYMBOLS
+                              : 0;
+    target.txq_index = 2 * ORAN_ALL_SYMBOLS
+                       + (opt_split_srs_txq ? num_srs_txqs : 0)
+                       + ulpi_bank
+                       + sym;
+    return target;
+}
+
+size_t RU_Emulator::ulpi_batch_make_room(uint16_t cell_index, aerial_fh::TxqHandle* txqs,
+                                         aerial_fh::TxRequestHandle* tx_request,
+                                         const oran_c_plane_info_t& c_plane_info, int sym,
+                                         const UlpiTxTarget& target, UlpiTxBatch& batch,
+                                         perf_metrics::PerfMetricsAccumulator* profiler)
+{
+    // A send goes to one queue at one TX time, and its stats go to one slot, so a batch
+    // must never mix those. Within one symbol of one slot they are all equal, so a
+    // mismatch means a C-plane message carries another slot's timing: send what is
+    // batched on its own schedule first, and report it.
+    if(!batch.holds_other(target, c_plane_info))
+    {
+        return 0;
+    }
+    const int      log_cell      = cell_index;
+    const int      log_sym       = sym;
+    const unsigned b_frame       = batch.fss.frameId;
+    const unsigned b_subframe    = batch.fss.subframeId;
+    const unsigned b_slot        = batch.fss.slotId;
+    const unsigned c_frame       = c_plane_info.fss.frameId;
+    const unsigned c_subframe    = c_plane_info.fss.subframeId;
+    const unsigned c_slot        = c_plane_info.fss.slotId;
+    const int      b_lp_slot     = batch.launch_pattern_slot;
+    const int      c_lp_slot     = c_plane_info.launch_pattern_slot;
+    const uint64_t b_tx_time     = batch.tx_time;
+    const uint64_t c_tx_time     = target.tx_time;
+    const int64_t  c_slot_t0     = c_plane_info.slot_t0;
+    const int      b_txq         = batch.txq_index;
+    const int      c_txq         = target.txq_index;
+    NVLOGW_FMT(TAG_TX_TIMINGS,
+               "[ULPI-A] TX batch schedule mismatch: cell={} sym={} "
+               "batched F{}S{}S{} lp_slot={} tx_time={} txq={} | "
+               "next F{}S{}S{} lp_slot={} tx_time={} txq={} slot_t0={}",
+               log_cell, log_sym, b_frame, b_subframe, b_slot, b_lp_slot, b_tx_time,
+               b_txq, c_frame, c_subframe, c_slot, c_lp_slot, c_tx_time, c_txq,
+               c_slot_t0);
+    return ulpi_flush_tx_batch(cell_index, txqs, tx_request, batch, profiler);
+}
+
+size_t RU_Emulator::ulpi_flush_tx_batch(uint16_t cell_index, aerial_fh::TxqHandle* txqs,
+                                        aerial_fh::TxRequestHandle* tx_request, UlpiTxBatch& batch,
+                                        perf_metrics::PerfMetricsAccumulator* profiler)
+{
+    if(batch.prepared == 0)
+    {
+        return 0;
+    }
+
+    // One send for everything batched, instead of one per layer. The legacy ST1 path batches
+    // the same way -- its sends report tx_cnt=5 for a single call -- while ULPI-A was issuing a
+    // separate send, and therefore a separate doorbell and ring operation, for every packet.
+    // That cost is invisible to both the packet and byte counters, which is why every load
+    // measurement came back clean while PUCCH/PRACH still went late on the busy slots.
+    if(profiler)
+    {
+        profiler->startSection("ulpi_send");
+    }
+    aerial_fh::TxqSendTiming tx_timing;
+    const auto tx_cnt = aerial_fh::send_uplane_without_freeing_tx_request(
+        *tx_request, txqs[batch.txq_index], &tx_timing);
+    if(profiler)
+    {
+        profiler->stopSection("ulpi_send");
+        profiler->addSectionDuration("ulpi_lock_wait", tx_timing.lock_wait_ns);
+        profiler->addSectionDuration("ulpi_tx_burst_loop", tx_timing.tx_burst_loop_ns);
+    }
+    const UlpiTxBatch::SentCounts sent = batch.on_sent(tx_cnt);
+    // Lock-free: a shared mutex here would serialise every cell's U-plane transmit.
+    ulpi_diags_.uplane_emitted.fetch_add(sent.uplane, std::memory_order_relaxed);
+
+    // ULPI-A TX timing statistics, reported as "ULU TX ULPI-A", "ULC TX ST9" and "ULC TX ST10" alongside the
+    // PUCCH/PRACH/PUSCH/SRS summaries. Same late test and warmup gate the legacy ST1 path uses:
+    // a packet is late if its scheduled window had already passed when it was handed over.
+    const auto now_ns  = get_ns();
+    const bool is_late = (batch.tx_time < static_cast<uint64_t>(now_ns) &&
+                          opt_afh_accu_tx_sched_res_ns != 0);
+    if(oran_packet_counters.ul_c_plane[cell_index].total_slot.load() >= opt_ul_warmup_slots)
+    {
+        const auto timing = is_late ? PacketCounterTiming::LATE : PacketCounterTiming::ONTIME;
+        if(sent.uplane > 0)
+        {
+            ul_u_ulpia_packet_stats.increment_counters(cell_index, timing, batch.launch_pattern_slot,
+                                                      static_cast<int>(sent.uplane));
+        }
+        if(sent.st9 > 0)
+        {
+            ul_c_st9_packet_stats.increment_counters(cell_index, timing, batch.launch_pattern_slot,
+                                                    static_cast<int>(sent.st9));
+        }
+        if(sent.st10 > 0)
+        {
+            ul_c_st10_packet_stats.increment_counters(cell_index, timing, batch.launch_pattern_slot,
+                                                     static_cast<int>(sent.st10));
+        }
+    }
+    return sent.uplane;
+}
+
+UlpiCplanePrepareResult RU_Emulator::ulpi_prepare_cplane(
+    const oran_c_plane_info_t& c_plane_info, uint16_t cell_index, aerial_fh::TxqHandle* txqs,
+    aerial_fh::TxRequestHandle* tx_request, int sym, size_t layer_index, uint16_t eaxc_id,
+    std::span<const uint8_t> message, UlpiTxMsgKind kind, UlpiTxBatch& batch,
+    perf_metrics::PerfMetricsAccumulator* profiler)
+{
+    UlpiCplanePrepareResult result{};
+    result.status = UlpiCplanePrepareStatus::NoFlow;
+    if(cell_index >= ulpi_cplane_flow_map_.size())
+    {
+        return result;
+    }
+    const auto fit = ulpi_cplane_flow_map_[cell_index].find(eaxc_id);
+    if(fit == ulpi_cplane_flow_map_[cell_index].end())
+    {
+        return result;
+    }
+
+    // The U-plane of the same symbol and layer has this queue and time, so the message leaves in
+    // the same send and window.
+    const UlpiTxTarget target = ulpi_tx_target(c_plane_info, sym, layer_index);
+    result.uplane_sent = ulpi_batch_make_room(cell_index, txqs, tx_request, c_plane_info, sym, target, batch,
+                                              profiler);
+    aerial_fh::CPlaneRawMsgSendInfo msg{};
+    msg.flow                      = fit->second;
+    msg.tx_window.tx_window_start = target.tx_window_start;
+    msg.payload                   = message.data();
+    msg.payload_len               = static_cast<uint16_t>(message.size());
+    if(aerial_fh::prepare_cplane_raw_with_preallocated_tx_request(peer_list[cell_index], &msg, tx_request) != 0)
+    {
+        result.status = UlpiCplanePrepareStatus::FhRejected;
+        return result;
+    }
+    batch.add(target, c_plane_info, kind);
+    result.status = UlpiCplanePrepareStatus::Prepared;
+    return result;
+}
+
+size_t RU_Emulator::ulpi_tx_st9_for_section(const oran_c_plane_info_t& c_plane_info, uint16_t cell_index,
+                                            aerial_fh::TxqHandle* txqs, aerial_fh::TxRequestHandle* tx_request,
+                                            int sym, perf_metrics::PerfMetricsAccumulator* profiler,
+                                            const ulpi_user_group_assoc& assoc_copy, const ul_tv_info* tv_info,
+                                            UlpiTxBatch& batch)
+{
+    const ru_ulpi_a_config& ulpi_cfg = cell_configs[cell_index].ulpi_a;
+    // One report per allocation (sinr-slot-mask 1), for symbol S, the allocation's first symbol.
+    if(!ulpi_cfg.sinr_reporting_enabled || assoc_copy.layers.empty() ||
+       sym != assoc_copy.layers.front().start_sym)
+    {
+        return 0;
+    }
+
+    const float sinr_scale = ulpi_st9_sinr_scale(ulpi_cfg.sinr_reference_level_db);
+    size_t      nb_tx      = 0;
+    for(size_t li = 0; li < assoc_copy.layers.size(); ++li)
+    {
+        const auto& layer = assoc_copy.layers[li];
+
+        // The PRBs of the layer's U-plane: numPrbc 0 means all PRBs of the carrier.
+        const bool     all_prbs  = (layer.num_prbc == ORAN_CMESG_ALL_PRBC);
+        const uint16_t start_prb = all_prbs ? uint16_t{0} : layer.start_prbc;
+        const uint16_t num_prb   = all_prbs ? static_cast<uint16_t>(cell_configs[cell_index].ulGridSize)
+                                            : layer.num_prbc;
+        // The TV SINR table is indexed by the user group's layer (see ulpi_group_layer()).
+        const std::span<const float> sinr =
+            (tv_info != nullptr) ? tv_info->ulpi_st9_sinr.prbs(ulpi_group_layer(layer), start_prb, num_prb)
+                                 : std::span<const float>{};
+
+        // ST9 header rules (O-RAN CUS 7.4.11): filterIndex from the ST5 message, rb = symInc = 0,
+        // the section coupled to the ST5 section by sectionId and PRBs.
+        oran_cmsg_ul_radio_hdr_fields hdr{};
+        hdr.filterIndex      = assoc_copy.filter_index;
+        hdr.frameId          = c_plane_info.fss.frameId;
+        hdr.subframeId       = c_plane_info.fss.subframeId;
+        hdr.slotId           = c_plane_info.fss.slotId;
+        hdr.startSymbolId    = static_cast<uint8_t>(sym);
+        hdr.numberOfSections = 1;
+        oran_cmsg_sect9_fields section{};
+        section.sectionId = layer.section_id;
+        section.startPrbu = start_prb;
+        section.numPrbu   = all_prbs ? uint8_t{ORAN_CMESG_ALL_PRBC} : static_cast<uint8_t>(num_prb);
+
+        std::array<uint8_t, RU_ULPI_ST9_MAX_MESSAGE_BYTES> message{};
+        const size_t message_bytes =
+            sinr.empty() ? 0 : ulpi_build_st9_message(hdr, section, sinr, sinr_scale, message);
+        const UlpiCplanePrepareResult result =
+            (message_bytes == 0)
+                ? UlpiCplanePrepareResult{}
+                : ulpi_prepare_cplane(c_plane_info, cell_index, txqs, tx_request, sym, li, layer.eaxc_id,
+                                      std::span<const uint8_t>(message.data(), message_bytes),
+                                      UlpiTxMsgKind::St9, batch, profiler);
+        nb_tx += result.uplane_sent;
+        if(!result.prepared())
+        {
+            ulpi_diags_.st9_not_sent.fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<bool> st9_warned{false};
+            if(!st9_warned.exchange(true, std::memory_order_relaxed))
+            {
+                const int         log_cell   = cell_index;
+                const unsigned    log_eaxc   = layer.eaxc_id;
+                const unsigned    log_layer  = ulpi_group_layer(layer);
+                const unsigned    log_start  = start_prb;
+                const unsigned    log_num    = num_prb;
+                const char* const log_reason =
+                    sinr.empty() ? "no TV SINR for the layer and PRBs" : ulpi_cplane_prepare_text(result.status);
+                NVLOGW_FMT(TAG_TX_TIMINGS,
+                           "[ULPI-A] ST9 not sent: cell={} eAxC={} layer={} PRBs {}+{}: {}; "
+                           "further misses are only counted",
+                           log_cell, log_eaxc, log_layer, log_start, log_num, log_reason);
+            }
+        }
+    }
+    return nb_tx;
+}
+
+size_t RU_Emulator::ulpi_tx_st10_for_section(const oran_c_plane_info_t& c_plane_info, uint16_t cell_index,
+                                             aerial_fh::TxqHandle* txqs, aerial_fh::TxRequestHandle* tx_request,
+                                             int sym, perf_metrics::PerfMetricsAccumulator* profiler,
+                                             const oran_c_plane_section_info_t& section_info,
+                                             const ulpi_user_group_assoc& assoc_copy, const ul_tv_info* tv_info,
+                                             UlpiTxBatch& batch)
+{
+    const ru_ulpi_a_config& ulpi_cfg = cell_configs[cell_index].ulpi_a;
+    if(!ulpi_cfg.st10_reports.any() || assoc_copy.layers.empty() || sym != assoc_copy.layers.front().start_sym)
+    {
+        return 0;
+    }
+
+    const auto& layers = assoc_copy.layers;
+    size_t      nb_tx  = 0;
+    for(size_t li = 0; li < layers.size(); ++li)
+    {
+        // One report per UE, on its first layer in the section.
+        if(!assoc_copy.is_first_layer_of_ue(li))
+        {
+            continue;
+        }
+        const auto& layer      = layers[li];
+        const auto  num_layers = assoc_copy.num_layers_of_ue(layer.ue_index);
+
+        // Values of the UE's PUSCH PDU; invalid when the UE matched no PDU of the TV.
+        const pdu_info* pdu = nullptr;
+        if(tv_info != nullptr && layer.matched && layer.pdu_index >= 0 &&
+           static_cast<size_t>(layer.pdu_index) < tv_info->pdu_infos.size())
+        {
+            pdu = &tv_info->pdu_infos[static_cast<size_t>(layer.pdu_index)];
+        }
+        // A grant wider than 255 PRBs comes as several ST5 sections with the same layers. The UE
+        // reports once per slot, on the section that starts at the grant's first PRB.
+        if(pdu != nullptr && layer.num_prbc != ORAN_CMESG_ALL_PRBC && layer.start_prbc != pdu->startPrb)
+        {
+            continue;
+        }
+        const ulpi_st10_ue_values values = (pdu != nullptr) ? pdu->ulpi_st10 : ulpi_st10_ue_values{};
+
+        // DMRS-based ST10 (O-RAN CUS 7.4.12, 9.2.1): startSymbolId 0 and numSymbol 14; filterIndex is
+        // reserved; rb = 0; the section repeats the ST5 section's sectionId, PRBs and reMask.
+        oran_cmsg_ul_radio_hdr_fields hdr{};
+        hdr.frameId          = c_plane_info.fss.frameId;
+        hdr.subframeId       = c_plane_info.fss.subframeId;
+        hdr.slotId           = c_plane_info.fss.slotId;
+        hdr.numberOfSections = 1;
+        oran_cmsg_sect10_fields section{};
+        section.sectionId = layer.section_id;
+        section.startPrbc = layer.start_prbc;
+        section.numPrbc   = static_cast<uint8_t>(layer.num_prbc);
+        section.reMask    = section_info.reMask;
+        section.numSymbol = RU_ULPI_ST10_NUM_SYMBOL;
+        section.ueId      = layer.ue_id;
+
+        std::array<uint8_t, RU_ULPI_ST10_MAX_MESSAGE_BYTES> message{};
+        const size_t message_bytes =
+            ulpi_build_st10_message(hdr, section, ulpi_cfg.st10_reports, values, num_layers, message);
+        const UlpiCplanePrepareResult result =
+            (message_bytes == 0)
+                ? UlpiCplanePrepareResult{}
+                : ulpi_prepare_cplane(c_plane_info, cell_index, txqs, tx_request, sym, li, layer.eaxc_id,
+                                      std::span<const uint8_t>(message.data(), message_bytes),
+                                      UlpiTxMsgKind::St10, batch, profiler);
+        nb_tx += result.uplane_sent;
+        if(!result.prepared())
+        {
+            ulpi_diags_.st10_not_sent.fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<bool> st10_warned{false};
+            if(!st10_warned.exchange(true, std::memory_order_relaxed))
+            {
+                const int         log_cell   = cell_index;
+                const unsigned    log_eaxc   = layer.eaxc_id;
+                const unsigned    log_ue     = layer.ue_id;
+                const char* const log_reason = ulpi_cplane_prepare_text(result.status);
+                NVLOGW_FMT(TAG_TX_TIMINGS,
+                           "[ULPI-A] ST10 not sent: cell={} eAxC={} ueId={}: {}; further misses are only counted",
+                           log_cell, log_eaxc, log_ue, log_reason);
+            }
+        }
+        else if(pdu == nullptr)
+        {
+            ulpi_diags_.st10_no_tv_values.fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<bool> st10_values_warned{false};
+            if(!st10_values_warned.exchange(true, std::memory_order_relaxed))
+            {
+                const int      log_cell = cell_index;
+                const unsigned log_ue   = layer.ue_id;
+                NVLOGW_FMT(TAG_TX_TIMINGS,
+                           "[ULPI-A] ST10 for cell={} ueId={} carries invalid values: the UE matched no "
+                           "PUSCH PDU of the TV; further cases are only counted",
+                           log_cell, log_ue);
+            }
+        }
     }
     return nb_tx;
 }
@@ -3647,7 +5009,21 @@ int RU_Emulator::handle_sect1_c_plane_v2(oran_c_plane_info_t &c_plane_info, uint
             }
 
             auto loaded_idx = cell_configs[cell_index].ul_comp_meth == aerial_fh::UserDataCompressionMethod::NO_COMPRESSION ? FIXED_POINT_16_BITS : cell_configs[cell_index].ul_bit_width;
-            tx_symbol(sec_tv_object->slots[loaded_idx][section_info.tv_index], tx_symbol_info, sec_tv_object->blank_prbs.get(), timers, ORAN_CMSG_SECTION_TYPE_1, uplane_msg);
+            auto& slot = sec_tv_object->slots[loaded_idx][section_info.tv_index];
+            // Defense in depth: mark_st1_oob_prb_sections() already sets
+            // error_status before opt_dlc_tb accounting. Keep this guard so
+            // tx_symbol()'s .at() cannot throw on the production path where
+            // accounting runs after TX.
+            if (section_info.error_status ||
+                (tx_symbol_info.valid_eaxcId &&
+                 !should_zero_uplane(static_cast<uint8_t>(cell_index), sec_channel, tx_symbol_info.fss) &&
+                 !slot_prb_in_range(slot, tx_symbol_info.eaxcId_index, i,
+                                    tx_symbol_info.startPrbc, tx_symbol_info.numPrbc)))
+            {
+                section_info.error_status = -1;
+                continue;
+            }
+            tx_symbol(slot, tx_symbol_info, sec_tv_object->blank_prbs.get(), timers, ORAN_CMSG_SECTION_TYPE_1, uplane_msg);
             ++num_tx_pkts;
 
             if (num_tx_pkts >= MAX_NUM_PACKETS_PER_C_PLANE)
@@ -3804,8 +5180,7 @@ int RU_Emulator::handle_sect3_c_plane_v2(oran_c_plane_info_t& c_plane_info, uint
                 }
             }
             tx_symbol_info.valid_eaxcId  = (found && c_plane_info.valid_eaxcId);
-            if(!found)
-                re_warn("Section type 3 frequency offset {} received does not match the startPrb of the TVs in this launch pattern, sending all zeros", tx_symbol_info.freqOffset);
+            // No re_warn on the PRACH TX path: FMTLOG allocates and late-enqueues U-plane.
 #if 0
             re_cons("SEC3 SYM {}: F{}S{}S{} eAxC {} sec_id {} startPrbc {} numPrbc {} freqOffset {}", i,
                         tx_symbol_info.fss.frameId,
@@ -3881,18 +5256,24 @@ void RU_Emulator::tx_symbol(Slot& slot, tx_symbol_helper& tx_symbol_info, void *
 {
     void * ext_ptr = nullptr;
     uint8_t eaxcId_index = tx_symbol_info.eaxcId_index;
-    uint8_t sym_idx = tx_symbol_info.startSym;
+    const uint8_t iq_stream_idx =
+        (tx_symbol_info.iq_stream_idx != tx_symbol_helper::IQ_STREAM_IDX_INVALID)
+            ? tx_symbol_info.iq_stream_idx
+            : eaxcId_index;
+    uint8_t sym_idx = (tx_symbol_info.iq_sym_idx != tx_symbol_helper::IQ_SYM_IDX_INVALID)
+                          ? tx_symbol_info.iq_sym_idx
+                                                          : tx_symbol_info.startSym;
     uint8_t cell_index = tx_symbol_info.cell_index;
     uint16_t prb_idx = tx_symbol_info.startPrbc;
     auto channel_id = tx_symbol_info.channel_type;
-    if(tx_symbol_info.valid_eaxcId && !ul_pkts_zero_uplane_test.at(cell_index).at((int)channel_id).enabled.load())
+    const bool force_zero = should_zero_uplane(cell_index, channel_id, tx_symbol_info.fss);
+    if(tx_symbol_info.valid_eaxcId && !force_zero)
     {
-        ext_ptr = slot.ptrs.at(eaxcId_index).at(sym_idx).at(prb_idx);
+        ext_ptr = slot.ptrs.at(iq_stream_idx).at(sym_idx).at(prb_idx);
     }
     else
     {
         ext_ptr = blank_prbs;
-        ul_pkts_zero_uplane_test.at(cell_index).at((int)channel_id).enabled.store(false);
     }
     aerial_fh::UPlaneSectionInfo& uplane_section = uplane_msg.section_infos[uplane_msg.section_num++];
     aerial_fh::MsgSendWindow& msg_send_window = uplane_msg.tx_window;
@@ -3997,12 +5378,55 @@ int RU_Emulator::tx_slot(slot_tx_info& slot_tx, int cell_index, tx_symbol_timers
     if(enable_mmimo)
     {
         int num_tx_pkts = 0;
+        // Two passes per symbol: PRACH first so ST1/ST5 work cannot delay the
+        // PRACH TX window (same ordering as tx_slot_precomputed interleaved).
         for(int sym = 0; sym < ORAN_ALL_SYMBOLS; ++sym)
         {
             for(int i = 0; i < slot_tx.c_plane_infos_size; ++i)
             {
                 auto& c_plane_info = slot_tx.c_plane_infos[i];
                 if(c_plane_info.dir == DIRECTION_DOWNLINK)
+                {
+                    continue;
+                }
+                if(c_plane_info.section_type != ORAN_CMSG_SECTION_TYPE_3)
+                {
+                    continue;
+                }
+                c_plane_info.tx_slot_start = get_ns();
+                if(c_plane_info.startSym > sym)
+                {
+                    continue;
+                }
+                if (profiler) profiler->startSection("handle_sect3");
+                auto num_tx_local = handle_sect3_c_plane(c_plane_info, cell_index, timers, txqs, tx_request, sym);
+                if (profiler) profiler->stopSection("handle_sect3");
+                num_tx_pkts += num_tx_local;
+                auto &tv_object = c_plane_info.tv_object;
+                tv_object->u_plane_tx[cell_index] += num_tx_local;
+                tv_object->u_plane_tx_tot[cell_index] += num_tx_local;
+                ++tv_object->c_plane_rx[cell_index];
+                ++tv_object->c_plane_rx_tot[cell_index];
+                if(sym == ORAN_ALL_SYMBOLS - 1) {
+                    auto now = get_ns();
+                    NVLOGI_FMT(TAG_TX_TIMINGS_SUM, "[ST3] {} F{}S{}S{} Cell {} Enqueue Time {}",
+                        ul_channel_to_string(c_plane_info.channel_type),
+                        c_plane_info.fss.frameId,
+                        c_plane_info.fss.subframeId,
+                        c_plane_info.fss.slotId,
+                        cell_index,
+                        now
+                    );
+                }
+            }
+            for(int i = 0; i < slot_tx.c_plane_infos_size; ++i)
+            {
+                auto& c_plane_info = slot_tx.c_plane_infos[i];
+                if(c_plane_info.dir == DIRECTION_DOWNLINK)
+                {
+                    continue;
+                }
+                if(c_plane_info.section_type == ORAN_CMSG_SECTION_TYPE_3)
                 {
                     continue;
                 }
@@ -4027,19 +5451,19 @@ int RU_Emulator::tx_slot(slot_tx_info& slot_tx, int cell_index, tx_symbol_timers
                         tv_object->u_plane_tx_tot[cell_index] += num_tx_local;
                     }
                     break;
-                    //If section 3, prepare and send all PRACH symbols
-                    case ORAN_CMSG_SECTION_TYPE_3:
+                    case ORAN_CMSG_SECTION_TYPE_5:
                     {
-                        if (profiler) profiler->startSection("handle_sect3");
-                        auto num_tx_local = handle_sect3_c_plane(c_plane_info, cell_index, timers, txqs, tx_request, sym);
-                        if (profiler) profiler->stopSection("handle_sect3");
+                        if(!cell_configs[cell_index].ulpi_a.enabled)
+                        {
+                            break;
+                        }
+                        auto num_tx_local = handle_sect5_c_plane(c_plane_info, cell_index, timers, txqs, tx_request, sym, profiler);
                         num_tx_pkts += num_tx_local;
-                        auto &tv_object = c_plane_info.tv_object;
-                        tv_object->u_plane_tx[cell_index] += num_tx_local;
-                        tv_object->u_plane_tx_tot[cell_index] += num_tx_local;
-
-                        ++tv_object->c_plane_rx[cell_index];
-                        ++tv_object->c_plane_rx_tot[cell_index];
+                        if(c_plane_info.tv_object)
+                        {
+                            c_plane_info.tv_object->u_plane_tx[cell_index] += num_tx_local;
+                            c_plane_info.tv_object->u_plane_tx_tot[cell_index] += num_tx_local;
+                        }
                     }
                     break;
                     default:
@@ -4048,8 +5472,7 @@ int RU_Emulator::tx_slot(slot_tx_info& slot_tx, int cell_index, tx_symbol_timers
 
                 if(sym == ORAN_ALL_SYMBOLS - 1) {
                     auto now = get_ns();
-                    NVLOGI_FMT(TAG_TX_TIMINGS_SUM, "[{}] {} F{}S{}S{} Cell {} Enqueue Time {}",
-                        (slot_tx.c_plane_infos[i].section_type == ORAN_CMSG_SECTION_TYPE_3 ? "ST3" : "ST1"),
+                    NVLOGI_FMT(TAG_TX_TIMINGS_SUM, "[ST1] {} F{}S{}S{} Cell {} Enqueue Time {}",
                         ul_channel_to_string(c_plane_info.channel_type),
                         c_plane_info.fss.frameId,
                         c_plane_info.fss.subframeId,
@@ -4075,6 +5498,7 @@ int RU_Emulator::tx_slot(slot_tx_info& slot_tx, int cell_index, tx_symbol_timers
                 auto &tv_object = c_plane_info.tv_object;
                 if (c_plane_info.valid_eaxcId)
                 {
+                    // FSS already validated at C-plane parse (subframeId/slotId bounds).
                     int counter_index = c_plane_info.fss.subframeId * ORAN_MAX_SLOT_ID + c_plane_info.fss.slotId;
                     bool complete = false;
                     {
@@ -4092,7 +5516,7 @@ int RU_Emulator::tx_slot(slot_tx_info& slot_tx, int cell_index, tx_symbol_timers
                         }
                         else if (new_count > expected_count)
                         {
-                            re_warn("Section counter overflow: cell_index={}, counter_index={}, new_count={}, expected_count={}",
+                            re_dbg("Section counter overflow: cell_index={}, counter_index={}, new_count={}, expected_count={}",
                                     cell_index, counter_index, new_count, expected_count);
                             tv_object->section_rx_counters[cell_index][counter_index].store(0, std::memory_order_release);
                         }
@@ -4157,14 +5581,44 @@ int RU_Emulator::tx_slot(slot_tx_info& slot_tx, int cell_index, tx_symbol_timers
                     ++tv_object->c_plane_rx_tot[cell_index];
                     if (c_plane_info.valid_eaxcId)
                     {
-                        int counter_index = c_plane_info.fss.subframeId * ORAN_MAX_SLOT_ID +
-                                            c_plane_info.fss.slotId;
-                        ++tv_object->section_rx_counters[cell_index][counter_index];
-                        if (tv_object->section_rx_counters[cell_index][counter_index].load() == cell_configs[cell_index].num_valid_PRACH_flows)
+                        // FSS already validated at C-plane parse (subframeId/slotId bounds).
+                        int counter_index = c_plane_info.fss.subframeId * ORAN_MAX_SLOT_ID + c_plane_info.fss.slotId;
+                        // Select completion from fetch_add's previous value so two
+                        // workers that cross the threshold cannot both credit the
+                        // same slot (matches the precomputed / mMIMO branch).
+                        const uint16_t prev_count = tv_object->section_rx_counters[cell_index][counter_index].fetch_add(
+                            1, std::memory_order_acq_rel);
+                        const uint16_t new_count = prev_count + 1;
+                        const uint16_t expected_count = cell_configs[cell_index].num_valid_PRACH_flows;
+                        if (new_count == expected_count)
                         {
+                            tv_object->section_rx_counters[cell_index][counter_index].store(0, std::memory_order_release);
                             ++tv_object->throughput_slot_counters[cell_index];
                             ++tv_object->total_slot_counters[cell_index];
-                            tv_object->section_rx_counters[cell_index][counter_index].store(0);
+                        }
+                        else if (new_count > expected_count)
+                        {
+                            re_dbg("Section counter overflow: cell_index={}, counter_index={}, new_count={}, expected_count={}",
+                                    cell_index, counter_index, new_count, expected_count);
+                            tv_object->section_rx_counters[cell_index][counter_index].store(0, std::memory_order_release);
+                        }
+                    }
+                }
+                break;
+                case ORAN_CMSG_SECTION_TYPE_5:
+                {
+                    if(!cell_configs[cell_index].ulpi_a.enabled)
+                    {
+                        break;
+                    }
+                    for(int sym = 0; sym < ORAN_ALL_SYMBOLS; ++sym)
+                    {
+                        auto num_tx_local = handle_sect5_c_plane(c_plane_info, cell_index, timers, txqs, tx_request, sym, nullptr);
+                        num_tx_pkts += num_tx_local;
+                        if(c_plane_info.tv_object)
+                        {
+                            c_plane_info.tv_object->u_plane_tx[cell_index] += num_tx_local;
+                            c_plane_info.tv_object->u_plane_tx_tot[cell_index] += num_tx_local;
                         }
                     }
                 }
@@ -4174,16 +5628,19 @@ int RU_Emulator::tx_slot(slot_tx_info& slot_tx, int cell_index, tx_symbol_timers
             }
         }
 
-        for(int i = 0; i < slot_tx.c_plane_infos_size; ++i)
+        // Same post-TX Ext11 sweep as tx_slot_precomputed Phase 4.
+        if (opt_bfw_ul_validation != 0)
         {
-            auto& c_plane_info = slot_tx.c_plane_infos[i];
-            for (auto section_idx = 0; section_idx < c_plane_info.section_infos_size; section_idx++)
+            for(int i = 0; i < slot_tx.c_plane_infos_size; ++i)
             {
-                auto &section_info = c_plane_info.section_infos[section_idx];
-                // VERIFY BFW
-                if (section_info.ext11_ptr != nullptr)
+                auto& c_plane_info = slot_tx.c_plane_infos[i];
+                for (auto section_idx = 0; section_idx < c_plane_info.section_infos_size; section_idx++)
                 {
-                    verify_extType11(section_info.ext11_ptr, c_plane_info, section_info, cell_index);
+                    auto &section_info = c_plane_info.section_infos[section_idx];
+                    if (section_info.ext11_ptr != nullptr)
+                    {
+                        verify_extType11(section_info.ext11_ptr, c_plane_info, section_info, cell_index);
+                    }
                 }
             }
         }
@@ -4263,7 +5720,8 @@ inline void RU_Emulator::find_channel_type(oran_c_plane_info_t& c_plane_info, ui
     }
 }
 
-inline void find_eAxC_index(oran_c_plane_info_t& c_plane_info, cell_config& cell_config)
+inline void find_eAxC_index(oran_c_plane_info_t& c_plane_info, cell_config& cell_config,
+                            const ru_ulpi_a_config* ulpi_cfg = nullptr)
 {
     c_plane_info.eaxcId_index = -1;
     c_plane_info.valid_eaxcId = false;
@@ -4318,6 +5776,22 @@ inline void find_eAxC_index(oran_c_plane_info_t& c_plane_info, cell_config& cell
             }
         }
         break;
+        case ORAN_CMSG_SECTION_TYPE_5:
+        {
+            // ST5 arrives on the representative eAxC of a configured ULPI-A group.
+            c_plane_info.eaxcId_index = -1;
+            c_plane_info.valid_eaxcId = false;
+            if(ulpi_cfg != nullptr && ulpi_cfg->enabled)
+            {
+                const auto* grp = ulpi_find_group_by_representative(*ulpi_cfg, c_plane_info.eaxcId);
+                if(grp != nullptr)
+                {
+                    c_plane_info.eaxcId_index = 0; // representative is port-list entry 1 / layer 0 slot index
+                    c_plane_info.valid_eaxcId = true;
+                }
+            }
+        }
+        break;
         default:
         break;
     }
@@ -4325,6 +5799,16 @@ inline void find_eAxC_index(oran_c_plane_info_t& c_plane_info, cell_config& cell
 
 int RU_Emulator::verify_extensions(oran_c_plane_info_t &c_plane_info, oran_c_plane_section_info_t &section_info, int cell_index)
 {
+    // ULPI-A ST5 carries SE10/SE24, which this verifier does not know: they would fall to
+    // the "Unsupported extType detected!" branch below and do_throw() outside testbench
+    // mode, aborting valid ULPI-A traffic. ST5 extensions are validated instead by
+    // ulpi_decode_se10/se24 + ulpi_validate_odu_contract on the ST5 parse path. The only
+    // caller that consumes the return value is the DL path, which never sees ST5.
+    if (c_plane_info.section_type == ORAN_CMSG_SECTION_TYPE_5)
+    {
+        return 0;
+    }
+
     uint16_t total_ext_len = 0;
     bool se4_seen = false;
     bool se5_seen = false;
@@ -4348,7 +5832,12 @@ int RU_Emulator::verify_extensions(oran_c_plane_info_t &c_plane_info, oran_c_pla
                     sleep(1);
                 }
             }
-            total_ext_len += verify_extType11(ext.ext_ptr, c_plane_info, section_info, cell_index);
+            const int ext11_len = verify_extType11(ext.ext_ptr, c_plane_info, section_info, cell_index);
+            if (ext11_len < 0)
+            {
+                return ext11_len;
+            }
+            total_ext_len += ext11_len;
         }
         else if (ext.ext_type == ORAN_CMSG_SECTION_EXT_TYPE_4)
         {
@@ -4562,13 +6051,17 @@ RU_Emulator::DynBfwBeamIdWarmupGate RU_Emulator::dyn_bfw_beamid_warmup_gate(int 
     using Phase = DynBfwBeamIdWarmupPhase;
 
     constexpr DynBfwBeamIdWarmupGate k_done_gate{false, false}; // save + delayed validate
+    // Out-of-range keys must not enable save/validate: the Done gate leaves
+    // skip_save=false and the Ext11 path would index the fixed beam-ID arrays
+    // with attacker-controlled eaxc/slot values (including eaxc_index == -1).
+    constexpr DynBfwBeamIdWarmupGate k_skip_all_gate{true, true};
     if (!fss_dyn_bfw_beamid_warmup_phase_ptr_ || !fss_dyn_bfw_beamid_warmup_visit_ptr_ ||
         cell_index < 0 || eaxc_index < 0 || launch_pattern_slot < 0 ||
         cell_index >= static_cast<int>(MAX_CELLS_PER_SLOT) ||
         eaxc_index >= static_cast<int>(MAX_AP_PER_SLOT) ||
         launch_pattern_slot >= static_cast<int>(MAX_LAUNCH_PATTERN_SLOTS))
     {
-        return k_done_gate;
+        return k_skip_all_gate;
     }
 
     auto& phase_atomic =
@@ -4733,7 +6226,7 @@ inline void RU_Emulator::dynamic_beamid_validation(oran_c_plane_info_t &c_plane_
         !cell_configs[cell_index].dyn_bfw_beam_id_with_full_bw[eaxcId_index][slot_3gpp].empty();
     if (!cache_primed && !full_bw_primed)
     {
-        re_cons("Skipping dynamic beamId validation (cold cache): Cell {} Flow {} F{}S{}S{} slot_3gpp {} - waiting for disableBFWs=0 prime",
+        re_dbg("Skipping dynamic beamId validation (cold cache): Cell {} Flow {} F{}S{}S{} slot_3gpp {} - waiting for disableBFWs=0 prime",
                 cell_index, eaxcId_index, c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, slot_3gpp);
         for (int sym = 0; sym < SLOT_NUM_SYMS; sym++)
         {
@@ -4888,8 +6381,62 @@ inline void RU_Emulator::dynamic_beamid_validation(oran_c_plane_info_t &c_plane_
     }
 }
 
-int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_plane_info, oran_c_plane_section_info_t &section_info, int cell_index)
+using ru::mlbf::BfwCoefficientValidation;
+using ru::mlbf::BfwMiValidation;
+
+void RU_Emulator::log_mlbf_validation_error(const oran_c_plane_info_t& info, const int cell, const ru::mlbf::Error error)
 {
+    const auto count = mlbf_error_diagnostics_[cell][static_cast<std::size_t>(error)].fetch_add(1, std::memory_order_relaxed) + 1;
+    if(count <= 8 || (count & (count - 1)) == 0)
+    {
+        re_warn("MLBF MI ingress failed: cell={} pattern_slot={} eaxc_id={} reason={} count={}",
+            cell, info.launch_pattern_slot, info.eaxcId, ru::mlbf::error_name(error), count);
+    }
+}
+
+void RU_Emulator::observe_mlbf_cplane(const oran_c_plane_info_t &info, const int cell) {
+    const auto slot =
+            ru::mlbf::SlotEpoch(static_cast<uint64_t>(info.slot_t0 / (opt_tti_us * NS_X_US)));
+    const auto observed = mlbf_mi_validators_[cell]->observe(
+            slot, ru::mlbf::PatternSlot(info.launch_pattern_slot));
+    if (!observed) {
+        log_mlbf_validation_error(info, cell, observed.error());
+    }
+}
+
+int RU_Emulator::verify_extType11(
+        uint8_t *section_ptr,
+        oran_c_plane_info_t &info,
+        oran_c_plane_section_info_t &section,
+        int cell) {
+    return (this->*bfw_ext11_validation_[info.dir])(section_ptr, info, section, cell);
+}
+
+int RU_Emulator::verify_extType11_coefficients(
+        uint8_t *section_ptr,
+        oran_c_plane_info_t &info,
+        oran_c_plane_section_info_t &section,
+        int cell) {
+    return verify_extType11_impl<BfwCoefficientValidation>(section_ptr, info, section, cell);
+}
+
+int RU_Emulator::verify_extType11_mi(
+        uint8_t *section_ptr,
+        oran_c_plane_info_t &info,
+        oran_c_plane_section_info_t &section,
+        int cell) {
+    return verify_extType11_impl<BfwMiValidation>(section_ptr, info, section, cell);
+}
+
+template <typename Validation>
+int RU_Emulator::verify_extType11_impl(
+        uint8_t *section_ptr,
+        oran_c_plane_info_t &c_plane_info,
+        oran_c_plane_section_info_t &section_info,
+        int cell_index) {
+    static_assert(
+            std::is_same_v<Validation, BfwCoefficientValidation> ||
+            std::is_same_v<Validation, BfwMiValidation>);
     uint8_t *curr_ptr = section_ptr;
     uint8_t bfw_compression_bits = 9;
     uint16_t extLen = 0;
@@ -4910,6 +6457,35 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
 
     if (opt_enable_mmimo)
     {
+        // Beam-ID caches / mutexes are fixed
+        // [MAX_CELLS][MAX_AP_PER_SLOT][MAX_LAUNCH_PATTERN_SLOTS]. Reject before any
+        // index: eaxcId_index==-1 (unknown eAxC) and packet-derived launch_pattern_slot
+        // out of range both used to fall through into the save path.
+        if (cell_index < 0 ||
+            cell_index >= static_cast<int>(MAX_CELLS_PER_SLOT) ||
+            !c_plane_info.valid_eaxcId ||
+            c_plane_info.eaxcId_index < 0 ||
+            c_plane_info.eaxcId_index >= static_cast<int>(MAX_AP_PER_SLOT) ||
+            c_plane_info.launch_pattern_slot >= MAX_LAUNCH_PATTERN_SLOTS ||
+            c_plane_info.launch_pattern_slot >= launch_pattern_slot_size)
+        {
+            // Console/FMTLOG here runs on the C-plane worker after ULC RX; keep
+            // it off the hot path (same policy as Ext11 reserved-bit re_dbg).
+            re_dbg("F{}S{}S{} Sym {} Ext11 beamId path rejected: cell {} eaxcId {} "
+                   "eaxcId_index {} valid={} launch_pattern_slot {}",
+                   c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId,
+                   c_plane_info.startSym, cell_index, c_plane_info.eaxcId,
+                   c_plane_info.eaxcId_index, c_plane_info.valid_eaxcId ? "T" : "F",
+                   c_plane_info.launch_pattern_slot);
+            if (opt_dlc_tb)
+            {
+                section_info.error_status = -1;
+                return extLen;
+            }
+            section_info.error_status = -1;
+            return -1;
+        }
+
         // Check which TV
         if (c_plane_info.dir == DIRECTION_DOWNLINK)
         {
@@ -4920,10 +6496,42 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
             c_plane_info.dl_tv_object = &bfw_ul_object;
         }
         auto &tv_object = c_plane_info.dl_tv_object;
+        const auto disableBFWs = oran_cmsg_get_ext_11_disableBFWs(ext_ptr);
+
+        // The outer parser bounds extLen against the packet. Check branch-specific
+        // payloads before reading even the compression header or dividing by PRG size.
+        const auto mi_payload_fits = [&](const size_t bytes) {
+            if constexpr(Validation::USES_MI)
+            {
+                const auto overhead = static_cast<size_t>(curr_ptr - section_ptr);
+                if(!ru::mlbf::require_ingress(*mlbf_mi_validators_[cell_index],
+                    section_info.error_status, ru::mlbf::payload_fits(extLen, overhead, bytes)))
+                {
+                    log_mlbf_validation_error(c_plane_info, cell_index, ru::mlbf::Error::invalid_dimensions);
+                    return false;
+                }
+            }
+            return true;
+        };
+        if constexpr(Validation::USES_MI)
+        {
+            if(!ru::mlbf::require_ingress(*mlbf_mi_validators_[cell_index],
+                section_info.error_status, ru::mlbf::valid_section(ext_ptr->numBundPrb,
+                    c_plane_info.launch_pattern_slot, tv_object->launch_pattern.size())))
+            {
+                log_mlbf_validation_error(c_plane_info, cell_index, ru::mlbf::Error::invalid_location);
+                return extLen;
+            }
+        }
+        if(!disableBFWs &&
+           !mi_payload_fits(sizeof(oran_cmsg_sect_ext_type_11_disableBFWs_0_bfwCompHdr)))
+        {
+            return extLen;
+        }
 
         auto temp_comphdr_ptr = reinterpret_cast<oran_cmsg_sect_ext_type_11_disableBFWs_0_bfwCompHdr *>(curr_ptr);
 
-        if (static_cast<aerial_fh::UserDataCompressionMethod>(temp_comphdr_ptr->bfwCompMeth.get()) != aerial_fh::UserDataCompressionMethod::NO_COMPRESSION)
+        if (!disableBFWs && static_cast<aerial_fh::UserDataCompressionMethod>(temp_comphdr_ptr->bfwCompMeth.get()) != aerial_fh::UserDataCompressionMethod::NO_COMPRESSION)
         {
             if (c_plane_info.launch_pattern_slot < tv_object->launch_pattern.size())
             {
@@ -4935,10 +6543,31 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
                 }
                 else
                 {
+                    if constexpr(Validation::USES_MI)
+                    {
+                        mlbf_mi_validators_[cell_index]->reject();
+                        section_info.error_status = -1;
+                    }
                     re_warn("cell_index {} Invalid F{}S{}S{} Sym {} eAxC ID {} ", cell_index, c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
                     return extLen;
                 }
             }
+        }
+
+        if (!ru::mlbf::require_flow<Validation>(section_info.error_status,
+            c_plane_info.valid_eaxcId, c_plane_info.eaxcId_index, MAX_AP_PER_SLOT,
+            [&]() noexcept { mlbf_mi_validators_[cell_index]->reject(); }))
+        {
+            if constexpr(Validation::USES_MI)
+            {
+                re_warn("MLBF MI invalid eAxC: cell={} pattern_slot={} eaxc_id={}",
+                    cell_index, c_plane_info.launch_pattern_slot, c_plane_info.eaxcId);
+            }
+            else
+            {
+                re_cons("F{}S{}S{} Sym {} Invalid eAxC ID seen {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
+            }
+            return extLen;
         }
 
         const auto beamid_gate = dyn_bfw_beamid_warmup_gate(
@@ -4986,13 +6615,10 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
             }
         }
 
-        auto &tv_info = tv_object->tv_info[c_plane_info.tv_index];
-
         uint64_t portMask = 0;
-        auto disableBFWs = oran_cmsg_get_ext_11_disableBFWs(ext_ptr);
         if (unlikely(ext_ptr->reserved.get() != 0))
         {
-            re_warn("Ext11 header reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
+            re_dbg("Ext11 header reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
         }
         if (!disableBFWs)
         {
@@ -5004,6 +6630,12 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
             if (numBundPrb == 0)
             {
                 re_cons("numBundPrb is 0");
+                if constexpr(Validation::USES_MI)
+                {
+                    mlbf_mi_validators_[cell_index]->reject();
+                    section_info.error_status = -1;
+                    return extLen;
+                }
                 if (opt_dlc_tb)
                 {
                     section_info.error_status = -1;
@@ -5026,12 +6658,10 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
                 numPrbc = cell_configs[cell_index].dlGridSize;
             }
 
-            if (static_cast<aerial_fh::UserDataCompressionMethod>(comphdr_ptr->bfwCompMeth.get()) == aerial_fh::UserDataCompressionMethod::NO_COMPRESSION)
-            {
-                // static bfw validation
-                int compressBitWidth = 16; // 9
+            // Return int: success paths return extLen (uint16_t) and rejects return -1.
+            const auto validate_static = [&]() -> int {
+                // Static, uncompressed BFW uses the same validation with or without MLBF MI.
                 int L_TRX = cell_configs[cell_index].dbt_cfg.num_TRX_beamforming;
-                int bundleIQByteSize = L_TRX * compressBitWidth * 2 / 8;
 
                 uint8_t *packet_bundle_ptr = curr_ptr;
                 int numPrbBundles = (numPrbc + numBundPrb - 1) / numBundPrb;
@@ -5045,10 +6675,26 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
                     auto bfwCompParam_ptr = reinterpret_cast<oran_cmsg_sect_ext_type_11_disableBFWs_0_bundle_uncompressed *>(packet_bundle_ptr);
                     if (unlikely(bfwCompParam_ptr->reserved.get()))
                     {
-                        re_warn("Ext11 header(static bfw) reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
+                        re_dbg("Ext11 header(static bfw) reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
                     }
                     uint16_t beam_id = bfwCompParam_ptr->beamId.get();
                     packet_bundle_ptr += 2;
+
+                    // Static beam IDs are 1-based rows of dbt_data_buf; reject anything else before indexing.
+                    if (unlikely(beam_id == 0 || beam_id > cell_configs[cell_index].dbt_cfg.num_static_beamIdx))
+                    {
+                        const auto static_beam_limit = cell_configs[cell_index].dbt_cfg.num_static_beamIdx;
+                        if (opt_dlc_tb)
+                        {
+                            re_cons("Cell {} static beam id {} out of range [1, {}]", cell_index, beam_id, static_beam_limit);
+                            section_info.error_status = -1;
+                            return extLen;
+                        }
+                        re_dbg("C-plane static beam id {} out of range [1, {}] cell {}",
+                                beam_id, static_beam_limit, cell_index);
+                        section_info.error_status = -1;
+                        return -1;
+                    }
 
                     if (!(wideband_tiling && static_cast<int>(beam_id) == prev_beam_id) &&
                         seen.find(beam_id) != seen.end())
@@ -5060,10 +6706,9 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
                             section_info.error_status = -1;
                             return extLen;
                         }
-                        else
-                        {
-                            do_throw(sb() << "static beam id :" << beam_id << " seen before!");
-                        }
+                        re_dbg("C-plane static beam id {} seen before", beam_id);
+                        section_info.error_status = -1;
+                        return -1;
                     }
                     seen[beam_id] = true;
                     prev_beam_id = beam_id;
@@ -5091,6 +6736,30 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
                     }
                 }
                 return extLen;
+            };
+            // dispatch_legacy_payload ignores callback return values; capture the
+            // static-beam result so a production reject does not look like success.
+            // This function returns int (Ext11 length). A negative value is the drop
+            // signal: verify_extensions propagates it and verify_*_cplane_content
+            // maps it to false for the receive loop. Do not treat the value as bool.
+            int static_result = extLen;
+            if (ru::mlbf::dispatch_legacy_payload<Validation>(
+                false,
+                static_cast<aerial_fh::UserDataCompressionMethod>(comphdr_ptr->bfwCompMeth.get()) == aerial_fh::UserDataCompressionMethod::NO_COMPRESSION,
+                [&](ru::mlbf::LegacyPayloadKind) {
+                    const auto bundles = (numPrbc + numBundPrb - 1) / numBundPrb;
+                    const auto bundle_bytes = sizeof(oran_cmsg_sect_ext_type_11_disableBFWs_0_bundle_uncompressed) +
+                        static_cast<size_t>(cell_configs[cell_index].dbt_cfg.num_TRX_beamforming) * 4;
+                    return mi_payload_fits(static_cast<size_t>(bundles) * bundle_bytes);
+                },
+                [&]() { static_result = validate_static(); },
+                []() {}))
+            {
+                if (static_result < 0)
+                {
+                    return -1;
+                }
+                return static_result;
             }
 
             // TV sanity check
@@ -5121,6 +6790,8 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
             // - only one BFW TV is used per slot
             // - BFP 9 compression of BFWs
 
+            // Static coefficients have already returned and need no scheduled BFW TV.
+            auto &tv_info = tv_object->tv_info[c_plane_info.tv_index];
             int bfw_info_index = -1;
             for (int i = 0; i < tv_info.bfw_infos.size(); ++i)
             {
@@ -5134,6 +6805,14 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
 
             if (bfw_info_index == -1)
             {
+                if constexpr(Validation::USES_MI)
+                {
+                    mlbf_mi_validators_[cell_index]->reject();
+                    section_info.error_status = -1;
+                    re_warn("MLBF MI unexpected allocation: cell={} pattern_slot={} start_prb={} prbs={}",
+                        cell_index, c_plane_info.launch_pattern_slot, section_info.startPrbc, numPrbc);
+                    return extLen;
+                }
                 if (opt_dlc_tb)
                 {
                     re_cons("Slot {} BFW received is not found in TV name: {} startPrbc: {} numPrbc: {} ", c_plane_info.launch_pattern_slot, tv_object->tv_names[c_plane_info.tv_index].c_str(), section_info.startPrbc, section_info.numPrbc);
@@ -5159,21 +6838,20 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
             int numPRGs = bfw_info.numPRGs;
             int compressBitWidth = bfw_info.compressBitWidth; // 9
 
-            // Invalid eAxC ID
-            if (!c_plane_info.valid_eaxcId)
+            // require_flow() above already rejected an invalid eAxC index, so the
+            // shift below cannot see eaxcId_index == -1.
+            //re_cons("{}:{} portMask {} eaxcId_index {}", __FILE__, __LINE__, portMask, c_plane_info.eaxcId_index);
+            // If the portMask does not have a
+            const bool expected_port = (portMask & (uint64_t{1} << c_plane_info.eaxcId_index)) != 0;
+            if (!expected_port)
             {
-                re_cons("F{}S{}S{} Sym {} Invalid eAxC ID seen {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
-                if (opt_dlc_tb)
+                re_cons("F{}S{}S{} Sym {} Unexpected BFW antenna received on antenna {} eaxc ID {} portMask {} c_plane_info.valid_eaxcId {}", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId_index, c_plane_info.eaxcId, portMask, c_plane_info.valid_eaxcId ? "T" : "F");
+                if constexpr(Validation::USES_MI)
                 {
+                    mlbf_mi_validators_[cell_index]->reject();
                     section_info.error_status = -1;
                     return extLen;
                 }
-            }
-            //re_cons("{}:{} portMask {} eaxcId_index {}", __FILE__, __LINE__, portMask, c_plane_info.eaxcId_index);
-            // If the portMask does not have a
-            if ((portMask & (1 << c_plane_info.eaxcId_index)) == 0)
-            {
-                re_cons("F{}S{}S{} Sym {} Unexpected BFW antenna received on antenna {} eaxc ID {} portMask {} c_plane_info.valid_eaxcId {}", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId_index, c_plane_info.eaxcId, portMask, c_plane_info.valid_eaxcId ? "T" : "F");
                 if (opt_dlc_tb)
                 {
                     section_info.error_status = -1;
@@ -5194,7 +6872,14 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
             int L_TRX = ORAN_SECT_EXT_11_L_TRX;
             if (c_plane_info.dir == DIRECTION_DOWNLINK)
             {
-                L_TRX = pdsch_object.tv_info[c_plane_info.tv_index].numGnbAnt;
+                if constexpr(Validation::USES_MI)
+                {
+                    L_TRX = static_cast<int>(mlbf_mi_references_[c_plane_info.tv_index][bfw_info_index].antennas());
+                }
+                else
+                {
+                    L_TRX = pdsch_object.tv_info[c_plane_info.tv_index].numGnbAnt;
+                }
             }
             else
             {
@@ -5202,17 +6887,6 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
             }
             int bundleIQByteSize = L_TRX * compressBitWidth * 2 / 8;
 
-            int qams_buffer_index = compressBitWidth;
-            int sample_index = 0;
-            for(int i = 0; i < c_plane_info.tv_index; ++i)
-            {
-                sample_index += tv_info.bfw_infos.size();
-            }
-            sample_index += bfw_info_index;
-            auto slot_buf = (unsigned char *)tv_object->qams[qams_buffer_index][sample_index].data.get();
-            int offset = 0;
-
-            offset += bfw_ant_idx * numPRGs * (bundleIQByteSize + 1); // + 1 for exponent
             numBundPrb = bfwPrbGrpSize;
             int start_bundle_index = (startPrbc - rbStart) / numBundPrb;
             if(bfwPrbGrpSize == MAX_NUM_PRBS_PER_SYMBOL)
@@ -5220,14 +6894,60 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
                 start_bundle_index = 0;
             }
             numPrbBundles = (numPrbc + numBundPrb - 1) / numBundPrb;
-            offset += start_bundle_index * (bundleIQByteSize + 1); // + 1 for exponent
-            uint8_t *tv_bundle_ptr = &slot_buf[offset];
+
+            // The MI backend has no legacy coefficient-buffer state.
+            [[maybe_unused]] Validation validation{};
+            if constexpr (!Validation::USES_MI)
+            {
+                int sample_index = bfw_info_index;
+                for(int i = 0; i < c_plane_info.tv_index; ++i)
+                {
+                    sample_index += tv_info.bfw_infos.size();
+                }
+                auto* slot_buf = static_cast<uint8_t*>(tv_object->qams[compressBitWidth][sample_index].data.get());
+                const int offset = (bfw_ant_idx * numPRGs + start_bundle_index) * (bundleIQByteSize + 1);
+                validation.tv_bundle_ptr = &slot_buf[offset];
+            }
+            else
+            {
+                const auto& reference = mlbf_mi_references_[c_plane_info.tv_index][bfw_info_index];
+                const auto bytes = static_cast<std::size_t>(numPrbBundles) * (3 + bundleIQByteSize);
+                const auto overhead = static_cast<std::size_t>(curr_ptr - section_ptr);
+                const ru::mlbf::DeliveryShape shape{
+                    .layer = bfw_ant_idx,
+                    .first_prg = static_cast<std::size_t>(start_bundle_index),
+                    .prgs = static_cast<std::size_t>(numPrbBundles),
+                    .iq_bits = comphdr_ptr->bfwIqWidth.get(),
+                    .bfp = static_cast<aerial_fh::UserDataCompressionMethod>(comphdr_ptr->bfwCompMeth.get()) ==
+                        aerial_fh::UserDataCompressionMethod::BLOCK_FLOATING_POINT,
+                    .bundle_prbs = ext_ptr->numBundPrb,
+                    .group_prbs = static_cast<unsigned>(bfwPrbGrpSize),
+                    .prb_offset = static_cast<unsigned>(startPrbc - rbStart)};
+                if(!ru::mlbf::require_ingress(*mlbf_mi_validators_[cell_index],
+                    section_info.error_status, ru::mlbf::valid_delivery(reference, shape) &&
+                    ru::mlbf::payload_fits(extLen, overhead, bytes)))
+                {
+                    log_mlbf_validation_error(c_plane_info, cell_index, ru::mlbf::Error::invalid_dimensions);
+                    return extLen;
+                }
+            }
 
             // Cache saves under the same slot mutex as dynamic_beamid_validation(), then
             // unlock before IQ compares (holding the lock across memcmp/fixedpt regresses
             // 64TR UL ontime). Header-only walk is cheap vs IQ.
             if (!skip_beamid_save)
             {
+                // Indices were validated above; re-check before the write so a
+                // future refactor cannot reintroduce the OOB save.
+                if (c_plane_info.eaxcId_index < 0 ||
+                    c_plane_info.eaxcId_index >= static_cast<int>(MAX_AP_PER_SLOT) ||
+                    c_plane_info.launch_pattern_slot >= MAX_LAUNCH_PATTERN_SLOTS)
+                {
+                    re_dbg("Ext11 beamId save: index out of bounds cell {} eaxcId_index {} launch_pattern_slot {}",
+                            cell_index, c_plane_info.eaxcId_index, c_plane_info.launch_pattern_slot);
+                    section_info.error_status = -1;
+                    return -1;
+                }
                 const std::lock_guard<aerial_fh::FHMutex> beamid_save_lock(
                     FSS_DYN_BFW_BEAM_ID_MTX[cell_index][c_plane_info.eaxcId_index]
                                            [c_plane_info.launch_pattern_slot]);
@@ -5288,13 +7008,19 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
 
                 if (unlikely(bfwCompParam_ptr->bfwCompParam.reserved.get()))
                 {
-                    re_warn("Ext11 header(disableBFWs_0) reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
+                    re_dbg("Ext11 header(disableBFWs_0) reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
                 }
 
                 auto beamId = bfwCompParam_ptr->beamId.get();
                 if ((beamId < oran_beam_id_info.dynamic_beam_id_start) || (beamId > oran_beam_id_info.dynamic_beam_id_end))
                 {
                     re_cons("Erroneous dynamic beam Id detected, disableBFWs = 0, beamId: {}", beamId);
+                    if constexpr(Validation::USES_MI)
+                    {
+                        mlbf_mi_validators_[cell_index]->reject();
+                        section_info.error_status = -1;
+                        return extLen;
+                    }
                     if (opt_dlc_tb)
                     {
                         section_info.error_status = -1;
@@ -5307,57 +7033,103 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
                     }
                 }
 
-                bfwCompParam_ptr = reinterpret_cast<oran_cmsg_sect_ext_type_11_disableBFWs_0_bfp_compressed_bundle_hdr *>(tv_bundle_ptr);
-                uint8_t tv_exp = bfwCompParam_ptr->bfwCompParam.exponent.get();
-                ++tv_bundle_ptr;
-
-                packet_bundle_ptr += 1;
-                // todo validate beamID TV does not include beamID
-                packet_bundle_ptr += 2;
-                // int comp = decompress_and_compare_approx_bfw_bundle_buffer(packet_bundle_ptr, rx_exp, tv_bundle_ptr, tv_exp, bundleIQByteSize, compressBitWidth, 2048,
-                //     c_plane_info.eaxcId_index, c_plane_info.startSym, start_bundle_index + i, true);
-                int comp = memcmp(packet_bundle_ptr, tv_bundle_ptr, bundleIQByteSize);
-                if (comp != 0)
+                if constexpr(Validation::USES_MI)
                 {
-                    int skip_ul_comp = 1;
+                    packet_bundle_ptr += 3 + bundleIQByteSize;
+                }
+                else
+                {
+                    auto &tv_bundle_ptr = validation.tv_bundle_ptr;
+                    bfwCompParam_ptr = reinterpret_cast<
+                            oran_cmsg_sect_ext_type_11_disableBFWs_0_bfp_compressed_bundle_hdr *>(
+                            tv_bundle_ptr);
+                    uint8_t tv_exp = bfwCompParam_ptr->bfwCompParam.exponent.get();
+                    ++tv_bundle_ptr;
+
+                    packet_bundle_ptr += 1;
+                    // todo validate beamID TV does not include beamID
+                    packet_bundle_ptr += 2;
+                    // int comp = decompress_and_compare_approx_bfw_bundle_buffer(packet_bundle_ptr,
+                    // rx_exp, tv_bundle_ptr, tv_exp, bundleIQByteSize, compressBitWidth, 2048,
+                    //     c_plane_info.eaxcId_index, c_plane_info.startSym, start_bundle_index + i,
+                    //     true);
+                    int comp = memcmp(packet_bundle_ptr, tv_bundle_ptr, bundleIQByteSize);
+                    if (comp != 0) {
+                        int skip_ul_comp = 1;
 #if 1
-                    if ((c_plane_info.dir == DIRECTION_UPLINK) && (L_TRX == ORAN_SECT_EXT_11_L_TRX))
-                    {
-                        // Check if packet_bundle_ptr contains all zeros
-                        const bool all_zeros = std::all_of(
-                            packet_bundle_ptr, 
-                            packet_bundle_ptr + bundleIQByteSize,
-                            [](uint8_t byte) { return byte == 0; }
-                        );
-                        skip_ul_comp = all_zeros ? 0 : 1;
-                        if (skip_ul_comp != 0)
-                        {
-                            re_info("UL BFW mismatch comp {} skip_ul_comp {}!", comp, skip_ul_comp);
+                        if ((c_plane_info.dir == DIRECTION_UPLINK) &&
+                            (L_TRX == ORAN_SECT_EXT_11_L_TRX)) {
+                            // Check if packet_bundle_ptr contains all zeros
+                            const bool all_zeros = std::all_of(
+                                    packet_bundle_ptr,
+                                    packet_bundle_ptr + bundleIQByteSize,
+                                    [](uint8_t byte) { return byte == 0; });
+                            skip_ul_comp = all_zeros ? 0 : 1;
+                            if (skip_ul_comp != 0) {
+                                re_info("UL BFW mismatch comp {} skip_ul_comp {}!",
+                                        comp,
+                                        skip_ul_comp);
+                            } else {
+                                comp = 0;
+                                re_dbg("SKIP UL BFW COMPARISION AS NO WEIGHTS ARE ADDED FOR THIS "
+                                       "EAXC_ID!");
+                            }
                         }
-                        else
-                        {
-                            comp = 0;
-                            re_dbg("SKIP UL BFW COMPARISION AS NO WEIGHTS ARE ADDED FOR THIS EAXC_ID!");
-                        }
-                    }
 #endif
 
-                    if (skip_ul_comp != 0)
-                    {
-                        comp = fixedpt_bundle_compare(packet_bundle_ptr, tv_bundle_ptr, bundleIQByteSize, rx_exp, tv_exp);
-                        // comp = decompress_and_compare_approx_bfw_bundle_buffer(packet_bundle_ptr, rx_exp, tv_bundle_ptr, tv_exp, bundleIQByteSize, compressBitWidth, 2048, c_plane_info.eaxcId_index, c_plane_info.startSym, start_bundle_index + i, true, L_TRX);
-                        if (comp != 0)
-                        {
-                            re_info("Cell {} Flow {} F{}S{}S{} Symbol {} Bundle {} compressBitWidth {} mismatch!", cell_index, c_plane_info.eaxcId_index, c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, start_bundle_index + i, compressBitWidth);
-                            // Below two lines can be enabled to debug the mismatch
-                            //sleep(2);
-                            //raise(SIGINT);
+                        if (skip_ul_comp != 0) {
+                            comp = fixedpt_bundle_compare(
+                                    packet_bundle_ptr,
+                                    tv_bundle_ptr,
+                                    bundleIQByteSize,
+                                    rx_exp,
+                                    tv_exp);
+                            // comp =
+                            // decompress_and_compare_approx_bfw_bundle_buffer(packet_bundle_ptr,
+                            // rx_exp, tv_bundle_ptr, tv_exp, bundleIQByteSize, compressBitWidth,
+                            // 2048, c_plane_info.eaxcId_index, c_plane_info.startSym,
+                            // start_bundle_index + i, true, L_TRX);
+                            if (comp != 0) {
+                                re_info("Cell {} Flow {} F{}S{}S{} Symbol {} Bundle {} "
+                                        "compressBitWidth {} mismatch!",
+                                        cell_index,
+                                        c_plane_info.eaxcId_index,
+                                        c_plane_info.fss.frameId,
+                                        c_plane_info.fss.subframeId,
+                                        c_plane_info.fss.slotId,
+                                        c_plane_info.startSym,
+                                        start_bundle_index + i,
+                                        compressBitWidth);
+                                // Below two lines can be enabled to debug the mismatch
+                                // sleep(2);
+                                // raise(SIGINT);
+                            }
                         }
                     }
+                    tv_object->invalid_flag[cell_index][c_plane_info.launch_pattern_slot] =
+                            (tv_object
+                                     ->invalid_flag[cell_index][c_plane_info.launch_pattern_slot] ||
+                             comp);
+                    packet_bundle_ptr += bundleIQByteSize;
+                    tv_bundle_ptr += bundleIQByteSize; // +1 for exponent
                 }
-                tv_object->invalid_flag[cell_index][c_plane_info.launch_pattern_slot] = (tv_object->invalid_flag[cell_index][c_plane_info.launch_pattern_slot] || comp);
-                packet_bundle_ptr += bundleIQByteSize;
-                tv_bundle_ptr += bundleIQByteSize; // +1 for exponent
+            }
+            if constexpr(Validation::USES_MI)
+            {
+                const ru::mlbf::BundleLocation location{
+                    .slot = ru::mlbf::SlotEpoch(static_cast<uint64_t>(c_plane_info.slot_t0 / (opt_tti_us * NS_X_US))),
+                    .pattern_slot = ru::mlbf::PatternSlot(c_plane_info.launch_pattern_slot),
+                    .group = ru::mlbf::GroupIndex(static_cast<std::size_t>(bfw_info_index)),
+                    .layer = ru::mlbf::LayerIndex(static_cast<std::size_t>(bfw_ant_idx)),
+                    .first_prg = ru::mlbf::PrgIndex(static_cast<std::size_t>(start_bundle_index))};
+                const auto admitted = mlbf_mi_validators_[cell_index]->enqueue(location,
+                    {curr_ptr, static_cast<std::size_t>(numPrbBundles) * (3 + bundleIQByteSize)});
+                if(!admitted)
+                {
+                    section_info.error_status = -1;
+                    log_mlbf_validation_error(c_plane_info, cell_index, admitted.error());
+                }
+                return extLen;
             }
             tv_object->atomic_received_prbs[c_plane_info.launch_pattern_slot][cell_index] += numPrbc;
         }
@@ -5379,64 +7151,78 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
             // - BFP 9 compression of BFWs
 
             numPrbBundles = (numPrbc + numBundPrb - 1) / numBundPrb;
-            uint8_t *packet_bundle_ptr = curr_ptr;
+            const auto record_beam_ids = [&]() {
+                uint8_t *packet_bundle_ptr = curr_ptr;
 
-            auto & disabled_bfw_dyn_bfw_beam_id = fss_disabled_bfw_dyn_bfw_beam_id[cell_index][c_plane_info.eaxcId_index][c_plane_info.launch_pattern_slot][c_plane_info.startSym];
-            auto cur_prb = startPrbc;
-            auto& beam_id_cnt = fss_disabled_bfw_dyn_bfw_beam_id_cnt[cell_index][c_plane_info.eaxcId_index][c_plane_info.launch_pattern_slot][c_plane_info.startSym];
-            // Same slot mutex as dynamic_beamid_validation(): write tuple then publish cnt
-            // so the validator never observes a new count with an uninitialized entry.
-            std::unique_lock<aerial_fh::FHMutex> lock(
-                FSS_DYN_BFW_BEAM_ID_MTX[cell_index][c_plane_info.eaxcId_index]
-                                       [c_plane_info.launch_pattern_slot],
-                std::defer_lock);
-            if (!skip_beamid_save)
-            {
-                lock.lock();
-            }
-            for (int i = 0; i < numPrbBundles; ++i)
-            {
-                auto bundle_ptr = reinterpret_cast<oran_cmsg_sect_ext_type_11_disableBFWs_1_bundle *>(packet_bundle_ptr);
-                packet_bundle_ptr += sizeof(oran_cmsg_sect_ext_type_11_disableBFWs_1_bundle);
-
-                if (unlikely(bundle_ptr->reserved.get()))
-                {
-                    re_warn("Ext11 header(disableBFWs_1) reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
-                }
-
-                auto beamId = bundle_ptr->beamId.get();
-
+                auto & disabled_bfw_dyn_bfw_beam_id = fss_disabled_bfw_dyn_bfw_beam_id[cell_index][c_plane_info.eaxcId_index][c_plane_info.launch_pattern_slot][c_plane_info.startSym];
+                auto cur_prb = startPrbc;
+                auto& beam_id_cnt = fss_disabled_bfw_dyn_bfw_beam_id_cnt[cell_index][c_plane_info.eaxcId_index][c_plane_info.launch_pattern_slot][c_plane_info.startSym];
+                // Same slot mutex as dynamic_beamid_validation(): write tuple then publish cnt
+                // so the validator never observes a new count with an uninitialized entry.
+                std::unique_lock<aerial_fh::FHMutex> lock(
+                    FSS_DYN_BFW_BEAM_ID_MTX[cell_index][c_plane_info.eaxcId_index]
+                                           [c_plane_info.launch_pattern_slot],
+                    std::defer_lock);
                 if (!skip_beamid_save)
                 {
-                    // Ref table is sized ORAN_MAX_PRB_X_SLOT; overflowing corrupts adjacent
-                    // heap (can smash shared PDSCH modComp TV payloads → multi-cell
-                    // Invalid byte-match). Stop the counter at the table limit.
-                    int cnt = static_cast<int>(beam_id_cnt.load(std::memory_order_relaxed));
-                    if (cnt < ORAN_MAX_PRB_X_SLOT)
+                    lock.lock();
+                }
+                for (int i = 0; i < numPrbBundles; ++i)
+                {
+                    auto bundle_ptr = reinterpret_cast<oran_cmsg_sect_ext_type_11_disableBFWs_1_bundle *>(packet_bundle_ptr);
+                    packet_bundle_ptr += sizeof(oran_cmsg_sect_ext_type_11_disableBFWs_1_bundle);
+
+                    if (unlikely(bundle_ptr->reserved.get()))
                     {
-                        disabled_bfw_dyn_bfw_beam_id[cnt][0] = cur_prb;
-                        disabled_bfw_dyn_bfw_beam_id[cnt][1] = beamId;
-                        beam_id_cnt.store(cnt + 1, std::memory_order_relaxed);
+                        re_dbg("Ext11 header(disableBFWs_1) reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
                     }
-                    else if (cnt == ORAN_MAX_PRB_X_SLOT)
+
+                    auto beamId = bundle_ptr->beamId.get();
+
+                    if (!skip_beamid_save)
                     {
-                        // Advance once past full so we only warn on the first excess ref.
-                        if (beam_id_cnt.compare_exchange_strong(
-                                cnt, cnt + 1, std::memory_order_relaxed, std::memory_order_relaxed))
+                        // Ref table is sized ORAN_MAX_PRB_X_SLOT; overflowing corrupts adjacent
+                        // heap (can smash shared PDSCH modComp TV payloads → multi-cell
+                        // Invalid byte-match). Stop the counter at the table limit.
+                        int cnt = static_cast<int>(beam_id_cnt.load(std::memory_order_relaxed));
+                        if (cnt < ORAN_MAX_PRB_X_SLOT)
                         {
-                            re_warn("Ext11 disableBFWs=1 beamId ref table full: Cell {} Flow {} F{}S{}S{} Sym {} - dropping excess refs",
-                                    cell_index, c_plane_info.eaxcId_index, c_plane_info.fss.frameId,
-                                    c_plane_info.fss.subframeId, c_plane_info.fss.slotId,
-                                    c_plane_info.startSym);
+                            disabled_bfw_dyn_bfw_beam_id[cnt][0] = cur_prb;
+                            disabled_bfw_dyn_bfw_beam_id[cnt][1] = beamId;
+                            beam_id_cnt.store(cnt + 1, std::memory_order_relaxed);
+                        }
+                        else if (cnt == ORAN_MAX_PRB_X_SLOT)
+                        {
+                            // Advance once past full so we only warn on the first excess ref.
+                            if (beam_id_cnt.compare_exchange_strong(
+                                    cnt, cnt + 1, std::memory_order_relaxed, std::memory_order_relaxed))
+                            {
+                                re_dbg("Ext11 disableBFWs=1 beamId ref table full: Cell {} Flow {} F{}S{}S{} Sym {} - dropping excess refs",
+                                        cell_index, c_plane_info.eaxcId_index, c_plane_info.fss.frameId,
+                                        c_plane_info.fss.subframeId, c_plane_info.fss.slotId,
+                                        c_plane_info.startSym);
+                            }
                         }
                     }
+                    cur_prb += numBundPrb;
                 }
-                cur_prb += numBundPrb;
-            }
 
-            return extLen;
+                return extLen;
+            };
+            if (ru::mlbf::dispatch_legacy_payload<Validation>(
+                true, false,
+                [&](ru::mlbf::LegacyPayloadKind) {
+                    return mi_payload_fits(static_cast<size_t>(numPrbBundles) *
+                        sizeof(oran_cmsg_sect_ext_type_11_disableBFWs_1_bundle));
+                },
+                []() {}, record_beam_ids))
+            {
+                return extLen;
+            }
         }
 
+        // Beam-ID-only deliveries have also returned before dynamic-TV accounting.
+        auto &tv_info = tv_object->tv_info[c_plane_info.tv_index];
         bool complete = false;
         {
             const std::lock_guard<aerial_fh::FHMutex> lock(tv_object->mtx[cell_index]);
@@ -5476,7 +7262,7 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
     {
         if (unlikely(ext_ptr->reserved.get() != 0))
         {
-            re_warn("Ext11 header reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
+            re_dbg("Ext11 header reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
         }
         if (oran_cmsg_get_ext_11_disableBFWs(ext_ptr))
         {
@@ -5509,14 +7295,38 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
                 auto bfwCompParam_ptr = reinterpret_cast<oran_cmsg_sect_ext_type_11_disableBFWs_0_bundle_uncompressed *>(packet_bundle_ptr);
                 if (unlikely(bfwCompParam_ptr->reserved.get()))
                 {
-                    re_warn("Ext11 header(static bfw) reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
+                    re_dbg("Ext11 header(static bfw) reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
                 }
                 uint16_t beam_id = bfwCompParam_ptr->beamId.get();
                 packet_bundle_ptr += 2;
 
+                // Static beam IDs are 1-based rows of dbt_data_buf; reject anything else before indexing.
+                if (unlikely(beam_id == 0 || beam_id > cell_configs[cell_index].dbt_cfg.num_static_beamIdx))
+                {
+                    const auto static_beam_limit = cell_configs[cell_index].dbt_cfg.num_static_beamIdx;
+                    if (opt_dlc_tb)
+                    {
+                        re_cons("Cell {} static beam id {} out of range [1, {}]", cell_index, beam_id, static_beam_limit);
+                        section_info.error_status = -1;
+                        return extLen;
+                    }
+                    re_dbg("C-plane static beam id {} out of range [1, {}] cell {}",
+                            beam_id, static_beam_limit, cell_index);
+                    section_info.error_status = -1;
+                    return -1;
+                }
+
                 if (seen.find(beam_id) != seen.end())
                 {
-                    do_throw(sb() << "static beam id :" << beam_id << " seen before!");
+                    if (opt_dlc_tb)
+                    {
+                        re_cons("static beam id : {} seen before!", beam_id);
+                        section_info.error_status = -1;
+                        return extLen;
+                    }
+                    re_dbg("C-plane static beam id {} seen before", beam_id);
+                    section_info.error_status = -1;
+                    return -1;
                 }
                 seen[beam_id] = true;
 
@@ -5589,7 +7399,7 @@ int RU_Emulator::verify_extType11(uint8_t *section_ptr, oran_c_plane_info_t &c_p
             auto bfwCompParam_ptr = reinterpret_cast<oran_cmsg_sect_ext_type_11_disableBFWs_0_bfp_compressed_bundle_hdr *>(packet_bundle_ptr);
             if (unlikely(bfwCompParam_ptr->bfwCompParam.reserved.get()))
             {
-                re_warn("Ext11 header(disableBFWs_0) reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
+                re_dbg("Ext11 header(disableBFWs_0) reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
             }
 
             uint8_t rx_exp = bfwCompParam_ptr->bfwCompParam.exponent.get();
@@ -5787,8 +7597,15 @@ size_t RU_Emulator::receive_packets(uint8_t& cell_index, aerial_fh::MsgReceiveIn
     return nb_rx;
 }
 
-size_t RU_Emulator::parse_c_plane_section_extension(oran_c_plane_section_ext_info_t& section_ext_info, uint8_t* section_ext_ptr)
+size_t RU_Emulator::parse_c_plane_section_extension(oran_c_plane_section_ext_info_t& section_ext_info,
+                                                     uint8_t* section_ext_ptr, size_t remaining_len)
 {
+    if(remaining_len < sizeof(oran_cmsg_ext_hdr))
+    {
+        note_cplane_parse_reject();
+
+        return static_cast<size_t>(-1);
+    }
     uint8_t* next = section_ext_ptr;
     auto ext_hdr = reinterpret_cast<oran_cmsg_ext_hdr*>(next);
     section_ext_info.ext_ptr = next;
@@ -5798,64 +7615,222 @@ size_t RU_Emulator::parse_c_plane_section_extension(oran_c_plane_section_ext_inf
     {
         case ORAN_CMSG_SECTION_EXT_TYPE_11:
         {
+            constexpr size_t min_ext_len =
+                sizeof(oran_cmsg_ext_hdr) + sizeof(oran_cmsg_sect_ext_type_11);
+            if(remaining_len < min_ext_len)
+            {
+                note_cplane_parse_reject();
+
+                return static_cast<size_t>(-1);
+            }
             auto ext_ptr = reinterpret_cast<oran_cmsg_sect_ext_type_11 *>(next);
-            auto ext_len = (((ext_ptr->extLen & 0xFF00) >> 8) | ((ext_ptr->extLen & 0x00FF) << 8)) << 2;
-            section_ext_info.ext_len = ext_len;
+            const auto ext_len_words = static_cast<uint16_t>(
+                ((ext_ptr->extLen & 0xFF00U) >> 8U) |
+                ((ext_ptr->extLen & 0x00FFU) << 8U));
+            const size_t ext_len = static_cast<size_t>(ext_len_words) << 2U;
+            if(ext_len < min_ext_len)
+            {
+                note_cplane_parse_reject();
+
+                return static_cast<size_t>(-1);
+            }
+            if(ext_len > remaining_len)
+            {
+                note_cplane_parse_reject();
+
+                return static_cast<size_t>(-1);
+            }
+            // Stored in uint16_t. A multiple of 65536 truncates to 0 and the
+            // extension walk then re-reads the same header.
+            if(ext_len > 0xFFFFU)
+            {
+                note_cplane_parse_reject();
+
+                return static_cast<size_t>(-1);
+            }
+            section_ext_info.ext_len = static_cast<uint16_t>(ext_len);
             section_ext_info.ext_type = ORAN_CMSG_SECTION_EXT_TYPE_11;
             break;
         }
         case ORAN_CMSG_SECTION_EXT_TYPE_4:
         {
-            auto ext_ptr = reinterpret_cast<oran_cmsg_sect_ext_type_4 *>(next);
             auto ext_len = sizeof(oran_cmsg_ext_hdr) + sizeof(oran_cmsg_sect_ext_type_4);
+            if(ext_len > remaining_len)
+            {
+                note_cplane_parse_reject();
+
+                return static_cast<size_t>(-1);
+            }
             section_ext_info.ext_len = ext_len;
             section_ext_info.ext_type = ORAN_CMSG_SECTION_EXT_TYPE_4;
             break;
         }
         case ORAN_CMSG_SECTION_EXT_TYPE_5:
         {
-            auto ext_ptr = reinterpret_cast<oran_cmsg_sect_ext_type_5 *>(next);
             auto ext_len = sizeof(oran_cmsg_ext_hdr) + sizeof(oran_cmsg_sect_ext_type_5);
+            if(ext_len > remaining_len)
+            {
+                note_cplane_parse_reject();
+
+                return static_cast<size_t>(-1);
+            }
             section_ext_info.ext_len = ext_len;
             section_ext_info.ext_type = ORAN_CMSG_SECTION_EXT_TYPE_5;
             break;
         }
-        default:
-            do_throw(sb() << "Unsupported extension type: " << (int)ext_hdr->extType.get());
+        case ORAN_CMSG_SECTION_EXT_TYPE_10:
+        {
+            constexpr size_t min_ext_len =
+                sizeof(oran_cmsg_ext_hdr) + sizeof(oran_cmsg_sect_ext_type_10);
+            if(remaining_len < min_ext_len)
+            {
+                note_cplane_parse_reject();
+
+                return static_cast<size_t>(-1);
+            }
+            auto* ext_ptr = reinterpret_cast<oran_cmsg_sect_ext_type_10 *>(next);
+            // extLen is in units of 4 bytes and covers ext hdr + body.
+            const size_t ext_len = static_cast<size_t>(ext_ptr->extLen) << 2U;
+            if(ext_len < min_ext_len)
+            {
+                note_cplane_parse_reject();
+
+                return static_cast<size_t>(-1);
+            }
+            if(ext_len > remaining_len)
+            {
+                note_cplane_parse_reject();
+
+                return static_cast<size_t>(-1);
+            }
+            section_ext_info.ext_len = ext_len;
+            section_ext_info.ext_type = ORAN_CMSG_SECTION_EXT_TYPE_10;
             break;
+        }
+        case ORAN_CMSG_SECTION_EXT_TYPE_24:
+        {
+            constexpr size_t min_ext_len =
+                sizeof(oran_cmsg_ext_hdr) + sizeof(oran_cmsg_sect_ext_type_24);
+            if(remaining_len < min_ext_len)
+            {
+                note_cplane_parse_reject();
+
+                return static_cast<size_t>(-1);
+            }
+            auto* ext_ptr = reinterpret_cast<oran_cmsg_sect_ext_type_24 *>(next);
+            const size_t ext_len = static_cast<size_t>(ext_ptr->extLen) << 2U;
+            if(ext_len < min_ext_len)
+            {
+                note_cplane_parse_reject();
+
+                return static_cast<size_t>(-1);
+            }
+            if(ext_len > remaining_len)
+            {
+                note_cplane_parse_reject();
+
+                return static_cast<size_t>(-1);
+            }
+            section_ext_info.ext_len = ext_len;
+            section_ext_info.ext_type = ORAN_CMSG_SECTION_EXT_TYPE_24;
+            break;
+        }
+        default:
+        {
+            const uint8_t et = ext_hdr->extType.get();
+            if(et == RU_ULPI_SE25 || et == RU_ULPI_SE26 || et == RU_ULPI_SE27 || et == RU_ULPI_SE28)
+            {
+                const std::lock_guard<aerial_fh::FHMutex> lock(ulpi_assoc_mtx_);
+                ++ulpi_diags_.rejected_se25_28;
+                note_cplane_parse_reject();
+
+                return static_cast<size_t>(-1);
+            }
+            {
+                const std::lock_guard<aerial_fh::FHMutex> lock(ulpi_assoc_mtx_);
+                ++ulpi_diags_.unsupported_extension;
+            }
+            note_cplane_parse_reject();
+
+            return static_cast<size_t>(-1);
+            break;
+        }
     }
 
+    // Every supported extension is at least the common header. A zero length is
+    // either a missing extLen or a value that truncated when stored, and the
+    // caller would otherwise keep ef set while not advancing.
+    if(section_ext_info.ext_len == 0)
+    {
+        note_cplane_parse_reject();
+
+        return static_cast<size_t>(-1);
+    }
     section_ext_info.ef = ext_hdr->ef.get();
     return section_ext_info.ext_len;
 }
 
-size_t RU_Emulator::parse_c_plane_section_extensions(oran_c_plane_section_info_t& section_info, uint8_t* section_ext_ptr)
+size_t RU_Emulator::parse_c_plane_section_extensions(oran_c_plane_section_info_t& section_info,
+                                                      uint8_t* section_ext_ptr, size_t remaining_len)
 {
     int ef = section_info.ef;
     section_info.ext_infos_size = 0;
     size_t total_ext_len = 0;
     uint8_t* next = section_ext_ptr;
+    size_t remaining = remaining_len;
     while(ef)
     {
+        // ext_infos is a fixed MAX_NUM_SECTION_EXTENSIONS array and ef is attacker-controlled
+        // wire data: without this bound a long extension chain writes past the end of the
+        // section_info struct.
+        if(section_info.ext_infos_size >= MAX_NUM_SECTION_EXTENSIONS)
+        {
+            note_cplane_parse_reject();
+
+            return static_cast<size_t>(-1);
+        }
         oran_c_plane_section_ext_info_t& section_ext_info = section_info.ext_infos[section_info.ext_infos_size++];
-        size_t ext_len = parse_c_plane_section_extension(section_ext_info, next);
+        size_t ext_len = parse_c_plane_section_extension(section_ext_info, next, remaining);
+        // The extension parser already counted a soft-fail. A zero length would
+        // leave `next` on the same header and re-parse until the cap above.
+        if(ext_len == static_cast<size_t>(-1))
+        {
+            return static_cast<size_t>(-1);
+        }
+        if(ext_len == 0 || ext_len > remaining)
+        {
+            note_cplane_parse_reject();
+            return static_cast<size_t>(-1);
+        }
         total_ext_len += ext_len;
         next += ext_len;
+        remaining -= ext_len;
         ef = section_ext_info.ef;
     }
     return total_ext_len;
 }
 
-size_t RU_Emulator::parse_c_plane_section(oran_c_plane_section_info_t& section_info, int section_type, uint8_t* section_ptr)
+size_t RU_Emulator::parse_c_plane_section(oran_c_plane_section_info_t& section_info, int section_type,
+                                          uint8_t* section_ptr, size_t remaining_len)
 {
     size_t section_len = 0;
-    if(section_type != ORAN_CMSG_SECTION_TYPE_1 && section_type != ORAN_CMSG_SECTION_TYPE_3)
+    if(section_type != ORAN_CMSG_SECTION_TYPE_1 &&
+       section_type != ORAN_CMSG_SECTION_TYPE_3 &&
+       section_type != ORAN_CMSG_SECTION_TYPE_5)
     {
-        do_throw(sb() << "Section type error: "<< (int)section_type);
+        note_cplane_parse_reject();
+
+        return static_cast<size_t>(-1);
     }
     uint8_t* next = section_ptr;
     if(section_type == ORAN_CMSG_SECTION_TYPE_1)
     {
+        if(remaining_len < sizeof(oran_cmsg_sect1))
+        {
+            note_cplane_parse_reject();
+
+            return static_cast<size_t>(-1);
+        }
         auto section = reinterpret_cast<oran_cmsg_sect1*>(next);
         section_info.section_id     = section->sectionId;
         section_info.rb             = section->rb;
@@ -5867,14 +7842,59 @@ size_t RU_Emulator::parse_c_plane_section(oran_c_plane_section_info_t& section_i
         section_info.ef             = oran_cmsg_get_section_1_ef(section) ? 1 : 0;
         section_info.beamId         = section->beamId;
         section_info.error_status   = 0;
+        section_info.ueId           = 0;
+        section_info.ulpi_assoc_index = -1;
+        section_info.ulpi_assoc_generation = 0;
         next += sizeof(oran_cmsg_sect1);
         section_len += sizeof(oran_cmsg_sect1);
-        auto ext_len = parse_c_plane_section_extensions(section_info, next);
+        auto ext_len = parse_c_plane_section_extensions(section_info, next, remaining_len - section_len);
+        if(ext_len == static_cast<size_t>(-1))
+        {
+            return static_cast<size_t>(-1);
+        }
+        section_len += ext_len;
+        next += ext_len;
+    }
+    else if(section_type == ORAN_CMSG_SECTION_TYPE_5)
+    {
+        if(remaining_len < sizeof(oran_cmsg_sect5))
+        {
+            note_cplane_parse_reject();
+
+            return static_cast<size_t>(-1);
+        }
+        auto* section = reinterpret_cast<oran_cmsg_sect5*>(next);
+        section_info.section_id     = section->sectionId.get();
+        section_info.rb             = section->rb.get();
+        section_info.symInc         = section->symInc.get();
+        section_info.startPrbc      = section->startPrbc.get();
+        section_info.numPrbc        = section->numPrbc.get();
+        section_info.reMask         = section->reMask.get();
+        section_info.numSymbol      = section->numSymbol.get();
+        section_info.ef             = section->ef.get();
+        section_info.ueId           = section->ueId.get();
+        section_info.beamId         = 0;
+        section_info.error_status   = 0;
+        section_info.ulpi_assoc_index = -1;
+        section_info.ulpi_assoc_generation = 0;
+        next += sizeof(oran_cmsg_sect5);
+        section_len += sizeof(oran_cmsg_sect5);
+        auto ext_len = parse_c_plane_section_extensions(section_info, next, remaining_len - section_len);
+        if(ext_len == static_cast<size_t>(-1))
+        {
+            return static_cast<size_t>(-1);
+        }
         section_len += ext_len;
         next += ext_len;
     }
     else
     {
+        if(remaining_len < sizeof(oran_cmsg_sect3))
+        {
+            note_cplane_parse_reject();
+
+            return static_cast<size_t>(-1);
+        }
         auto section = reinterpret_cast<oran_cmsg_sect3*>(next);
         section_info.section_id     = section->sectionId;
         section_info.rb             = section->rb;
@@ -5888,6 +7908,9 @@ size_t RU_Emulator::parse_c_plane_section(oran_c_plane_section_info_t& section_i
         section_info.error_status   = 0;
         section_info.freqOffset     = section->freqOffset;
         section_info.reserved       = section->reserved.get();
+        section_info.ueId           = 0;
+        section_info.ulpi_assoc_index = -1;
+        section_info.ulpi_assoc_generation = 0;
         // 2s complement conversion from 24 bits to 32 bits
         if(section_info.freqOffset >> 23 == 1)
         {
@@ -5896,18 +7919,26 @@ size_t RU_Emulator::parse_c_plane_section(oran_c_plane_section_info_t& section_i
         next += sizeof(oran_cmsg_sect3);
         section_len += sizeof(oran_cmsg_sect3);
 
-        auto ext_len = parse_c_plane_section_extensions(section_info, next);
+        auto ext_len = parse_c_plane_section_extensions(section_info, next, remaining_len - section_len);
+        if(ext_len == static_cast<size_t>(-1))
+        {
+            return static_cast<size_t>(-1);
+        }
         section_len += ext_len;
         next += ext_len;
     }
     return section_len;
 }
 
-void RU_Emulator::parse_c_plane(oran_c_plane_info_t& c_plane_info, int nb_rx, int index_rx, uint64_t rte_rx_time, uint8_t* mbuf_payload, size_t buffer_length, int cell_index)
+bool RU_Emulator::parse_c_plane(oran_c_plane_info_t& c_plane_info, int nb_rx, int index_rx, uint64_t rte_rx_time, uint8_t* mbuf_payload, size_t buffer_length, int cell_index)
 {
+    // Soft-fail malformed packets without logging. re_warn() reaches FMTLOG()/allocMsg()
+    // on this path, which builds PRACH/PUCCH U-plane TX. The reject is counted instead.
     if (buffer_length < ORAN_CMSG_HDR_OFFSET + sizeof(oran_cmsg_radio_app_hdr))
     {
-        do_throw(sb() << "Buffer too small for C-plane header");
+        note_cplane_parse_reject();
+
+        return false;
     }
     c_plane_info.nb_rx              = nb_rx;
     c_plane_info.rx_index           = index_rx;
@@ -5920,7 +7951,31 @@ void RU_Emulator::parse_c_plane(oran_c_plane_info_t& c_plane_info, int nb_rx, in
     c_plane_info.numberOfSections   = oran_cmsg_get_number_of_sections(mbuf_payload);
     c_plane_info.eaxcId             = oran_msg_get_flowid(mbuf_payload);
     c_plane_info.startSym           = oran_cmsg_get_startsymbol_id(mbuf_payload);
-    c_plane_info.launch_pattern_slot = fss_to_launch_pattern_slot(c_plane_info.fss, launch_pattern_slot_size);
+    // Wire subframeId is 4 bits and slotId is 6 bits. Unchecked values make
+    // launch_pattern_slot exceed MAX_LAUNCH_PATTERN_SLOTS / the configured
+    // pattern size and then index the Ext11 beam-ID arrays OOB. Also reject
+    // values that cannot index the SLOT_3GPP-sized section/prb RX counters
+    // (ORAN_MAX_SLOT_ID), independent of the configured max_slot_id.
+    if (c_plane_info.fss.subframeId >= ORAN_MAX_SUBFRAME_ID ||
+        c_plane_info.fss.slotId >= ORAN_MAX_SLOT_ID ||
+        c_plane_info.fss.slotId > max_slot_id)
+    {
+        note_cplane_parse_reject();
+
+        return false;
+    }
+    {
+        const int lp_slot =
+            fss_to_launch_pattern_slot(c_plane_info.fss, launch_pattern_slot_size);
+        if (lp_slot < 0 || lp_slot >= launch_pattern_slot_size ||
+            lp_slot >= static_cast<int>(MAX_LAUNCH_PATTERN_SLOTS))
+        {
+            note_cplane_parse_reject();
+
+            return false;
+        }
+        c_plane_info.launch_pattern_slot = static_cast<uint8_t>(lp_slot);
+    }
     c_plane_info.dir                = oran_msg_get_data_direction(mbuf_payload);
 
     // Needed for 4TR single section
@@ -5929,7 +7984,9 @@ void RU_Emulator::parse_c_plane(oran_c_plane_info_t& c_plane_info, int nb_rx, in
     c_plane_info.numPrbc            = oran_cmsg_get_numprbc(mbuf_payload, c_plane_info.section_type);
     if(unlikely(c_plane_info.startSym >= ORAN_ALL_SYMBOLS))
     {
-        do_throw(sb() << "C Plane pkt startSym exceeds 14... ");
+        note_cplane_parse_reject();
+
+        return false;
     }
 
     uint8_t* next = mbuf_payload;
@@ -5943,7 +8000,9 @@ void RU_Emulator::parse_c_plane(oran_c_plane_info_t& c_plane_info, int nb_rx, in
         auto reserved_field = oran_msg_get_sect1_common_hdr_reserved_field(mbuf_payload);
         if (unlikely(reserved_field))
         {
-            re_warn("CPlane section type 1 header reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
+            // re_warn/FMTLOG on the C-plane parse worker contends with DU ULC
+            // prepare on shared hosts and inflates tick_to_ulc_nonbfw_completion.
+            re_dbg("CPlane section type 1 header reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
         }
         next += ORAN_CMSG_SECT1_FIELDS_OFFSET;
     }
@@ -5956,31 +8015,55 @@ void RU_Emulator::parse_c_plane(oran_c_plane_info_t& c_plane_info, int nb_rx, in
         }
         next += ORAN_CMSG_SECT3_FIELDS_OFFSET;
     }
+    else if(c_plane_info.section_type == ORAN_CMSG_SECTION_TYPE_5)
+    {
+        if(!cell_configs[cell_index].ulpi_a.enabled)
+        {
+            note_cplane_parse_reject();
+
+            return false;
+        }
+        if (unlikely(opt_sectionid_validation == RE_ENABLED))
+        {
+            auto* common_hdr = reinterpret_cast<oran_cmsg_sect5_common_hdr*>(mbuf_payload + ORAN_CMSG_HDR_OFFSET);
+            c_plane_info.udCompHdr = common_hdr->udCompHdr;
+        }
+        next += ORAN_CMSG_SECT5_FIELDS_OFFSET;
+    }
     else
     {
-        do_throw(sb() << "Section type error: "<< (int)c_plane_info.section_type);
+        note_cplane_parse_reject();
+
+        return false;
     }
 
     c_plane_info.section_infos_size = 0;
     if (unlikely(c_plane_info.numberOfSections > MAX_NUM_SECTIONS_PER_C_PLANE))
     {
-        do_throw(sb() << "CPlane numberOfSections " << (int)c_plane_info.numberOfSections
-            << " exceeds max " << MAX_NUM_SECTIONS_PER_C_PLANE
-            << ", F" << (int)c_plane_info.fss.frameId
-            << "S" << (int)c_plane_info.fss.subframeId
-            << "S" << (int)c_plane_info.fss.slotId
-            << " Sym " << (int)c_plane_info.startSym
-            << " eAxC ID " << c_plane_info.eaxcId);
+        note_cplane_parse_reject();
+
+        return false;
     }
     for(int i = 0; i < c_plane_info.numberOfSections; ++i)
     {
         oran_c_plane_section_info_t& section_info = c_plane_info.section_infos[c_plane_info.section_infos_size++];
-        size_t section_len = parse_c_plane_section(section_info, c_plane_info.section_type, next);
-        next += section_len;
-        if (unlikely(c_plane_info.section_type == ORAN_CMSG_SECTION_TYPE_3 && section_info.reserved))
+        const size_t remaining = (next <= mbuf_payload + buffer_length)
+                                     ? (mbuf_payload + buffer_length - next)
+                                     : 0;
+        size_t section_len = parse_c_plane_section(section_info, c_plane_info.section_type, next, remaining);
+        if(section_len == static_cast<size_t>(-1))
         {
-            re_warn("CPlane section type 3 header reserved bits not set to 0. F{}S{}S{} Sym {} eAxC ID {} ", c_plane_info.fss.frameId, c_plane_info.fss.subframeId, c_plane_info.fss.slotId, c_plane_info.startSym, c_plane_info.eaxcId);
+            return false;
         }
+        if(section_len > remaining)
+        {
+            note_cplane_parse_reject();
+            return false;
+        }
+        next += section_len;
+        // ST3 reserved-bit warnings used to call re_warn() on every PRACH C-plane
+        // section. FMTLOG/allocMsg on this path pushes ulutx_prach past on-time;
+        // keep the packet and stay silent on the worker (same policy as parse rejects).
     }
 
     if(c_plane_info.dir == DIRECTION_UPLINK)
@@ -5989,14 +8072,27 @@ void RU_Emulator::parse_c_plane(oran_c_plane_info_t& c_plane_info, int nb_rx, in
         {
             find_channel_type_for_each_section(c_plane_info, cell_index);
         }
+        else if (c_plane_info.section_type == ORAN_CMSG_SECTION_TYPE_5)
+        {
+            c_plane_info.channel_type = ul_channel::PUSCH;
+            c_plane_info.tv_object = &pusch_object;
+        }
         else
         {
             c_plane_info.channel_type = ul_channel::PRACH;
             c_plane_info.tv_object = &prach_object;
         }
-        find_eAxC_index(c_plane_info, cell_configs[cell_index]);
+        find_eAxC_index(c_plane_info, cell_configs[cell_index], &cell_configs[cell_index].ulpi_a);
 
-        if(c_plane_info.channel_type != ul_channel::SRS)
+        if(c_plane_info.section_type == ORAN_CMSG_SECTION_TYPE_5)
+        {
+            // ULPI-A timing profile: later than baseline raw PUSCH to model RU EQ latency.
+            // Must land inside the O-DU's Ta4_up window or its order kernel classifies the
+            // equalized U-plane as early/late.
+            c_plane_info.tx_offset = static_cast<uint64_t>(
+                oran_timing_info.ul_u_plane_tx_offset_ulpia) * NS_X_US;
+        }
+        else if(c_plane_info.channel_type != ul_channel::SRS)
         {
             c_plane_info.tx_offset = oran_timing_info.ul_u_plane_tx_offset * NS_X_US;
         }
@@ -6005,6 +8101,7 @@ void RU_Emulator::parse_c_plane(oran_c_plane_info_t& c_plane_info, int nb_rx, in
             c_plane_info.tx_offset = oran_timing_info.ul_u_plane_tx_offset_srs * NS_X_US;
         }
     }
+    return true;
 }
 
 void RU_Emulator::track_stats(oran_c_plane_info_t& c_plane_info, uint16_t cell_index)
@@ -6071,6 +8168,33 @@ void RU_Emulator::track_stats(oran_c_plane_info_t& c_plane_info, uint16_t cell_i
         }
     }
 }
+
+// Out of line so cplane_core's receive loop does not grow an exception frame.
+// That frame sat on the UL C-plane path that builds PUCCH U-plane TX.
+__attribute__((noinline))
+static bool verify_dl_cplane_or_drop(RU_Emulator& rue,
+                                     oran_c_plane_info_t& c_plane_info,
+                                     const int cell_index,
+                                     uint8_t* mbuf_payload,
+                                     aerial_fh::MsgReceiveInfo& msg_info,
+                                     FssPdschPrbSeenArray& fss_pdsch_prb_seen)
+{
+    try
+    {
+        return rue.verify_dl_cplane_content(c_plane_info, cell_index, mbuf_payload, msg_info, fss_pdsch_prb_seen);
+    }
+    catch (const std::exception& e)
+    {
+        re_warn("C-plane packet dropped on cell {}: {}", cell_index, e.what());
+        return false;
+    }
+    catch (...)
+    {
+        re_warn("C-plane packet dropped on cell {}: unknown exception", cell_index);
+        return false;
+    }
+}
+
 
 void *cplane_core_wrapper(void *arg)
 {
@@ -6139,6 +8263,7 @@ void* RU_Emulator::cplane_core(void *arg) {
 
     // Dynamically allocate TXQs based on actual need
     size_t num_txqs = ORAN_ALL_SYMBOLS * 2;
+    num_txqs += static_cast<size_t>(num_ulpi_txqs);
     if(opt_split_srs_txq)
     {
         num_txqs += num_srs_txqs;
@@ -6169,7 +8294,17 @@ void* RU_Emulator::cplane_core(void *arg) {
         "packet_stats_update",
         "counter_updates",
         "tput_counters",
-        "verify"
+        "verify",
+        // ULPI-A TX steps (tx_slot_ulpi and below).
+        "ulpi_total",
+        "ulpi_assoc",
+        "ulpi_layer_setup",
+        "ulpi_tx_symbol",
+        "ulpi_prepare",
+        "ulpi_send",
+        "ulpi_lock_wait",
+        "ulpi_tx_burst_loop",
+        "ulpi_st9_st10"
     };
 
     if (opt_enable_cplane_worker_tracing) {
@@ -6194,7 +8329,11 @@ void* RU_Emulator::cplane_core(void *arg) {
         // it is moved out so it does not contribute to TX latencies.
         if (tx_request_init == false)
         {
-            aerial_fh::alloc_tx_request(peer_list[cell_index], &tx_request);
+            if (aerial_fh::alloc_tx_request(peer_list[cell_index], &tx_request) != 0)
+            {
+                do_throw(sb() << threadname << ": failed to allocate a U-plane TX request for cell " << (int)cell_index
+                              << "; aerial_fh_tx_request_num must be >= number of UL/SRS worker threads per NIC");
+            }
             tx_request_init = true;
         }
 
@@ -6261,7 +8400,15 @@ void* RU_Emulator::cplane_core(void *arg) {
             c_plane_info.rx_time = info[index_rx].rx_timestamp;
             ++slot_tx.c_plane_infos_size;
 
-            parse_c_plane(c_plane_info, nb_rx, index_rx, rte_rx_time, mbuf_payload, info[index_rx].buffer_length, cell_index);
+            // parse_c_plane soft-fails a bad FSS or a malformed header/section.
+            if(!parse_c_plane(c_plane_info, nb_rx, index_rx, rte_rx_time, mbuf_payload, info[index_rx].buffer_length, cell_index))
+            {
+                if(slot_tx.c_plane_infos_size > 0)
+                {
+                    --slot_tx.c_plane_infos_size;
+                }
+                continue;
+            }
             track_stats(c_plane_info, cell_index);
 
             packet_time = info[index_rx].rx_timestamp;
@@ -6274,17 +8421,47 @@ void* RU_Emulator::cplane_core(void *arg) {
 
             c_plane_info.slot_t0 = slot_t0;
 
+            // DL Ext11 verification can still throw: catch out of line.
+            // UL (including PRACH) soft-fails without an exception frame so the
+            // U-plane TX path stays on time. Snapshot the UL count: verify_ul
+            // can increment it before returning false, and the TX gate keys off it.
             if (c_plane_info.dir == oran_pkt_dir::DIRECTION_DOWNLINK)
             {
-                verify_dl_cplane_content(c_plane_info, cell_index, mbuf_payload, info[index_rx], fss_pdsch_prb_seen);
+                (this->*bfw_dl_observation_)(c_plane_info, cell_index);
+            }
+            const auto ul_count_before = slot_tx.ul_c_plane_infos_size;
+            const bool section_ok = (c_plane_info.dir == oran_pkt_dir::DIRECTION_DOWNLINK)
+                ? verify_dl_cplane_or_drop(*this, c_plane_info, cell_index, mbuf_payload, info[index_rx], fss_pdsch_prb_seen)
+                : verify_ul_cplane_content(c_plane_info, cell_index, mbuf_payload, slot_tx);
+            if(!section_ok)
+            {
+                if(slot_tx.c_plane_infos_size > 0)
+                {
+                    --slot_tx.c_plane_infos_size;
+                }
+                slot_tx.ul_c_plane_infos_size = ul_count_before;
+                continue;
+            }
+
+            // timers is sized MAX_LAUNCH_PATTERN_SLOTS. parse_c_plane already
+            // rejects bad FSS, but re-check before locking/mutating the slot
+            // timer so a future parse change cannot reintroduce OOB access.
+            if (c_plane_info.launch_pattern_slot >= MAX_LAUNCH_PATTERN_SLOTS ||
+                c_plane_info.launch_pattern_slot >= launch_pattern_slot_size)
+            {
+                re_dbg("C-plane timing skipped: launch_pattern_slot {} out of range "
+                        "(pattern size {}, max {}) F{}S{}S{}",
+                        c_plane_info.launch_pattern_slot, launch_pattern_slot_size,
+                        MAX_LAUNCH_PATTERN_SLOTS, c_plane_info.fss.frameId,
+                        c_plane_info.fss.subframeId, c_plane_info.fss.slotId);
             }
             else
             {
-                verify_ul_cplane_content(c_plane_info, cell_index, mbuf_payload, slot_tx);
+                auto& packet_timer = (c_plane_info.dir == oran_pkt_dir::DIRECTION_DOWNLINK)
+                    ? oran_packet_slot_timers.timers[DLPacketCounterType::DLC][cell_index][c_plane_info.launch_pattern_slot]
+                    : oran_packet_slot_timers.timers[DLPacketCounterType::ULC][cell_index][c_plane_info.launch_pattern_slot];
+                process_cplane_timing(cell_index, packet_timer, c_plane_info, packet_time, toa, slot_t0);
             }
-
-            auto& packet_timer = (c_plane_info.dir == oran_pkt_dir::DIRECTION_DOWNLINK) ? oran_packet_slot_timers.timers[DLPacketCounterType::DLC][cell_index][c_plane_info.launch_pattern_slot] : oran_packet_slot_timers.timers[DLPacketCounterType::ULC][cell_index][c_plane_info.launch_pattern_slot];
-            process_cplane_timing(cell_index, packet_timer, c_plane_info, packet_time, toa, slot_t0);
         }
         timers.packet_parsing_end_t = fine_timers_get_ns();
         timers.packet_parsing_t += timers.packet_parsing_end_t - timers.packet_parsing_start_t;
@@ -6329,12 +8506,11 @@ void* RU_Emulator::cplane_core(void *arg) {
                            last_frame, last_subframe, last_slot);
             }
 
-            try {
-                aerial_fh::get_uplane_txqs(peer_list[cell_index], txqs.data(), &num_txqs);
-                if(num_txqs==0){ // 2
-                    do_throw(sb() << "[FH] Failed to get uplane txqs" << "\n");
-                }
-
+            // No try/catch around UL U-plane TX (includes PRACH): an exception
+            // frame on this worker was pushing ulutx_prach past its on-time window.
+            aerial_fh::get_uplane_txqs(peer_list[cell_index], txqs.data(), &num_txqs);
+            if (num_txqs != 0)
+            {
                 // Declare timing variables (populated conditionally below)
                 int64_t start_time{}, completion_time{};
 
@@ -6348,38 +8524,13 @@ void* RU_Emulator::cplane_core(void *arg) {
                     num_tx_pkts = tx_slot_precomputed(slot_tx, cell_index,
                                                      timers, txqs.data(), &tx_request, profiler_ptr);
 
-                    // PRACH (section type 3) for non-mMIMO precomputed path:
-                    // still handled here. The mMIMO precomputed path now
-                    // interleaves PRACH per symbol inside tx_slot_precomputed()
-                    // so PRACH lands on the same TXQ as PUSCH/PUCCH for that
-                    // symbol (matching legacy tx_slot() mMIMO ordering).
-                    if (!opt_enable_mmimo)
-                    {
-                        for (int ci = 0; ci < slot_tx.c_plane_infos_size; ++ci) {
-                            auto& cpi = slot_tx.c_plane_infos[ci];
-                            if (cpi.dir == DIRECTION_DOWNLINK || cpi.section_type != ORAN_CMSG_SECTION_TYPE_3)
-                                continue;
-                            int prach_tx = handle_sect3_c_plane_v2(cpi, cell_index, timers, txqs.data(), &tx_request);
-                            num_tx_pkts += prach_tx;
-                            auto& tv_object = cpi.tv_object;
-                            tv_object->u_plane_tx[cell_index] += prach_tx;
-                            tv_object->u_plane_tx_tot[cell_index] += prach_tx;
-                            ++tv_object->c_plane_rx[cell_index];
-                            ++tv_object->c_plane_rx_tot[cell_index];
+                    // PRACH is included in tx_slot_precomputed() for both modes.
 
-                            if (cpi.valid_eaxcId)
-                            {
-                                int counter_index = cpi.fss.subframeId * ORAN_MAX_SLOT_ID + cpi.fss.slotId;
-                                ++tv_object->section_rx_counters[cell_index][counter_index];
-                                if (tv_object->section_rx_counters[cell_index][counter_index].load() == cell_configs[cell_index].num_valid_PRACH_flows)
-                                {
-                                    ++tv_object->throughput_slot_counters[cell_index];
-                                    ++tv_object->total_slot_counters[cell_index];
-                                    tv_object->section_rx_counters[cell_index][counter_index].store(0);
-                                }
-                            }
-                        }
-                    }
+                    // ULPI-A last: its TX offset is the latest of any UL channel
+                    // and ST5 packets are built on the CPU here, so sending it before PRACH
+                    // enqueued PRACH after its own TX time.
+                    num_tx_pkts += tx_slot_ulpi(slot_tx, cell_index, timers, txqs.data(),
+                                                &tx_request, profiler_ptr);
                 }
                 else
                 {
@@ -6398,7 +8549,7 @@ void* RU_Emulator::cplane_core(void *arg) {
 
                     // Create prefix with frame/subframe/slot range information
                     char profiler_prefix[256];
-                    snprintf(profiler_prefix, sizeof(profiler_prefix), 
+                    snprintf(profiler_prefix, sizeof(profiler_prefix),
                              "tx_slot %li %li %li %li Cell %d First: F%dS%dS%d | Last: F%dS%dS%d | UL_Infos: %d",
                              t0_time,
                              completion_time - start_time,
@@ -6418,38 +8569,36 @@ void* RU_Emulator::cplane_core(void *arg) {
 
                 sum_tx_pkts += num_tx_pkts;
                 sum_tx_pkts_per_cell += num_tx_pkts;
-            } catch (std::runtime_error &e) {
-                do_throw(sb() << e.what() << "\n Slot counter: "
-                    << (int)ul_slot_counters[cell_index].load() << ".");
-            }
-            end_t = get_ns();
-            timers.overall_sum_t += end_t - start_t;
-            if (num_tx_pkts > 0)
-            {
+                end_t = get_ns();
+                timers.overall_sum_t += end_t - start_t;
+                if (num_tx_pkts > 0)
+                {
 #if RU_EM_UL_TIMERS_ENABLE
-                NVLOGI_FMT(TAG_TX_TIMINGS, "==> Cell {} First Packet F{}S{}S{} Finished handling {} C-Plane Sent {} pkts, Overall: {} ({}) ns Parsing {} ns ({} ns) Counter {} ns ({} ns) umsg alloc {} ns ({} ns) prb match {} ns ({} ns) tx_sym copy time {} ns ({} ns) tx_sym {} ns ({} ns) Prepare {} ns ({} ns) Send time {} ns ({} ns) total pkts so far {} Prepare avg {} ns Send time avg {} ns overall avg per pkt {} ns",
-                        cell_index, slot_tx.c_plane_infos[0].fss.frameId, slot_tx.c_plane_infos[0].fss.subframeId, slot_tx.c_plane_infos[0].fss.slotId,
-                        slot_tx.c_plane_infos_size, num_tx_pkts, end_t - start_t, (end_t - start_t) / num_tx_pkts,
-                        timers.packet_parsing_t, timers.packet_parsing_t / num_tx_pkts,
-                        timers.counter_inc_t, timers.counter_inc_t / num_tx_pkts,
-                        timers.umsg_alloc_t, timers.umsg_alloc_t / num_tx_pkts,
-                        timers.prb_match_t, timers.prb_match_t / num_tx_pkts,
-                        timers.tx_symbol_info_copy_t, timers.tx_symbol_info_copy_t / num_tx_pkts,
-                        timers.tx_symbol_t, timers.tx_symbol_t / num_tx_pkts,
-                        timers.prepare_t, timers.prepare_t / num_tx_pkts,
-                        timers.send_t, timers.send_t / num_tx_pkts,
-                        sum_tx_pkts_per_cell, timers.prepare_sum_t / sum_tx_pkts_per_cell, timers.send_sum_t / sum_tx_pkts_per_cell, timers.overall_sum_t / sum_tx_pkts_per_cell);
+                    NVLOGI_FMT(TAG_TX_TIMINGS, "==> Cell {} First Packet F{}S{}S{} Finished handling {} C-Plane Sent {} pkts, Overall: {} ({}) ns Parsing {} ns ({} ns) Counter {} ns ({} ns) umsg alloc {} ns ({} ns) prb match {} ns ({} ns) tx_sym copy time {} ns ({} ns) tx_sym {} ns ({} ns) Prepare {} ns ({} ns) Send time {} ns ({} ns) total pkts so far {} Prepare avg {} ns Send time avg {} ns overall avg per pkt {} ns",
+                            cell_index, slot_tx.c_plane_infos[0].fss.frameId, slot_tx.c_plane_infos[0].fss.subframeId, slot_tx.c_plane_infos[0].fss.slotId,
+                            slot_tx.c_plane_infos_size, num_tx_pkts, end_t - start_t, (end_t - start_t) / num_tx_pkts,
+                            timers.packet_parsing_t, timers.packet_parsing_t / num_tx_pkts,
+                            timers.counter_inc_t, timers.counter_inc_t / num_tx_pkts,
+                            timers.umsg_alloc_t, timers.umsg_alloc_t / num_tx_pkts,
+                            timers.prb_match_t, timers.prb_match_t / num_tx_pkts,
+                            timers.tx_symbol_info_copy_t, timers.tx_symbol_info_copy_t / num_tx_pkts,
+                            timers.tx_symbol_t, timers.tx_symbol_t / num_tx_pkts,
+                            timers.prepare_t, timers.prepare_t / num_tx_pkts,
+                            timers.send_t, timers.send_t / num_tx_pkts,
+                            sum_tx_pkts_per_cell, timers.prepare_sum_t / sum_tx_pkts_per_cell, timers.send_sum_t / sum_tx_pkts_per_cell, timers.overall_sum_t / sum_tx_pkts_per_cell);
 #else
-
-                re_info("==> Cell {} First Packet F{}S{}S{} Finished handling {} C-Plane Sent {} pkts, Overall: {} ({}) ns total pkts so far {} overall avg per pkt {} ns",
-                        cell_index, slot_tx.c_plane_infos[0].fss.frameId, slot_tx.c_plane_infos[0].fss.subframeId, slot_tx.c_plane_infos[0].fss.slotId,
-                        slot_tx.c_plane_infos_size, num_tx_pkts, end_t - start_t, (end_t - start_t) / num_tx_pkts,
-                        sum_tx_pkts_per_cell, timers.overall_sum_t / sum_tx_pkts_per_cell);
+                    // Debug only: info-level FMTLOG after every UL burst allocates on
+                    // the same worker that must meet the next PRACH TX window.
+                    re_dbg("==> Cell {} First Packet F{}S{}S{} Finished handling {} C-Plane Sent {} pkts, Overall: {} ({}) ns total pkts so far {} overall avg per pkt {} ns",
+                            cell_index, slot_tx.c_plane_infos[0].fss.frameId, slot_tx.c_plane_infos[0].fss.subframeId, slot_tx.c_plane_infos[0].fss.slotId,
+                            slot_tx.c_plane_infos_size, num_tx_pkts, end_t - start_t, (end_t - start_t) / num_tx_pkts,
+                            sum_tx_pkts_per_cell, timers.overall_sum_t / sum_tx_pkts_per_cell);
 #endif
-            } else {
-                re_info("==> Cell {} First Packet F{}S{}S{} Finished handling {} C-Plane Sent {} pkts",
-                        cell_index, slot_tx.c_plane_infos[0].fss.frameId, slot_tx.c_plane_infos[0].fss.subframeId, slot_tx.c_plane_infos[0].fss.slotId,
-                        slot_tx.c_plane_infos_size, num_tx_pkts);
+                } else {
+                    re_dbg("==> Cell {} First Packet F{}S{}S{} Finished handling {} C-Plane Sent {} pkts",
+                            cell_index, slot_tx.c_plane_infos[0].fss.frameId, slot_tx.c_plane_infos[0].fss.subframeId, slot_tx.c_plane_infos[0].fss.slotId,
+                            slot_tx.c_plane_infos_size, num_tx_pkts);
+                }
             }
         }
 
@@ -6472,6 +8621,13 @@ void* RU_Emulator::cplane_core(void *arg) {
     }
     catch(std::exception& e)
     {
+        if(opt_mlbfw)
+        {
+            // A shared worker's failure invalidates every cell it serves, even
+            // when parsing failed before the DL coverage observation hook.
+            ru::mlbf::reject_worker_cells(std::span(mlbf_mi_validators_).subspan(
+                start_cell_index, std::min(num_cells_per_core, opt_num_cells - start_cell_index)));
+        }
         re_cons("Exception in cplane_cores: {}", e.what());
         {
             std::lock_guard<aerial_fh::FHMutex> lock(cplane_pcap_mutex);
@@ -6480,6 +8636,11 @@ void* RU_Emulator::cplane_core(void *arg) {
     }
     catch(...)
     {
+        if(opt_mlbfw)
+        {
+            ru::mlbf::reject_worker_cells(std::span(mlbf_mi_validators_).subspan(
+                start_cell_index, std::min(num_cells_per_core, opt_num_cells - start_cell_index)));
+        }
         re_cons("Unknown exception in cplane_cores");
         {
             std::lock_guard<aerial_fh::FHMutex> lock(cplane_pcap_mutex);
@@ -6499,8 +8660,6 @@ void* RU_Emulator::cplane_core(void *arg) {
     re_info("Cell {} Exiting after {} UL slots", cell_index, ul_slot_counters[cell_index].load());
     // return EXIT_SUCCESS;
     re_cons("Thread {} exiting", threadname);
-
-    usleep(2000000);
     return NULL;
 }
 
@@ -6562,7 +8721,11 @@ void *RU_Emulator::uplane_tx_only_core(void *arg)
     bool tx_request_init = false;
     if (tx_request_init == false)
     {
-        aerial_fh::alloc_tx_request(peer_list[cell_index], &tx_request);
+        if (aerial_fh::alloc_tx_request(peer_list[cell_index], &tx_request) != 0)
+        {
+            do_throw(sb() << "Failed to allocate a U-plane TX request for cell " << (int)cell_index
+                          << "; aerial_fh_tx_request_num must be >= number of UL/SRS worker threads per NIC");
+        }
         tx_request_init = true;
     }
 

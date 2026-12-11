@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,39 +20,27 @@ function LLR = max_pam_LLR(y,N0,d,m)
 %%
 %SOFT BITS
 
-y_soft = zeros(m,1);
+y = reshape(y,1,[]);
+N0 = reshape(N0,1,[]);
+y_soft = zeros(m,numel(y),'like',y);
 
-y_soft(1) = y;
+y_soft(1,:) = y;
 
 for i = 1 : (m - 1)
-    y_soft(i + 1) = d * 2^(m - i) - abs(y_soft(i));
+    y_soft(i + 1,:) = d * 2^(m - i) - abs(y_soft(i,:));
 end
 
 
 %%
 %MIN DIST
 
-min1_dist = zeros(m,1);
-min2_dist = (abs(y_soft(end)) - d)^2;
-
-for i = 1 : m
-    min1_dist(i) = (d + abs(y_soft(i)))^2;
-end
+min1_dist = (d + abs(y_soft)).^2;
+min2_dist = (abs(y_soft(end,:)) - d).^2;
 
 %%
 %LLR
 
-LLR = zeros(m,1);
-
-for i = 1 : m
-    
-    if y_soft(i) >= 0
-        LLR(i) = (min1_dist(i) - min2_dist) / N0;
-    else
-        LLR(i) = (min2_dist - min1_dist(i)) / N0;
-    end
-    
-end
+LLR = (1 - 2*(y_soft < 0)) .* (min1_dist - min2_dist) ./ N0;
 
 
 

@@ -50,7 +50,7 @@ int task_work_fn_aggr_pusch(Worker* worker, void* arg, [[maybe_unused]] int firs
     ti.add("Start Task");
     ctx->dispatch->process_pusch(ctx->phy_module, *ctx);
     ti.add("On Complete");
-    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->slot_u32);
+    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->packed_slot);
     ti.add("End Task");
     return 0;
 }
@@ -79,7 +79,7 @@ int task_work_fn_aggr_prach(Worker* worker, void* arg, [[maybe_unused]] int firs
     ti.add("Start Task");
     ctx->dispatch->process_prach(ctx->phy_module, *ctx);
     ti.add("On Complete");
-    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->slot_u32);
+    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->packed_slot);
     ti.add("End Task");
     return 0;
 }
@@ -109,7 +109,7 @@ int task_work_fn_aggr_pucch(Worker* worker, void* arg, [[maybe_unused]] int firs
     ti.add("Start Task");
     ctx->dispatch->process_pucch(ctx->phy_module, *ctx);
     ti.add("On Complete");
-    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->slot_u32);
+    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->packed_slot);
     ti.add("End Task");
     return 0;
 }
@@ -138,7 +138,7 @@ int task_work_fn_aggr_srs(Worker* worker, void* arg, [[maybe_unused]] int first_
     ti.add("Start Task");
     ctx->dispatch->process_srs(ctx->phy_module, *ctx);
     ti.add("On Complete");
-    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->slot_u32);
+    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->packed_slot);
     ti.add("End Task");
     return 0;
 }
@@ -167,7 +167,7 @@ int task_work_fn_aggr_ulbfw(Worker* worker, void* arg, [[maybe_unused]] int firs
     ti.add("Start Task");
     ctx->dispatch->process_ulbfw(ctx->phy_module, *ctx);
     ti.add("On Complete");
-    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->slot_u32);
+    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->packed_slot);
     ti.add("End Task");
     return 0;
 }

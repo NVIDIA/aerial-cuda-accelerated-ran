@@ -55,7 +55,7 @@ public:
     ~SimulatePhyDriver();
 
 public:
-    void send_uci_indications(slot_indication& si, cell_sub_command& csc);
+    void send_uci_indications(slot_indication& si, const slot_command_api::pucch_params* params);
 
     int onSlotTask(SlotTask* task);
 

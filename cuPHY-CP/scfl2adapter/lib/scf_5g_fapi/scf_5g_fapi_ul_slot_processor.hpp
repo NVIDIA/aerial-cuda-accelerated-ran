@@ -22,6 +22,9 @@
 #include <span>
 #include <type_traits>
 
+#include <gsl-lite/gsl-lite.hpp>
+
+#include "scf_5g_fapi_l1_limits.hpp"
 #include "scf_5g_fapi_parser_helpers.hpp"
 #include "scf_5g_fapi_slot_concepts.hpp"
 #include "scf_5g_fapi_tags.hpp"
@@ -37,7 +40,6 @@ namespace scf_5g_fapi
 
 namespace detail {
 
-#ifdef SCF_FAPI_10_04
     /**
      * Map a UL TTI PDU type enum value to its nPDUsOfEachType[] array index.
      *
@@ -65,6 +67,22 @@ namespace detail {
         }
     }
 
+    /**
+     * PDUs of an active UL TTI PDU type in a message, from its store-time
+     * counts. PUCCH counts both format lanes, as PucchPduParser parses every
+     * format.
+     *
+     * @param[in] t       UL TTI PDU type.
+     * @param[in] counts  The message's store-time PDU counts.
+     * @return            PDUs of this type. Return value must be checked.
+     */
+    [[nodiscard]] constexpr uint16_t ul_stored_count(const scf_fapi_ul_tti_pdu_type_t t,
+                                                     const nv::NvUlTtiPduCounts& counts) noexcept
+    {
+        return (t == UL_TTI_PDU_TYPE_PUCCH) ? counts.pucch() : counts.by_type[ul_npdus_idx(t)];
+    }
+
+#ifdef SCF_FAPI_10_04
     /**
      * Expected dispatch count for an active UL TTI PDU type.
      *
@@ -107,8 +125,17 @@ namespace detail {
  *   4. Verifies that per-active-type dispatch counts match nPDUsOfEachType  (post-check).
  *
  * Without SCF_FAPI_10_04:
- *   1. Dispatches active-type PDUs via TtiDispatch::dispatch_pdus_typed
- *      (type filtering at dispatch_one level; no early-skip or count validation).
+ *   1. When the store-time per-type PDU counts are supplied (@c ul_counts),
+ *      skips messages where none of the active types have any PDUs.
+ *   2. Dispatches active-type PDUs via TtiDispatch::dispatch_pdus_typed
+ *      (type filtering at dispatch_one level; no count validation).
+ *
+ * A PUSCH fapi_config_check_mask rejection is recorded and the remaining cell
+ * messages in the batch are still parsed. process() then returns
+ * @c SlotParseError::Code::FapiConfigCheck in both versions. The 10.04 count
+ * check is skipped for the rejected message and is not required for that report.
+ * If a later message fails, process() still stops there but returns the
+ * recorded FapiConfigCheck rather than the later error. The store-replay caller uses the code to unregister an empty PUSCH channel.
  *
  * Returns success (empty @c SlotParseResult) on success, or @c tl::unexpected with
  * @c SlotParseError on the first failure.
@@ -137,7 +164,8 @@ class ULSlotProcessor final
 public:
 #ifdef SCF_FAPI_10_04
     explicit ULSlotProcessor(V& view) noexcept
-        : dispatch_{PrachPduParser<V>{view},
+        : view_{&view}
+        , dispatch_{PrachPduParser<V>{view},
                     PuschPduParser<V>{view},
                     PucchPduParser<V>{view},
                     Pucch234PduParser<V>{view},
@@ -146,7 +174,8 @@ public:
     {}
 #else
     explicit ULSlotProcessor(V& view) noexcept
-        : dispatch_{PrachPduParser<V>{view},
+        : view_{&view}
+        , dispatch_{PrachPduParser<V>{view},
                     PuschPduParser<V>{view},
                     PucchPduParser<V>{view},
                     Pucch234PduParser<V>{view},
@@ -163,9 +192,15 @@ public:
      * @param[in] msgs   Contiguous sequence of message descriptors to process
      *                   (@c std::span<const nv::phy_mac_msg_desc>); length is @c msgs.size().
      * @param[in] ul_counts  Optional store-time PDU-count sidecars parallel to
-     *                   @p msgs; when supplied, the SRS setup reuses the cached
+     *                   @p msgs; when supplied, messages without active-type
+     *                   PDUs are skipped and the SRS setup reuses the cached
      *                   count instead of re-walking the payload (10.02). Empty
      *                   (default) for serial/test callers with no sidecar.
+     * @param[in,out] l1 Optional L1-limit admission of the slot that @p msgs
+     *                   belong to, planned with @p msgs in the same order. Each
+     *                   active parser that enforces L1 limits gets its admission
+     *                   for every message. Null (default) leaves the parsers'
+     *                   own limit checks.
      * @return           Success (empty @c SlotParseResult), or
      *                   @c tl::unexpected(@c SlotParseError) on the first failure.
      *                   Return value must be checked.
@@ -173,14 +208,41 @@ public:
     template<scf_fapi_ul_tti_pdu_type_t... ActiveTypes>
     [[nodiscard]] SlotParseResult
     process(std::span<const nv::phy_mac_msg_desc>                msgs,
-            [[maybe_unused]] std::span<const nv::NvUlTtiPduCounts> ul_counts = {}) noexcept
+            [[maybe_unused]] std::span<const nv::NvUlTtiPduCounts> ul_counts = {},
+            SlotL1Admission*                                     l1        = nullptr) noexcept
     {
+        bool fapi_config_rejected = false;
+        uint16_t fapi_config_sfn = 0;
+        uint16_t fapi_config_slot = 0;
+        // A recorded PUSCH rejection outranks a later message's error, so the
+        // caller still sees FapiConfigCheck and can drop an empty PUSCH channel.
+        const auto fail = [&](const SlotParseError later) noexcept -> SlotParseResult {
+            if (fapi_config_rejected)
+            {
+                NVLOGW_FMT(detail::k_tag,
+                           "ULSlotProcessor: {} at sfn={} slot={} after FapiConfigCheck; "
+                           "reporting FapiConfigCheck",
+                           to_string(later.code), later.sfn, later.slot);
+                return tl::unexpected(SlotParseError{
+                    SlotParseError::Code::FapiConfigCheck, fapi_config_sfn, fapi_config_slot});
+            }
+            return tl::unexpected(later);
+        };
         for (const auto& msg : msgs)
         {
+            const std::size_t msg_idx = static_cast<std::size_t>(&msg - msgs.data());
+            // Skip a message without PDUs of the active types by its store-time
+            // counts, before its body is read: a message stored with a missing
+            // or short body has zero counts.
+            if (msg_idx < ul_counts.size() &&
+                ((detail::ul_stored_count(ActiveTypes, ul_counts[msg_idx]) == 0u) && ...))
+            {
+                continue;
+            }
             const auto* req = detail::extract_req<scf_fapi_ul_tti_req_t>(msg);
             if (!req)
             {
-                return tl::unexpected(SlotParseError{SlotParseError::Code::NullBuffer, 0u, 0u});
+                return fail(SlotParseError{SlotParseError::Code::NullBuffer, 0u, 0u});
             }
             const uint16_t log_sfn = req->sfn;
             const uint16_t log_slot = req->slot;
@@ -206,22 +268,29 @@ public:
 
             if (!validate_sum(req))
             {
-                return tl::unexpected(
+                return fail(
                     SlotParseError{SlotParseError::Code::PduCountMismatch, req->sfn, req->slot});
             }
+#else
+            // Reuse the store-time sidecar counts when supplied.
+            const bool has_counts = msg_idx < ul_counts.size();
 #endif
+
+            begin_l1_admission<ActiveTypes...>(l1, nv::PhyCellId{msg.cell_id},
+                                               static_cast<std::uint16_t>(msg_idx));
 
             // Bind per-type parsers to this message's logical carrier index
             // before dispatch. Mirrors the PDSCH path's setup_cell — the PDUs
             // themselves carry phys_cell_id (3GPP PCI 0-1007), not the logical
             // idx, so parsers cannot derive the cell index from the PDU alone.
             //
-            // SRS state-reset is idempotent per (sfn, slot, cell_id); pre-10.04
-            // has no per-type PDU count to gate on, so the call runs on every
-            // UL slot. If the slot has no SRS PDU, dispatch_pdus_typed below
-            // simply doesn't invoke SrsPduParser::parse and the reset state
-            // goes unused. PRACH is gated only on 10.04 since older flows
-            // didn't route PRACH through this path.
+            // SRS state-reset is idempotent per (sfn, slot, cell_id); a pre-10.04
+            // request has no per-type PDU count to gate on, so without the
+            // store-time counts the call runs on every UL slot. If the slot has
+            // no SRS PDU, dispatch_pdus_typed below simply doesn't invoke
+            // SrsPduParser::parse and the reset state goes unused. PRACH is
+            // gated only on 10.04 since older flows didn't route PRACH through
+            // this path.
 #ifdef SCF_FAPI_10_04
             if constexpr (((UL_TTI_PDU_TYPE_SRS == ActiveTypes) || ...))
             {
@@ -258,11 +327,8 @@ public:
             {
                 // Reuse the store-time sidecar SRS count when the driver supplies
                 // it; -1 (serial/test callers with no sidecar) falls back to a walk.
-                const std::size_t msg_idx = static_cast<std::size_t>(&msg - msgs.data());
-                const int32_t     srs_from_sidecar =
-                    (msg_idx < ul_counts.size())
-                        ? static_cast<int32_t>(ul_counts[msg_idx].srs())
-                        : -1;
+                const int32_t srs_from_sidecar =
+                    has_counts ? static_cast<int32_t>(ul_counts[msg_idx].srs()) : -1;
                 dispatch_.template get_parser<SrsPduParser<V>>().setup_cell(
                     *req, msg.cell_id, detail::tti_payload_end(msg), srs_from_sidecar);
             }
@@ -284,15 +350,25 @@ public:
             // not mutually exclusive.  A future process<...SRS, PUSCH...>
             // instantiation must run both setups; chaining this to the SRS branch
             // above would silently skip PUSCH setup_cell whenever SRS is also active.
+            // A message whose PUSCH PDUs are all rejected by L1-limit admission
+            // gets no PUSCH cell; its PDUs are still dispatched to be rejected.
             if constexpr (((UL_TTI_PDU_TYPE_PUSCH == ActiveTypes) || ...))
             {
+                auto& pusch = dispatch_.template get_parser<PuschPduParser<V>>();
 #ifdef SCF_FAPI_10_04
-                if (req->nPDUsOfEachType[detail::ul_npdus_idx(UL_TTI_PDU_TYPE_PUSCH)] != 0u)
+                // Arm the field-check latch for every message, including one whose
+                // declared PUSCH count is zero, so dispatch never sees the previous
+                // message's rejection. setup_cell() re-arms it for PUSCH-bearing cells.
+                pusch.arm_validate_state(msg.cell_id);
+                if (req->nPDUsOfEachType[detail::ul_npdus_idx(UL_TTI_PDU_TYPE_PUSCH)] != 0u && pusch.may_admit())
                 {
-                    dispatch_.template get_parser<PuschPduParser<V>>().setup_cell(*req, msg.cell_id);
+                    pusch.setup_cell(*req, msg.cell_id);
                 }
 #else
-                dispatch_.template get_parser<PuschPduParser<V>>().setup_cell(*req, msg.cell_id);
+                if (pusch.may_admit())
+                {
+                    pusch.setup_cell(*req, msg.cell_id);
+                }
 #endif
             }
 
@@ -326,23 +402,95 @@ public:
                        "ULSlotProcessor: cell_id={} sfn={} slot={} processed={} skipped_unknown={}",
                        msg.cell_id, log_sfn, log_slot, result.processed, result.skipped_unknown);
 
+            // SCF_FAPI_10_04 defaults off. Record the rejection and keep parsing
+            // later cells. The count check is skipped for this message because the
+            // stopped parse would fail it. The caller unregisters PUSCH only when
+            // this code is returned and the group has no accepted UEs.
+            if constexpr (((UL_TTI_PDU_TYPE_PUSCH == ActiveTypes) || ...))
+            {
+                if (dispatch_.template get_parser<PuschPduParser<V>>().fapi_config_check_rejected())
+                {
+                    if (!fapi_config_rejected)
+                    {
+                        fapi_config_rejected = true;
+                        fapi_config_sfn = req->sfn;
+                        fapi_config_slot = req->slot;
+                    }
+                    continue;
+                }
+            }
+
 #ifdef SCF_FAPI_10_04
             if (!verify_per_type_counts_typed<ActiveTypes...>(result, req))
             {
-                return tl::unexpected(
+                return fail(
                     SlotParseError{SlotParseError::Code::PerTypeMismatch, req->sfn, req->slot});
             }
 #endif
+        }
+        if (fapi_config_rejected)
+        {
+            return tl::unexpected(
+                SlotParseError{SlotParseError::Code::FapiConfigCheck, fapi_config_sfn, fapi_config_slot});
         }
         return {};
     }
 
 private:
+    gsl_lite::not_null<V*> view_; //!< Non-owning; must outlive this processor.
     Dispatch dispatch_;
 
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    /**
+     * Hands each active parser that enforces L1 limits its admission for the
+     * PDUs of one message; without a slot admission, a disabled one, so the
+     * parsers apply their own checks.
+     *
+     * @tparam ActiveTypes  UL TTI PDU type enum values being dispatched.
+     * @param[in,out] l1       L1-limit admission of the slot, or null.
+     * @param[in]     cell     PHY cell of the message.
+     * @param[in]     msg_idx  Index of the message among the slot's UL_TTI messages.
+     */
+    template<scf_fapi_ul_tti_pdu_type_t... ActiveTypes>
+    void begin_l1_admission(SlotL1Admission* const l1, const nv::PhyCellId cell, const std::uint16_t msg_idx) noexcept
+    {
+        if constexpr (((UL_TTI_PDU_TYPE_PUSCH == ActiveTypes) || ...))
+        {
+            dispatch_.template get_parser<PuschPduParser<V>>().set_l1_admission(
+                l1 != nullptr ? l1->admission<PuschL1Limit>(cell, msg_idx) : L1Admission<PuschL1Limit>{});
+        }
+        if constexpr (((UL_TTI_PDU_TYPE_PRACH == ActiveTypes) || ...))
+        {
+            dispatch_.template get_parser<PrachPduParser<V>>().set_l1_admission(
+                l1 != nullptr ? l1->admission<PrachL1Limit>(cell, msg_idx) : L1Admission<PrachL1Limit>{});
+        }
+        if constexpr (((UL_TTI_PDU_TYPE_SRS == ActiveTypes) || ...))
+        {
+            dispatch_.template get_parser<SrsPduParser<V>>().set_l1_admission(
+                l1 != nullptr ? l1->admission<SrsL1Limit>(cell, msg_idx) : L1Admission<SrsL1Limit>{});
+        }
+        if constexpr (((UL_TTI_PDU_TYPE_PUCCH == ActiveTypes) || ...) ||
+                      ((UL_TTI_PDU_TYPE_PUCCH_2_3_4 == ActiveTypes) || ...))
+        {
+            // PUCCH is limited by the cell group's configured capacity. Without
+            // the group's PUCCH params, the parsers keep their own check.
+            const auto* const group = view_->group_command();
+            const auto admission = (l1 != nullptr && group != nullptr && group->pucch)
+                                       ? l1->pucch_admission(cell, group->pucch->capacity)
+                                       : L1Admission<PucchL1Limit>{};
+            if constexpr (((UL_TTI_PDU_TYPE_PUCCH == ActiveTypes) || ...))
+            {
+                dispatch_.template get_parser<PucchPduParser<V>>().set_l1_admission(admission);
+            }
+            if constexpr (((UL_TTI_PDU_TYPE_PUCCH_2_3_4 == ActiveTypes) || ...))
+            {
+                dispatch_.template get_parser<Pucch234PduParser<V>>().set_l1_admission(admission);
+            }
+        }
+    }
 
 
 #ifdef SCF_FAPI_10_04

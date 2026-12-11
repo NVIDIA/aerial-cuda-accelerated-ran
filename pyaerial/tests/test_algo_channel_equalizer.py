@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,6 +17,8 @@
 # Ensure that all the test vectors are available in TEST_VECTOR_DIR.
 import glob
 import itertools
+from collections.abc import Callable
+
 import pytest
 from pytest import TEST_VECTOR_DIR
 
@@ -25,6 +27,7 @@ import h5py as h5
 import numpy as np
 
 from aerial.phy5g.algorithms import ChannelEqualizer
+from aerial.phy5g.config import PuschConfig
 
 
 test_case_numbers = [7201, 7202, 7203, 7204, 7205, 7206, 7207, 7208, 7209, 7210, 7211, 7212, 7213,
@@ -44,7 +47,12 @@ all_cases = list(itertools.product(test_case_numbers, [True, False]))
     all_cases,
     ids=[f"{test_case_number} - cuPy: {h2d}" for test_case_number, h2d in all_cases]
 )
-def test_channel_equalizer(pusch_config, cuda_stream, test_case_number, h2d):
+def test_channel_equalizer(
+        pusch_config,
+        compact_pusch_llrs: Callable[[np.ndarray, PuschConfig], np.ndarray],
+        cuda_stream,
+        test_case_number,
+        h2d):
     filename = glob.glob(TEST_VECTOR_DIR + f"TVnr_{test_case_number}_PUSCH_gNB_CUPHY_s*.h5")[0]
     try:
         input_file = h5.File(filename, "r")
@@ -129,8 +137,9 @@ def test_channel_equalizer(pusch_config, cuda_stream, test_case_number, h2d):
         # assert np.allclose(eq_sym[ue_grp_idx], ref_eq_sym, rtol=5e-2) #TODO
 
         # Check LLRs. Just check the sign as the magnitude can be quite different.
-        ref_llr = np.array(input_file[f"reference_eqOutLLRs{ue_grp_idx}"])
+        ref_llr = np.array(input_file[f"reference_eqOutLLRs{ue_grp_idx}"], dtype=np.float32)
         ref_llr = ref_llr.transpose(3, 2, 1, 0)
+        ref_llr = compact_pusch_llrs(ref_llr, pusch_configs[ue_grp_idx])
 
         assert np.all(
             np.sign(llr[ue_grp_idx][:mod_orders[ue_grp_idx], :num_layers[ue_grp_idx], ...]) ==

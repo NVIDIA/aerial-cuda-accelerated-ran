@@ -166,61 +166,9 @@ namespace { const int HIGH_P_THRESHOLD = 22; }
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc2_BG1_index_fp_x2_allreg()
-extern "C"
-__global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG1_index_fp_x2_allreg(LDPC_kernel_params params, app_loc_t<1>::bg_desc_t bgdesc)
-{
-    extern __shared__ char smem[];
-
-    typedef kernel_config<1, ldpc2::LDPC_kernel_params> kernel_config_t;
-
-    kernel_config_t::llr_loader_t::load_sync(smem, params, blockIdx.x);
-
-    kernel_config_t::sched_t sched(smem,
-                                   params,
-                                   bgdesc,
-                                   static_cast<int>(__cvta_generic_to_shared(smem)),
-                                   threadIdx.x);
-    for(int iter = 0; iter < params.max_iterations; ++iter)
-    {
-        sched.do_iteration();
-    }
-
-    ldpc_dec_output_variable_loop(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    if(params.soft_out != nullptr)
-    {
-        ldpc_dec_soft_output(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    }
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc2_BG2_index_fp_x2_allreg()
-extern "C"
-__global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG2_index_fp_x2_allreg(LDPC_kernel_params params, app_loc_t<2>::bg_desc_t bgdesc)
-{
-    extern __shared__ char smem[];
-
-    typedef kernel_config<2, ldpc2::LDPC_kernel_params> kernel_config_t;
-
-    kernel_config_t::llr_loader_t::load_sync(smem, params, blockIdx.x);
-
-    kernel_config_t::sched_t sched(smem,
-                                   params,
-                                   bgdesc,
-                                   static_cast<int>(__cvta_generic_to_shared(smem)),
-                                   threadIdx.x);
-    for(int iter = 0; iter < params.max_iterations; ++iter)
-    {
-        sched.do_iteration();
-    }
-
-    ldpc_dec_output_variable(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    if(params.soft_out != nullptr)
-    {
-        ldpc_dec_soft_output(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    }
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc2_BG1_index_fp_x2_allreg_tb()
@@ -296,7 +244,7 @@ void ldpc2_BG1_index_fp_x2_allreg_tb(cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t
 
 extern "C"
 __global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG1_index_fp_x2_allreg_tb_no_accessories(cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<1>::bg_desc_t bgdesc)
+void ldpc2_BG1_index_fp_x2_allreg_tb_core(cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<1>::bg_desc_t bgdesc)
 {
     [[maybe_unused]] constexpr bool ENABLE_ACCESSORY_FEATURES = false;
     extern __shared__ char smem[];
@@ -438,7 +386,7 @@ void ldpc2_BG2_index_fp_x2_allreg_tb(cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t
 
 extern "C"
 __global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG2_index_fp_x2_allreg_tb_no_accessories(cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<2>::bg_desc_t bgdesc)
+void ldpc2_BG2_index_fp_x2_allreg_tb_core(cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<2>::bg_desc_t bgdesc)
 {
     [[maybe_unused]] constexpr bool ENABLE_ACCESSORY_FEATURES = false;
     extern __shared__ char smem[];
@@ -511,59 +459,7 @@ void ldpc2_BG2_index_fp_x2_allreg_tb_no_accessories(cuphyLDPCDecodeDesc_t decode
 // per-row IS_LAST_ROW runtime check evaporate at compile time for rows
 // below the threshold. Only safe to launch when the runtime
 // num_parity_nodes >= HIGH_P_THRESHOLD; the dispatch enforces this.
-extern "C"
-__global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG1_index_fp_x2_allreg_highp(LDPC_kernel_params params, app_loc_t<1>::bg_desc_t bgdesc)
-{
-    extern __shared__ char smem[];
 
-    typedef kernel_config<1, ldpc2::LDPC_kernel_params, HIGH_P_THRESHOLD> kernel_config_t;
-
-    kernel_config_t::llr_loader_t::load_sync(smem, params, blockIdx.x);
-
-    kernel_config_t::sched_t sched(smem,
-                                   params,
-                                   bgdesc,
-                                   static_cast<int>(__cvta_generic_to_shared(smem)),
-                                   threadIdx.x);
-    for(int iter = 0; iter < params.max_iterations; ++iter)
-    {
-        sched.do_iteration();
-    }
-
-    ldpc_dec_output_variable_loop(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    if(params.soft_out != nullptr)
-    {
-        ldpc_dec_soft_output(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    }
-}
-
-extern "C"
-__global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG2_index_fp_x2_allreg_highp(LDPC_kernel_params params, app_loc_t<2>::bg_desc_t bgdesc)
-{
-    extern __shared__ char smem[];
-
-    typedef kernel_config<2, ldpc2::LDPC_kernel_params, HIGH_P_THRESHOLD> kernel_config_t;
-
-    kernel_config_t::llr_loader_t::load_sync(smem, params, blockIdx.x);
-
-    kernel_config_t::sched_t sched(smem,
-                                   params,
-                                   bgdesc,
-                                   static_cast<int>(__cvta_generic_to_shared(smem)),
-                                   threadIdx.x);
-    for(int iter = 0; iter < params.max_iterations; ++iter)
-    {
-        sched.do_iteration();
-    }
-
-    ldpc_dec_output_variable(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    if(params.soft_out != nullptr)
-    {
-        ldpc_dec_soft_output(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    }
-}
 
 extern "C"
 __global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
@@ -634,7 +530,7 @@ void ldpc2_BG1_index_fp_x2_allreg_highp_tb(cuphyLDPCDecodeDesc_t decodeDesc, app
 
 extern "C"
 __global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG1_index_fp_x2_allreg_highp_tb_no_accessories(cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<1>::bg_desc_t bgdesc)
+void ldpc2_BG1_index_fp_x2_allreg_highp_tb_core(cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<1>::bg_desc_t bgdesc)
 {
     [[maybe_unused]] constexpr bool ENABLE_ACCESSORY_FEATURES = false;
     extern __shared__ char smem[];
@@ -768,7 +664,7 @@ void ldpc2_BG2_index_fp_x2_allreg_highp_tb(cuphyLDPCDecodeDesc_t decodeDesc, app
 
 extern "C"
 __global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG2_index_fp_x2_allreg_highp_tb_no_accessories(cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<2>::bg_desc_t bgdesc)
+void ldpc2_BG2_index_fp_x2_allreg_highp_tb_core(cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<2>::bg_desc_t bgdesc)
 {
     [[maybe_unused]] constexpr bool ENABLE_ACCESSORY_FEATURES = false;
     extern __shared__ char smem[];
@@ -838,88 +734,6 @@ namespace ldpc2
 
 ////////////////////////////////////////////////////////////////////////
 // index_fp_x2_allreg::decode()
-cuphyStatus_t index_fp_x2_allreg::decode(ldpc::decoder&                     dec,
-                                                LDPC_output_t&                     tDst,
-                                                const_tensor_pair&                 tLLR,
-                                                const cuphy_optional<tensor_pair>& optSoftOutputs,
-                                                const cuphyLDPCDecodeConfigDesc_t& config,
-                                                cudaStream_t                       strm)
-{
-    DEBUG_PRINTF("ldpc2::index_fp_x2_allreg::decode()\n");
-    //------------------------------------------------------------------
-    cuphyDataType_t llrType = tLLR.first.get().type();
-    const int       NUM_CW  = tLLR.first.get().layout().dimensions[1];
-    //------------------------------------------------------------------
-    dim3 grdDim(div_round_up(NUM_CW, 2));
-    dim3 blkDim(config.Z);
-
-    //------------------------------------------------------------------
-    LDPC_kernel_params params(config, tLLR, tDst, optSoftOutputs);
-
-    cuphyStatus_t s = CUPHY_STATUS_NOT_SUPPORTED;
-
-    //------------------------------------------------------------------
-    const uint32_t SHMEM_SIZE = get_shmem_required(config.BG,
-                                                   config.num_parity_nodes,
-                                                   config.Z);
-
-    if(llrType == CUPHY_R_16F)
-    {
-        switch(config.BG)
-        {
-        case 1:
-            {
-                const app_loc_t<1>::bg_desc_t* bgdesc = app_loc_t<1>::get_bg_desc(params.Z);
-                if(!bgdesc) break;
-
-                if(config.num_parity_nodes >= HIGH_P_THRESHOLD)
-                {
-                    DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_index_fp_x2_allreg_highp, blkDim, SHMEM_SIZE);
-                    ldpc2_BG1_index_fp_x2_allreg_highp<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params, *bgdesc);
-                }
-                else
-                {
-                    DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_index_fp_x2_allreg, blkDim, SHMEM_SIZE);
-                    ldpc2_BG1_index_fp_x2_allreg<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params, *bgdesc);
-                }
-                s = CUPHY_STATUS_SUCCESS;
-            }
-            break;
-        case 2:
-            {
-                const app_loc_t<2>::bg_desc_t* bgdesc = app_loc_t<2>::get_bg_desc(params.Z);
-                if(!bgdesc) break;
-
-                if(config.num_parity_nodes >= HIGH_P_THRESHOLD)
-                {
-                    DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG2_index_fp_x2_allreg_highp, blkDim, SHMEM_SIZE);
-                    ldpc2_BG2_index_fp_x2_allreg_highp<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params, *bgdesc);
-                }
-                else
-                {
-                    DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG2_index_fp_x2_allreg, blkDim, SHMEM_SIZE);
-                    ldpc2_BG2_index_fp_x2_allreg<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params, *bgdesc);
-                }
-                s = CUPHY_STATUS_SUCCESS;
-            }
-            break;
-        default:
-            break;
-        }
-    }
-
-    if(CUPHY_STATUS_SUCCESS != s)
-    {
-        return s;
-    }
-
-#if CUPHY_DEBUG
-    cudaDeviceSynchronize();
-#endif
-    cudaError_t e = cudaGetLastError();
-    DEBUG_PRINTF("CUDA STATUS (%s:%i): %s\n", __FILE__, __LINE__, cudaGetErrorString(e));
-    return (e == cudaSuccess) ? CUPHY_STATUS_SUCCESS : CUPHY_STATUS_INTERNAL_ERROR;
-}
 
 ////////////////////////////////////////////////////////////////////////
 // index_fp_x2_allreg::decode_tb()
@@ -960,16 +774,15 @@ cuphyStatus_t index_fp_x2_allreg::decode_tb(ldpc::decoder&               dec,
                 if(decodeDesc.config.num_parity_nodes >= HIGH_P_THRESHOLD)
                 {
                     DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_index_fp_x2_allreg_highp_tb, blkDim, SHMEM_SIZE);
-                    LDPC_LAUNCH_TB_KERNEL_X2(ldpc2_BG1_index_fp_x2_allreg_highp_tb, decodeDesc.config.flags,
+                    s = LDPC_LAUNCH_TB_KERNEL_X2(ldpc2_BG1_index_fp_x2_allreg_highp_tb, decodeDesc.config.flags,
                         grdDim, blkDim, TB_SHMEM_SIZE, strm, decodeDesc, *bgdesc);
                 }
                 else
                 {
                     DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_index_fp_x2_allreg_tb, blkDim, SHMEM_SIZE);
-                    LDPC_LAUNCH_TB_KERNEL_X2(ldpc2_BG1_index_fp_x2_allreg_tb, decodeDesc.config.flags,
+                    s = LDPC_LAUNCH_TB_KERNEL_X2(ldpc2_BG1_index_fp_x2_allreg_tb, decodeDesc.config.flags,
                         grdDim, blkDim, shmem_size_with_et_context<ldpc_et_context_x2_t>(SHMEM_SIZE), strm, decodeDesc, *bgdesc);
                 }
-                s = CUPHY_STATUS_SUCCESS;
             }
             break;
         case 2:
@@ -980,33 +793,22 @@ cuphyStatus_t index_fp_x2_allreg::decode_tb(ldpc::decoder&               dec,
                 if(decodeDesc.config.num_parity_nodes >= HIGH_P_THRESHOLD)
                 {
                     DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG2_index_fp_x2_allreg_highp_tb, blkDim, SHMEM_SIZE);
-                    LDPC_LAUNCH_TB_KERNEL_X2(ldpc2_BG2_index_fp_x2_allreg_highp_tb, decodeDesc.config.flags,
+                    s = LDPC_LAUNCH_TB_KERNEL_X2(ldpc2_BG2_index_fp_x2_allreg_highp_tb, decodeDesc.config.flags,
                         grdDim, blkDim, shmem_size_with_et_context<ldpc_et_context_x2_t>(SHMEM_SIZE), strm, decodeDesc, *bgdesc);
                 }
                 else
                 {
                     DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG2_index_fp_x2_allreg_tb, blkDim, SHMEM_SIZE);
-                    LDPC_LAUNCH_TB_KERNEL_X2(ldpc2_BG2_index_fp_x2_allreg_tb, decodeDesc.config.flags,
+                    s = LDPC_LAUNCH_TB_KERNEL_X2(ldpc2_BG2_index_fp_x2_allreg_tb, decodeDesc.config.flags,
                         grdDim, blkDim, shmem_size_with_et_context<ldpc_et_context_x2_t>(SHMEM_SIZE), strm, decodeDesc, *bgdesc);
                 }
-                s = CUPHY_STATUS_SUCCESS;
             }
             break;
         default:
             break;
         }
     }
-    if(CUPHY_STATUS_SUCCESS != s)
-    {
-        return s;
-    }
-
-#if CUPHY_DEBUG
-    cudaDeviceSynchronize();
-#endif
-    cudaError_t e = cudaGetLastError();
-    DEBUG_PRINTF("CUDA STATUS (%s:%i): %s\n", __FILE__, __LINE__, cudaGetErrorString(e));
-    return (e == cudaSuccess) ? CUPHY_STATUS_SUCCESS : CUPHY_STATUS_INTERNAL_ERROR;
+    return LDPC_DEBUG_SYNC(s);
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -1031,20 +833,16 @@ index_fp_x2_allreg::index_fp_x2_allreg(ldpc::decoder& dec)
     const int MAX_SHMEM = dec.max_shmem_per_block_optin();
 
     typedef std::pair<const void*, int> func_attr_t;
-    std::array<func_attr_t, 12> func_attrs =
+    std::array<func_attr_t, 8> func_attrs =
     {
-        func_attr_t((const void*)ldpc2_BG1_index_fp_x2_allreg,          std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG1_SHMEM_SIZE)), MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG2_index_fp_x2_allreg,          std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG2_SHMEM_SIZE)), MAX_SHMEM)),
         func_attr_t((const void*)ldpc2_BG1_index_fp_x2_allreg_tb,       std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG1_SHMEM_SIZE)), MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG1_index_fp_x2_allreg_tb_no_accessories,       std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG1_SHMEM_SIZE)), MAX_SHMEM)),
+        func_attr_t((const void*)ldpc2_BG1_index_fp_x2_allreg_tb_core,       std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG1_SHMEM_SIZE)), MAX_SHMEM)),
         func_attr_t((const void*)ldpc2_BG2_index_fp_x2_allreg_tb,       std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG2_SHMEM_SIZE)), MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG2_index_fp_x2_allreg_tb_no_accessories,       std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG2_SHMEM_SIZE)), MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG1_index_fp_x2_allreg_highp,    std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG1_SHMEM_SIZE)), MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG2_index_fp_x2_allreg_highp,    std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG2_SHMEM_SIZE)), MAX_SHMEM)),
+        func_attr_t((const void*)ldpc2_BG2_index_fp_x2_allreg_tb_core,       std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG2_SHMEM_SIZE)), MAX_SHMEM)),
         func_attr_t((const void*)ldpc2_BG1_index_fp_x2_allreg_highp_tb, std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG1_SHMEM_SIZE)), MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG1_index_fp_x2_allreg_highp_tb_no_accessories, std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG1_SHMEM_SIZE)), MAX_SHMEM)),
+        func_attr_t((const void*)ldpc2_BG1_index_fp_x2_allreg_highp_tb_core, std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG1_SHMEM_SIZE)), MAX_SHMEM)),
         func_attr_t((const void*)ldpc2_BG2_index_fp_x2_allreg_highp_tb, std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG2_SHMEM_SIZE)), MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG2_index_fp_x2_allreg_highp_tb_no_accessories, std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG2_SHMEM_SIZE)), MAX_SHMEM))
+        func_attr_t((const void*)ldpc2_BG2_index_fp_x2_allreg_highp_tb_core, std::min(static_cast<int>(shmem_size_with_et_context<ldpc_et_context_x2_t>(MAX_BG2_SHMEM_SIZE)), MAX_SHMEM))
     };
     for(func_attr_t f_a : func_attrs)
     {
@@ -1056,8 +854,6 @@ index_fp_x2_allreg::index_fp_x2_allreg(ldpc::decoder& dec)
             throw cuphy_i::cuda_exception(e);
         }
     }
-    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_index_fp_x2_allreg);
-    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG2_index_fp_x2_allreg);
     DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_index_fp_x2_allreg_tb);
     DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG2_index_fp_x2_allreg_tb);
 }

@@ -20,6 +20,7 @@ set -euo pipefail
 SCRIPT=$(readlink -f "$0")
 PYAERIAL_ROOT=$(dirname "$(dirname "$SCRIPT")")
 ARCH="${PYAERIAL_ARCH:-amd64}"
+: "${PYAERIAL_PYTHON_EXECUTABLE:=python3}"
 : "${GPU3GPPCHAN_WHEEL_DIR:?GPU3GPPCHAN_WHEEL_DIR must point to the CMake-built wheel directory}"
 
 # shellcheck source=_env.sh
@@ -35,7 +36,7 @@ esac
 
 if [[ ! -x "${VENV}/bin/python" ]]; then
     echo "Creating pyAerial venv at ${VENV} (arch=${ARCH})"
-    python3 -m venv --prompt "${PYAERIAL_VENV_PROMPT}" "${VENV}"
+    "${PYAERIAL_PYTHON_EXECUTABLE}" -m venv --prompt "${PYAERIAL_VENV_PROMPT}" "${VENV}"
 else
     echo "Reusing pyAerial venv at ${VENV} (arch=${ARCH})"
 fi

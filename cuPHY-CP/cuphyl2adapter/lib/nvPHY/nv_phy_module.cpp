@@ -25,6 +25,12 @@
 #include "nv_dl_aggr_tasks.hpp"
 #include "nv_ul_aggr_tasks.hpp"
 #include "oran_utils/conversion.hpp"
+#ifdef ENABLE_FAPI_STORE_REPLAY
+// The slot_command_reset target is linked only in store-replay builds.
+#include <wise_enum/wise_enum.h>
+
+#include "slot_command_reset/slot_command_reset.hpp"
+#endif
 #include <bit>
 #include <cstdlib>
 #include <grpcpp/grpcpp.h>
@@ -38,10 +44,15 @@
 
 #include <unistd.h> // usleep(), temporary!
 #include <algorithm>
+#include <array>
+#include <exception>
+#include <ranges>
 #include <span>
 #include <utility>
 #include <chrono>
 #include <atomic>
+#include <cerrno>
+#include <ctime>
 
 using grpc::Channel;
 using grpc::ClientContext;
@@ -54,64 +65,16 @@ constexpr int32_t LOOPBACK_SLOT_INDICATION = 0x82; // Align with SCF_FAPI_SLOT_I
 
 namespace {
 
+// Standalone transport keeps the full YAML-provisioned capacity, while a real
+// driver exposes only its configured processing cells to transport.
+[[nodiscard]] uint32_t get_transport_cell_count(PHYDriverProxy& proxy)
+{
+    return proxy.driver_exist() ? proxy.get_processing_cell_count()
+                                : proxy.get_standalone_cell_capacity();
+}
+
 #ifdef ENABLE_FAPI_STORE_REPLAY
 constexpr const char* NONSLOT_LP_THREAD_NAME = "nonslot_lp";
-
-[[nodiscard]] NonSlotLpWorkerConfig parse_nonslot_thread_config(const yaml::node cfg,
-                                                                const char* fallback_name)
-{
-    NonSlotLpWorkerConfig parsed{};
-    parsed.name = cfg.has_key("name") ? cfg["name"].as<std::string>() : fallback_name;
-    parsed.cpu_affinity = cfg.has_key("cpu_affinity") ? cfg["cpu_affinity"].as<int32_t>() : -1;
-    parsed.sched_priority = cfg.has_key("sched_priority") ? cfg["sched_priority"].as<int32_t>() : 0;
-    return parsed;
-}
-
-/// Placement/priority of a reference RT thread the LP worker must stay below.
-struct RtThreadRef final {
-    bool valid{false};
-    int  cpu_affinity{-1};
-    int  sched_priority{0};
-};
-
-/// Clamp @p priority to one below the lowest configured msg/timer RT priority,
-/// warning when a clamp actually occurs. Returns @p priority unchanged when no
-/// RT reference is configured.
-/// @note The cuphydriver DL/UL workers run at the message thread priority by
-///   convention (workers_sched_priority == message_thread_config.sched_priority),
-///   so clamping below the msg priority also keeps the LP worker below them.
-[[nodiscard]] int clamp_below_rt_priority(int priority,
-                                          const RtThreadRef& msg,
-                                          const RtThreadRef& timer,
-                                          const char* ctx)
-{
-    bool has_cap = false;
-    int  cap     = 0;
-    if (msg.valid && msg.sched_priority > 0)
-    {
-        cap     = msg.sched_priority - 1;
-        has_cap = true;
-    }
-    if (timer.valid && timer.sched_priority > 0)
-    {
-        const int timer_cap = timer.sched_priority - 1;
-        cap     = has_cap ? std::min(cap, timer_cap) : timer_cap;
-        has_cap = true;
-    }
-    if (!has_cap)
-    {
-        return priority;
-    }
-    cap = std::max(0, cap);
-    if (priority > cap)
-    {
-        NVLOGW_FMT(TAG,
-                   "{}: clamping nonslot_lp sched_priority from {} to {} so it stays below msg/timer priority",
-                   ctx, priority, cap);
-        return cap;
-    }
-    return priority;
-}
 #endif
 
 } // namespace
@@ -215,9 +178,8 @@ PHY_module::~PHY_module()
     stop_nonslot_lp_worker();
 #endif
 
-    for (std::size_t i = 0; i < slot_message_storage_.size(); ++i) {
-        tx_data_ring_.set_deferred(static_cast<uint32_t>(i), false);
-        slot_message_storage_[i].release_all(transport_wrapper());
+    for (auto& storage : slot_message_storage_) {
+        storage.release_all(transport_wrapper());
     }
 #ifdef ENABLE_FAPI_STORE_REPLAY
     for (auto& storage : nonslot_dispatch_state_.message_storage) {
@@ -240,58 +202,101 @@ PHY_module::~PHY_module()
 #ifdef ENABLE_FAPI_STORE_REPLAY
 void PHY_module::init_nonslot_lp_thread_config(yaml::node node_config)
 {
-    // Reference RT threads the "low-priority" worker must never preempt.
-    RtThreadRef msg{};
-    if (thread_cfg_ != nullptr)
-    {
-        msg = RtThreadRef{true, thread_cfg_->cpu_affinity, thread_cfg_->sched_priority};
-    }
-    RtThreadRef timer{};
-    if (node_config.has_key("timer_thread_config"))
-    {
-        const auto timer_cfg = parse_nonslot_thread_config(node_config["timer_thread_config"], "timer_thread");
-        timer = RtThreadRef{true, timer_cfg.cpu_affinity, timer_cfg.sched_priority};
-    }
-
+    // SCHED_OTHER on the shared low-priority core: a FIFO worker there starves every other
+    // thread on that core and livelocks if it ever waits on one of them.
     NonSlotLpThreadConfig config{};
-    const bool explicit_cfg = node_config.has_key("nonslot_lp_thread_config");
-    if (explicit_cfg)
-    {
-        config.worker_cfg = parse_nonslot_thread_config(node_config["nonslot_lp_thread_config"],
-                                                        NONSLOT_LP_THREAD_NAME);
-        // Lower-bound like the inherited path: clamp_below_rt_priority only upper-caps, so a
-        // hand-edited negative sched_priority would otherwise reach RT worker setup.
-        config.worker_cfg.sched_priority = std::max(0, config.worker_cfg.sched_priority);
-    }
-    else
-    {
-        // No explicit block: inherit the msg thread's core (else timer's) and
-        // run one priority step below it so the worker stays low-priority.
-        const RtThreadRef& base = msg.valid ? msg : timer;
-        config.worker_cfg.cpu_affinity = base.cpu_affinity;
-        config.worker_cfg.sched_priority = std::max(0, base.sched_priority - 1);
-    }
-    config.worker_cfg.name = NONSLOT_LP_THREAD_NAME;
-    config.worker_cfg.sched_priority =
-        clamp_below_rt_priority(config.worker_cfg.sched_priority, msg, timer, __func__);
+    config.worker_cfg.name         = NONSLOT_LP_THREAD_NAME;
+    config.worker_cfg.cpu_affinity = AppConfig::getInstance().getLowPriorityCore();
 
-    NVLOGI_FMT(TAG,
-               "{}: nonslot_lp config explicit={} cpu={} priority={} msg_valid={} msg_cpu={} msg_priority={} "
-               "timer_valid={} timer_cpu={} timer_priority={} (parallel non-slot dispatch is the only mode)",
-               __func__,
-               explicit_cfg,
-               config.worker_cfg.cpu_affinity,
-               config.worker_cfg.sched_priority,
-               msg.valid, msg.cpu_affinity, msg.sched_priority,
-               timer.valid, timer.cpu_affinity, timer.sched_priority);
+    // The core layout selects the msg_processing receive mode:
+    //  - msg_processing on low_priority_core: FAPI rx window on. msg_processing sleeps
+    //    between per-slot bursts, so the low-priority threads get the rest of the core.
+    //  - msg_processing on its own core: busy-poll as before (lowest latency, large cell counts).
+    // timer_thread on low_priority_core is allowed only together with msg_processing.
+    const int msg_cpu   = thread_cfg_ != nullptr ? thread_cfg_->cpu_affinity : -1;
+    const int timer_cpu = node_config.has_key("timer_thread_config")
+                              ? node_config["timer_thread_config"]["cpu_affinity"].as<int>()
+                              : -1;
+    const int  lp_cpu       = config.worker_cfg.cpu_affinity;
+    const bool share_msg    = lp_cpu == msg_cpu;
+    if (share_msg)
+    {
+#if FMTLOG_BLOCK // fmtlog.h defines it as 0 unless ENABLE_BLOCKING_LOGGER sets it
+        // A blocking logger makes the FIFO threads spin on a full queue that only bg_fmtlog,
+        // a SCHED_OTHER thread on this same core, can drain: livelock. Reject it.
+        const auto error_msg = fmt::format(
+            "Configuration error: msg_processing shares low_priority_core={} but the build has "
+            "ENABLE_BLOCKING_LOGGER=ON; rebuild with it OFF (the default) or give msg_processing its own core.",
+            lp_cpu);
+        NVLOGF_FMT(TAG, AERIAL_CONFIG_EVENT, "{}", error_msg);
+        throw std::runtime_error(error_msg);
+#endif
+        fapi_msg_rx_window_ = FapiMsgRxWindow{std::chrono::nanoseconds(mu_to_ns(tick_updater_.mu_highest_))};
+    }
+    NVLOGC_FMT(TAG, "{}: FAPI rx window {} (msg_processing cpu={}, low_priority_core={}, timer cpu={}, wake offset {} us)",
+               __func__, fapi_msg_rx_window_.enabled() ? "on" : "off", msg_cpu, lp_cpu, timer_cpu,
+               std::chrono::duration_cast<std::chrono::microseconds>(fapi_msg_rx_window_.rx_wake_offset()).count());
+
+    if (lp_cpu == timer_cpu && !share_msg)
+    {
+        const auto error_msg = fmt::format(
+            "Configuration error: low_priority_core={} is the timer_thread core but msg_processing runs on "
+            "core {}; put msg_processing on the same core (FAPI rx window) or move timer_thread off it.",
+            lp_cpu, msg_cpu);
+        NVLOGF_FMT(TAG, AERIAL_CONFIG_EVENT, "{}", error_msg);
+        throw std::runtime_error(error_msg);
+    }
+
+    NVLOGI_FMT(TAG, "{}: nonslot_lp cpu={} policy=SCHED_OTHER", __func__, lp_cpu);
 
     nonslot_dispatch_state_.install_worker(*this, std::move(config));
+}
+
+void PHY_module::sleep_in_rx_window()
+{
+    // Same clock as the tick generator (CLOCK_REALTIME), so wake times line up with ticks.
+    const auto now  = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch());
+    const auto wake = fapi_msg_rx_window_.on_ring_empty(now, nonslot_dispatch_state_.active_cell_bitmap() != 0);
+    if (const auto given_up = fapi_msg_rx_window_.take_given_up_slot(); given_up.has_value()) [[unlikely]]
+    {
+        report_given_up_slot(*given_up);
+    }
+    if (!wake)
+    {
+#ifdef FORCE_SLEEP_OF_L2A_MSG_THREAD
+        // Add sleep to avoid system blocking by SCHED_FIFO + polling thread
+        std::this_thread::sleep_for(std::chrono::nanoseconds(1));
+#endif
+        return;
+    }
+    // The wake time is on the tick clock, but sleep for the remaining duration on
+    // CLOCK_MONOTONIC: a CLOCK_REALTIME step during the sleep cannot stretch it.
+    const auto duration = *wake - now; // > 0: on_ring_empty() returns only future times
+    const auto dur_sec  = std::chrono::duration_cast<std::chrono::seconds>(duration);
+    timespec   ts{};
+    ts.tv_sec  = dur_sec.count();
+    ts.tv_nsec = (duration - dur_sec).count();
+    // EINTR just ends the sleep early; the next loop re-evaluates. Any other error means
+    // the thread never sleeps and busy-polls the shared core, so report it (rate-limited).
+    const int rc = clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, nullptr);
+    if (rc != 0 && rc != EINTR)
+    {
+        ++rx_sleep_error_count_;
+        if (rx_sleep_error_count_ % RX_SLEEP_ERROR_LOG_INTERVAL == 1)
+        {
+            NVLOGW_FMT(TAG, "{}: clock_nanosleep failed with error {} (count={}); msg_processing is busy-polling the shared core",
+                       __func__, rc, rx_sleep_error_count_);
+        }
+    }
 }
 #endif
 
 PHY_module::PHY_module(yaml::node node_config) :
-    total_cell_num(nv::PHYDriverProxy::getInstance().l1_get_cell_group_num()),
-    transport_wrapper_(node_config, NV_IPC_MODULE_PHY, nv::PHYDriverProxy::getInstance().l1_get_cell_group_num()),
+    total_cell_num(nv::PHYDriverProxy::getInstance().get_processing_cell_count()),
+    transport_wrapper_(node_config,
+                       NV_IPC_MODULE_PHY,
+                       get_transport_cell_count(nv::PHYDriverProxy::getInstance())),
     epoll_ctx_p(new phy_epoll_context()),
     dl_tbs_queue_(MAX_CELLS_PER_SLOT * 20), // There's 1 TX_DATA.req per cell per slot, total supports maximum 20 slots in the queue.
     tick_updater_(node_config),
@@ -311,17 +316,25 @@ PHY_module::PHY_module(yaml::node node_config) :
     config_options_(),
     fapi_config_check_mask_(0)
 {
+#endif
     if (node_config.has_key("allowed_fapi_latency"))
     {
         allowed_fapi_latency = node_config["allowed_fapi_latency"].as<uint32_t>();
     }
-    else
-    {
-        allowed_fapi_latency = 0;
-    }
-#endif
 
     NVLOGC_FMT(TAG, "{}: transport_num={} total_cell_num={}", __func__, transport_wrapper_.get_transport_num(), total_cell_num);
+
+    if (total_cell_num == 0 || total_cell_num > MAX_CELLS_PER_SLOT)
+    {
+        const auto error_msg = fmt::format(
+            "Configuration error: number of cells ({}) is outside the valid range [1, {}]",
+            total_cell_num,
+            MAX_CELLS_PER_SLOT);
+        NVLOGF_FMT(TAG, AERIAL_CONFIG_EVENT, "{}", error_msg);
+        // pExitHandler.test_trigger_exit above terminates; keep the local terminator
+        // visible for static analysers.
+        throw std::runtime_error(error_msg);
+    }
 
     next_slot_fapi_num = 0;
 
@@ -337,18 +350,29 @@ PHY_module::PHY_module(yaml::node node_config) :
     for (auto& storage : slot_message_storage_) {
         storage = FapiSlotMessageStorage(MAX_CELLS_PER_SLOT);
     }
+    // TX_DATA is released when its ring entry is reused, SLOT_STORAGE_DEPTH slots
+    // later; that must fall after the slot's air time or a TB could be recycled
+    // while still needed on air.
+    if (!tx_data_retire_after_air_time(tick_updater_.slot_advance_))
+    {
+        const auto error_msg = fmt::format(
+            "Configuration error: slot_advance ({}) must be smaller than the FAPI slot ring depth ({})",
+            tick_updater_.slot_advance_,
+            SLOT_STORAGE_DEPTH);
+        NVLOGF_FMT(TAG, AERIAL_CONFIG_EVENT, "{}", error_msg);
+        throw std::runtime_error(error_msg);
+    }
     // non_slot_message_storage_ is value-initialized by its NSDMI {}; no loop needed.
 
-    // Pre-allocate every UL order-scratch entry now so the per-slot
-    // reset_ul_order_scratch / worker-side ul_order_scratch_sym_prb_info paths
-    // never allocate on live traffic. Allocation lives solely here; the per-slot
-    // paths only clear pre-allocated storage.
+    // Pre-allocate UL order-scratch entries for configured cells. The per-slot
+    // reset_ul_order_scratch and worker-side ul_order_scratch_sym_prb_info paths
+    // only clear or access this storage; they never allocate on live traffic.
     prealloc_ul_order_scratch();
 #endif
 
     //------------------------------------------------------------------
-    // Create a PHY instance for each element of the "instances" YAML
-    // sequence. The type will be dictated by the "phy_class" value.
+    // Create one PHY instance per configured cell from the corresponding leading
+    // elements of the "instances" YAML sequence. The "phy_class" value selects the type.
     std::string phy_class   = node_config["phy_class"].as<std::string>();
     yaml::node  phy_configs = node_config["instances"];
     
@@ -362,11 +386,11 @@ PHY_module::PHY_module(yaml::node node_config) :
         throw std::runtime_error(error_msg);
     }
     
-    for(size_t i = 0; i < phy_configs.length(); ++i)
+    for (uint32_t cell_idx = 0; cell_idx < total_cell_num; ++cell_idx)
     {
         phy_instances_.push_back(PHY_instance_ptr(nv::phy_factory::create(phy_class.c_str(),
                                                                           *this,
-                                                                          phy_configs[i])));
+                                                                          phy_configs[cell_idx])));
         // Maintain a vector of PHY instance references that we will
         // expose via the public interface
         phy_refs_.push_back(*phy_instances_.back());
@@ -388,6 +412,19 @@ PHY_module::PHY_module(yaml::node node_config) :
 
 #ifdef ENABLE_FAPI_STORE_REPLAY
     init_nonslot_lp_thread_config(node_config);
+#else
+    // Without store-replay there is no FAPI rx window: msg_processing busy-polls, so on
+    // low_priority_core it would starve the background threads there. Fail at startup.
+    if (const int lp_cpu = AppConfig::getInstance().getLowPriorityCore();
+        thread_cfg_ != nullptr && lp_cpu >= 0 && thread_cfg_->cpu_affinity == lp_cpu)
+    {
+        const auto error_msg = fmt::format(
+            "Configuration error: msg_processing runs on low_priority_core={}, which needs the FAPI rx "
+            "window of ENABLE_FAPI_STORE_REPLAY=ON; build with it or give msg_processing its own core.",
+            lp_cpu);
+        NVLOGF_FMT(TAG, AERIAL_CONFIG_EVENT, "{}", error_msg);
+        throw std::runtime_error(error_msg);
+    }
 #endif
 
     if(node_config.has_key("sfn_slot_sync_se")){
@@ -599,15 +636,17 @@ PHY_module::PHY_module(yaml::node node_config) :
     }
 
     auto& driver_proxy = nv::PHYDriverProxy::getInstance();
-    config_options_.cplane_processing_dl_batch_size =
-        driver_proxy.l1_get_cplane_processing_dl_batch_size();
-    config_options_.cplane_processing_ul_batch_size =
-        driver_proxy.l1_get_cplane_processing_ul_batch_size();
-    const uint8_t effective_dl_batch_size = config_options_.cplane_processing_dl_batch_size;
-    config_options_.cplane_max_num_dl_batches = static_cast<uint8_t>(
-        (MAX_CELLS_PER_SLOT + effective_dl_batch_size - 1u) / effective_dl_batch_size);
-    NVLOGI_FMT(TAG, "cplane_processing_dl_batch_size={}", config_options_.cplane_processing_dl_batch_size);
-    NVLOGI_FMT(TAG, "cplane_processing_ul_batch_size={}", config_options_.cplane_processing_ul_batch_size);
+    const int w_dl_raw = driver_proxy.l1_get_dl_cplane_worker_count();
+    const int w_ul_raw = driver_proxy.l1_get_ul_cplane_worker_count();
+    config_options_.num_dl_cplane_workers =
+        static_cast<uint8_t>(std::max(w_dl_raw, 1));
+    config_options_.num_ul_cplane_workers =
+        static_cast<uint8_t>(std::max(w_ul_raw, 1));
+    config_options_.cplane_max_num_dl_batches = config_options_.num_dl_cplane_workers;
+    const int affinity_on = driver_proxy.l1_dl_core_affinity_enabled() ? 1 : 0;
+    NVLOGI_FMT(TAG, "num_dl_cplane_workers={}", config_options_.num_dl_cplane_workers);
+    NVLOGI_FMT(TAG, "num_ul_cplane_workers={}", config_options_.num_ul_cplane_workers);
+    NVLOGI_FMT(TAG, "dl_core_affinity={}", affinity_on);
     NVLOGI_FMT(TAG, "cplane_max_num_dl_batches={}", config_options_.cplane_max_num_dl_batches);
 
     // Tick interval error statistic logger
@@ -617,10 +656,8 @@ PHY_module::PHY_module(yaml::node node_config) :
         tick_logger->set_limit(tick_logger, allowed_tick_error * (-1000), allowed_tick_error * 1000);
 
     slot_latency = stat_log_open("SLOT.LATENCY", STAT_MODE_COUNTER, 10000); // Print every 10000 slots, 5 seconds
-#ifdef ENABLE_L2_SLT_RSP
-    NVLOGI_FMT(TAG, "{}: allowed_tick_error={} us", __func__, allowed_tick_error);
-#else
     NVLOGI_FMT(TAG, "{}: allowed_fapi_latency={} allowed_tick_error={} us", __func__, allowed_fapi_latency, allowed_tick_error);
+#ifndef ENABLE_L2_SLT_RSP
     ss_last.u32 = SFN_SLOT_INVALID;
 #endif
 
@@ -634,14 +671,29 @@ PHY_module::PHY_module(yaml::node node_config) :
         slot_command_array_size = node_config["slot_command_array_size"].as<uint>();
     }
     slot_command_array.reserve(slot_command_array_size);
-    for (int i = 0 ; i < slot_command_array_size; i++) {
-        slot_command_array.push_back(slot_command_api::slot_command());
-        auto& slot_cmd = slot_command_array.back();
-        for (int j = 0; j < phy_instances_.size(); j++) {
-            slot_cmd.cells.push_back(slot_command_api::cell_sub_command());
-            auto& slot_sub_cmd = slot_cmd.cells.back();
-        /// TODO: create the channels
+    // Build the configured aggregate PUCCH UCI capacity once; all slot
+    // commands in the ring share the same persistent layout. The PUCCH
+    // capacity is NOT derived from total_cell_num. Retrieval failure is fatal:
+    // do not silently fall back to an all-zero (PUCCH-disabled) pool.
+    // The layout is assembled once here (the configuration boundary for
+    // runtime-sized channel storage) and reused for every ring entry, so all
+    // storage is allocated during initialization -- never in the slot path.
+    slot_command_api::slot_command_layout layout{};
+    {
+        const auto capacity = nv::PHYDriverProxy::getInstance().l1_get_pucch_capacity();
+        if (!capacity) {
+            NVLOGF_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                "Failed to retrieve configured PUCCH UCI capacities from driver; aborting init.");
+            throw std::runtime_error("l1_get_pucch_capacity failed");
         }
+        layout.max_cells = total_cell_num;
+        layout.pucch.capacity = *capacity;
+    }
+    for (int i = 0 ; i < slot_command_array_size; i++) {
+        slot_command_array.push_back(slot_command_api::slot_command(layout));
+        auto& slot_cmd = slot_command_array.back();
+        // slot_command pre-sizes its own cells vector from layout.max_cells;
+        // no manual per-cell push loop here.
         if (config_options_.precoding_enabled) {
             slot_cmd.cell_groups.create_pm_group(config_options_.precoding_enabled,  phy_instances_.size());
         }
@@ -649,6 +701,7 @@ PHY_module::PHY_module(yaml::node node_config) :
     }
     csirs_lookup_api::CsirsLookup& lookup = csirs_lookup_api::CsirsLookup::getInstance();
     stat_prm_idx_to_cell_id_map.clear();
+    stat_prm_idx_to_cell_id_arr.fill(std::nullopt);
 
     CuphyOAM::getInstance()->callback.update_cell_attenuation = oam_update_cell_attenuation;
     TxNotificationHelper::setEnableTxNotification(PHYDriverProxy::getInstance().l1_get_dl_tx_notification());
@@ -939,10 +992,10 @@ bool PHY_module::recv_msg()
 
             // Reset L1 limit errors when we start processing a NEW slot
             // Log PDSCH counter before reset for debugging
-            NVLOGD_FMT(TAG, "SFN {}.{} Resetting L1 limit errors at slot end - PDSCH parsed={}, errors={}",
+            NVLOGD_FMT(TAG, "SFN {}.{} Resetting L1 limit errors at slot end - PDSCH accepted={}, rejected={}",
                     ss_curr.u16.sfn, ss_curr.u16.slot,
-                    group_limit_errors_.pdsch_errors.parsed,
-                    group_limit_errors_.pdsch_errors.errors);
+                    group_limit_errors_.pdsch_errors.accepted_count,
+                    group_limit_errors_.pdsch_errors.rejected_count);
             reset_l1_limit_errors();
 
             /* Rule (2)/(3)/(5): advance ss_curr by one */
@@ -1033,7 +1086,21 @@ bool PHY_module::recv_msg()
 
 void PHY_module::oam_cell_eaxcids_update(uint16_t mplane_id, std::unordered_map<int, std::vector<uint16_t>>& eaxcids_ch_map)
 {
-    PHYDriverProxy::getInstance().l1_cell_update_cell_config(mplane_id, eaxcids_ch_map);
+    [[maybe_unused]] const auto ret = PHYDriverProxy::getInstance().l1_cell_update_cell_config(mplane_id, eaxcids_ch_map);
+#ifdef ENABLE_FAPI_STORE_REPLAY
+    if (ret == 0)
+    {
+        nv::PHYDriverProxy& phyDriver = nv::PHYDriverProxy::getInstance();
+        for (uint16_t cell_id = 0; cell_id < phy_refs_.size(); cell_id++)
+        {
+            if (phyDriver.getMPlaneConfig(cell_id).mplane_id == mplane_id)
+            {
+                arm_cplane_replace(cell_id);
+                break;
+            }
+        }
+    }
+#endif
 }
 
 void PHY_module::oam_cell_multi_attri_update(uint16_t mplane_id, std::unordered_map<std::string, double>& attrs, std::unordered_map<std::string, int>& res)
@@ -1043,9 +1110,24 @@ void PHY_module::oam_cell_multi_attri_update(uint16_t mplane_id, std::unordered_
     string gps_beta_key  = "gps_beta";
 
     bool update_gps_alpha_beta_l1 = false;
+
+    // Store-replay defers num_cells_active to the next SLOT.indication, and the last STOP sends
+    // none (loopback needs a started transport), so the count can stay non-zero. The STOP
+    // handlers clear started_cells_mask themselves, so use the masks on that build.
+    // The non-replay build keeps the count, which is updated together with the masks.
+#ifdef ENABLE_FAPI_STORE_REPLAY
+    const bool cells_running = std::ranges::any_of(
+        transport_wrapper().get_transports(),
+        [](phy_mac_transport* transport) {
+            return transport != nullptr && transport->get_started_cells_mask() != 0;
+        });
+#else
+    const bool cells_running = (num_cells_active != 0);
+#endif
+
     if(attrs.find(gps_alpha_key) != attrs.end())
     {
-        if(this->num_cells_active)
+        if(cells_running)
         {
             NVLOGC_FMT(TAG, "gps_alpha has to be configured when all cells are in Idle state, ignoring...");
         }
@@ -1059,7 +1141,7 @@ void PHY_module::oam_cell_multi_attri_update(uint16_t mplane_id, std::unordered_
     }
     if(attrs.find(gps_beta_key) != attrs.end())
     {
-        if(this->num_cells_active)
+        if(cells_running)
         {
             NVLOGC_FMT(TAG, "gps_beta has to be configured when all cells are in Idle state, ignoring...");
         }
@@ -1081,9 +1163,12 @@ void PHY_module::oam_cell_multi_attri_update(uint16_t mplane_id, std::unordered_
     {
         if(mplane_id == 0xFF)//For all cells
         {
+            // Per-cell copy: l1_cell_update_cell_config may erase keys from its
+            // attrs argument; a shared map would apply NIC/SRC_MAC only once.
             for(auto& cfg : PHYDriverProxy::getInstance().getMPlaneConfigList())
             {
-                PHYDriverProxy::getInstance().l1_cell_update_cell_config(cfg.mplane_id, attrs, res);
+                auto attrs_for_cell = attrs;
+                PHYDriverProxy::getInstance().l1_cell_update_cell_config(cfg.mplane_id, attrs_for_cell, res);
             }
         }
         else
@@ -1189,12 +1274,17 @@ void* PHY_module::sfn_slot_sync_cmd_thread_func(void* arg)
 #ifdef ENABLE_L2_SLT_RSP
 void PHY_module::msg_processing()
 {
-    memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
     try
     {
 #ifdef ENABLE_FAPI_STORE_REPLAY
         // New store-first path: enqueue DL tasks from stored slot payloads (no serial replay).
         process_fapi_messages();
+        if (fapi_msg_rx_window_.enabled())
+        {
+            sleep_in_rx_window();
+            return;
+        }
+        // Busy-poll mode: yield as before.
 #else
         recv_msg();
 #endif
@@ -1217,7 +1307,6 @@ void PHY_module::msg_processing()
 #else
 void PHY_module::msg_processing()
 {
-    memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
     try
     {
 #ifndef epoll_fd
@@ -1254,6 +1343,7 @@ void PHY_module::thread_func()
     config_thread_property(*thread_cfg_);
     nvlog_fmtlog_thread_init("msg_processing");
     NVLOGC_FMT(TAG, "Thread {} on CPU {} initialized fmtlog", __FUNCTION__, thread_cfg_->cpu_affinity);
+    memtrace_arm_hotpath_thread();
 
     while(!pExitHandler.test_exit_in_flight())
     {
@@ -1269,9 +1359,7 @@ void PHY_module::thread_func()
     config_thread_property(*thread_cfg_);
     nvlog_fmtlog_thread_init("msg_processing");
     NVLOGC_FMT(TAG, "Thread {} on CPU {} initialized fmtlog", __FUNCTION__, thread_cfg_->cpu_affinity);
-    // enable dynamic memory allocation tracing in real-time code path
-    // Use LD_PRELOAD=<special .so> when running cuphycontroller, otherwise this does nothing.
-    memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
+    memtrace_arm_hotpath_thread();
 
 #ifdef epoll_fd
     epoll_ctx_p->start_event_loop();
@@ -1339,6 +1427,29 @@ bool PHY_module::check_time_threshold(std::chrono::nanoseconds now, uint16_t slo
     }
     return true;
 }
+
+void PHY_module::send_l1_enqueue_error_indications(const slot_command_api::slot_indication& slot,
+                                                   const bool is_ul_slot) noexcept
+{
+    std::array<int32_t, MAX_CELLS_PER_SLOT> reported_cells{};
+    reported_cells.fill(-1);
+    int32_t num_reported = 0;
+    for (auto& phy : phy_refs_)
+    {
+        try
+        {
+            phy.get().send_phy_l1_enqueue_error_indication(slot.sfn_, slot.slot_, is_ul_slot,
+                                                           reported_cells, num_reported);
+        }
+        catch (const std::exception& e)
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "SFN {}.{}: L1 enqueue ERROR.indication send failed: {}",
+                       slot.sfn_, slot.slot_, e.what());
+        }
+    }
+}
+
 /*
  processes the cell command for the slot
  For the cell configure and cell start,
@@ -1358,7 +1469,6 @@ bool PHY_module::check_time_threshold(std::chrono::nanoseconds now, uint16_t slo
             }
         }
 #endif
-        memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
         // Each PHY_instance produces cell_sub_command
         // The cell_sub_command are added to slot_cmd
         slot_command_api::slot_command& slot_cmd = slot_command();
@@ -1442,7 +1552,6 @@ bool PHY_module::check_time_threshold(std::chrono::nanoseconds now, uint16_t slo
 
         int ret = -1;
         int to_clean = 0;
-        bool clean_srs_ind_buffers = false;
 
         // publish to PHYDriver
         if ((check_time_threshold(now,ss_curr.u16.slot,slot_end_rcvd)) && (phy_list_size <= cells_size) && !(partial_cmd))
@@ -1465,29 +1574,6 @@ bool PHY_module::check_time_threshold(std::chrono::nanoseconds now, uint16_t slo
                                   : EnqueueSkipMask::SKIP_NONE;
             ret = PHYDriverProxy::getInstance().l1_enqueue_phy_work(slot_cmd, skip);
             to_clean = 1;
-#ifdef ENABLE_FAPI_STORE_REPLAY
-            // Mode 3 (fapi-to-cplane-direct): defer TX_DATA lane release to the
-            // cuphydriver tx_data_release_fn callback, which fires after the PDSCH
-            // H2D copy completes (task_work_function_dl_aggr_1_pdsch). This MUST be
-            // set before release_stored_slot_messages() runs for this slot so that
-            // path skips the TX_DATA lane instead of freeing the IPC buffers while
-            // the driver's async H2D still reads them. Only defer when a PDSCH slot
-            // was actually enqueued (ret == 0 && phy_list_size > 0) so the callback
-            // is guaranteed to fire; otherwise the lane is released inline.
-            // Setting this before either release path runs establishes single
-            // ownership: reset() no longer clears `deferred`, so the callback's
-            // staging reset cannot flip this gate and let the message thread
-            // re-release the same IPC buffers (the observed double-free).
-            // Arm on success only (replay-present direct-mode counterpart to the
-            // split-phase arm inside launch_tx_data_h2d()): `deferred` is false
-            // by default and cleared by the callback after release, so only the
-            // enqueue-success case writes true. Mutually exclusive with the
-            // launch_tx_data_h2d() arm at runtime — never both in one slot.
-            if(fapi_to_cplane_direct && ret == 0 && phy_list_size > 0)
-            {
-                tx_data_ring_.set_deferred(ring_idx_from_slot(ss_curr.u32), true);
-            }
-#endif
             auto end_process_command_time = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch());
             auto diff = end_process_command_time - start_process_command_time;
             NVLOGI_FMT(TAG, "SFN {}.{} {}: l1_enqueue_phy_work after status = {} slot cmd size ={}  phy_refs : size = {} l1_enqueue_phy_work start: {} l1_enqueue_phy_work duration: {} ns UL {} DL {}",
@@ -1527,10 +1613,13 @@ bool PHY_module::check_time_threshold(std::chrono::nanoseconds now, uint16_t slo
 #endif
         else {
             to_clean = 1;
-            // Need to clean the nvIPC buffers allocated for SRS.IND
-            clean_srs_ind_buffers = true;
             NVLOGW_FMT(TAG, "Dropping the slot command for SFN {}.{}", ss_curr.u16.sfn, ss_curr.u16.slot);
-            PHYDriverProxy::getInstance().l1_resetBatchedMemcpyBatches(); //used to guard against case when the slot is dropped and PDSCH H2D copies are batched with preponing (prepone_h2d_copy=1) enabled and without separate copy thread (enable_h2d_copy_thread in cuphycontroller yaml = 0)
+#ifndef ENABLE_FAPI_STORE_REPLAY
+            // Prepone fill lives on this thread; wipe the helper if the slot is dropped
+            // before flush. STORE_REPLAY fills only inside l1_submit (slot-keyed helper);
+            // this path is not that EOM and must not reset a helper another slot's worker is filling.
+            PHYDriverProxy::getInstance().l1_resetBatchedMemcpyBatches();
+#endif
         }
 
         if (to_clean == 1) {
@@ -1542,7 +1631,7 @@ bool PHY_module::check_time_threshold(std::chrono::nanoseconds now, uint16_t slo
                 // Mode 1 (production, store-replay OFF): dl_tbs_queue_ owns the TX_DATA
                 // IPC buffer lifetime and is drained by the on_dl_tb_processed DL
                 // callback. In store-replay builds (Modes 2 & 3) FapiSlotMessageStorage
-                // owns the TX_DATA lane and the tx_data_release_fn callback frees it,
+                // owns the TX_DATA lane and releases it when the ring entry is reused,
                 // so the queue must NOT be used here — double-tracking the same buffer
                 // would risk a double-free (the store-replay DL callback is a no-op).
                 phy_mac_msg_desc &ipc = phy_refs_[phy_id].get().cur_dl_msg;
@@ -1567,48 +1656,23 @@ bool PHY_module::check_time_threshold(std::chrono::nanoseconds now, uint16_t slo
                 // prevents the next slot's on_phy_dl_tx_request from re-releasing it.
                 phy_refs_[phy_id].get().cur_dl_msg.reset();
             }
-            if(ret==-2){
-                std::array<int32_t,MAX_CELLS_PER_SLOT> cell_id_list;
-                std::fill(cell_id_list.begin(),cell_id_list.end(),-1);
-                int32_t index=0;
-                for (auto& phy: phy_refs_)
-                {
-                    phy.get().send_phy_l1_enqueue_error_indication(slot_cmd.cell_groups.slot.slot_3gpp.sfn_,slot_cmd.cell_groups.slot.slot_3gpp.slot_,is_ul_slot_,cell_id_list,index);
-                }
-            }
-            // To free nvipc reserved buffer for SRS.IND
-            if(clean_srs_ind_buffers)
+            if (ret == L1_ENQUEUE_ERR_OBJ_UNAVAILABLE)
             {
-                slot_command_api::srs_params* srs_params = slot_cmd.cell_groups.get_srs_params();
-                if(srs_params != nullptr)
+                send_l1_enqueue_error_indications(slot_cmd.cell_groups.slot.slot_3gpp, is_ul_slot_);
+            }
+            // Until UL has been queued, nvPHY still owns its preallocated SRS.INDs.
+            if(ret != 0 && ret != L1_ENQUEUE_ERR_UL_QUEUED)
+            {
+                if(auto* srs_params = slot_cmd.cell_groups.srs.get())
                 {
-                    NVLOGW_FMT(TAG, "SFN {}.{}: releasing pre-allocated nvIPC buffers for SRS INDs", ss_curr.u16.sfn, ss_curr.u16.slot);
-                    for(int i =0; i < srs_params->cell_grp_info.nCells; i++)
-                    {
-                        int cell_index = srs_params->cell_index_list[i];
-                        for(int j =0; j <= srs_params->num_srs_ind_indexes[i]; j++)
-                        {
-                            NVLOGD_FMT(TAG, "{}.{}: releasing SRS IND cell_index {} srs_indications[{}][{}] = msg_id {}, cell_id {} msg_len {} data_len {} data_pool {} msg_buf {} data_buf {}", 
-                                            ss_curr.u16.sfn, ss_curr.u16.slot, cell_index, i, j, 
-                                            srs_params->srs_indications[i][j].msg_id, 
-                                            srs_params->srs_indications[i][j].cell_id, 
-                                            srs_params->srs_indications[i][j].msg_len, 
-                                            srs_params->srs_indications[i][j].data_len, 
-                                            srs_params->srs_indications[i][j].data_pool,
-                                            srs_params->srs_indications[i][j].msg_buf,
-                                            srs_params->srs_indications[i][j].data_buf);
-                            nv::phy_mac_msg_desc msg_desc(srs_params->srs_indications[i][j]);
-                            transport(cell_index).tx_release(msg_desc);
-                        }
-                        srs_params->num_srs_ind_indexes[i] = 0;
-                    }
+                    release_srs_indication_buffers(*srs_params, slot_cmd.cell_groups.slot.slot_3gpp);
                 }
             }
         }
 
 #ifdef ENABLE_L2_SLT_RSP
         update_slot_cmds_indexes();
-        group_command()->reset();
+        reset_group_command();
 #else
         ss_last.u32 = ss_curr.u32;
 #endif
@@ -1617,7 +1681,7 @@ bool PHY_module::check_time_threshold(std::chrono::nanoseconds now, uint16_t slo
         {
             phy.get().reset_slot(partial_cmd);
 #ifdef ENABLE_L2_SLT_RSP
-            cell_sub_command(i).reset();
+            reset_cell_sub_command(i);
             i++;
 #endif
         }
@@ -1631,6 +1695,113 @@ bool PHY_module::check_time_threshold(std::chrono::nanoseconds now, uint16_t slo
         last_fapi_msg_tick_ = std::chrono::nanoseconds(0);
     }
 
+    void PHY_module::release_srs_indication_buffers(slot_command_api::srs_params& params,
+                                                   const slot_command_api::slot_indication& slot) noexcept
+    {
+        params.release_unsent_indications([&](int cell_index, nv_ipc_msg_t desc) {
+            try
+            {
+                phy_mac_msg_desc msg(desc);
+                transport(cell_index).tx_release(msg);
+            }
+            catch(const std::exception& ex)
+            {
+                NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "SFN {}.{} cell {}: SRS.IND release failed: {}",
+                           slot.sfn_, slot.slot_, cell_index, ex.what());
+            }
+        });
+    }
+
+    void PHY_module::reset_group_command() noexcept
+    {
+        // Guard exists so this noexcept wrapper can call group_command(), which uses the
+        // throwing .at() accessor (nv_phy_module.hpp). Per the tick-index invariants
+        // (current_slot_cmd_index wraps mod slot_command_array.size()) this is unreachable
+        // in practice; log-and-skip rather than throw is intentional if it ever isn't.
+        if (current_slot_cmd_index >= slot_command_array.size()) [[unlikely]]
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "reset_group_command: current_slot_cmd_index={} out of range (size={})",
+                       current_slot_cmd_index, slot_command_array.size());
+            return;
+        }
+#ifdef ENABLE_FAPI_STORE_REPLAY
+        if (const auto result = slot_command_api::reset_active(*group_command()); !result)
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "group_command reset_active failed: {}",
+                       wise_enum::to_string(result.error()));
+        }
+#else
+        group_command()->reset();
+#endif
+    }
+
+    void PHY_module::reset_cell_sub_command(const uint32_t cell_index) noexcept
+    {
+        // Same rationale as reset_group_command(): guards let this noexcept wrapper call
+        // cell_sub_command()'s throwing .at() accessors; log-and-skip, not throw, is the
+        // intended behaviour for the (currently unreachable) out-of-range case.
+        if (current_slot_cmd_index >= slot_command_array.size()) [[unlikely]]
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "reset_cell_sub_command: current_slot_cmd_index={} out of range (size={})",
+                       current_slot_cmd_index, slot_command_array.size());
+            return;
+        }
+        if (cell_index >= slot_command_array[current_slot_cmd_index].cells.size()) [[unlikely]]
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "reset_cell_sub_command: cell_index={} out of range (size={})",
+                       cell_index, slot_command_array[current_slot_cmd_index].cells.size());
+            return;
+        }
+#ifdef ENABLE_FAPI_STORE_REPLAY
+        if (const auto result =
+                slot_command_api::reset_active(cell_sub_command(cell_index));
+            !result)
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "cell_sub_command reset_active failed cell={} : {}",
+                       cell_index, wise_enum::to_string(result.error()));
+        }
+#else
+        cell_sub_command(cell_index).reset();
+#endif
+    }
+
+    void PHY_module::reset_group_command_legacy() noexcept
+    {
+        // Same unreachable-in-practice guard as reset_group_command(); see there.
+        if (current_slot_cmd_index >= slot_command_array.size()) [[unlikely]]
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "reset_group_command_legacy: current_slot_cmd_index={} out of range (size={})",
+                       current_slot_cmd_index, slot_command_array.size());
+            return;
+        }
+        group_command()->reset();
+    }
+
+    void PHY_module::reset_cell_sub_command_legacy(const uint32_t cell_index) noexcept
+    {
+        // Same unreachable-in-practice guards as reset_cell_sub_command(); see there.
+        if (current_slot_cmd_index >= slot_command_array.size()) [[unlikely]]
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "reset_cell_sub_command_legacy: current_slot_cmd_index={} out of range (size={})",
+                       current_slot_cmd_index, slot_command_array.size());
+            return;
+        }
+        if (cell_index >= slot_command_array[current_slot_cmd_index].cells.size()) [[unlikely]]
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "reset_cell_sub_command_legacy: cell_index={} out of range (size={})",
+                       cell_index, slot_command_array[current_slot_cmd_index].cells.size());
+            return;
+        }
+        cell_sub_command(cell_index).reset();
+    }
 
     void PHY_module::tick_received(std::chrono::nanoseconds& tick)
     {
@@ -1694,8 +1865,17 @@ bool PHY_module::check_time_threshold(std::chrono::nanoseconds now, uint16_t slo
         ss_tick.store(sfn_slot);
         current_tick_ = tick;
         tick_lock.unlock();
+        // Taken before the retire: timer_thread_wakeup_threshold_ bounds the timer's wake-up
+        // lateness, so the retire's own cost must not suppress an on-time SLOT.indication.
+        const int64_t tick_err = ts_now.count() - tick.count();
+#ifdef ENABLE_FAPI_STORE_REPLAY
+        // Before L2 is told about sfn_slot and allocates its TX_DATA, return the
+        // TX_DATA of the older slot whose ring entry sfn_slot reuses.
+        retire_tx_data_at_tick(sfn_slot);
+        // The recorded SLOT.indication time includes the retire.
+        ts_now = duration_cast<nanoseconds>(system_clock::now().time_since_epoch());
+#endif
         // NVLOGI_FMT(TAG, "{}: SFN {}.{} curr tick {}", __func__, sfn_slot.u16.sfn, sfn_slot.u16.slot, tick);
-        int64_t tick_err = ts_now.count() - tick.count();
         if (test_type != 2) // Do not send SLOT.indication in tick unit test
         {
             if(tick_err < timer_thread_wakeup_threshold_)

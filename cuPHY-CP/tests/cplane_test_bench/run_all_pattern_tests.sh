@@ -47,7 +47,11 @@ SETUP1_DU="${cuBB_SDK}/testBenches/phase4_test_scripts/setup1_DU.sh"
 SETUP2_RU="${cuBB_SDK}/testBenches/phase4_test_scripts/setup2_RU.sh"
 TEST_CONFIG="${cuBB_SDK}/testBenches/phase4_test_scripts/test_config.sh"
 TEST_CONFIG_NRSIM="${cuBB_SDK}/testBenches/phase4_test_scripts/test_config_nrSim.sh"
+PARSE_TEST_CONFIG="${cuBB_SDK}/testBenches/phase4_test_scripts/parse_test_config_params.sh"
 TEST_CONFIG_SUMMARY="${CONFIG_DIR}/testBenches/phase4_test_scripts/test_config_summary.sh"
+
+# Same-box bench host. Do not use CG1_R750 (live DU+RU split).
+BENCH_HOST_CONFIG="CG1_CG1"
 
 # Log file
 LOG_FILE="/tmp/cplane_tb_results_$(date +%Y%m%d_%H%M%S).log"
@@ -77,6 +81,12 @@ FORCE_CLEANUP=false
 SKIP_COPY=false
 ENABLE_PCAP=false
 
+# cmake --workflow / ctest --preset cannot pass --skip-copy. Honor the env
+# instead of duplicating presets. CLI --skip-copy still wins as a force-on.
+case "${CPLANE_TB_SKIP_COPY:-}" in
+    1|true|TRUE|yes|YES) SKIP_COPY=true ;;
+esac
+
 # Function to show usage
 show_usage() {
     cat << EOF
@@ -92,6 +102,7 @@ OPTIONS:
     -c, --cleanup       Force cleanup before running tests
     --enable-pcap       Enable PCAP capture for each pattern
     --skip-copy         Skip copying test vector files
+                        (also: CPLANE_TB_SKIP_COPY=1 for cmake --workflow / ctest --preset)
     -h, --help          Show this help message
 
 EXAMPLES:
@@ -113,14 +124,18 @@ EXAMPLES:
     # Build, cleanup, and run only 4T4R
     $0 --4t4r --build --cleanup
 
+    # Skip TV copy via env (cmake --workflow cannot take --skip-copy)
+    CPLANE_TB_SKIP_COPY=1 cmake --workflow --preset cplane-test-bench-arm-perf
 NOTES:
     - If no phase flag is specified, 4T4R, mMIMO and nrSim tests are run in order, with cleanup between.
-    - Test patterns are read from:
-      * 4T4R:  ${SCRIPT_DIR}/test_patterns_4t4r.csv
-      * mMIMO: ${SCRIPT_DIR}/test_patterns_mmimo.csv
-      * nrSim: ${SCRIPT_DIR}/test_patterns_nrsim.csv
-    - Config generation uses setup1_DU.sh, setup2_RU.sh, test_config.sh (4T4R) /
-      test_config_nrSim.sh (nrSim) — same helpers as DLC test bench.
+    - Test cases are read from:
+      * 4T4R:  ${SCRIPT_DIR}/test_patterns_4t4r.csv  (F08_1C_<pattern>_1P)
+      * mMIMO: ${SCRIPT_DIR}/test_patterns_mmimo.csv (F08_1C_<pattern>_{MODCOMP|BFP9}_1P)
+      * nrSim: ${SCRIPT_DIR}/test_patterns_nrsim.csv (pattern ids, unchanged)
+    - F08 rows are parsed with parse_test_config_params.sh (${BENCH_HOST_CONFIG}).
+      The runner keeps pattern / mumimo / compression / BFP from the parser and
+      overlays --dlc-tb=1, --num-cells=1, --max_cells 1 (drops --num-slots).
+    - nrSim still uses setup1_DU.sh / setup2_RU.sh / test_config_nrSim.sh.
 
 EOF
     exit 0
@@ -133,8 +148,11 @@ log_error()   { echo -e "${RED}[FAIL]${NC} $1"; echo "[FAIL] $1" >> "$LOG_FILE";
 log_warning() { echo -e "${YELLOW}[WARN]${NC} $1"; echo "[WARN] $1" >> "$LOG_FILE"; }
 
 build() {
-    cd $cuBB_SDK
-    $cuBB_SDK/testBenches/phase4_test_scripts/build_aerial_sdk.sh --preset perf --targets cplane_test_bench
+    cd "$cuBB_SDK"
+    "$cuBB_SDK/testBenches/phase4_test_scripts/build_aerial_sdk.sh" \
+        --preset perf \
+        --build_dir "$BUILD_DIR" \
+        --targets cplane_test_bench
 }
 
 # Read patterns from CSV (skip comments and empty lines)
@@ -153,132 +171,140 @@ read_patterns() {
     done < "$csv_file"
 }
 
-# Run test for a single 4T4R pattern
-run_4t4r_pattern_test() {
-    local pattern_num="$1"
-    local test_name="CPlane_4T4R_${pattern_num}"
+# Pattern id is the first token of COPY_TEST_FILES_PARAMS / TEST_CONFIG_PARAMS.
+# Compression/BFP come from the parser; live-stack flags (NS, EH, STT, ...) are dropped.
+# Do not pass --mumimo here: setup1_DU.sh writes MUMIMO into test_config_summary.sh,
+# which test_config.sh sources. test_config.sh does not parse --mumimo (unknown option).
+build_bench_test_config_args() {
+    local params="$1"
+    local pattern compression bfp
+    pattern=${params%% *}
+    compression=$(sed -n 's/.*--compression=\([0-9][0-9]*\).*/\1/p' <<<"$params")
+    bfp=$(sed -n 's/.*--BFP=\([0-9][0-9]*\).*/\1/p' <<<"$params")
+    if [ -z "$pattern" ]; then
+        return 1
+    fi
+    if [ -z "$compression" ]; then
+        compression=1
+    fi
+    local args="$pattern --num-cells=1 --dlc-tb=1 --compression=$compression"
+    if [ "$compression" = "1" ]; then
+        args="$args --BFP=${bfp:-9}"
+    fi
+    echo "$args"
+}
+
+# Parse one F08 string into COPY/SETUP1/TEST_CONFIG vars. Writes a temp file
+# under /tmp (not the repo). Caller must treat parse failure as a test fail.
+parse_f08_test_case() {
+    local test_case="$1"
+    local params_file
+    params_file=$(mktemp)
+    unset COPY_TEST_FILES_PARAMS SETUP1_DU_PARAMS SETUP2_RU_PARAMS TEST_CONFIG_PARAMS
+    if ! "$PARSE_TEST_CONFIG" "$test_case" "$BENCH_HOST_CONFIG" "$params_file" >> "$LOG_FILE" 2>&1; then
+        rm -f "$params_file"
+        return 1
+    fi
+    # shellcheck disable=SC1090
+    source "$params_file"
+    rm -f "$params_file"
+    if [ -z "${TEST_CONFIG_PARAMS:-}" ] || [ -z "${COPY_TEST_FILES_PARAMS:-}" ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Shared F08 lane (4T4R and mMIMO). $1 = phase label, $2 = F08_1C_... string.
+run_f08_pattern_test() {
+    local phase="$1"
+    local test_case="$2"
+    local test_name="CPlane_${phase}_${test_case}"
 
     log_info "========================================"
-    log_info "Testing 4T4R: Pattern ${pattern_num}"
+    log_info "Testing ${phase}: ${test_case}"
     log_info "========================================"
 
-    # Step 1: Copy test files
+    if [[ "$test_case" != F08_* ]]; then
+        log_error "Expected F08_ test string, got: ${test_case}"
+        FAILED_TESTS+=("$test_name: invalid test string")
+        return 1
+    fi
+
+    if ! parse_f08_test_case "$test_case"; then
+        log_error "parse_test_config_params.sh failed for ${test_case} (host ${BENCH_HOST_CONFIG})"
+        FAILED_TESTS+=("$test_name: parse_test_config_params failed")
+        return 1
+    fi
+
+    local pattern_num bench_config_args
+    pattern_num=${COPY_TEST_FILES_PARAMS%% *}
+    if ! bench_config_args=$(build_bench_test_config_args "$TEST_CONFIG_PARAMS"); then
+        log_error "Failed to build bench test_config args from TEST_CONFIG_PARAMS='${TEST_CONFIG_PARAMS}'"
+        FAILED_TESTS+=("$test_name: overlay failed")
+        return 1
+    fi
+    log_info "Parsed pattern=${pattern_num} SETUP1_DU_PARAMS='${SETUP1_DU_PARAMS}'"
+    log_info "Bench test_config overlay: ${bench_config_args}"
+
     if [ "$SKIP_COPY" = false ]; then
-        log_info "Step 1: Copying test files for pattern ${pattern_num}..."
+        log_info "Copying test files for pattern ${pattern_num} (--max_cells 1)..."
         if ! "$COPY_TEST_FILES" --src $TESTVECTOR_DIR --dst $CONFIG_DIR/testVectors "$pattern_num" --max_cells 1 >> "$LOG_FILE" 2>&1; then
-            log_error "Failed to copy test files for pattern ${pattern_num}"
+            log_error "Failed to copy test files for ${test_case}"
             FAILED_TESTS+=("$test_name: copy_test_files failed")
             return 1
         fi
     else
-        log_info "Step 1: Skipping copy_test_files (--skip-copy)"
+        log_info "Skipping copy_test_files (--skip-copy)"
     fi
 
-    # Step 2: Setup DU
-    log_info "Step 2: Running setup1_DU.sh..."
-    if ! "$SETUP1_DU" --config_dir=$CONFIG_DIR --ru-host-type=_CG1 >> "$LOG_FILE" 2>&1; then
-        log_error "setup1_DU.sh failed for pattern ${pattern_num}"
+    log_info "Running setup1_DU.sh ${SETUP1_DU_PARAMS}..."
+    # Word-split parser tokens (same as CICD: setup1_DU.sh $SETUP1_DU_PARAMS).
+    # shellcheck disable=SC2086
+    if ! "$SETUP1_DU" --config_dir=$CONFIG_DIR $SETUP1_DU_PARAMS >> "$LOG_FILE" 2>&1; then
+        log_error "setup1_DU.sh failed for ${test_case}"
         FAILED_TESTS+=("$test_name: setup1_DU failed")
         return 1
     fi
 
-    # Step 3: Setup RU
-    log_info "Step 3: Running setup2_RU.sh..."
+    log_info "Running setup2_RU.sh..."
     if ! "$SETUP2_RU" --config_dir=$CONFIG_DIR >> "$LOG_FILE" 2>&1; then
-        log_error "setup2_RU.sh failed for pattern ${pattern_num}"
+        log_error "setup2_RU.sh failed for ${test_case}"
         FAILED_TESTS+=("$test_name: setup2_RU failed")
         return 1
     fi
 
-    # Step 4: Test config
-    log_info "Step 4: Running test_config.sh..."
-    if ! "$TEST_CONFIG" --config_dir=$CONFIG_DIR "$pattern_num" -c 1 --dlc-tb=1 >> "$LOG_FILE" 2>&1; then
-        log_error "test_config.sh failed for pattern ${pattern_num}"
+    log_info "Running test_config.sh ${bench_config_args}..."
+    # shellcheck disable=SC2086
+    if ! "$TEST_CONFIG" --config_dir=$CONFIG_DIR $bench_config_args >> "$LOG_FILE" 2>&1; then
+        log_error "test_config.sh failed for ${test_case}"
         FAILED_TESTS+=("$test_name: test_config failed")
         return 1
     fi
 
-    # Step 5: Run C-Plane test bench
-    log_info "Step 5: Running cplane_test_bench for pattern ${pattern_num}..."
+    log_info "Running cplane_test_bench -p ${pattern_num}..."
     local EXTRA_ARGS=""
     if [ "$ENABLE_PCAP" = true ]; then
-        EXTRA_ARGS="--enable-pcap --pcap-file cptb_${pattern_num}.pcap"
+        EXTRA_ARGS="--enable-pcap --pcap-file cptb_${test_case}.pcap"
     fi
 
     if sudo -E "$CPLANE_TEST_BENCH" -p "$pattern_num" $EXTRA_ARGS >> "$LOG_FILE" 2>&1; then
-        log_success "Pattern ${pattern_num} (4T4R) PASSED"
+        log_success "${test_case} (${phase}) PASSED"
         PASSED_TESTS+=("$test_name")
         return 0
     else
         local ret=$?
-        log_error "cplane_test_bench failed for pattern ${pattern_num} (exit code: $ret)"
+        log_error "cplane_test_bench failed for ${test_case} (exit code: $ret)"
         FAILED_TESTS+=("$test_name: cplane_test_bench failed (exit code: $ret)")
         return 1
     fi
 }
 
-# Run test for a single mMIMO pattern
+run_4t4r_pattern_test() {
+    run_f08_pattern_test "4T4R" "$1"
+}
+
 run_mmimo_pattern_test() {
-    local pattern_num="$1"
-    local test_name="CPlane_mMIMO_${pattern_num}"
-
-    log_info "========================================"
-    log_info "Testing mMIMO: Pattern ${pattern_num}"
-    log_info "========================================"
-
-    # Step 1: Setup DU with mMIMO flag (-m 1)
-    log_info "Step 1: Running setup1_DU.sh -m 1..."
-    if ! "$SETUP1_DU" --config_dir=$CONFIG_DIR -m 1 --ru-host-type=_CG1 >> "$LOG_FILE" 2>&1; then
-        log_error "setup1_DU.sh -m 1 failed for pattern ${pattern_num}"
-        FAILED_TESTS+=("$test_name: setup1_DU failed")
-        return 1
-    fi
-
-    # Step 2: Setup RU
-    log_info "Step 2: Running setup2_RU.sh..."
-    if ! "$SETUP2_RU" --config_dir=$CONFIG_DIR >> "$LOG_FILE" 2>&1; then
-        log_error "setup2_RU.sh failed for pattern ${pattern_num}"
-        FAILED_TESTS+=("$test_name: setup2_RU failed")
-        return 1
-    fi
-
-    # Step 3: Test config (modcomp: -o 4)
-    log_info "Step 3: Running test_config.sh (modcomp)..."
-    if ! "$TEST_CONFIG" --config_dir=$CONFIG_DIR "$pattern_num" -c 1 -o 4 --dlc-tb=1 >> "$LOG_FILE" 2>&1; then
-        log_error "test_config.sh failed for pattern ${pattern_num}"
-        FAILED_TESTS+=("$test_name: test_config failed")
-        return 1
-    fi
-
-    # Step 4: Copy test files
-    if [ "$SKIP_COPY" = false ]; then
-        log_info "Step 4: Copying test files for pattern ${pattern_num}..."
-        if ! "$COPY_TEST_FILES" --src $TESTVECTOR_DIR --dst $CONFIG_DIR/testVectors "$pattern_num" --max_cells 1 >> "$LOG_FILE" 2>&1; then
-            log_error "Failed to copy test files for pattern ${pattern_num}"
-            FAILED_TESTS+=("$test_name: copy_test_files failed")
-            return 1
-        fi
-    else
-        log_info "Step 4: Skipping copy_test_files (--skip-copy)"
-    fi
-
-    # Step 5: Run C-Plane test bench
-    log_info "Step 5: Running cplane_test_bench for mMIMO pattern ${pattern_num}..."
-    local EXTRA_ARGS=""
-    if [ "$ENABLE_PCAP" = true ]; then
-        EXTRA_ARGS="--enable-pcap --pcap-file cptb_mmimo_${pattern_num}.pcap"
-    fi
-
-    if sudo -E "$CPLANE_TEST_BENCH" -p "$pattern_num" $EXTRA_ARGS >> "$LOG_FILE" 2>&1; then
-        log_success "Pattern ${pattern_num} (mMIMO) PASSED"
-        PASSED_TESTS+=("$test_name")
-        return 0
-    else
-        local ret=$?
-        log_error "cplane_test_bench failed for mMIMO pattern ${pattern_num} (exit code: $ret)"
-        FAILED_TESTS+=("$test_name: cplane_test_bench failed (exit code: $ret)")
-        return 1
-    fi
+    run_f08_pattern_test "mMIMO" "$1"
 }
 
 # Run test for a single nrSim pattern (90xxx)
@@ -516,6 +542,7 @@ main() {
     log_info "  - Run nrSim tests:  $RUN_NRSIM"
     log_info "  - Build project:    $DO_BUILD"
     log_info "  - Force cleanup:    $FORCE_CLEANUP"
+    log_info "  - Skip TV copy:     $SKIP_COPY"
     log_info "  - PCAP capture:     $ENABLE_PCAP"
     log_info ""
 
@@ -528,6 +555,10 @@ main() {
 
     if [ ! -x "$CPLANE_TEST_BENCH" ]; then
         log_error "cplane_test_bench not found or not executable: $CPLANE_TEST_BENCH"
+        exit 1
+    fi
+    if [ ! -x "$PARSE_TEST_CONFIG" ]; then
+        log_error "parse_test_config_params.sh not found or not executable: $PARSE_TEST_CONFIG"
         exit 1
     fi
 

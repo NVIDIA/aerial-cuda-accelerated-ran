@@ -31,13 +31,28 @@ if (ENABLE_CUMAC AND TARGET cumac)
 endif ()
 
 if (TARGET scf_5g_fapi)
-    list(APPEND TESTMAC_CORE_SOURCES scf_fapi_handler.cpp)
+    list(APPEND TESTMAC_CORE_SOURCES
+        scf_fapi_handler.cpp
+        gpu_tb_copy.cpp
+        gpu_tb_cuda_ops_driver.cpp)
 endif ()
 
 message(VERBOSE "TESTMAC: CORE_SOURCES=${TESTMAC_CORE_SOURCES}")
 message(VERBOSE "TESTMAC: APP_SOURCES=${TESTMAC_APP_SOURCES}")
 
 add_library(testmac_core STATIC ${TESTMAC_CORE_SOURCES})
+
+# Generated aerial_common_pb2.py lives next to this build, not in a fixed
+# "build/" directory (phase4 perf is build.perf.<arch>). Both handlers pass
+# this path to system() as cd '%s'. An apostrophe would end that quote.
+set(_CUPHYOAM_PYTHON_DIR "${CMAKE_BINARY_DIR}/cuPHY-CP/cuphyoam")
+string(FIND "${_CUPHYOAM_PYTHON_DIR}" "'" _CUPHYOAM_PYTHON_DIR_APOSTROPHE)
+if(NOT _CUPHYOAM_PYTHON_DIR_APOSTROPHE EQUAL -1)
+    message(FATAL_ERROR
+        "CUPHYOAM_PYTHON_DIR rejects an apostrophe in the build directory: ${_CUPHYOAM_PYTHON_DIR}")
+endif()
+target_compile_definitions(testmac_core PRIVATE
+    "CUPHYOAM_PYTHON_DIR=\"${_CUPHYOAM_PYTHON_DIR}\"")
 
 if (ENABLE_CUMAC AND TARGET cumac)
     target_compile_definitions(testmac_core PUBLIC AERIAL_CUMAC_ENABLE)

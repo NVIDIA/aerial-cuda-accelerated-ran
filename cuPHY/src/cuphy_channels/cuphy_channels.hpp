@@ -475,9 +475,7 @@ public:
            cudaStream_t              cuStrm = cudaStreamDefault)
     {
         cuphyBfwTxHndl_t tx = nullptr;
-        cuphyStatus_t     s = cuphyCreateBfwTx(&tx,
-                                               &staticParams,
-                                               cuStrm);
+        cuphyStatus_t s = cuphyCreateBfwTx(&tx, &staticParams, cuStrm);
         if(CUPHY_STATUS_SUCCESS != s)
         {
             NVLOGE_FMT(NVLOG_BFW, AERIAL_CUPHY_EVENT, "Error! cuphyCreateBfwTx()");

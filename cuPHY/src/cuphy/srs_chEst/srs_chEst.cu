@@ -17,7 +17,9 @@
 
 #include "srs_chEst.hpp"
 #include "goldSequenceHostSrs.cpp"
+#include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 #include "math_utils.cuh"
@@ -1417,6 +1419,40 @@ inline __device__ void srsFilterMultiply(
     }
 }
 
+// ZC cover code of SRS subcarrier scIdx (sequence index ZcScIdx) on one repetition symbol.
+__device__ __forceinline__ float2 srsZcCover(uint8_t lowPaprTableIdx, uint8_t u_rep, float q_rep, uint16_t lowPaprPrime,
+                                             float alphaCommon, int ZcScIdx, int scIdx)
+{
+    float2 r = {0, 0}; //ToDo: check impact of sincospif instead of __sincosf on perf, if not significant use that instead
+    if(lowPaprTableIdx == 0)
+    {
+        __sincosf(((M_PI * LOW_PAPR_TABLE_0[u_rep][ZcScIdx]) / 4.0f + alphaCommon * scIdx), &r.y, &r.x);
+    }
+    else if(lowPaprTableIdx == 1)
+    {
+        __sincosf(((M_PI * LOW_PAPR_TABLE_1[u_rep][ZcScIdx]) / 4.0f + alphaCommon * scIdx), &r.y, &r.x);
+    }
+    else
+    {
+       // to improve precision with large args, we use the following block to compute:
+       //  __sincosf(((-M_PI * q_rep * m * (m + 1)) / static_cast<float>(lowPaprPrime) + alphaCommon * scIdx), &r.y, &r.x);
+        uint32_t q_repIdx = static_cast<uint32_t>(q_rep);
+        uint32_t m        =  ZcScIdx % lowPaprPrime;
+
+        uint32_t primeRemainder = (q_repIdx * m * (m + 1)) % lowPaprPrime;
+        uint32_t primeDivisor   = (q_repIdx * m * (m + 1)) / lowPaprPrime;
+
+        float halfCycleFlag = 0;
+        if((primeDivisor % 2) == 1)
+        {
+            halfCycleFlag = 1;
+        }
+
+        __sincosf(-M_PI * (static_cast<float>(primeRemainder) / static_cast<float>(lowPaprPrime) + halfCycleFlag) + alphaCommon * scIdx, &r.y, &r.x);
+    }
+    return r;
+}
+
 
  template <int combSize, int nAntPorts>
 __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDescr, srsChEstDynDescr_t* pDynDescr)
@@ -1484,6 +1520,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
    // ue group parameters:
     ueGroupDescr_t&  ueGroupDescr          = pDynDescr->ueGroupDescrs[ueGroupIdx];
     uint16_t         nUes                  = ueGroupDescr.nUes;
+    uint16_t         nEstUes               = nUes + ueGroupDescr.nInterfUes; // reported UEs first, then interfering UEs
     uint16_t         firstUeInBlockIdx     = ueGroupDescr.ueIdxs[0];
     uint8_t          firstUeInBlockCombIdx = ueGroupDescr.ueCombIdxs[0];
     uint8_t          firstUeInBlockHopIdx  = ueGroupDescr.ueHopIdxs[0];
@@ -1615,6 +1652,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
 
    float*    sh_avgNoiseEnergy          = reinterpret_cast<float*>(sh_dynPtr);    sh_dynPtr += sizeof(float);                          // size: [1]
    float*    sh_tmpWidebandCsCorrNotUse = reinterpret_cast<float*>(sh_dynPtr);    sh_dynPtr += sizeof(float);                          // size: [1]
+   float*    sh_repNoiseEnergy          = reinterpret_cast<float*>(sh_dynPtr);    sh_dynPtr += sizeof(float);                          // size: [1]
    uint16_t* csIdx2UeIdxLut             = reinterpret_cast<uint16_t*>(sh_dynPtr); sh_dynPtr += 12 * sizeof(uint16_t);                  // size: [12] (n_SRS_cs_max <= 12)
    uint16_t* sh_portToUeIdxWithinBlock  = reinterpret_cast<uint16_t*>(sh_dynPtr); sh_dynPtr += MAX_N_ANT_PORTS_PER_COMB * sizeof(uint16_t); // size: [MAX_N_ANT_PORTS_PER_COMB]
    uint16_t* sh_ueIdxs                  = reinterpret_cast<uint16_t*>(sh_dynPtr); sh_dynPtr += MAX_N_ANT_PORTS_PER_COMB * sizeof(uint16_t); // size: [MAX_N_ANT_PORTS_PER_COMB]
@@ -1623,6 +1661,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
    uint8_t*  sh_blockPortToUePortMap    = sh_dynPtr;                              sh_dynPtr += MAX_N_ANT_PORTS_PER_COMB;               // size: [MAX_N_ANT_PORTS_PER_COMB]
    uint8_t*  sh_ueCombIdxs              = sh_dynPtr;                              sh_dynPtr += MAX_N_ANT_PORTS_PER_COMB;               // size: [MAX_N_ANT_PORTS_PER_COMB]
    uint8_t*  sh_ueHopIdxs               = sh_dynPtr;                              sh_dynPtr += MAX_N_ANT_PORTS_PER_COMB;               // size: [MAX_N_ANT_PORTS_PER_COMB]
+   uint8_t*  sh_ueRepMasks              = sh_dynPtr;                              sh_dynPtr += MAX_N_ANT_PORTS_PER_COMB;               // size: [MAX_N_ANT_PORTS_PER_COMB]
 
    // initialize
    for (int i = tid; i < nAntPorts; i += thisThrdBlk.size()) {
@@ -1633,10 +1672,20 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
       sh_portToUeIdxWithinBlock[i] = ueGroupDescr.portToUeIdxWithinBlock[i];
       sh_blockPortToUePortMap[i]   = ueGroupDescr.blockPortToUePortMap[i];
    }
-   for (int i = tid; i < nUes; i += thisThrdBlk.size()) {
+   for (int i = tid; i < nEstUes; i += thisThrdBlk.size()) {
       sh_ueIdxs[i]     = ueGroupDescr.ueIdxs[i];
       sh_ueCombIdxs[i] = ueGroupDescr.ueCombIdxs[i];
       sh_ueHopIdxs[i]  = ueGroupDescr.ueHopIdxs[i];
+      sh_ueRepMasks[i] = ueGroupDescr.ueRepMasks[i];
+   }
+
+   // An interfering UE missing from some repetitions adds to their spread; the noise estimate
+   // then needs the per-repetition values with its signal removed (STEP 6).
+   const uint8_t fullRepMask   = static_cast<uint8_t>((1u << nRepPerHop) - 1u);
+   bool          partialInterf = false;
+   for(int i = nUes; i < nEstUes; ++i)
+   {
+       partialInterf = partialInterf || (ueGroupDescr.ueRepMasks[i] != fullRepMask);
    }
 
    constexpr uint16_t INVALID_UE_IDX = 0xFFFF;
@@ -1658,6 +1707,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
    if (tid == 0) { // initialize noise and signal energy for wideband SNR
        *sh_avgNoiseEnergy          = 0.0f;
        *sh_tmpWidebandCsCorrNotUse = 0.0f;
+       *sh_repNoiseEnergy          = 0.0f;
       for(int i = 0; i < nAntPorts; ++i)
       {
           sh_avgSignalEnergy[i] = 0.0f;
@@ -1685,11 +1735,17 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
    max_loop_iters = nRxAntSrs * nSrsScBlock;
    // Precompute reciprocal to replace division with multiplication
    const __half2 invNRepPerHop = __float2half2_rn(1.0f / static_cast<float>(nRepPerHop));
+   // Spread of the despread repetitions around their mean, sum over this thread's subcarriers.
+   // Accumulated in FP32: at high SNR it is a small difference of large sums.
+   const bool useRepSpread    = (nRepPerHop > 1);
+   float      repSpreadEnergy = 0.0f;
    for(int i = tid; i < max_loop_iters; i += thisThrdBlk.size())
    {
        int scIdx  = i % nSrsScBlock;
        int antIdx = i / nSrsScBlock;
        __half2 srs = half2(0,0);
+       float2  repSum   = make_float2(0.f, 0.f);
+       float   repSumSq = 0.f;
 
        int ZcScIdx   = scIdx + nCombScPerPrb * (blockStartPrb - hopStartPrb);
        int loadScIdx = N_SC_PER_PRB * blockStartPrb + scIdx * combSize + combOffset;
@@ -1702,41 +1758,26 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
            __half2 y = tDataRx({loadScIdx, symIdx, blockStartAnt + antIdx});
 
            // compute subcarrier ZC coverCode for this repetition:
-           float2 r = {0, 0}; //ToDo: check impact of sincospif instead of __sincosf on perf, if not significant use that instead
-           if(lowPaprTableIdx == 0)
-           {
-               auto u_repIdx = u[symIdx - ueStartSym];
-               __sincosf(((M_PI * LOW_PAPR_TABLE_0[u_repIdx][ZcScIdx]) / 4.0f + alphaCommon * scIdx), &r.y, &r.x);
-           }
-           else if(lowPaprTableIdx == 1)
-           {
-               auto u_repIdx = u[symIdx - ueStartSym];
-               __sincosf(((M_PI * LOW_PAPR_TABLE_1[u_repIdx][ZcScIdx]) / 4.0f + alphaCommon * scIdx), &r.y, &r.x);
-           }
-           else
-           {
-              // to improve precision with large args, we use the following block to compute:
-              //  __sincosf(((-M_PI * q_repIdx * m * (m + 1)) / static_cast<float>(lowPaprPrime) + alphaCommon * scIdx), &r.y, &r.x);
-               uint32_t q_repIdx = static_cast<uint32_t>(q[symIdx - ueStartSym]);
-               uint32_t m        =  ZcScIdx % lowPaprPrime;
-
-               uint32_t primeRemainder = (q_repIdx * m * (m + 1)) % lowPaprPrime;
-               uint32_t primeDivisor   = (q_repIdx * m * (m + 1)) / lowPaprPrime;
-
-               float halfCycleFlag = 0;
-               if((primeDivisor % 2) == 1)
-               {
-                   halfCycleFlag = 1;
-               }
-
-               __sincosf(-M_PI * (static_cast<float>(primeRemainder) / static_cast<float>(lowPaprPrime) + halfCycleFlag) + alphaCommon * scIdx, &r.y, &r.x);
-           }
+           const float2 r = srsZcCover(lowPaprTableIdx, u[symIdx - ueStartSym], q[symIdx - ueStartSym], lowPaprPrime,
+                                       alphaCommon, ZcScIdx, scIdx);
 
            // remove ZC coverCode and add :
            srs = __hadd2(srs, complex_conjmul(y, __float22half2_rn(r)));
+
+           if(useRepSpread)
+           {
+               const float2 z = complex_conjmul(__half22float2(y), r);
+               repSum.x += z.x;
+               repSum.y += z.y;
+               repSumSq += z.x * z.x + z.y * z.y;
+           }
        }
        // normalize (use precomputed reciprocal instead of division):
        sh_rxSrs[i] = __hmul2(srs, invNRepPerHop);
+       if(useRepSpread)
+       {
+           repSpreadEnergy += repSumSq - (repSum.x * repSum.x + repSum.y * repSum.y) / static_cast<float>(nRepPerHop);
+       }
    }
 
 //    STEP 2: remove cyclic shifts and apply wide filter to estimate channel
@@ -1932,7 +1973,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
        if (tid == 0)
        {
            uint8_t portIdx = 0;
-           for(int i = 0; i < nUes; ++i)
+           for(int i = 0; i < nEstUes; ++i)
            {
                uint16_t ueIdx    = sh_ueIdxs[i];
                uint8_t  nUePorts = pDynDescr->ueDescrs[ueIdx].nPortsPerComb;
@@ -2032,6 +2073,10 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
    // FP32 here for the squared energies |H|^2 / |noise|^2 (overflow __half2 at live
    // BFP9 scale). See the FP16/scaling note at STEP 3 for the future pre-scaling option.
    float noiseEnergy = 0.0f;
+   if(partialInterf)
+   {
+       repSpreadEnergy = 0.0f; // recomputed below with the partially present UEs removed
+   }
 
    //if(tid==0 && blockIdx.x==0) printf(">>>> nRxAntSrs %d, nSrsScBlock %d, nAntPorts %d, n_SRS_cs_max %d\n", nRxAntSrs, nSrsScBlock, nAntPorts, n_SRS_cs_max);
 
@@ -2048,6 +2093,26 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
          float2    scRxEst_f = make_float2(0.f, 0.f);
          const int scIdx_global = scIdx * combSize;
 
+         // Signal of the interfering UEs on each repetition they transmit on. The estimate of a UE
+         // present on k of the n repetitions is k/n of its per-repetition signal.
+         float2 repInterf[MAX_N_REPS] = {};
+         auto addRepInterf = [&](int ueIdxWithinBlock, float2 rxTerm) {
+             const uint8_t repMask = sh_ueRepMasks[ueIdxWithinBlock];
+             if(!partialInterf || (ueIdxWithinBlock < nUes) || (repMask == fullRepMask))
+             {
+                 return;
+             }
+             const float scale = static_cast<float>(nRepPerHop) / static_cast<float>(__popc(repMask));
+             for(int repIdx = 0; repIdx < nRepPerHop; ++repIdx)
+             {
+                 if((repMask >> repIdx) & 1)
+                 {
+                     repInterf[repIdx].x += scale * rxTerm.x;
+                     repInterf[repIdx].y += scale * rxTerm.y;
+                 }
+             }
+         };
+
          if(allTwoPort)
          {
             // P=2 FOCC fold for the rx reconstruction: the two ports of a UE differ by a
@@ -2055,7 +2120,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
             // Then focc0*est0 + focc1*est1 = focc0*(est0 + oddPortSign*est1), so one focc*phase
             // complex-multiply per UE instead of two.
             const float oddPortSign = (scIdxModFoccLength & 1) ? -1.f : 1.f;
-            for(int j = 0; j < nUes; ++j)
+            for(int j = 0; j < nEstUes; ++j)
             {
                float2 phase = make_float2(1.f, 0.f);
                if(enableDelayOffsetCorrection == 1)
@@ -2072,12 +2137,13 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
                const float2 rxTerm  = complex_mul(focc0, est_ph);
                scRxEst_f.x += rxTerm.x;
                scRxEst_f.y += rxTerm.y;
+               addRepInterf(j, rxTerm);
             }
          }
          else
          {
             uint8_t portIdx = 0;
-            for(int j = 0; j < nUes; ++j)
+            for(int j = 0; j < nEstUes; ++j)
             {
                uint8_t  nUePorts = sh_nUePorts[j];
 
@@ -2087,6 +2153,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
                    __sincosf(sh_phaseRamp[j] * scIdx_global, &phase.y, &phase.x);
                }
 
+               float2 ueRxTerm = make_float2(0.f, 0.f);
                for(int uePortIdx = 0; uePortIdx < nUePorts; ++uePortIdx)
                {
                    const int    foccIdx = sh_portToFoccMap[portIdx];
@@ -2097,14 +2164,41 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
                    const float2 rxTerm  = complex_mul(focc_f, est_ph);
                    scRxEst_f.x += rxTerm.x;
                    scRxEst_f.y += rxTerm.y;
+                   ueRxTerm.x  += rxTerm.x;
+                   ueRxTerm.y  += rxTerm.y;
                    portIdx++;
                }
+               addRepInterf(j, ueRxTerm);
             }
          }
          const float2 rx_f    = __half22float2(sh_rxSrs[i]);
          const float  noise_x = scRxEst_f.x - rx_f.x;
          const float  noise_y = scRxEst_f.y - rx_f.y;
          noiseEnergy += fmaf(noise_x, noise_x, noise_y * noise_y);
+
+         if(partialInterf)
+         {
+             // Repetition spread with the partially present UEs removed from the repetitions they
+             // transmit on. The reported and the fully present UEs are common to all repetitions
+             // and cancel in the spread.
+             const int ZcScIdx   = scIdx + nCombScPerPrb * (blockStartPrb - hopStartPrb);
+             const int loadScIdx = N_SC_PER_PRB * blockStartPrb + scIdx * combSize + combOffset;
+             float2    repSum    = make_float2(0.f, 0.f);
+             float     repSumSq  = 0.f;
+             for(int repIdx = 0; repIdx < nRepPerHop; repIdx++)
+             {
+                 const int     symIdx = repSymIdxs[repIdx];
+                 const __half2 y      = tDataRx({loadScIdx, symIdx, blockStartAnt + antIdx});
+                 const float2  r      = srsZcCover(lowPaprTableIdx, u[symIdx - ueStartSym], q[symIdx - ueStartSym],
+                                                   lowPaprPrime, alphaCommon, ZcScIdx, scIdx);
+                 const float2  z      = complex_conjmul(__half22float2(y), r);
+                 const float2  e      = make_float2(z.x - repInterf[repIdx].x, z.y - repInterf[repIdx].y);
+                 repSum.x += e.x;
+                 repSum.y += e.y;
+                 repSumSq += e.x * e.x + e.y * e.y;
+             }
+             repSpreadEnergy += repSumSq - (repSum.x * repSum.x + repSum.y * repSum.y) / static_cast<float>(nRepPerHop);
+         }
       }
 
       int numGroups = nSrsScBlock / (prgSize * nCombScPerPrb);
@@ -2115,6 +2209,10 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
          const int antIdx      = i / (numGroups * nAntPorts);
          const int grpIdx      = (i / nAntPorts) % numGroups;
          const int scIdxOffset = grpIdx * prgSize * nCombScPerPrb;
+         if(sh_portToUeIdxWithinBlock[portIdx] >= nUes)
+         {
+             continue; // interfering UE: reported by its own group
+         }
 
          __half2 accum { 0, 0 };
          const __half2 *est = sh_Hest + portIdx + nAntPorts * scIdxOffset + nAntPorts * nSrsScBlock * antIdx;
@@ -2232,9 +2330,15 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
 
     // since sum of signal energies in rare occasions might exceed the range covered by FP16, we use float instead of __half
     float warpSum_noiseEnergy = cg::reduce(tile, noiseEnergy, cg::plus<float>());
+    // useRepSpread is uniform across the block, so the whole tile takes the same branch.
+    float warpSum_repSpread   = useRepSpread ? cg::reduce(tile, repSpreadEnergy, cg::plus<float>()) : 0.0f;
     if(tile.thread_rank() == 0)
     {
         atomicAdd(sh_avgNoiseEnergy, warpSum_noiseEnergy);
+        if(useRepSpread)
+        {
+            atomicAdd(sh_repNoiseEnergy, warpSum_repSpread);
+        }
     }
     __syncthreads();
 
@@ -2302,7 +2406,7 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
            {
                notUseSumAbs2 += binAbs2;
            }
-           else
+           else if(ueIdxWithinBlock < nUes) // interfering UEs: in use, reported by their own group
            {
                const uint16_t ueIdx    = sh_ueIdxs[ueIdxWithinBlock];
                const uint8_t  nUePorts = sh_nUePorts[ueIdxWithinBlock];
@@ -2317,12 +2421,10 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
    if (tile.thread_rank() == 0) {
        atomicAdd(sh_tmpWidebandCsCorrNotUse, warpNotUseSumAbs2 / ((n_SRS_cs_max - nAntPorts) * nSrsScBlock * nRxAntSrs));
    }
-   //__syncthreads(); // not needed, since there is another sync barrier before sh_tmpWidebandCsCorrNotUse being used
+   __syncthreads(); // the noise estimate below reads sh_tmpWidebandCsCorrNotUse
 
   if(tid == 0)
   {
-      *sh_avgNoiseEnergy = (noiseEstDebias * nRepPerHop * (*sh_avgNoiseEnergy)) / (nRxAntSrs * nSrsScBlock);
-
        float avgSigAllUes = 0.0f;
        for(int ueIdxWithinBlock = 0; ueIdxWithinBlock < nUes; ++ueIdxWithinBlock)
        {
@@ -2333,9 +2435,30 @@ __device__ __forceinline__ void srsChEstKernelInner(srsChEstStatDescr_t* pStatDe
        }
        avgSigAllUes /= nUes;
 
-      if(((nAntPorts != 1) && (combSize == 4)) || ((nAntPorts == 4) && (combSize == 2)))
+      if(nRepPerHop > 1)
       {
-          *sh_avgNoiseEnergy = max(MIN_NOISE_ENERGY, (*sh_avgNoiseEnergy) - avgSigAllUes * POINT_ONE_PERCENT); // use lower bound MIN_NOISE_ENERGY to avoid negative sh_avgNoiseEnergy
+          // Repetitions see the same channel, so their spread measures noise without the
+          // channel-estimation bias that limits the residual-based estimate at high SNR.
+          // Channel change between repetitions (Doppler) also adds to the spread; the residual
+          // does not see it, so the smaller of the two caps the estimate under fast fading.
+          const float repNoise      = (*sh_repNoiseEnergy) / ((nRepPerHop - 1) * nRxAntSrs * nSrsScBlock);
+          const float residualNoise = (noiseEstDebias * nRepPerHop * (*sh_avgNoiseEnergy)) / (nRxAntSrs * nSrsScBlock);
+          *sh_avgNoiseEnergy = max(MIN_NOISE_ENERGY, min(repNoise, residualNoise));
+      }
+      else
+      {
+          *sh_avgNoiseEnergy = (noiseEstDebias * (*sh_avgNoiseEnergy)) / (nRxAntSrs * nSrsScBlock);
+          if(((nAntPorts != 1) && (combSize == 4)) || ((nAntPorts == 4) && (combSize == 2)))
+          {
+              // The leakage correction may not go below the unused cyclic-shift energy, an
+              // independent noise measurement (undefined when every cyclic shift is in use).
+              float noiseFloor = MIN_NOISE_ENERGY;
+              if(nAntPorts < n_SRS_cs_max)
+              {
+                  noiseFloor = max(noiseFloor, min(*sh_avgNoiseEnergy, *sh_tmpWidebandCsCorrNotUse));
+              }
+              *sh_avgNoiseEnergy = max(noiseFloor, (*sh_avgNoiseEnergy) - avgSigAllUes * POINT_ONE_PERCENT);
+          }
       }
    }
    __syncthreads();
@@ -2922,13 +3045,15 @@ __global__ void srsRkhsChEstKernel(srsChEstStatDescr_t* pStatDescr, srsChEstDynD
     constexpr uint16_t antProjCoeffSize = maxNumEqBoxes * nEigsPerDim * nEigsPerDim * nEigsPerDim;
     __shared__ __half2 sh_antProjCoeffs[antProjCoeffSize];
 
-    // vert antenna proj coeff tensor:
+    // vert antenna proj coeff tensor (must not alias sh_antProjCoeffs: the horAnt stage reads it and writes sh_tAntProjCoeffs without a barrier in between):
     constexpr int verProj_s0 = 1;
     constexpr int verProj_s1 = nHorAnt;
     constexpr int verProj_s2 = nHorAnt * nVerAnt;
     constexpr int verProj_s3 = nHorAnt * nVerAnt * nEigsPerDim;
     const int verProj_strides[4] = {verProj_s0, verProj_s1, verProj_s2, verProj_s3};
-    kernel_tensor<__half2> sh_tVertAntProjCoeffs(sh_antProjCoeffs, verProj_strides); // nHorAnt x nVerAnt x freqEigs x verAntEigs
+    constexpr uint16_t verAntProjCoeffSize = nHorAnt * nVerAnt * nEigsPerDim * nEigsPerDim;
+    __shared__ __half2 sh_verAntProjCoeffs[verAntProjCoeffSize];
+    kernel_tensor<__half2> sh_tVertAntProjCoeffs(sh_verAntProjCoeffs, verProj_strides); // nHorAnt x nVerAnt x freqEigs x verAntEigs
 
     // hor/ver proj coeff tensor:
     constexpr int antProj_s0 = 1;
@@ -3943,10 +4068,10 @@ void  srsChEst::kernelSelect(srsChEstDynDescr_t*      pCpuDynDesc,
                                                  max_nPorts * sizeof(uint32_t) +                                         // sh_ueBlockCntr
                                                  max_nPorts * (SRS_CHEST_BLOCK_SZ / 32/*TILE_SIZE*/) * sizeof(float2) +  // sh_tile_avgScCorr (placed first in smem)
                                                  (max_nSrsScBlock + 1) * 12 * sizeof(__half2) +                          // sh_phaseTable- used for sin/cos LUT in srsFilterMultiply and step 7; the LUT size in srsFilterMultiply is larger or equal to LUT in step 7;
-                                                 2 * sizeof(float) +                                                     // sh_avgNoiseEnergy, sh_tmpWidebandCsCorrNotUse (moved to dynamic shared)
+                                                 3 * sizeof(float) +                                                     // sh_avgNoiseEnergy, sh_tmpWidebandCsCorrNotUse, sh_repNoiseEnergy (moved to dynamic shared)
                                                  12 * sizeof(uint16_t) +                                                 // csIdx2UeIdxLut (moved to dynamic shared)
                                                  2 * MAX_N_ANT_PORTS_PER_COMB * sizeof(uint16_t) +                       // sh_portToUeIdxWithinBlock, sh_ueIdxs
-                                                 5 * MAX_N_ANT_PORTS_PER_COMB * sizeof(uint8_t);                         // sh_nUePorts, sh_portToFoccMap, sh_blockPortToUePortMap, sh_ueCombIdxs, sh_ueHopIdxs
+                                                 6 * MAX_N_ANT_PORTS_PER_COMB * sizeof(uint8_t);                         // sh_nUePorts, sh_portToFoccMap, sh_blockPortToUePortMap, sh_ueCombIdxs, sh_ueHopIdxs, sh_ueRepMasks
     }
     else
     {
@@ -4010,6 +4135,41 @@ void  srsChEst::kernelSelect(srsChEstDynDescr_t*      pCpuDynDesc,
         kernelNodeParamsDriver.extra = nullptr;
         kernelNodeParamsDriver.sharedMemBytes = 0;
     }
+}
+
+// Repetitions of a group (first UE `grpUe`, hop `grpHop`, comb `grpComb`) that the hop/comb of
+// `ue` also transmits on, as a bit mask. Zero when `ue` cannot be estimated jointly with the group:
+// different cell, band, comb or base sequence, or no shared symbol.
+static uint8_t srsInterfRepMask(const ueDescr_t& grpUe, uint8_t grpHop, uint8_t grpComb,
+                                const ueDescr_t& ue, uint8_t hop, uint8_t comb)
+{
+    if((ue.cellIdx != grpUe.cellIdx) || (ue.nPrbsPerHop != grpUe.nPrbsPerHop) ||
+       (ue.hopStartPrbs[hop] != grpUe.hopStartPrbs[grpHop]) || (ue.combSize != grpUe.combSize) ||
+       (ue.combOffsets[comb] != grpUe.combOffsets[grpComb]) || (ue.n_SRS_cs_max != grpUe.n_SRS_cs_max) ||
+       (ue.lowPaprTableIdx != grpUe.lowPaprTableIdx) || (ue.lowPaprPrime != grpUe.lowPaprPrime) ||
+       (ue.alphaCommon != grpUe.alphaCommon))
+    {
+        return 0;
+    }
+    uint8_t repMask = 0;
+    for(int repIdx = 0; repIdx < grpUe.nRepPerHop[grpHop]; ++repIdx)
+    {
+        const uint8_t symIdx = grpUe.repSymIdxs[grpHop][repIdx];
+        const uint8_t* ueSymsEnd = ue.repSymIdxs[hop] + ue.nRepPerHop[hop];
+        if(std::find(ue.repSymIdxs[hop], ueSymsEnd, symIdx) == ueSymsEnd)
+        {
+            continue;
+        }
+        // The block despreads every UE with the group's sequence on this symbol.
+        const int grpSeqIdx = symIdx - grpUe.repSymIdxs[0][0];
+        const int ueSeqIdx  = symIdx - ue.repSymIdxs[0][0];
+        if((ue.u[ueSeqIdx] != grpUe.u[grpSeqIdx]) || (ue.q[ueSeqIdx] != grpUe.q[grpSeqIdx]))
+        {
+            return 0;
+        }
+        repMask |= static_cast<uint8_t>(1u << repIdx);
+    }
+    return repMask;
 }
 
 cuphyStatus_t srsChEst::setup(uint16_t                      nSrsUes,
@@ -4110,10 +4270,13 @@ cuphyStatus_t srsChEst::setup(uint16_t                      nSrsUes,
        uint16_t M_sc_b_SRS = nPrbsPerHop * nCombScPerPrb;
 
        // compute SRS sequence group u and sequence number v:
-       uint8_t  v[MAX_N_SYM];
+       // Entries at and beyond nSyms are compared during UE grouping, so they must not
+       // hold values from a previous slot.
+       uint8_t  v[MAX_N_SYM] = {};
+       std::fill(std::begin(u), std::end(u), uint8_t{0});
+       std::fill(std::begin(q), std::end(q), 0.0f);
        for(int symIdx = 0; symIdx < ueSrsPrm.nSyms; ++symIdx)
        {
-           v[symIdx] = 0;
            u[symIdx] = ueSrsPrm.sequenceId % 30;
        }
        if(ueSrsPrm.groupOrSequenceHopping == 1)
@@ -4407,33 +4570,26 @@ cuphyStatus_t srsChEst::setup(uint16_t                      nSrsUes,
                         bool combOffset_check      = (combOffsets[combIdx] == firstUeInBlockDescr.combOffsets[firstUeInBlockCombIdx]);
                         bool prgSize_check         = (prgSize              == firstUeInBlockDescr.prgSize);
 
-                        bool u_check = true;
-                        for(int i = 0; i < 4; ++i)
-                        {
-                            if(u[i] != firstUeInBlockDescr.u[i])
-                            {
-                                u_check = false;
-                                break;
-                            }
-                        }
+                        bool u_check = std::equal(std::begin(u), std::end(u), std::begin(firstUeInBlockDescr.u));
+                        bool q_check = std::equal(std::begin(q), std::end(q), std::begin(firstUeInBlockDescr.q));
 
-                        bool q_check = true;
-                        for(int i = 0; i < 4; ++i)
-                        {
-                            if(q[i] != firstUeInBlockDescr.q[i])
-                            {
-                                u_check = false;
-                                break;
-                            }
-                        }
+                        // The kernel estimates every UE in a group from the first UE's
+                        // repetition symbols, so the candidate hop must sound the same symbols.
+                        bool hopSymIdxs_check = nRepPerHop_check &&
+                                                std::equal(repSymIdxs[hopIdx], repSymIdxs[hopIdx] + nRepPerHop[hopIdx],
+                                                           firstUeInBlockDescr.repSymIdxs[firstUeInBlockHopIdx]);
+                        // The kernel supports at most n_SRS_cs_max ports per group (8 for comb 2,
+                        // 12 for comb 4); larger groups would be skipped.
+                        bool nAntPorts_check = (propUeGroupBlockDesc.nAntPorts + nPortsPerComb <= n_SRS_cs_max);
 
-                        if(cellIdx_check && nPrbsPerHop_check && ueStartSrsSym_check && hopStartPrb_check && nRepPerHop_check && u_check && q_check && alphaCommon_check && n_SRS_cs_max_check && lowPaprTableIdx_check && lowPaprPrime_check && combSize_check && combOffset_check && prgSize_check)
+                        if(cellIdx_check && nPrbsPerHop_check && ueStartSrsSym_check && hopStartPrb_check && nRepPerHop_check && hopSymIdxs_check && u_check && q_check && alphaCommon_check && n_SRS_cs_max_check && lowPaprTableIdx_check && lowPaprPrime_check && combSize_check && combOffset_check && prgSize_check && nAntPorts_check)
                         {
                             newUeGroupFlag = false;
 
                             propUeGroupBlockDesc.ueIdxs[propUeGroupBlockDesc.nUes]      = ueIdx;
                             propUeGroupBlockDesc.ueCombIdxs[propUeGroupBlockDesc.nUes]  = combIdx;
                             propUeGroupBlockDesc.ueHopIdxs[propUeGroupBlockDesc.nUes]   = hopIdx;
+                            propUeGroupBlockDesc.ueRepMasks[propUeGroupBlockDesc.nUes]  = static_cast<uint8_t>((1u << nRepPerHop[hopIdx]) - 1u);
                             for(int portIdx = 0; portIdx < nPortsPerComb; ++portIdx)
                             {
                                 propUeGroupBlockDesc.blockPortToUePortMap[propUeGroupBlockDesc.nAntPorts + portIdx]   = portIdx;
@@ -4454,6 +4610,8 @@ cuphyStatus_t srsChEst::setup(uint16_t                      nSrsUes,
                         newUeGroupDesc.ueIdxs[0]     = ueIdx;
                         newUeGroupDesc.ueCombIdxs[0] = combIdx;
                         newUeGroupDesc.ueHopIdxs[0]  = hopIdx;
+                        newUeGroupDesc.ueRepMasks[0] = static_cast<uint8_t>((1u << nRepPerHop[hopIdx]) - 1u);
+                        newUeGroupDesc.nInterfUes    = 0;
                         for(int portIdx = 0; portIdx < nPortsPerComb; ++portIdx)
                         {
                             newUeGroupDesc.portToUeIdxWithinBlock[portIdx] = 0;
@@ -4517,6 +4675,64 @@ cuphyStatus_t srsChEst::setup(uint16_t                      nSrsUes,
                     }
                 }
             }
+       }
+   }
+
+   // UEs that share only some symbols with a group (e.g. a different symbol count) are in another
+   // group. Add them to the group as interfering UEs so its blocks estimate and subtract their
+   // signal instead of counting it as noise. Each UE is still reported by its own group only.
+   for(int ueGroupIdx = 0; ueGroupIdx < nUeGroups; ++ueGroupIdx)
+   {
+       ueGroupDescr_t&  grpDescr = pCpuDynDesc->ueGroupDescrs[ueGroupIdx];
+       const ueDescr_t& grpUe    = pCpuDynDesc->ueDescrs[grpDescr.ueIdxs[0]];
+       const uint8_t    grpHop   = grpDescr.ueHopIdxs[0];
+       const uint8_t    grpComb  = grpDescr.ueCombIdxs[0];
+
+       for(int otherGroupIdx = 0; otherGroupIdx < nUeGroups; ++otherGroupIdx)
+       {
+           if(otherGroupIdx == ueGroupIdx)
+           {
+               continue;
+           }
+           const ueGroupDescr_t& otherDescr = pCpuDynDesc->ueGroupDescrs[otherGroupIdx];
+           for(int i = 0; i < otherDescr.nUes; ++i)
+           {
+               const uint16_t   ueIdx   = otherDescr.ueIdxs[i];
+               const uint8_t    hopIdx  = otherDescr.ueHopIdxs[i];
+               const uint8_t    combIdx = otherDescr.ueCombIdxs[i];
+               const ueDescr_t& ueDescr = pCpuDynDesc->ueDescrs[ueIdx];
+
+               const uint8_t repMask   = srsInterfRepMask(grpUe, grpHop, grpComb, ueDescr, hopIdx, combIdx);
+               const int     portBase  = grpDescr.nAntPorts;
+               const int     nUePorts  = ueDescr.nPortsPerComb;
+               const int     nAllPorts = portBase + nUePorts;
+               if((repMask == 0) || (nAllPorts > grpUe.n_SRS_cs_max) || (nAllPorts > MAX_N_ANT_PORTS_PER_COMB))
+               {
+                   continue;
+               }
+               const uint8_t* uePortCs    = ueDescr.portToFoccMap[combIdx];
+               const uint8_t* uePortCsEnd = uePortCs + nUePorts;
+               const uint8_t* grpCs       = grpDescr.portToFoccMap;
+               const uint8_t* grpCsEnd    = grpCs + portBase;
+               if(std::find_first_of(uePortCs, uePortCsEnd, grpCs, grpCsEnd) != uePortCsEnd)
+               {
+                   continue; // cyclic-shift collision: the ports cannot be separated
+               }
+
+               const uint16_t ueIdxWithinBlock = grpDescr.nUes + grpDescr.nInterfUes;
+               grpDescr.ueIdxs[ueIdxWithinBlock]     = ueIdx;
+               grpDescr.ueCombIdxs[ueIdxWithinBlock] = combIdx;
+               grpDescr.ueHopIdxs[ueIdxWithinBlock]  = hopIdx;
+               grpDescr.ueRepMasks[ueIdxWithinBlock] = repMask;
+               for(int portIdx = 0; portIdx < nUePorts; ++portIdx)
+               {
+                   grpDescr.blockPortToUePortMap[portBase + portIdx]   = portIdx;
+                   grpDescr.portToUeIdxWithinBlock[portBase + portIdx] = ueIdxWithinBlock;
+                   grpDescr.portToFoccMap[portBase + portIdx]          = uePortCs[portIdx];
+               }
+               grpDescr.nInterfUes += 1;
+               grpDescr.nAntPorts   = nAllPorts;
+           }
        }
    }
 

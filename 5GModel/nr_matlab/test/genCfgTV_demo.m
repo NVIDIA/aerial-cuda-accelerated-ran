@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,7 +15,7 @@
 
 function errCnt = genCfgTV_demo(caseSet)
 
-TC_list = ones(1, 19);
+TC_list = ones(1, 12);
 errCnt = 0;
 
 [status,msg] = mkdir('GPU_test_input');
@@ -49,62 +49,34 @@ if TcList(4)
 end
 
 if TcList(5)
-    err = runSim('demo_msg2_4_ant_pdcch_dl.yaml', 'demo_msg2_4_ant_pdcch_dl');
-end
-
-if TcList(6)
     err = runSim('demo_msg3.yaml', 'demo_msg3');
 end
 
-if TcList(7)
+if TcList(6)
     err = runSim('demo_msg4.yaml', 'demo_msg4');
 end
 
-if TcList(8)
-    err = runSim('demo_msg4_4_ant_pdcch_ul.yaml', 'demo_msg4_4_ant_pdcch_ul');
-end
-
-if TcList(9)
-    err = runSim('demo_msg5_pusch.yaml', 'demo_msg5_pusch');
-end
-
-if TcList(10)
-    err = runSim('demo_traffic_dl.yaml', 'demo_traffic_dl');
-end
-
-if TcList(11)
-    err = runSim('demo_traffic_ul_pdcch.yaml', 'demo_traffic_ul_pdcch');
-end
-
-if TcList(12)
-    err = runSim('demo_traffic_ul_pusch.yaml', 'demo_traffic_ul_pusch');
-end
-
-if TcList(13)
+if TcList(7)
     err = runSim('demo_ssb_fxn.yaml', 'demo_ssb_fxn');
 end
 
-if TcList(14)
+if TcList(8)
     err = runSim('demo_sib1_fxn.yaml', 'demo_sib1_fxn');
 end
 
-if TcList(15)
-    err = runSim('demo_msg1_fxn.yaml', 'demo_msg1_fxn');
-end
-
-if TcList(16)
+if TcList(9)
     err = runSim('demo_msg2_fxn.yaml', 'demo_msg2_fxn');
 end
 
-if TcList(17)
+if TcList(10)
     err = runSim('tv_s_slot_dl.yaml', 'tv_s_slot_dl');
 end
 
-if TcList(18)
+if TcList(11)
     err = runSim('tv_s_slot_ul.yaml', 'tv_s_slot_ul');
 end
 
-if TcList(19)
+if TcList(12)
     err = runSim('demo_msg3_fxn.yaml', 'demo_msg3_fxn');
 end
 

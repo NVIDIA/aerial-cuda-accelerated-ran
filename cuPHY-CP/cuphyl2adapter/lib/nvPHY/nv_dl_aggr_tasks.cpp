@@ -28,6 +28,11 @@
 
 #define TAG (NVLOG_TAG_BASE_L2_ADAPTER + 13) // "L2A.DL_CHANNELS"
 
+namespace
+{
+constexpr int k_l2a_pdsch_aggr_ti_markers = 8;
+} // namespace
+
 /**
  * @brief Worker function for the cross-cell PDSCH aggregation task (task_aggr_pdsch).
  *
@@ -48,11 +53,11 @@ int task_work_fn_aggr_pdsch(Worker* worker, void* arg, [[maybe_unused]] int firs
         std::abort();
     }
     auto ti_ctx = nv::makeL2AInstrumentationContext(*ctx, worker);
-    TaskInstrumentation ti(ti_ctx, "L2A DL Aggr PDSCH", 4);
+    TaskInstrumentation ti(ti_ctx, "L2A DL Aggr PDSCH", k_l2a_pdsch_aggr_ti_markers);
     ti.add("Start Task");
-    ctx->dispatch->process_pdsch(ctx->phy_module, *ctx);
+    ctx->dispatch->process_pdsch(ctx->phy_module, *ctx, ti);
     ti.add("On Complete");
-    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->slot_u32);
+    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->packed_slot);
     ti.add("End Task");
     return 0;
 }
@@ -79,9 +84,9 @@ int task_work_fn_aggr_csirs(Worker* worker, void* arg, [[maybe_unused]] int firs
     auto ti_ctx = nv::makeL2AInstrumentationContext(*ctx, worker);
     TaskInstrumentation ti(ti_ctx, "L2A DL Aggr CSIRS", 4);
     ti.add("Start Task");
-    ctx->dispatch->process_csirs(ctx->phy_module, *ctx);
+    ctx->dispatch->process_csirs(ctx->phy_module, *ctx, ti);
     ti.add("On Complete");
-    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->slot_u32);
+    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->packed_slot);
     ti.add("End Task");
     return 0;
 }
@@ -108,9 +113,9 @@ int task_work_fn_aggr_pdcch(Worker* worker, void* arg, [[maybe_unused]] int firs
     auto ti_ctx = nv::makeL2AInstrumentationContext(*ctx, worker);
     TaskInstrumentation ti(ti_ctx, "L2A DL Aggr PDCCH", 4);
     ti.add("Start Task");
-    ctx->dispatch->process_pdcch(ctx->phy_module, *ctx);
+    ctx->dispatch->process_pdcch(ctx->phy_module, *ctx, ti);
     ti.add("On Complete");
-    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->slot_u32);
+    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->packed_slot);
     ti.add("End Task");
     return 0;
 }
@@ -137,9 +142,9 @@ int task_work_fn_aggr_ssb(Worker* worker, void* arg, [[maybe_unused]] int first_
     auto ti_ctx = nv::makeL2AInstrumentationContext(*ctx, worker);
     TaskInstrumentation ti(ti_ctx, "L2A DL Aggr SSB", 4);
     ti.add("Start Task");
-    ctx->dispatch->process_ssb(ctx->phy_module, *ctx);
+    ctx->dispatch->process_ssb(ctx->phy_module, *ctx, ti);
     ti.add("On Complete");
-    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->slot_u32);
+    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->packed_slot);
     ti.add("End Task");
     return 0;
 }
@@ -166,9 +171,9 @@ int task_work_fn_aggr_dlbfw(Worker* worker, void* arg, [[maybe_unused]] int firs
     auto ti_ctx = nv::makeL2AInstrumentationContext(*ctx, worker);
     TaskInstrumentation ti(ti_ctx, "L2A DL Aggr DLBFW", 4);
     ti.add("Start Task");
-    ctx->dispatch->process_dlbfw(ctx->phy_module, *ctx);
+    ctx->dispatch->process_dlbfw(ctx->phy_module, *ctx, ti);
     ti.add("On Complete");
-    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->slot_u32);
+    ctx->dispatch->on_complete(ctx->phy_module, ctx->ring_idx, ctx->packed_slot);
     ti.add("End Task");
     return 0;
 }

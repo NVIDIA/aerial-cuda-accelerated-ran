@@ -24,8 +24,10 @@ namespace ldpc2
 {
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_allreg_x2
-// BG1 / Z=256..384 (runtime; the five 38.212 liftings 256/288/320/352/384),
+// bg1_z32up_bp_allreg_x2
+// BG1 / Z=32..384 (runtime; every 38.212 lifting in range, set 6 included --
+// a=13 -> Z=52/104/208, whose row-1 V22 shift is not 0, which is why V22 takes
+// the ordinary descriptor path instead of the descriptor-free one),
 // p=4..11 (runtime), 2 codewords per CTA exact box-plus layered decoder. ONE
 // kernel: no per-Z or per-p specialization. Body is the evolved all-register
 // stack -- deferred normalization, register-resident APP columns,
@@ -40,17 +42,10 @@ namespace ldpc2
 // keeps the arithmetic that made the zone stop at 352 precisely because it was
 // wrong -- registers are allocated per warp within a subpartition, so Z=288..384
 // all land on the same 168 and extending to 384 cost nothing.
-class bg1_z256up_bp_allreg_x2 : public ldpc::decode_algo
+class bg1_z32up_bp_allreg_x2 : public ldpc::decode_algo
 {
 public:
-    explicit bg1_z256up_bp_allreg_x2(ldpc::decoder& desc);
-
-    virtual cuphyStatus_t decode(ldpc::decoder&                     dec,
-                                 LDPC_output_t&                     tDst,
-                                 const_tensor_pair&                 tLLR,
-                                 const cuphy_optional<tensor_pair>& optSoftOutputs,
-                                 const cuphyLDPCDecodeConfigDesc_t& config,
-                                 cudaStream_t                       strm) override;
+    explicit bg1_z32up_bp_allreg_x2(ldpc::decoder& desc);
 
     virtual cuphyStatus_t decode_tb(ldpc::decoder&               dec,
                                     const cuphyLDPCDecodeDesc_t& decodeDesc,
@@ -70,9 +65,8 @@ public:
     // decode_algo::supported_config_desc().
     const char* supported_config_desc() const override
     {
-        return "the transport-block interface, hard decisions only (no soft "
-                   "outputs), and punctured input (it never loads the punctured "
-                   "columns V0/V1)";
+        return "hard decisions only (no soft outputs), and punctured input (it "
+                   "never loads the punctured columns V0/V1)";
     }
     //------------------------------------------------------------------
     // decode_algo::requirements(). The machine-readable form of the string
@@ -80,8 +74,7 @@ public:
     [[nodiscard]]
     uint32_t requirements() const override
     {
-        return CUPHY_LDPC_ALGO_REQUIRES_PUNCTURED_INPUT |
-               CUPHY_LDPC_ALGO_REQUIRES_TB_INTERFACE;
+        return CUPHY_LDPC_ALGO_REQUIRES_PUNCTURED_INPUT;
     }
 };
 

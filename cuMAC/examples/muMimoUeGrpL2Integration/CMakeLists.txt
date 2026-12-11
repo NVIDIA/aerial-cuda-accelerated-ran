@@ -39,14 +39,14 @@ add_dependencies(cumac_muUeGrp_test cuphydriver)
 target_include_directories(cumac_muUeGrp_test PUBLIC 
     ${HDF5_CXX_INCLUDE_DIRS}
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
-    ${CMAKE_SOURCE_DIR}/cuPHY-CP/cuphydriver/include
-    ${CMAKE_SOURCE_DIR}/cuPHY-CP/gt_common_libs/slot_command/include
-    ${CMAKE_SOURCE_DIR}/cuPHY/util/aerial_utils
-    ${CMAKE_SOURCE_DIR}/cuPHY/examples/common    # For cuphy.hpp
-    ${CMAKE_SOURCE_DIR}/cuPHY/src/cuphy_hdf5     # For cuphy_hdf5.h
-    ${CMAKE_SOURCE_DIR}/cuPHY/src                # For cuphy/tensor_desc.hpp
-    ${CMAKE_SOURCE_DIR}/cuPHY/src/cuphy_channels # For pdsch_tx.hpp, pusch_rx.hpp
-    ${CMAKE_SOURCE_DIR}/cuMAC/examples/tools     # For h5TvCreate.h, h5TvLoad.h
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/cuphydriver/include
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/gt_common_libs/slot_command/include
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/util/aerial_utils
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/examples/common    # For cuphy.hpp
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/src/cuphy_hdf5     # For cuphy_hdf5.h
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/src                # For cuphy/tensor_desc.hpp
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/src/cuphy_channels # For pdsch_tx.hpp, pusch_rx.hpp
+    ${aerial_sdk_SOURCE_DIR}/cuMAC/examples/tools     # For h5TvCreate.h, h5TvLoad.h
 )
 
 target_link_libraries(cumac_muUeGrp_test PRIVATE 
@@ -76,14 +76,14 @@ add_dependencies(cumac_muUeGrp_tv_replay_test cumac)
 target_include_directories(cumac_muUeGrp_tv_replay_test PUBLIC
     ${HDF5_CXX_INCLUDE_DIRS}
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
-    ${CMAKE_SOURCE_DIR}/cuPHY-CP/cuphydriver/include
-    ${CMAKE_SOURCE_DIR}/cuPHY-CP/gt_common_libs/slot_command/include
-    ${CMAKE_SOURCE_DIR}/cuPHY/util/aerial_utils
-    ${CMAKE_SOURCE_DIR}/cuPHY/examples/common
-    ${CMAKE_SOURCE_DIR}/cuPHY/src/cuphy_hdf5
-    ${CMAKE_SOURCE_DIR}/cuPHY/src
-    ${CMAKE_SOURCE_DIR}/cuPHY/src/cuphy_channels
-    ${CMAKE_SOURCE_DIR}/cuMAC/examples/tools
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/cuphydriver/include
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/gt_common_libs/slot_command/include
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/util/aerial_utils
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/examples/common
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/src/cuphy_hdf5
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/src
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/src/cuphy_channels
+    ${aerial_sdk_SOURCE_DIR}/cuMAC/examples/tools
 )
 
 target_link_libraries(cumac_muUeGrp_tv_replay_test PRIVATE
@@ -105,7 +105,7 @@ target_sources(dump_tv PRIVATE dump_tv.cpp)
 target_include_directories(dump_tv PRIVATE
     ${HDF5_CXX_INCLUDE_DIRS}
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
-    ${CMAKE_SOURCE_DIR}/cuPHY/examples/common  # hdf5hpp.hpp
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/examples/common  # hdf5hpp.hpp
 )
 target_link_libraries(dump_tv PRIVATE ${HDF5_CXX_LIBRARIES})
 
@@ -123,14 +123,14 @@ add_dependencies(l1_muUeGrp_test cuphydriver)
 target_include_directories(l1_muUeGrp_test PUBLIC 
     ${HDF5_CXX_INCLUDE_DIRS}                     # For hdf5.h
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
-    ${CMAKE_SOURCE_DIR}/cuPHY-CP/cuphydriver/include
-    ${CMAKE_SOURCE_DIR}/cuPHY-CP/gt_common_libs/slot_command/include
-    ${CMAKE_SOURCE_DIR}/cuPHY/util/aerial_utils
-    ${CMAKE_SOURCE_DIR}/cuPHY/examples/common    # For cuphy.hpp
-    ${CMAKE_SOURCE_DIR}/cuPHY/src/cuphy_hdf5     # For cuphy_hdf5.h
-    ${CMAKE_SOURCE_DIR}/cuPHY/src                # For cuphy/tensor_desc.hpp
-    ${CMAKE_SOURCE_DIR}/cuPHY/src/cuphy_channels # For pdsch_tx.hpp, pusch_rx.hpp
-    ${CMAKE_SOURCE_DIR}/cuMAC/examples/tools     # For h5TvCreate.h, h5TvLoad.h
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/cuphydriver/include
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/gt_common_libs/slot_command/include
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/util/aerial_utils
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/examples/common    # For cuphy.hpp
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/src/cuphy_hdf5     # For cuphy_hdf5.h
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/src                # For cuphy/tensor_desc.hpp
+    ${aerial_sdk_SOURCE_DIR}/cuPHY/src/cuphy_channels # For pdsch_tx.hpp, pusch_rx.hpp
+    ${aerial_sdk_SOURCE_DIR}/cuMAC/examples/tools     # For h5TvCreate.h, h5TvLoad.h
 )
 
 target_link_libraries(l1_muUeGrp_test PRIVATE 

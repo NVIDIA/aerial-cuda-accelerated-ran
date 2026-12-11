@@ -1,0 +1,73 @@
+{
+  // --- Container ---
+  "container": {
+    "image": "agent_ldpc",
+    "memory": "64g",
+    "pids_limit": 4096,
+    "gpu": true
+  },
+
+  // --- Mode ---
+  "mode": "inplace",
+  "source_root": "/opt/nvidia/cuBB",
+
+  // --- Worker ---
+  "worker": {
+    "model": {
+      "backend": "claude",
+      "name": "claude-opus-5-5",
+      "effort": "max"
+    },
+    "timeout": 7200,
+    "verbose": true
+  },
+
+  // --- Manager ---
+  "manager": {
+    // xhigh, not max: at max effort, Opus 5.5 tended to hit its 128k-token
+    // output limit.
+    "model": {
+      "backend": "claude",
+      "name": "claude-opus-5-5",
+      "effort": "xhigh"
+    },
+    "eval_timeout": 1800,
+    "ideas_timeout": 7200,
+    "summarize_timeout": 3600,
+    "constraint_check_timeout": 1800,
+    "verbose": true
+  },
+
+  // --- Orchestration timing ---
+  "worker_wrap_up_warning_time": 600,
+  "manager_wrap_up_warning_time": 600,
+  "ideas_max_retries": 2,
+
+  // --- Task definition ---
+  "solution_file": "solution.patch",
+  "constraint_checks": [
+    "Every codeword must run the full configured number of belief-propagation iterations -- no early termination or other reduction of the iteration count.",
+    "Optimizations must be justifiable from the LDPC algorithm and GPU architecture -- not derived from the benchmark's fixed RNG seed, its SNR points, or its expected outputs. Tuning by genuine code parameters (base graph, code rate, lifting size) is fine.",
+    "Do not modify the encoder, the cuphy_ex_ldpc benchmark, the eval harness, or the baseline/sweep configs -- don't game the benchmark; win by making the decoder faster, not by weakening what measures it.",
+    "Algo 103 can be on the production decode path (cuPHY's PUSCH pipeline launches it through get_launch_config and a CUDA graph): get_launch_config must launch the same kernel, grid, block, shared memory and arguments as decode_tb, and decoding must stay correct however the codewords are split into transport blocks."
+  ],
+
+  // --- Evolution loop ---
+  "higher_is_better": true,
+  "population_size": 16,
+  "num_ideas": 8,
+  "num_generations": 2,
+  "max_parallel": 16,
+  "launch_delay": 5.0,
+  "serialize_evaluation": true,
+
+  // --- Prompt and env ---
+  "prompt_file": "prompt.md",
+  "env_vars": {},
+
+  // --- Paths ---
+  "workspace_path": "workspaces",
+
+  // --- Summarization ---
+  "learnings_fallback_max_chars": 8000
+}

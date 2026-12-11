@@ -46,7 +46,6 @@ usage() {
     echo "  --show-time             Show timing for each command (can also use SHOW_TIME=1)"
     echo "  --uninstall             Uninstall the GPU driver and exit"
     echo "  --docker                Install Docker and NVIDIA Container Toolkit only"
-    echo "  --check-docker-login    Check Docker login only"
     echo "  --status                Show driver and interface status only"
     echo "  -h, --help              Show this help message"
     echo ""
@@ -64,7 +63,6 @@ verify_secure_boot_disabled
 UNINSTALL_DRIVERS=0
 DOCKER_ONLY=0
 STATUS_ONLY=0
-CHECK_DOCKER_LOGIN=0
 FAILED=0
 NIC_CONFIG_POWER_CYCLE_REQUIRED=0
 NIC_CONFIG_POWER_CYCLE_MARKER="${_SCRIPT_DIR}/.stamps/nic_config_power_cycle_required"
@@ -73,7 +71,6 @@ for arg in "${REMAINING_ARGS[@]}"; do
     case $arg in
         --uninstall) UNINSTALL_DRIVERS=1 ;;
         --docker) DOCKER_ONLY=1 ;;
-        --check-docker-login) CHECK_DOCKER_LOGIN=1 ;;
         --status) STATUS_ONLY=1 ;;
         -h|--help) usage ;;
         *) echo "Unknown option: $arg"; usage 1 ;;
@@ -156,12 +153,12 @@ uninstall_docker() {
 install_docker() {
     echo_and_log "[INFO] Installing Docker..."
 
-    # Check if Docker is already installed with correct version
+    # Any installed Docker version is accepted.
     if command -v docker &> /dev/null; then
         local current_version
         current_version=$(docker --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
-        if [[ $current_version == "$DOCKER_VERSION" ]]; then
-            echo_and_log "[INFO] Docker ${DOCKER_VERSION} already installed, skipping"
+        if [[ -n $current_version ]]; then
+            echo_and_log "[INFO] Docker ${current_version} already installed, skipping"
             add_user_to_docker
             if [[ $DRYRUN -eq 1 ]]; then
                 echo_and_log "[DRY-RUN] Would reinitialize Docker access after adding ${SUDO_USER:-$USER} to the docker group"
@@ -173,19 +170,10 @@ install_docker() {
         fi
     fi
 
-    # Install Docker with specific version
-    local ubuntu_version
-    local codename
-    ubuntu_version=$(. /etc/os-release && echo "$VERSION_ID")
-    codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
-
-    # Construct Docker version string: 5:VERSION-1~ubuntu.XX.XX~CODENAME
-    local VERSION_STRING="5:${DOCKER_VERSION}-1~ubuntu.${ubuntu_version}~${codename}"
-
-    echo_and_log "[INFO] Installing Docker ${DOCKER_VERSION} (${VERSION_STRING})..."
-    execute_or_die "sudo apt install -y --allow-downgrades \
-        docker-ce=${VERSION_STRING} \
-        docker-ce-cli=${VERSION_STRING} \
+    echo_and_log "[INFO] Installing the latest Docker from the Docker repository..."
+    execute_or_die "sudo apt install -y \
+        docker-ce \
+        docker-ce-cli \
         containerd.io \
         docker-buildx-plugin \
         docker-compose-plugin \
@@ -209,52 +197,6 @@ install_docker() {
     fi
 
     echo_and_log "[INFO] Docker installation complete"
-}
-
-check_docker_login() {
-    echo_and_log "[INFO] Checking Docker login..."
-
-    local current_user="${SUDO_USER:-$USER}"
-    local user_home
-    user_home=$(getent passwd "$current_user" | cut -d: -f6)
-
-    # Create .docker directory for user if it doesn't exist
-    if [[ ! -d "$user_home/.docker" ]]; then
-        echo_and_log "[INFO] $user_home/.docker directory does not exist, creating..."
-        execute sudo -u "$current_user" mkdir -p "$user_home/.docker"
-    fi
-
-    # Check if we can access the Aerial container image
-    local aerial_image="${AERIAL_REPO}${AERIAL_IMAGE_NAME}:${AERIAL_VERSION_TAG}"
-    echo_and_log "[INFO] Checking access to Aerial image: ${aerial_image}"
-
-    local manifest_cmd="docker manifest inspect ${aerial_image}"
-    if [[ $VERBOSE -eq 1 ]]; then
-        echo_and_log "Executing: $manifest_cmd"
-    fi
-
-    if [[ $DRYRUN -eq 1 ]]; then
-        echo_and_log "[DRY-RUN] $manifest_cmd"
-        return 0
-    fi
-
-    local manifest_check
-    manifest_check=$(docker manifest inspect "${aerial_image}" 2>&1)
-
-    if echo "$manifest_check" | grep -q "no such manifest\|unauthorized\|authentication required"; then
-        echo_and_log "[ERROR] Cannot access Aerial image: ${aerial_image}"
-        echo_and_log "[ERROR] You may need to log in to the container registry:"
-        echo_and_log "[ERROR]   docker login ${AERIAL_REPO%%/*}"
-        FAILED=1
-        return 1
-    elif echo "$manifest_check" | grep -q "mediaType"; then
-        echo_and_log "[INFO] Successfully verified access to Aerial image ${aerial_image}"
-        return 0
-    else
-        echo_and_log "[WARN] Could not verify Aerial image access (unknown response)"
-        echo_and_log "[WARN] Response: ${manifest_check}"
-        return 0
-    fi
 }
 
 # Setup APT repositories and GPG keys for Docker and NVIDIA Container Toolkit
@@ -474,8 +416,7 @@ configure_nic_firmware() {
         "CQE_COMPRESSION=1"
     )
 
-    if [[ "$NIC_DEVICE_TYPE" == "BlueField2" || "$NIC_DEVICE_TYPE" == "BlueField3" ||
-          "$NIC_DEVICE_TYPE" == "ConnectX8" ]]; then
+    if [[ "$NIC_DEVICE_TYPE" == "BlueField2" || "$NIC_DEVICE_TYPE" == "BlueField3" || "$NIC_DEVICE_TYPE" == "ConnectX8" ]]; then
         desired_params+=(
             "LINK_TYPE_P1=2"
             "LINK_TYPE_P2=2"
@@ -532,7 +473,8 @@ configure_nic_firmware() {
         execute "rm -f '$marker'"
     fi
 
-    local device output entry param set_value desired_regex
+    local device output entry param set_value desired_regex set_output set_status
+    local query_output query_status device_applied_update
     local device_needs_update any_update=0
     local params_to_set=()
     for device in ${NIC_CONFIG_DEVICES:-$NIC_DEV}; do
@@ -545,11 +487,23 @@ configure_nic_firmware() {
             continue
         fi
 
-        output=$(sudo mlxconfig -d "$device" q | grep -E "$param_names" || true)
+        query_output=$(sudo mlxconfig -d "$device" q 2>&1)
+        query_status=$?
+        if [[ $query_status -ne 0 ]]; then
+            echo_and_log "$query_output"
+            echo_and_log "[ERROR] Failed to query NIC firmware settings on $device"
+            get_system_status
+            exit $query_status
+        fi
+        output=$(echo "$query_output" | grep -E "$param_names" || true)
         echo_and_log "$output"
         for entry in "${desired_params[@]}"; do
             param="${entry%%=*}"
             set_value="${entry#*=}"
+            if ! echo "$output" | grep -qE "^[[:space:]]*${param}([[:space:]]|\$)"; then
+                echo_and_log "[INFO] $device: $param is not a configurable parameter on this firmware; skipping (assuming fixed/default behavior)"
+                continue
+            fi
             desired_regex=$(desired_nic_param_regex "$param" "$set_value")
             if ! echo "$output" | grep -qE "${param}.*${desired_regex}"; then
                 echo_and_log "[INFO] $device: $param needs update (want $set_value)"
@@ -563,10 +517,25 @@ configure_nic_firmware() {
             continue
         fi
 
-        any_update=1
+        device_applied_update=0
         for entry in "${params_to_set[@]}"; do
-            execute_or_die "sudo mlxconfig -d '$device' --yes set '$entry' > /dev/null"
+            param="${entry%%=*}"
+            echo_and_log "Executing: sudo mlxconfig -d '$device' --yes set '$entry'"
+            set_output=$(sudo mlxconfig -d "$device" --yes set "$entry" 2>&1)
+            set_status=$?
+            echo_and_log "$set_output"
+            if [[ $set_status -ne 0 ]]; then
+                if echo "$set_output" | grep -qE "Failed to find Param|Unknown Parameter"; then
+                    echo_and_log "[WARN] $device: $param is not a configurable parameter on this firmware; skipping (assuming fixed/default behavior)"
+                    continue
+                fi
+                echo_and_log "[ERROR] Command failed with exit code $set_status"
+                get_system_status
+                exit $set_status
+            fi
+            device_applied_update=1
         done
+        [[ $device_applied_update -eq 1 ]] && any_update=1
     done
 
     if [[ $any_update -eq 0 && $DRYRUN -eq 0 ]]; then
@@ -602,18 +571,37 @@ configure_nic_firmware() {
 # Display version and status information
 show_status() {
     if [[ $DRYRUN -eq 1 ]]; then
-        echo_and_log "[DRY-RUN] Would verify Docker ${DOCKER_VERSION}, OFED, MST, and aerial interface status"
+        local nic_driver="OFED"
+        [[ "$INSTALL_DOCA_OFED" == "1" ]] || nic_driver="the inbox mlx5_core driver"
+        if [[ "$INSTALL_GPU" == "1" ]]; then
+            echo_and_log "[DRY-RUN] Would verify GPU driver ${GPU_DRIVER_VERSION}, Docker, ${nic_driver}, MST, and aerial interface status"
+        else
+            echo_and_log "[DRY-RUN] Would verify Docker, ${nic_driver}, MST, and aerial interface status"
+        fi
         return 0
     fi
 
-    echo_and_log "[INFO] Docker version (expected: ${DOCKER_VERSION}):"
+    if [[ "$INSTALL_GPU" == "1" ]]; then
+        echo_and_log "[INFO] GPU driver version (expected: ${GPU_DRIVER_VERSION}):"
+        local gpu_driver_version
+        gpu_driver_version=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 || true)
+        if [[ -z "$gpu_driver_version" ]]; then
+            echo_and_log "[ERROR] GPU driver is not installed or nvidia-smi is unavailable"
+            FAILED=1
+        else
+            echo_and_log "  $gpu_driver_version"
+            if [[ "$gpu_driver_version" != "$GPU_DRIVER_VERSION" ]]; then
+                echo_and_log "[ERROR] GPU driver version mismatch. Expected ${GPU_DRIVER_VERSION}"
+                FAILED=1
+            fi
+        fi
+        echo ""
+    fi
+
+    echo_and_log "[INFO] Docker version:"
     local docker_version
     docker_version=$(docker --version 2>/dev/null) || { echo_and_log "[ERROR] Docker is not installed"; FAILED=1; return; }
     echo_and_log "  $docker_version"
-    if ! echo "$docker_version" | grep -q "Docker version ${DOCKER_VERSION}"; then
-        echo_and_log "[ERROR] Docker version mismatch. Expected ${DOCKER_VERSION}"
-        FAILED=1
-    fi
 
     echo ""
     if [[ "$INSTALL_DOCA_OFED" == "1" ]]; then
@@ -627,6 +615,22 @@ show_status() {
         }
     fi
 
+    # Platforms that request PCIe Relaxed Ordering must report it enabled by the loaded driver.
+    # The driver only reads the option at load time. The install reloads the modules to apply it;
+    # if they were in use and could not be reloaded, this is a warning until the next reboot.
+    # --status treats it as a failure.
+    if [[ "${NVIDIA_MODULE_OPTIONS:-}" == *NVreg_EnablePCIERelaxedOrderingMode=1* ]]; then
+        echo ""
+        local ro_mode
+        ro_mode=$(grep '^EnablePCIERelaxedOrderingMode:' /proc/driver/nvidia/params 2>/dev/null | awk '{print $2}')
+        if [[ "$ro_mode" == "1" ]]; then
+            echo_and_log "[INFO] EnablePCIERelaxedOrderingMode: 1"
+        else
+            echo_and_log "[WARN] EnablePCIERelaxedOrderingMode is '${ro_mode:-unavailable}' in the loaded driver (expected 1); reboot after GPU workloads finish to apply /etc/modprobe.d/nvidia.conf"
+            [[ $STATUS_ONLY -eq 1 ]] && FAILED=1
+        fi
+    fi
+
     echo ""
     echo_and_log "[INFO] MST version:"
     execute "sudo mst version" || { echo_and_log "[WARN] Could not get MST version"; FAILED=1; }
@@ -638,12 +642,26 @@ show_status() {
     echo ""
     echo_and_log "[INFO] Checking ConnectX link status on aerial interfaces..."
 
-    # Find all aerial0x interfaces
+    # Check only the fronthaul interfaces this platform actually provisions. Platforms such
+    # as MGX ARC Pro deliberately leave their other ports alone (AERIAL_NET_BUSINFO_REGEX in
+    # versions.sh restricts renaming to CX8-0), so a stale aerialNN name left on one of those
+    # unprovisioned, uncabled ports must not fail the install. Fall back to discovery when a
+    # platform does not declare its fronthaul interfaces.
     local AERIAL_INTERFACES
-    AERIAL_INTERFACES=$(ip -o link show | grep -oE 'aerial0[0-9]+' | sort -u)
+    if [[ -n "${AERIAL_FH_INTERFACES:-}" ]]; then
+        local fh_iface
+        AERIAL_INTERFACES=""
+        for fh_iface in ${AERIAL_FH_INTERFACES}; do
+            if [[ -e "/sys/class/net/${fh_iface}" ]]; then
+                AERIAL_INTERFACES+="${fh_iface} "
+            fi
+        done
+    else
+        AERIAL_INTERFACES=$(ip -o link show | grep -oE 'aerial0[0-9]+' | sort -u)
+    fi
 
-    if [[ -z $AERIAL_INTERFACES ]]; then
-        echo_and_log "[WARN] No aerial0x interfaces found (run 'make net' to create them)"
+    if [[ -z ${AERIAL_INTERFACES// /} ]]; then
+        echo_and_log "[WARN] No aerial fronthaul interfaces found (run 'make net' to create them)"
         return
     fi
 
@@ -699,6 +717,29 @@ STOPPED_DISPLAY_MANAGERS=()
 unload_nvidia_modules() {
     echo_and_log "[INFO] Attempting to unload nvidia kernel modules..."
 
+    # Refuse to run inside a GUI session before changing any service state: stopping the display
+    # manager would kill this terminal and the script, and nothing would restore nvidia-persistenced.
+    local dm dm_pid pid ppid
+    for dm in gdm3 gdm lightdm sddm xdm; do
+        systemctl is-active --quiet "$dm" 2>/dev/null || continue
+
+        # Walk our process ancestry to see if we are a descendant of this display manager.
+        dm_pid=$(systemctl show -p MainPID --value "$dm" 2>/dev/null || true)
+        [[ -n "$dm_pid" && "$dm_pid" != "0" ]] || continue
+        pid=$$
+        while [[ $pid -gt 1 ]]; do
+            if [[ $pid -eq $dm_pid ]]; then
+                echo_and_log "[ERROR] This script is running inside a GUI session managed by $dm (PID $dm_pid)."
+                echo_and_log "[ERROR] Stopping $dm would kill your terminal and abort this script mid-install."
+                echo_and_log "[ERROR] Please re-run from an SSH session or a virtual console (Ctrl+Alt+F2)."
+                exit 1
+            fi
+            ppid=$(awk '{print $4}' /proc/$pid/stat 2>/dev/null) || break
+            [[ "$ppid" == "$pid" ]] && break  # init is its own parent
+            pid=$ppid
+        done
+    done
+
     # Step 1: Mask and stop nvidia-persistenced — it auto-reloads modules and holds
     # nvidia-modeset open, causing "module in use" errors during rmmod.
     # Both mask (prevents restart) and stop (kills running instance) are required.
@@ -709,33 +750,9 @@ unload_nvidia_modules() {
     # Stop any active display managers — on desktop systems (e.g. DGX Spark with gdm3)
     # the display manager holds the GPU open via Wayland/X11, blocking module unload.
     # On headless servers none of these will be active, so this is a safe no-op there.
-    #
-    # IMPORTANT: if this script is running inside a GUI terminal, stopping the display
-    # manager will kill the terminal and this script mid-execution. Detect that and abort.
-    local dm dm_pid pid ppid
     STOPPED_DISPLAY_MANAGERS=()
     for dm in gdm3 gdm lightdm sddm xdm; do
-        if ! systemctl is-active --quiet "$dm" 2>/dev/null; then
-            continue
-        fi
-
-        # Walk our process ancestry to see if we are a descendant of this display manager.
-        dm_pid=$(systemctl show -p MainPID --value "$dm" 2>/dev/null || true)
-        if [[ -n "$dm_pid" && "$dm_pid" != "0" ]]; then
-            pid=$$
-            while [[ $pid -gt 1 ]]; do
-                if [[ $pid -eq $dm_pid ]]; then
-                    echo_and_log "[ERROR] This script is running inside a GUI session managed by $dm (PID $dm_pid)."
-                    echo_and_log "[ERROR] Stopping $dm would kill your terminal and abort this script mid-install."
-                    echo_and_log "[ERROR] Please re-run from an SSH session or a virtual console (Ctrl+Alt+F2)."
-                    exit 1
-                fi
-                ppid=$(awk '{print $4}' /proc/$pid/stat 2>/dev/null) || break
-                [[ "$ppid" == "$pid" ]] && break  # init is its own parent
-                pid=$ppid
-            done
-        fi
-
+        systemctl is-active --quiet "$dm" 2>/dev/null || continue
         echo_and_log "[INFO] Stopping display manager $dm..."
         execute "sudo systemctl stop $dm || true"
         STOPPED_DISPLAY_MANAGERS+=("$dm")
@@ -857,39 +874,19 @@ install_gpu_driver() {
 
     unload_nvidia_modules
 
-    local download_file="${GPU_DRIVER_DOWNLOAD_FILE:-$GPU_DRIVER_FILE}"
-    local driver_run_to_install="$GPU_DRIVER_FILE"
-    local extract_dir=
-
-    # Download driver (or CUDA run file on ARM) if not already present
-    if [[ -f "${download_file}" && -s "${download_file}" ]]; then
-        echo_and_log "[INFO] Using existing ${download_file} ($(du -h "${download_file}" | cut -f1))"
+    # Download driver if not already present
+    if [[ -f "${GPU_DRIVER_FILE}" && -s "${GPU_DRIVER_FILE}" ]]; then
+        echo_and_log "[INFO] Using existing ${GPU_DRIVER_FILE} ($(du -h "${GPU_DRIVER_FILE}" | cut -f1))"
     else
         echo_and_log "[INFO] Downloading from ${GPU_DRIVER_URL}..."
-        execute_or_die "wget -nv -O ${download_file} ${GPU_DRIVER_URL}"
-    fi
-
-    if [[ -n "${CUDA_RUN_FILE_NAME:-}" && "$download_file" == "$CUDA_RUN_FILE_NAME" ]]; then
-        extract_dir="$(mktemp -d)"
-        echo_and_log "[INFO] Extracting CUDA run file to get driver .run..."
-        execute_or_die "sh ${download_file} --extract=${extract_dir}"
-        driver_run_to_install="${extract_dir}/${GPU_DRIVER_FILE}"
-        if [[ ! -f "$driver_run_to_install" ]] && [[ $DRYRUN -eq 0 ]]; then
-            echo_and_log "[ERROR] Driver run file not found after extract: $driver_run_to_install"
-            exit 1
-        fi
+        execute_or_die "wget -nv -O ${GPU_DRIVER_FILE} ${GPU_DRIVER_URL}"
     fi
 
     # Install driver
     echo_and_log "[INFO] Running GPU driver installer..."
     # NOTE: The libglvnd warning from the installer is non-fatal — nvidia-smi working
     # afterwards confirms a successful install.
-    execute_or_die sudo sh "${driver_run_to_install}" --silent -m kernel-open
-
-    # Clean up ARM extract dir
-    if [[ -n "${extract_dir:-}" && -d "${extract_dir:-}" ]]; then
-        [[ $DRYRUN -eq 0 ]] && rm -rf "$extract_dir"
-    fi
+    execute_or_die sudo sh "${GPU_DRIVER_FILE}" --silent -m kernel-open
 
     restore_gpu_services
 
@@ -922,6 +919,54 @@ configure_nvidia_module_options() {
     if [[ -n "${NVIDIA_MODULE_OPTIONS:-}" ]]; then
         echo_and_log "[INFO] Configuring NVIDIA kernel module options for ${PLATFORM}..."
         write_file /etc/modprobe.d/nvidia.conf "$NVIDIA_MODULE_OPTIONS"
+        execute_or_die sudo update-initramfs -u -k all
+    fi
+}
+
+# Apply the PCIe Relaxed Ordering option to the running driver. The driver reads module options
+# only when it loads, so reload it instead of waiting for a reboot. Non-fatal: if the modules
+# are in use (for example by GPU workloads), the reboot message from show_status applies.
+reload_nvidia_modules_for_options() {
+    [[ "${NVIDIA_MODULE_OPTIONS:-}" == *NVreg_EnablePCIERelaxedOrderingMode=1* ]] || return 0
+
+    local ro_mode
+    ro_mode=$(grep '^EnablePCIERelaxedOrderingMode:' /proc/driver/nvidia/params 2>/dev/null | awk '{print $2}')
+    if [[ "$ro_mode" == "1" ]]; then
+        echo_and_log "[INFO] PCIe Relaxed Ordering is already enabled in the loaded driver"
+        return 0
+    fi
+    if ! lsmod | grep -q '^nvidia '; then
+        echo_and_log "[INFO] nvidia module is not loaded; PCIe Relaxed Ordering applies when it loads"
+        return 0
+    fi
+    if [[ $DRYRUN -eq 1 ]]; then
+        echo_and_log "[DRY-RUN] would reload the nvidia kernel modules to apply PCIe Relaxed Ordering"
+        return 0
+    fi
+
+    echo_and_log "[INFO] Reloading nvidia kernel modules to apply PCIe Relaxed Ordering..."
+    # lsmod lists the most recently loaded module first; reverse it to reload dependencies first.
+    local loaded_modules m
+    loaded_modules=$(lsmod | awk '/^[^[:space:]]*(nvidia|nv_|gdrdrv)/ {print $1}' | tac)
+
+    unload_nvidia_modules
+    if lsmod | grep -q '^nvidia '; then
+        echo_and_log "[WARN] nvidia module is in use; reboot after GPU workloads finish to apply PCIe Relaxed Ordering"
+    fi
+
+    # Load every module that was loaded before, including the ones unloaded ahead of an in-use
+    # nvidia module. modprobe of a module that is already loaded is a no-op.
+    local failed_modules=""
+    for m in $loaded_modules; do
+        echo_and_log "[INFO] Loading $m..."
+        sudo modprobe "$m" || failed_modules+=" $m"
+    done
+    restore_gpu_services
+
+    if [[ -n "$failed_modules" ]]; then
+        echo_and_log "[ERROR] Could not reload nvidia kernel modules:${failed_modules}"
+        get_system_status
+        exit 1
     fi
 }
 
@@ -945,8 +990,8 @@ install_rcu_affinity_manager() {
 
 # Main execution
 main() {
-    # Wait for apt/dpkg lock unless this run only does status or docker-login check (no apt).
-    if [[ $STATUS_ONLY -eq 0 && $CHECK_DOCKER_LOGIN -eq 0 ]]; then
+    # Wait for apt/dpkg lock unless this run only shows the status (no apt).
+    if [[ $STATUS_ONLY -eq 0 ]]; then
         check_and_release_apt_lock 300 || exit 1
     fi
 
@@ -966,14 +1011,6 @@ main() {
         return
     fi
 
-    if [[ $CHECK_DOCKER_LOGIN -eq 1 ]]; then
-        echo "============================================"
-        echo "Checking docker login..."
-        echo "============================================"
-        check_docker_login
-        exit $FAILED
-    fi
-
     # Handle docker-only option
     if [[ $DOCKER_ONLY -eq 1 ]]; then
         if [[ "$INSTALL_GPU" == "1" ]]; then
@@ -983,7 +1020,6 @@ main() {
         fi
         echo ""
         install_docker
-        check_docker_login
         [[ "$INSTALL_GPU" == "1" ]] && install_nvidia_container_toolkit
         echo ""
         echo "============================================"
@@ -1070,7 +1106,6 @@ main() {
     fix_broken_packages "install"
     setup_apt_repositories
     install_docker
-    check_docker_login
 
     # Group 1: DOCA + NIC firmware (download-heavy, skip if already done)
     if _step_done "doca"; then
@@ -1111,6 +1146,7 @@ EOF
     else
         install_gpu_driver
         configure_nvidia_module_options
+        reload_nvidia_modules_for_options
         install_gdrdrv
         if [[ -n "${MIG_MODE:-}" ]]; then
             execute_or_die "sudo nvidia-smi -mig '$MIG_MODE'"

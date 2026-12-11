@@ -1117,12 +1117,11 @@ void OrderKernelTestBench::load_ul_qams(hdf5hpp::hdf5_file& hdf5file, ul_tv_obje
     }
 }
 
-void OrderKernelTestBench::load_ul_qams_prach(hdf5hpp::hdf5_file& hdf5file, ul_tv_object& tv_object, ul_tv_info& tv_info, std::string& tv_name)
+void OrderKernelTestBench::load_ul_qams_srs(hdf5hpp::hdf5_file& hdf5file, ul_tv_object& tv_object, ul_tv_info& tv_info, const std::string& tv_name)
 {
-    if(hdf5file.is_valid_dataset("X_tf_prach_1_fp16"))
+    if(hdf5file.is_valid_dataset("X_tf_srs_fp16"))
     {
         int slot_index=tv_object.slots[BFP_NO_COMPRESSION].size();
-        //Update the slot num to slot index map
         for(int cell_idx=0;cell_idx<num_test_cells;cell_idx++)
         {
             for (auto it = ok_tb_tv_params.tv_to_slot_map[cell_idx].begin(); it !=ok_tb_tv_params.tv_to_slot_map[cell_idx].end();)
@@ -1133,34 +1132,91 @@ void OrderKernelTestBench::load_ul_qams_prach(hdf5hpp::hdf5_file& hdf5file, ul_t
                 get_full_path_file(tv_full_path, CONFIG_TEST_VECTOR_PATH, key.c_str(), CONFIG_CUBB_ROOT_DIR_RELATIVE_NUM);
                 key_full_path = std::string(tv_full_path);
                 auto range =    ok_tb_tv_params.tv_to_slot_map[cell_idx].equal_range(key);
-                //NVLOGC_FMT(TAG_ORDER_TB_BASE,"[load_ul_qams] key {} tv_name {}",key,tv_name);
                 if(0==key_full_path.compare(tv_name))
                 {
-                    NVLOGI_FMT(TAG_ORDER_TB_BASE,"[load_ul_qams] key {} tv_name {} inside compare",key,tv_name);
+                    NVLOGI_FMT(TAG_ORDER_TB_BASE,"[load_ul_qams_srs] key {} tv_name {} inside compare",key,tv_name);
                     for (auto it2 = range.first; it2 != range.second; ++it2)
                     {
-                        ok_tb_tv_params.prach_slot_num_to_slot_idx_map[cell_idx].insert({it2->second,slot_index});
-                        NVLOGI_FMT(TAG_ORDER_TB_BASE,"[load_ul_qams_prach] After Inserting TV {} against slot num {} with slot index {}",tv_name,it2->second,slot_index);
+                        ok_tb_tv_params.slot_num_to_slot_idx_map[cell_idx].insert({it2->second,slot_index});
                     }
                     break;
                 }
                 else
                 {
-                    it = range.second; // Move to the next unique key
+                    it = range.second;
                 }
             }
         }
-        Dataset d_1 = std::move(load_tv_datasets_single(hdf5file, " ", "X_tf_prach_1_fp16"));
-        Dataset d_2 = std::move(load_tv_datasets_single(hdf5file, " ", "X_tf_prach_2_fp16"));
-        Dataset d_3 = std::move(load_tv_datasets_single(hdf5file, " ", "X_tf_prach_3_fp16"));
-        Dataset d_4 = std::move(load_tv_datasets_single(hdf5file, " ", "X_tf_prach_3_fp16"));
-
-        tv_object.slots[BFP_NO_COMPRESSION].emplace_back(dataset_to_slot_prach(std::move(d_1),std::move(d_2),std::move(d_3),std::move(d_4),tv_info.numFlows, tv_info.startSym, tv_info.numSym, PRB_SIZE_16F, tv_info.numPrb, tv_info.startPrb));
+        Dataset d = std::move(load_tv_datasets_single(hdf5file, " ", "X_tf_srs_fp16"));
+        tv_object.slots[BFP_NO_COMPRESSION].emplace_back(dataset_to_slot(std::move(d), tv_info.numFlows, 0, SLOT_NUM_SYMS, PRB_SIZE_16F, tv_info.nPrbUlBwp, 0));
     }
     else
     {
-        NVLOGC_FMT(TAG_ORDER_TB_BASE,"HDF File missing X_tf_prach_1_fp16");
+        NVLOGC_FMT(TAG_ORDER_TB_BASE,"HDF File missing X_tf_srs_fp16");
     }
+}
+
+void OrderKernelTestBench::load_ul_qams_prach(hdf5hpp::hdf5_file& hdf5file, ul_tv_object& tv_object, ul_tv_info& tv_info, std::string& tv_name)
+{
+    // IQ datasets are named by the HDF5 PDU index parsed in load_prach_tvs, not packed 1..N.
+    std::vector<std::string> prach_fp16_dsets;
+    prach_fp16_dsets.reserve(tv_info.pdu_infos.size());
+    for(const auto& pdu : tv_info.pdu_infos)
+    {
+        if(pdu.pduIndex <= 0)
+        {
+            continue;
+        }
+        prach_fp16_dsets.emplace_back("X_tf_prach_" + std::to_string(pdu.pduIndex) + "_fp16");
+    }
+
+    if(prach_fp16_dsets.empty() || !hdf5file.is_valid_dataset(prach_fp16_dsets.front().c_str()))
+    {
+        NVLOGC_FMT(TAG_ORDER_TB_BASE,"HDF File missing {}",
+                   prach_fp16_dsets.empty() ? "X_tf_prach_*_fp16" : prach_fp16_dsets.front().c_str());
+        return;
+    }
+
+    int slot_index=tv_object.slots[BFP_NO_COMPRESSION].size();
+    //Update the slot num to slot index map
+    for(int cell_idx=0;cell_idx<num_test_cells;cell_idx++)
+    {
+        for (auto it = ok_tb_tv_params.tv_to_slot_map[cell_idx].begin(); it !=ok_tb_tv_params.tv_to_slot_map[cell_idx].end();)
+        {
+            std::string key = it->first;
+            std::string key_full_path;
+            char tv_full_path[MAX_PATH_LEN];
+            get_full_path_file(tv_full_path, CONFIG_TEST_VECTOR_PATH, key.c_str(), CONFIG_CUBB_ROOT_DIR_RELATIVE_NUM);
+            key_full_path = std::string(tv_full_path);
+            auto range =    ok_tb_tv_params.tv_to_slot_map[cell_idx].equal_range(key);
+            //NVLOGC_FMT(TAG_ORDER_TB_BASE,"[load_ul_qams] key {} tv_name {}",key,tv_name);
+            if(0==key_full_path.compare(tv_name))
+            {
+                NVLOGI_FMT(TAG_ORDER_TB_BASE,"[load_ul_qams] key {} tv_name {} inside compare",key,tv_name);
+                for (auto it2 = range.first; it2 != range.second; ++it2)
+                {
+                    ok_tb_tv_params.prach_slot_num_to_slot_idx_map[cell_idx].insert({it2->second,slot_index});
+                    NVLOGI_FMT(TAG_ORDER_TB_BASE,"[load_ul_qams_prach] After Inserting TV {} against slot num {} with slot index {}",tv_name,it2->second,slot_index);
+                }
+                break;
+            }
+            else
+            {
+                it = range.second; // Move to the next unique key
+            }
+        }
+    }
+
+    auto load_prach_section = [&](size_t section_idx) {
+        const size_t src_idx = (section_idx < prach_fp16_dsets.size()) ? section_idx : (prach_fp16_dsets.size() - 1);
+        return load_tv_datasets_single(hdf5file, " ", prach_fp16_dsets[src_idx]);
+    };
+    Dataset d_1 = load_prach_section(0);
+    Dataset d_2 = load_prach_section(1);
+    Dataset d_3 = load_prach_section(2);
+    Dataset d_4 = load_prach_section(3);
+
+    tv_object.slots[BFP_NO_COMPRESSION].emplace_back(dataset_to_slot_prach(std::move(d_1),std::move(d_2),std::move(d_3),std::move(d_4),tv_info.numFlows, tv_info.startSym, tv_info.numSym, PRB_SIZE_16F, tv_info.numPrb, tv_info.startPrb));
 }
 
 void OrderKernelTestBench::load_pusch_tvs()
@@ -1303,6 +1359,7 @@ void OrderKernelTestBench::load_prach_tvs()
             }
 
             base_x_tf_dataset_name = "X_tf_prach_" + std::to_string(count);
+            pdu_info.pduIndex = count;
             pdu_info.startSym = pdu_pars["prachStartSymbol"].as<uint8_t>();;
             pdu_info.numSym = 12;
             pdu_info.numPrb = 12;
@@ -1336,7 +1393,8 @@ int OrderKernelTestBench::load_num_antenna_from_nr_tv_srs(hdf5hpp::hdf5_file& hd
 
 int OrderKernelTestBench::load_num_antenna_from_nr_prach_tv(hdf5hpp::hdf5_file& hdf5file, std::string dset)
 {
-    hdf5hpp::hdf5_dataset ds = hdf5file.open_dataset(dset.c_str());
+    const std::string fp16Dset = dset + "_fp16";
+    hdf5hpp::hdf5_dataset ds = hdf5file.open_dataset(fp16Dset.c_str());
 
     if(ds.get_dataspace().get_dimensions().size() < 2)
     {
@@ -1386,7 +1444,7 @@ void OrderKernelTestBench::load_srs_tvs()
 
         ul_tv_info.numFlows = load_num_antenna_from_nr_tv_srs(hdf5file);
         NVLOGC_FMT(TAG_ORDER_TB_BASE,"LOADING SRS TV {}", ok_tb_tv_params.srs_object.tv_names[i].c_str());
-        load_ul_qams(hdf5file, ok_tb_tv_params.srs_object, ul_tv_info,ok_tb_tv_params.srs_object.tv_names[i]);
+        load_ul_qams_srs(hdf5file, ok_tb_tv_params.srs_object, ul_tv_info,ok_tb_tv_params.srs_object.tv_names[i]);
         ok_tb_tv_params.srs_object.tv_info.emplace_back(ul_tv_info);
         hdf5file.close();    
     }

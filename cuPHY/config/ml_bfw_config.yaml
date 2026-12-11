@@ -1,0 +1,135 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# DL beamforming deployment configuration for the cuPHY controller and standalone examples.
+#
+# Processing mode is intentionally not configured here. MLBF uses the existing
+# BFW processing mode selected by the caller.
+#
+# Per-UE target SNR comes from each BFW TV group's snrDb field.
+# It is dynamic input, not YAML configuration.
+
+# DL-only module selection. Supported values: rzf, mlbf.
+# Omitting this configuration leaves the existing rZF path unchanged; UL BFW
+# always uses rZF.
+bfw_module: mlbf
+
+# Runtime model package loaded with dlopen when BfwTx is created. The library
+# must implement the expected runtime ABI, report 64 gNB antennas and FP32 model
+# I/O, and agree with the header cuphy itself was compiled against on its
+# capacities -- the module checks the pair at creation and refuses a mismatch,
+# because the extents are compile-time on both sides of the dlopen boundary.
+# A default build reports 32 streams at rank 2; -DACAR_ML_BFW_FULL_RANK=ON reports
+# 32 streams at rank 4 with 16 UEs, which is what ranks 3 and 4 and the 8x4
+# canvas need.
+# With ACAR_ENABLE_ML_BFW=ON, a basename uses cuPHY's loader search path to
+# discover the in-tree runtime or an installed runtime beside libcuphy.so.
+# External libraries may use an absolute path or a working-directory-relative
+# path containing '/', such as ./lib_ml_bfw_runtime.so.
+model_lib_path: lib_ml_bfw_runtime.so
+
+# Maximum number of BFW PRG entries that MLBF can accept in one BfwTx setup.
+# One entry represents one complete UE group at one BFW PRG; UE, layer, and
+# antenna dimensions are contained within that entry and do not multiply the
+# capacity. Size it from the busiest expected invocation:
+#
+#   required_capacity = sum(nPrbGrp for all MLBF UE groups)
+#   nPrbGrp           = ceil(allocated_PRBs / bfwPrbGrpSize)
+#
+# Example: six groups, each covering 272 PRBs with bfwPrbGrpSize=2, require
+# 6 * (272 / 2) = 816 entries.
+#
+# The value is selected when BfwTx is created. Model buffers are allocated
+# once at this size; in graph mode, the CUDA graph is then captured with this
+# fixed capacity. A slot with fewer active entries uses inactive padded entries
+# for the unused tail; the graph is not resized or recaptured per slot.
+#
+# One UE at rank 2, 3, or 4 is eligible for MLBF when the model serves it.
+# The capability check routes the complete invocation to rZF for an unsupported
+# topology, SRS mapping, or ML batch capacity. Invalid inputs and failures after
+# setup or launch remain errors. Using a larger capacity increases fixed
+# graph-mode work and GPU memory, so select the smallest
+# qualified capacity that covers the required worst-case invocation.
+# Qualified deployment checks can change this value without rebuilding the
+# model runtime library. This example defaults to 137 so one full-band 273-PRB
+# group fits with bfwPrbGrpSize=2: ceil(273 / 2) = 137 entries.
+batch_capacity: 137
+
+# GRAPH MODE ONLY: EXTRA topologies to buy a fused fast-path graph for, as
+# UExRANK entries. Additive -- it does not replace the default set below.
+#
+# WHAT IS CAPTURED WITHOUT ASKING
+#
+# A captured graph bakes the base pointer and the grid of every launch it holds,
+# so what a graph can be taken of is a DECLARATION -- a topology and a capacity --
+# and never a particular slot. Graph mode therefore captures a fixed set at
+# startup and routes each slot to one of them. The set is:
+#
+#   the configured point (n_ues x rank as reported by the model);
+#   FUSED 8x2 and FUSED 16x2, the two shapes this module was tuned for, which
+#     keep the fused body and the per-width pack -- the latency the deployment
+#     was measured at;
+#   every compiled CANVAS tier for each block width: 8x2 and 16x2, plus 4x4 and
+#     8x4 on a -DACAR_ML_BFW_FULL_RANK=ON build. These are derived from the model's
+#     advertised topology/bucket registry, not configured here.
+#
+# Any of these the model does not route is skipped silently -- the set is this
+# module's own idea of what is worth holding, so a build that cannot serve one
+# has not been misconfigured. A point named HERE is different: it must be a
+# topology the model routes, or creation fails at startup rather than at the
+# first cell.
+#
+# HOW A SLOT IS ROUTED
+#
+#   every group agrees on one topology, and it has a fused graph -> that graph;
+#   anything else -> the narrowest canvas graph that holds the slot. Thus traffic
+#     whose widest group has at most 8 two-wide UEs uses 8x2 instead of 16x2,
+#     and traffic with at most 4 four-wide UEs uses 4x4 instead of 8x4. The groups
+#     are re-laid as ONE region of uniform blocks with the narrow ones
+#     zero-padded, and the body runs its masked variant, reading each sample's
+#     own UE and stream counts out of the descriptor array. A slot of 4x2 + 8x2
+#     + 16x2, or of 16x1 + 12x2, rides the 16x2 canvas this way.
+#   neither -> the capability check selects rZF for the complete invocation
+#     before MLBF setup. One such unsupported corner is
+#     N*W > 32: the widest group's UE count times the widest block width exceeds
+#     the 32 layout slots. A 12-UE rank-2 group beside a rank-3 group is the case
+#     -- the rank-3 neighbour forces 4-wide blocks and 12 of them want 48 slots.
+#
+# WHAT THE CANVAS COSTS, AND WHY THE FUSED PAIR EXISTS
+#
+# Measured with ml_bfw_mixed_routing --bench on this class of part, one
+# topology per slot, total samples held fixed, fused against the same slot forced
+# onto its canvas:
+#
+#   8x2    127.7 us -> 304.0 us   (+138%)
+#   16x2   207.8 us -> 329.8 us   (+59%)
+#   16x1   167.9 us -> 288.6 us   (+72%)
+#   12x2   307.3 us -> 324.5 us   (+6%)
+#
+# These are historical wide-canvas measurements, not deployment guarantees.
+# canvas_latency_gate.sh is an optional local tool kept on disk but not shipped
+# in a clean checkout; remeasure after a model refresh before making a claim.
+# The canvas is general and slower than the fused form, so a hot single-topology
+# shape should have a fused graph. 8x2 and 16x2 have theirs by default; a
+# deployment that finds a third shape hot buys it here. From two distinct regions
+# in one slot the canvas is the only option that can be captured at all, and from
+# four it is also the faster one.
+#
+# graph_points: [12x2, 16x1]
+#
+# ML_BFW_COLLAPSE_FLOOR is NOT this knob. It is the stream-mode fold policy --
+# how many regions a slot must naturally produce before stream mode merges them --
+# and graph mode ignores it, because the form each graph was captured in is
+# carried in the binding instead. Leave it unset unless tuning stream mode.

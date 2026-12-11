@@ -54,7 +54,6 @@ endif()
 
 # ----------------------------------------------------------------------
 # Build options
-option(USE_MATLAB "Build MEX libraries to allow use from MATLAB" OFF)
 option(BUILD_DOCS "Generate Doxygen documentation" ON)
 option(CUPHY_BUILD_PTXAS_VERBOSE "Enable verbose mode for the PTX assembler to show local memory usage" OFF)
 option(CUPHY_ENABLE_CLMAD "Enable CLMAD-accelerated polynomial operations" ON)
@@ -76,7 +75,7 @@ option(ENABLE_PUSCH_LDPC_OUTPUT_H5_DUMP "Enable PUSCH LDPC OUTPUT H5 DUMP" OFF)
 option(ASIM_CUPHY_SRS_OUTPUT_FP32 "Enable ASIM cuPHY SRS FP32 output" OFF)
 option(ENABLE_LINE_INFO "Add -lineinfo flag to CUPHY_NVCC_FLAGS" OFF)
 OPTION(ENABLE_64C "Enable 64C" OFF)
-OPTION(CUPHY_LDPC_SPLIT_DUMP_KERNELS "Build separate ET-free per-iteration APP dump twin kernels for the LDPC test bench (algo40/41 x1, algo35 x2); OFF by default -- opt in only when validating decoders, the production kernels are never touched" OFF)
+OPTION(CUPHY_LDPC_SPLIT_DUMP_KERNELS "Build separate ET-free per-iteration APP dump twin kernels for the LDPC test bench (algo40/41 x1, algo35 x2, algo104 on cc 12.x); OFF by default -- opt in only when validating decoders, the production kernels are never touched" OFF)
 
 if(ENABLE_CUPHY_PTI_TRACING)
     add_definitions(-DCUPHY_PTI_ENABLE_TRACING)
@@ -134,6 +133,7 @@ endif()
 project(cuPHY LANGUAGES C CXX ASM CUDA)
 
 include(../cmake/cubb-utils.cmake)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/SystemLink.cmake")
 read_aerial_sdk_version_file("${CMAKE_CURRENT_SOURCE_DIR}/..") # the location of aerial-sdk-version file is in ".."
 if (NOT AERIAL_SDK_VERSION)
     message(FATAL_ERROR "AERIAL_SDK_VERSION is NULL or Undefined, halting")
@@ -150,7 +150,7 @@ endif()
 
 
 if(CMAKE_BUILD_TYPE MATCHES "Release")
-    list(APPEND CUPHY_NVCC_FLAGS -Wreorder -Werror all-warnings)
+    list(APPEND CUPHY_NVCC_FLAGS -Wreorder --Werror=all-warnings)
 endif()
 
 add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Werror=reorder>)
@@ -178,10 +178,6 @@ if (NOT DEFINED HDF5_C_LIBRARIES) # allow for external hdf5 project
         find_package(HDF5 REQUIRED COMPONENTS C)
     endif()
 endif()
-
-if (USE_MATLAB)
-    find_package(Matlab REQUIRED)
-endif (USE_MATLAB)
 
 if (ENABLE_NVTX)
     add_definitions(-DUSE_NVTX=1)
@@ -233,17 +229,13 @@ endif()
 # ----------------------------------------------------------------------
 # add_subdirectory() configures immediately, so define the gpu3gppchan dependency
 # and include path before configuring the examples that consume them.
-# Build gpu3gppchan from testBenches/gpu3GPPChan/src if it does not exist.
+# Build gpu3gppchan from simulators/channels/gpu3GPPChan/src if it does not exist.
 if (NOT TARGET gpu3gppchan)
-    add_subdirectory(../testBenches/gpu3GPPChan/src examples/gpu3GPPChan/src)
+    add_subdirectory(../simulators/channels/gpu3GPPChan/src examples/gpu3GPPChan/src)
 endif()
-set(GPU3GPPCHAN_SRC_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../testBenches/gpu3GPPChan/src")
+set(GPU3GPPCHAN_SRC_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../simulators/channels/gpu3GPPChan/src")
 
 add_subdirectory(examples)
-
-if (USE_MATLAB)
-    add_subdirectory(util/matlab/mex)
-endif (USE_MATLAB)
 
 # Add a target to build all cuPHY examples with a single command.
 # This assumes that targets corresponding to the example directories
@@ -255,6 +247,7 @@ add_custom_target(cuphy_examples ALL
         cuphy_ex_channel_eq
         cuphy_ex_gen_prach_perf_curve_from_file
         cuphy_ex_ldpc
+        cuphy_ex_ml_chest_ls_inject
         cuphy_ex_pdsch_tx
         cuphy_ex_polar_encoder
         cuphy_ex_pucch_rx_pipeline
@@ -276,6 +269,7 @@ add_custom_target(cuphy_examples ALL
 
 # ----------------------------------------------------------------------
 # Installation
+install(DIRECTORY config DESTINATION . FILES_MATCHING PATTERN "*.yaml")
 install(DIRECTORY examples/common DESTINATION examples FILES_MATCHING PATTERN "*" PATTERN "CMakeLists.*" EXCLUDE)
 install(DIRECTORY examples/bfc DESTINATION examples FILES_MATCHING PATTERN "*" PATTERN "CMakeLists.*" EXCLUDE)
 install(DIRECTORY examples/ch_est DESTINATION examples FILES_MATCHING PATTERN "*" PATTERN "CMakeLists.*" EXCLUDE)

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -362,6 +362,24 @@ grpc::Status CuphyCommonServiceImpl::SimulateULUPlaneDrop(grpc::ServerContext* c
                   aerial::DummyReply* reply)
 {
     CuphyOAM* oam = CuphyOAM::getInstance();
+
+    // Reject before enqueue: OAM builds drop_set until size == drop_rate with
+    // inserts in [0,99], so a rate > 100 never finishes and can block shutdown join.
+    if(request->drop_rate() < 0 || request->drop_rate() > 50)
+    {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "drop_rate must be in [0,50]");
+    }
+    // Consumer indexes ul_pkts_drop_test[cell_id][channel_id]; reject bad IDs here.
+    // Upper bound matches other OAM cell_id checks in this file ([0,63]); ru-emulator
+    // also skips IDs >= MAX_CELLS_PER_SLOT in oam_thread_func.
+    if(request->cell_id() < 0 || request->cell_id() >= static_cast<int32_t>(sizeof(uint64_t) * 8))
+    {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "cell_id must be in [0,63]");
+    }
+    if(request->channel_id() < 1 || request->channel_id() > 4)
+    {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "channel_id must be in [1,4]");
+    }
 
     auto cmd = new CuphyOAMULUPlaneDropCmd();
     cmd->cell_id = request->cell_id();

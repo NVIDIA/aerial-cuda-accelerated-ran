@@ -14,7 +14,7 @@
 # limitations under the License.
 
 ---
-aerial_sdk_version: 26-2-cubb
+aerial_sdk_version: 26-3-cubb
 # WAR for limitation that all cells need to be configured at initial
 wait_all_cell_config: 1
 

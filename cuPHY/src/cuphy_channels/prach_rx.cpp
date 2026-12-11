@@ -25,6 +25,7 @@
 #include <complex>
 #include <limits>
 #include <numeric>
+#include <bit>
 
 #define CHECK_CONFIG 1 // runtime check enabled
 
@@ -47,20 +48,16 @@ cuphyStatus_t CUPHYWINAPI cuphyCreatePrachRx(cuphyPrachRxHndl_t* pPrachRxHndl, c
     return cuphy::tryCallableAndCatch([&]
     {
         cuphyStatus_t status;
-        if(pStatPrms->pDbg->enableApiLogging)
-        {
-            PrachRx::printStatApiPrms(pStatPrms);
-        }
         PrachRx* new_pipeline = new(std::nothrow) PrachRx(pStatPrms, &status);
+        if(new_pipeline == nullptr)
+        {
+            return CUPHY_STATUS_ALLOC_FAILED;
+        }
         if(status != CUPHY_STATUS_SUCCESS)
         {
             *pPrachRxHndl = nullptr;
             delete new_pipeline;
             return status;
-        }
-        if(new_pipeline == nullptr)
-        {
-            return CUPHY_STATUS_ALLOC_FAILED;
         }
         *pPrachRxHndl = new_pipeline;
         return CUPHY_STATUS_SUCCESS;
@@ -86,9 +83,9 @@ const void* PrachRx::getMemoryTracker()
 
 cuphyStatus_t CUPHYWINAPI cuphySetupPrachRx(cuphyPrachRxHndl_t prachRxHndl, cuphyPrachDynPrms_t* pDynPrms)
 {
-    if(pDynPrms == nullptr)
+    if(prachRxHndl == nullptr || pDynPrms == nullptr)
     {
-        NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "Cannot perform setup with null pDynPrms");
+        NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "Cannot perform setup with null PRACH handle or dynamic parameters");
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
     
@@ -96,11 +93,11 @@ cuphyStatus_t CUPHYWINAPI cuphySetupPrachRx(cuphyPrachRxHndl_t prachRxHndl, cuph
     {
         PUSH_RANGE("cuphySetupPrachRx", 1);
         PrachRx* pipeline_ptr  = static_cast<PrachRx*>(prachRxHndl);
-        if(pDynPrms->pDbg->enableApiLogging)
+        auto status = pipeline_ptr->expandParameters(pDynPrms);
+        if(status == CUPHY_STATUS_SUCCESS && pDynPrms->pDbg != nullptr && pDynPrms->pDbg->enableApiLogging)
         {
             PrachRx::printDynApiPrms(pDynPrms);
         }
-        auto status = pipeline_ptr->expandParameters(pDynPrms);
         POP_RANGE;
         return status;
     });
@@ -566,35 +563,6 @@ static cuphyStatus_t deriveParams(const cuphyPrachCellStatPrms_t* prach_cuphy_pa
     return CUPHY_STATUS_SUCCESS;
 }
 
-/** @brief: Return workspace size, in bytes, needed for all configuration parameters
- *          and intermediate computations of the PRACH receiver. Does not allocate any space.
- *  @param[in] h_prach_params: pointer to configuration paramters for PRACH
- *  @param[in] prach_complex_data_type: PRACH receiver data type identifier: CUPHY_C_32F or CUPHY_C_16F
- *  @return workspace size in bytes
- */
-static size_t getReceiverWorkspaceSize(const PrachParams * prach_params,
-                                       cuphyDataType_t prach_complex_data_type) 
-{
-    const int Nfft = prach_params->Nfft;
-    const int N_ant = prach_params->N_ant;
-    const int uCount = prach_params->uCount;
-    const int N_nc = prach_params->N_nc;
-
-    int fft_buffer_elements = Nfft * N_ant * uCount * N_nc;
-    int prach_element_size = sizeof(cuComplex);
-    if (prach_complex_data_type == CUPHY_C_16F)
-    {
-        prach_element_size = sizeof(__half2);
-    }
-
-    int pdp_buffer_elements = CUPHY_PRACH_RX_NUM_PREAMBLE * N_ant;
-
-    if (prach_complex_data_type == CUPHY_C_32F)
-        return (sizeof(unsigned int) + sizeof(float) + sizeof(float) * N_ant + pdp_buffer_elements * sizeof(prach_pdp_t<float>) + fft_buffer_elements * prach_element_size + sizeof(prach_det_t<float>));
-    else
-        return (sizeof(unsigned int) + sizeof(float) + sizeof(float) * N_ant + pdp_buffer_elements * sizeof(prach_pdp_t<__half>) + fft_buffer_elements * prach_element_size + sizeof(prach_det_t<__half>));
-}
-
 template <fmtlog::LogLevel log_level>
 static void printPrachCellStatPrms(cuphyPrachCellStatPrms_t const* pCellPrms)
 {
@@ -617,15 +585,19 @@ static void printPrachOccaDynPrms(cuphyPrachOccaDynPrms_t const* pOccaPrms)
 template <fmtlog::LogLevel log_level>
 void PrachRx::printStatApiPrms(cuphyPrachStatPrms_t const* pStatPrms)
 {
-    for(int i=0;i<pStatPrms->nMaxCells;i++){
-        NVLOG_FMT(log_level, NVLOG_PRACH,"Cell [{}]:",i);
-        printPrachCellStatPrms<log_level>(pStatPrms->pCellPrms);
-    }
-    for(int i=0;i<pStatPrms->nMaxOccaProc;i++){
-        NVLOG_FMT(log_level, NVLOG_PRACH,"Occasion [{}]:",i);
-        NVLOG_FMT(log_level, NVLOG_PRACH," cellPrmStatIdx: {}",pStatPrms->pOccaPrms[i].cellPrmStatIdx);
-        NVLOG_FMT(log_level, NVLOG_PRACH," prachRootSequenceIndex: {}",pStatPrms->pOccaPrms[i].prachRootSequenceIndex);
-        NVLOG_FMT(log_level, NVLOG_PRACH," prachZeroCorrConf: {}",pStatPrms->pOccaPrms[i].prachZeroCorrConf);
+    for(int cell = 0; cell < pStatPrms->nMaxCells; ++cell)
+    {
+        NVLOG_FMT(log_level, NVLOG_PRACH,"Cell [{}]:",cell);
+        const auto& cellPrms = pStatPrms->pCellPrms[cell];
+        printPrachCellStatPrms<log_level>(&cellPrms);
+        for(int occasion = 0; occasion < cellPrms.nFdmOccasions; ++occasion)
+        {
+            const int i = cellPrms.occaStartIdx + occasion;
+            NVLOG_FMT(log_level, NVLOG_PRACH,"Occasion [{}]:",i);
+            NVLOG_FMT(log_level, NVLOG_PRACH," cellPrmStatIdx: {}",pStatPrms->pOccaPrms[i].cellPrmStatIdx);
+            NVLOG_FMT(log_level, NVLOG_PRACH," prachRootSequenceIndex: {}",pStatPrms->pOccaPrms[i].prachRootSequenceIndex);
+            NVLOG_FMT(log_level, NVLOG_PRACH," prachZeroCorrConf: {}",pStatPrms->pOccaPrms[i].prachZeroCorrConf);
+        }
     }
 }
 
@@ -665,7 +637,7 @@ cuphyStatus_t PrachRx::validateStaticParams(cuphyPrachStatPrms_t const* pStatPrm
     const uint16_t nMaxOccasions = pStatPrms->nMaxOccaProc;
 
     // Calculate total cell occasions across all cells
-    uint16_t nTotCellOcca = 0;
+    uint32_t nTotCellOcca = 0;
     for (uint16_t i = 0; i < nMaxCells; ++i)
     {
         nTotCellOcca += pStatPrms->pCellPrms[i].nFdmOccasions;
@@ -686,6 +658,13 @@ cuphyStatus_t PrachRx::validateStaticParams(cuphyPrachStatPrms_t const* pStatPrm
         const cuphyPrachCellStatPrms_t* cellPrms = &pStatPrms->pCellPrms[prachCell];
 
         // Validate cell parameters
+        if(cellPrms->N_ant == 0 || cellPrms->N_ant > MAX_N_ANTENNAS_SUPPORTED)
+        {
+            NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUPHY_EVENT,
+                       "cell {}: N_ant {} outside [1, {}]", prachCell, cellPrms->N_ant,
+                       MAX_N_ANTENNAS_SUPPORTED);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
         if (cellPrms->restrictedSet != 0)
         {
             NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUPHY_EVENT, 
@@ -763,17 +742,31 @@ PrachRx::PrachRx(cuphyPrachStatPrms_t const* pStatPrms, cuphyStatus_t* status) :
         return;
     }
 
+    if(pStatPrms->pOutInfo == nullptr)
+    {
+        NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "{}: pOutInfo is required for pipeline creation", __FUNCTION__);
+        *status = CUPHY_STATUS_INVALID_ARGUMENT;
+        return;
+    }
+
+    if(pStatPrms->pDbg != nullptr && pStatPrms->pDbg->enableApiLogging)
+    {
+        printStatApiPrms(pStatPrms);
+    }
+
     pStatPrms->pOutInfo->pMemoryFootprint = &m_memoryFootprint; // update  static parameter field that points to the cuphyMemoryFootprintTracker object for this channel
 
     nMaxCells = pStatPrms->nMaxCells;
     nMaxOccasions = pStatPrms->nMaxOccaProc;
 
     // find total occaions across all cells
-    nTotCellOcca = 0;
+    uint32_t totalOccasions = 0;
     for(uint16_t i = 0; i < nMaxCells; ++i)
     {
-        nTotCellOcca +=  pStatPrms->pCellPrms[i].nFdmOccasions;
+        totalOccasions += pStatPrms->pCellPrms[i].nFdmOccasions;
     }
+    // validateStaticParams established totalOccasions <= nMaxOccasions (uint16_t).
+    nTotCellOcca = static_cast<uint16_t>(totalOccasions);
 
     staticParam.resize(nMaxOccasions);
     activeOccasions.clear();
@@ -787,10 +780,6 @@ PrachRx::PrachRx(cuphyPrachStatPrms_t const* pStatPrms, cuphyStatus_t* status) :
 
     h_staticParam = cuphy::buffer<PrachDeviceInternalStaticParamPerOcca, cuphy::pinned_alloc>(nMaxOccasions);
     h_dynParam = cuphy::buffer<PrachInternalDynParamPerOcca, cuphy::pinned_alloc>(nMaxOccasions);
-
-    const int nFftSizes = sizeof(PRACH_SUPPORTED_FFT_SIZES) / sizeof(PRACH_SUPPORTED_FFT_SIZES[0]);
-    const int maxFftsPerOccasion = MAX_N_ANTENNAS_SUPPORTED * PRACH_MAX_NUM_PREAMBLES * PRACH_NUM_NON_COHERENT_COMBINING_GROUPS;
-    h_fftPointers = cuphy::buffer<cuFloatComplex *, cuphy::pinned_alloc>(nFftSizes * nMaxOccasions * maxFftsPerOccasion);
 
     d_staticParam = cuphy::buffer<PrachDeviceInternalStaticParamPerOcca, cuphy::device_alloc>(nMaxOccasions, &m_memoryFootprint);
     d_dynParam = cuphy::buffer<PrachInternalDynParamPerOcca, cuphy::device_alloc>(nMaxOccasions, &m_memoryFootprint);
@@ -811,10 +800,8 @@ PrachRx::PrachRx(cuphyPrachStatPrms_t const* pStatPrms, cuphyStatus_t* status) :
             }
 
             // Allocate workspace size: includes config parameters as well as space for intermediate results
-            size_t prach_workspace_size = getReceiverWorkspaceSize(&prach_params, CUPHY_C_32F); // in bytes
-
             cuphy::buffer<float, cuphy::device_alloc>& prach_workspace_buffer = staticParam[prachOccasion].prach_workspace_buffer;
-            prach_workspace_buffer = std::move(buffer<float, device_alloc>(div_round_up(prach_workspace_size, sizeof(float)), &m_memoryFootprint));
+            prach_workspace_buffer = std::move(buffer<float, device_alloc>(prachWorkspaceFloats(prach_params), &m_memoryFootprint));
 
             staticParam[prachOccasion].enableUlRxBf = pStatPrms->enableUlRxBf;
             
@@ -824,26 +811,12 @@ PrachRx::PrachRx(cuphyPrachStatPrms_t const* pStatPrms, cuphyStatus_t* status) :
 
             maxAntenna = maxAntenna >= N_ant ? maxAntenna : N_ant;
 
-            const int N_rep = prach_params.N_rep;
             const int L_RA = prach_params.L_RA;
-
-            // O-RAN FH sends 144 or 864 samples instead of 139 or 839 samples
-            const int L_ORAN = (L_RA == 139) ? 144 : 864;
-
-            // align L_ORAN so that same warp doesn't have samples for two different antennas
-            // this allows us to use shuffle reduction
-            unsigned int align_l_oran = ((L_ORAN * N_rep + 31) >> 5) << 5;
-            max_l_oran_ant = std::max(max_l_oran_ant, align_l_oran * N_ant);
-
-            const int uCount = prach_params.uCount;
-            max_ant_u = max_ant_u >= N_ant * uCount ? max_ant_u : N_ant * uCount;
-
             const int Nfft = prach_params.Nfft;
-            max_nfft = max_nfft >= Nfft ? max_nfft : Nfft;
 
             const int N_CS = prach_params.N_CS;
-            int zoneSize = N_CS*Nfft/L_RA;
-            int zoneSizeExt = 1 << (int(log2f((zoneSize)))+1);
+            const uint32_t zoneSize = (N_CS == 0) ? 1u : (N_CS * Nfft + L_RA - 1) / L_RA;
+            const int zoneSizeExt = static_cast<int>(std::bit_ceil(zoneSize));
 
             max_zoneSizeExt = max_zoneSizeExt >= zoneSizeExt ? max_zoneSizeExt : zoneSizeExt;
             activeOccasions[prachOccasion] = 1;
@@ -861,17 +834,13 @@ PrachRx::PrachRx(cuphyPrachStatPrms_t const* pStatPrms, cuphyStatus_t* status) :
     }
     cuphyStream.synchronize();
 
-    // GraphNodeType::FFTNode is the last entry in the enum and we create PRACH_NUM_SUPPORTED_FFT_SIZES nodes
-    // for FFTs, so we create GraphNodeType::FFTNode + PRACH_NUM_SUPPORTED_FFT_SIZES total nodes.
-    nodes.resize(GraphNodeType::FFTNode + PRACH_NUM_SUPPORTED_FFT_SIZES);
+    nodes.resize(PRACH_NUM_GRAPH_NODES);
     // initialize graph nodes with nOccaProc as nMaxOccasions
     nPrevOccaProc = nTotCellOcca;
     *status = cuphyPrachCreateGraph(&graph, &graphInstance, nodes, strm,
                             d_dynParam.addr(), 
                             d_staticParam.addr(),
                             staticParam.data(),
-                            h_fftPointers.addr(),
-                            h_fftInfo,
                             (uint32_t*)numDetectedPrmb.pAddr,
                             (uint32_t*)prmbIndexEstimates.pAddr,
                             (float*)prmbDelayEstimates.pAddr,
@@ -882,16 +851,11 @@ PrachRx::PrachRx(cuphyPrachStatPrms_t const* pStatPrms, cuphyStatus_t* status) :
                             nTotCellOcca,
                             nMaxOccasions,
                             maxAntenna,
-                            max_l_oran_ant,
-                            max_ant_u,
-                            max_nfft,
                             max_zoneSizeExt,
                             activeOccasions,
                             m_cudaDeviceArchInfo.computeCapability);
     //reset for the setup/run phase                        
     maxAntenna = 0;
-    max_l_oran_ant = 0;
-    max_ant_u = 0;
 
     m_outputPrms.debugOutputFlag = false;
     if(nullptr != pStatPrms->pDbg)
@@ -920,52 +884,118 @@ cuphyStatus_t PrachRx::expandParameters(cuphyPrachDynPrms_t* pDynPrms)
     nOccaProc = pDynPrms->nOccaProc;
     procModeBmsk = pDynPrms->procModeBmsk;
 
-    if(nOccaProc > nTotCellOcca)
+    if(nOccaProc == 0 || nOccaProc > nTotCellOcca || nOccaProc > nMaxOccasions)
     {
         NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, 
-                   "number of occasions {} cannot exceed total cell occasions {}", nOccaProc, nTotCellOcca);
+                   "number of occasions {} must be positive and within configured count {} and allocated capacity {}",
+                   nOccaProc, nTotCellOcca, nMaxOccasions);
+        return CUPHY_STATUS_INVALID_ARGUMENT;
+    }
+    if(pDynPrms->pDataIn == nullptr || pDynPrms->pDataOut == nullptr ||
+       (nOccaProc != 0 && (pDynPrms->pOccaPrms == nullptr || pDynPrms->pDataIn->pTDataRx == nullptr)))
+    {
+        NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                   "{}: missing PRACH input/output parameters, occasion array or input tensor array", __FUNCTION__);
+        return CUPHY_STATUS_INVALID_ARGUMENT;
+    }
+    const auto& output = *pDynPrms->pDataOut;
+    if(nOccaProc != 0 &&
+       (output.numDetectedPrmb.pAddr == nullptr || output.prmbIndexEstimates.pAddr == nullptr ||
+        output.prmbDelayEstimates.pAddr == nullptr || output.prmbPowerEstimates.pAddr == nullptr ||
+        output.rssi.pAddr == nullptr || output.antRssi.pAddr == nullptr || output.interference.pAddr == nullptr))
+    {
+        NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "{}: missing PRACH output tensor address", __FUNCTION__);
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
     std::for_each(activeOccasions.begin(), activeOccasions.end(), 
                     [](char& val) {val = 0;});
 
-    for(int i = 0; i < nOccaProc; ++i)
+    // Group the occasions by Nfft. The fused front-end is instantiated per transform size and
+    // launched over a contiguous run, so grouping here means each launch covers only its own
+    // occasions -- no block starts and immediately exits on a foreign Nfft. Entries are
+    // self-describing (occaPrmStatIdx / occaPrmDynIdx), so reordering is invisible downstream.
+    uint16_t outIdx = 0;
+    for(uint32_t sizeIdx = 0; sizeIdx < PRACH_NUM_SUPPORTED_FFT_SIZES; ++sizeIdx)
     {
-        uint16_t occaPrmDynIdx = pDynPrms->pOccaPrms[i].occaPrmDynIdx;
-        uint16_t occaPrmStaticIdx = pDynPrms->pOccaPrms[i].occaPrmStatIdx;
-        activeOccasions[occaPrmStaticIdx] = 1;
-
-        uint32_t L_RA = staticParam[occaPrmStaticIdx].prach_params.L_RA;
-        uint32_t N_ant = staticParam[occaPrmStaticIdx].prach_params.N_ant;
-        float thr0 = pDynPrms->pOccaPrms[i].force_thr0;
-        if(thr0 == 0)
+        for(int i = 0; i < nOccaProc; ++i)
         {
-            uint32_t mu = staticParam[occaPrmStaticIdx].prach_params.mu;
+            uint16_t occaPrmDynIdx = pDynPrms->pOccaPrms[i].occaPrmDynIdx;
+            uint16_t occaPrmStaticIdx = pDynPrms->pOccaPrms[i].occaPrmStatIdx;
+            if(occaPrmStaticIdx >= staticParam.size())
+            {
+                NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                           "occasion {}: static index {} exceeds allocated occasion capacity {}",
+                           i, occaPrmStaticIdx, staticParam.size());
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
+            if(occaPrmDynIdx >= nTotCellOcca)
+            {
+                NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                           "occasion {}: dynamic index {} outside configured occasion count {}",
+                           i, occaPrmDynIdx, nTotCellOcca);
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
+            if(staticParam[occaPrmStaticIdx].prach_params.Nfft == 0)
+            {
+                NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                           "occasion {}: static index {} is not configured", i, occaPrmStaticIdx);
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
+            if(staticParam[occaPrmStaticIdx].prach_params.Nfft != PRACH_SUPPORTED_FFT_SIZES[sizeIdx])
+            {
+                continue;
+            }
+            if(pDynPrms->pDataIn->pTDataRx[occaPrmDynIdx].pAddr == nullptr)
+            {
+                NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                           "occasion {}: input tensor {} has a null address", i, occaPrmDynIdx);
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
+            activeOccasions[occaPrmStaticIdx] = 1;
+
+            uint32_t L_RA = staticParam[occaPrmStaticIdx].prach_params.L_RA;
+            uint32_t N_ant = staticParam[occaPrmStaticIdx].prach_params.N_ant;
+            // The beamformed stream count replaces N_ant everywhere downstream, but the workspace
+            // was sized at construction from the configured N_ant, so a larger value would have the
+            // RSSI stages write past d_ant_rssi and sum shared memory no thread initialised. Zero is
+            // equally invalid: getthr0() below indexes thr0[..][N_ant - 1], which underflows to -1
+            // for N_ant == 0, and a zero stream count leaves the front-end grid empty.
+            // Checked unconditionally: the substitution below sits under `thr0 == 0`, but the
+            // kernels use nUplinkStreams regardless of how thr0 was obtained.
+            if(staticParam[occaPrmStaticIdx].enableUlRxBf &&
+               (pDynPrms->pOccaPrms[i].nUplinkStreams == 0 ||
+                pDynPrms->pOccaPrms[i].nUplinkStreams > staticParam[occaPrmStaticIdx].prach_params.N_ant))
+            {
+                NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                           "occasion {}: nUplinkStreams {} outside [1, configured N_ant {}]",
+                           i, pDynPrms->pOccaPrms[i].nUplinkStreams,
+                           staticParam[occaPrmStaticIdx].prach_params.N_ant);
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
+
+            float thr0 = pDynPrms->pOccaPrms[i].force_thr0;
             if(staticParam[occaPrmStaticIdx].enableUlRxBf)
             {
                 N_ant = pDynPrms->pOccaPrms[i].nUplinkStreams;
             }
-            thr0 = getthr0(mu, L_RA, N_ant);
+            if(thr0 == 0)
+            {
+                uint32_t mu = staticParam[occaPrmStaticIdx].prach_params.mu;
+                thr0 = getthr0(mu, L_RA, N_ant);
+            }
+
+            maxAntenna = maxAntenna >= N_ant ? maxAntenna : N_ant;
+
+            h_dynParam[outIdx++] = {(__half2*)(pDynPrms->pDataIn->pTDataRx[occaPrmDynIdx].pAddr), occaPrmStaticIdx, occaPrmDynIdx, thr0, pDynPrms->pOccaPrms[i].nUplinkStreams};
         }
-        
-        ///////////////////////////////////////
-        maxAntenna = maxAntenna >= N_ant ? maxAntenna : N_ant;
-
-        const int N_rep = staticParam[occaPrmStaticIdx].prach_params.N_rep;
-
-        // O-RAN FH sends 144 or 864 samples instead of 139 or 839 samples
-        const int L_ORAN = (L_RA == 139) ? 144 : 864;
-
-        // align L_ORAN so that same warp doesn't have samples for two different antennas
-        // this allows us to use shuffle reduction
-        unsigned int align_l_oran = ((L_ORAN * N_rep + 31) >> 5) << 5;
-        max_l_oran_ant = std::max(max_l_oran_ant, align_l_oran * N_ant);
-
-        const int uCount = staticParam[occaPrmStaticIdx].prach_params.uCount;
-        max_ant_u = max_ant_u >= N_ant * uCount ? max_ant_u : N_ant * uCount;
-        /////////////////////////////////////
-
-        h_dynParam[i] = {(__half2*)(pDynPrms->pDataIn->pTDataRx[occaPrmDynIdx].pAddr), occaPrmStaticIdx, occaPrmDynIdx, thr0, pDynPrms->pOccaPrms[i].nUplinkStreams};
+    }
+    // An occasion whose Nfft is outside PRACH_SUPPORTED_FFT_SIZES would be dropped by the grouping
+    // above; reject rather than silently process a short batch.
+    if(outIdx != nOccaProc)
+    {
+        NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                   "{} of {} occasions have an unsupported Nfft", nOccaProc - outIdx, nOccaProc);
+        return CUPHY_STATUS_UNSUPPORTED_CONFIG;
     }
 
     cudaError_t result = cudaMemcpyAsync(d_dynParam.addr(), h_dynParam.addr(), sizeof(PrachInternalDynParamPerOcca) * nOccaProc, 
@@ -994,8 +1024,6 @@ cuphyStatus_t PrachRx::expandParameters(cuphyPrachDynPrms_t* pDynPrms)
                                 d_staticParam.addr(),
                                 h_dynParam.addr(),
                                 staticParam.data(),
-                                h_fftPointers.addr(),
-                                h_fftInfo,
                                 (uint32_t*)numDetectedPrmb.pAddr,
                                 (uint32_t*)prmbIndexEstimates.pAddr,
                                 (float*)prmbDelayEstimates.pAddr,
@@ -1014,12 +1042,10 @@ cuphyStatus_t PrachRx::expandParameters(cuphyPrachDynPrms_t* pDynPrms)
                                 nPrevOccaProc,
                                 nOccaProc,
                                 maxAntenna,
-                                max_l_oran_ant,
-                                max_ant_u,
-                                max_nfft,
                                 max_zoneSizeExt,
                                 activeOccasions,
-                                prevActiveOccasions);
+                                prevActiveOccasions,
+                                m_cudaDeviceArchInfo.computeCapability);
         if(CUPHY_STATUS_SUCCESS != status)
         {
             pDynPrms->pStatusOut->status = cuphyPrachStatusType_t::CUPHY_PRACH_STATUS_GRAPH_UPDATE_ERROR;
@@ -1049,8 +1075,6 @@ cuphyStatus_t PrachRx::Run()
                                 d_staticParam.addr(),
                                 h_dynParam.addr(),
                                 staticParam.data(),
-                                h_fftPointers.addr(),
-                                h_fftInfo,
                                 (uint32_t*)numDetectedPrmb.pAddr,
                                 (uint32_t*)prmbIndexEstimates.pAddr,
                                 (float*)prmbDelayEstimates.pAddr,
@@ -1060,9 +1084,6 @@ cuphyStatus_t PrachRx::Run()
                                 (float*)interference.pAddr,
                                 nOccaProc,
                                 maxAntenna,
-                                max_l_oran_ant,
-                                max_ant_u,
-                                max_nfft,
                                 max_zoneSizeExt,
                                 m_cudaDeviceArchInfo.computeCapability,
                                 cuStream);
@@ -1078,11 +1099,17 @@ void PrachRx::writeDbgBufSynch(cudaStream_t cuStream)
             std::string name = "Stat_Occasion_Param_" + std::to_string(occa);
             cuphy::write_HDF5_dataset(m_outputPrms.outHdf5File, name.c_str(), CUPHY_R_32U, sizeof(PrachParams)/sizeof(uint32_t),&h_staticParam[occa].prach_params);
         }
-        for(int occa = 0; occa < h_dynParam.size(); occa++)
+        // h_dynParam entries carry their own static index; they are neither in static-index order
+        // (they are grouped by Nfft) nor is the whole buffer populated -- only [0, nOccaProc).
+        for(int occa = 0; occa < nOccaProc; occa++)
         {
-            std::string name = "Dyn_Occasion_Data_" + std::to_string(occa);
-            const int L_ORAN = ((h_staticParam[occa].prach_params.L_RA == 139) ? 144 : 864) * h_staticParam[occa].prach_params.N_rep;
-            const int N_ant = h_staticParam[occa].prach_params.N_ant;
+            // Name by static occasion index so this pairs with Stat_Occasion_Param_<n>: `occa` is
+            // the position in the Nfft-grouped batch, which varies with batch composition.
+            const uint16_t dbgStatIdx = h_dynParam[occa].occaPrmStatIdx;
+            const PrachParams& dbgPrm = h_staticParam[dbgStatIdx].prach_params;
+            std::string name = "Dyn_Occasion_Data_" + std::to_string(dbgStatIdx);
+            const int L_ORAN = ((dbgPrm.L_RA == 139) ? 144 : 864) * dbgPrm.N_rep;
+            const int N_ant = dbgPrm.N_ant;
             cuphy::tensor_ref tDynData;
             tDynData.desc().set(CUPHY_C_16F, L_ORAN, N_ant, cuphy::tensor_flags::align_tight);
             tDynData.set_addr(h_dynParam[occa].dataRx);

@@ -1,0 +1,317 @@
+{
+  "repository": "ai-ran",
+  "commit": "631dac6eb1f86840aa1340d56e0d673f2e070eff",
+  "source_sha256": {
+    "cuda_export/enhb/enhb_spec.py": "bdeed7bac5edbc79a468ec6a4a14532781aba4cd6ae852690b5f7944d1606c7f",
+    "cuda_export/ref12_hc.py": "d99566f4d5fdd3fe943a6566205f8448739aa16833d17da15bde5e7b5dcbda42",
+    "cuda_export/ref12_hc_fp8.py": "1f0e0af755a044ee95b9d41ce15f953129731fb0d7c82dc394977620adb10b29",
+    "cuda_export/ref12_abi8.py": "61b44c37cee58698fce68976179564150fef0c96f65dd37a0b771b244b47ed49",
+    "cuda_export/ref12_varh.py": "bf02aeb6544da14bede0f96a2841f73f665a80fd15eb02d5a04ad84e673a5611",
+    "cuda_export/fp8_lib.py": "68807b3ce2dd4a13dd86416a060e5a6daae7f9c95934cbf095648c6fa2f3795f",
+    "cuda_export/abi8_lib.py": "1731828f01a0ad98dcd76b325244e63f26f13448b340df20d711249cdad1b9f4",
+    "cuda_export/mxkn_lib.py": "667f547fee267f0e7e12fc759cbc76673c6254ee41536fbeb0b667c6d8f16d75",
+    "cuda_export/mxkn_chain.py": "e97ea9bee881b356c9c1ebe3b5615b2bc4f3227762d5d102e9685d2441a221c9",
+    "cuda_export/mxkn_g1.py": "0a9da0f6a91d1d6f0e48759493ad61b16087660ef50a8defd7bcc390e01fc7f8",
+    "cuda_export/mxkn_k2f8.py": "3742e3d8aad7bc8a9dce8aa89919b1155e324bb9bbea15cac5bd692f145f6005",
+    "cuda_export/mxkn_g2.py": "5798215accb56bc6ebfa6ab1a1d15fc74c7e66dbac69425366aeb091b1363d94",
+    "cuda_export/mxkn_k78.py": "225e4df3e16234574ff0da89cb69ba68ef7bc992fae2a7ad8e55dcfed65df25c",
+    "cuda_export/mxkn_k78b.py": "13ab18cce06eb2e8347ecf4cbef1b27dfd4d93ec4810e91ffea0d1a5301f953e",
+    "cuda_export/mxkn_g4b.py": "2960c711ecdf1224812a18e2bf952b450b6d50ad833962f976b213877f5eb56f",
+    "cuda_export/hc_lib.py": "d3038db74702833276d74df19385338700883afafbb3b4997b14baab44f9b3a4",
+    "cuda_export/enhb/enhb_mxkn.py": "bc89a600329e6c705872cf57b2b736317d1038c9d78d4ec1eae8266da51c2e59",
+    "cuda_export/enhb/mxkn_infer.py": "ed661722260153faf8d3afc8c6d89e5aa4238f6c1ddf424fcd08a3e2c4e301e4",
+    "cuda_export/mxkn_prims.cu": "ea103d7315c9262108f97f2f4aca105c9466b1ca72a610604527be6bbd6f1c33"
+  },
+  "files": {
+    "ref12_hc.py": {
+      "upstream_path": "cuda_export/ref12_hc.py",
+      "git_blob": "935ae7b048d557c1dba2e26aea2caba75975e2ef",
+      "upstream_sha256": "d99566f4d5fdd3fe943a6566205f8448739aa16833d17da15bde5e7b5dcbda42",
+      "vendored_sha256": "bdb696ad24c03c45c33549289c00c0eb9561f100dc142c28312192e6d6318cb1",
+      "modifications": [
+        "Remove unused FP16 body stages, EMU/TAP calibration hooks and training gradients; retain shared forward arithmetic, custom clamp families and the live FP16 head.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations.",
+        "Create Python scalar FMA operands on the existing tensor device before broadcasting; preserve dtype and FMA rounding.",
+        "Map nonpositive polynomial widths to a zero poly_c coefficient (hard clamp) as the MXKN kernels do; positive widths are unchanged."
+      ]
+    },
+    "ref12_hc_fp8.py": {
+      "upstream_path": "cuda_export/ref12_hc_fp8.py",
+      "git_blob": "0e9a7586d562fe4dd1702220f3fdb113f536e8ed",
+      "upstream_sha256": "1f0e0af755a044ee95b9d41ce15f953129731fb0d7c82dc394977620adb10b29",
+      "vendored_sha256": "d1bc5e698a59cff3ee277b41cb2f2aaf1cb7800e963ca0c8fca064a167e3c734",
+      "modifications": [
+        "package-relative import",
+        "package-relative import",
+        "package-relative import",
+        "setup(): take the loaded (sA, adj, meta) state only; loading a state file by path needs the non-vendored calib_fp8",
+        "Remove unused KN execution, overwritten fixed-height stages, full-chain diagnostics and calibration; retain QAT forward arithmetic, FP16 islands and PS2 accumulator capture.",
+        "Define variable-height stages and local attention masking directly, preserving stage arithmetic and mask multiplication before dtype conversion; remove factory/install/context wrappers.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations."
+      ],
+      "integrated_sources": [
+        {
+          "upstream_path": "cuda_export/ref12_varh.py",
+          "git_blob": "215d48750a9249b14213627a91fd3fda20a37ee5",
+          "upstream_sha256": "bf02aeb6544da14bede0f96a2841f73f665a80fd15eb02d5a04ad84e673a5611",
+          "integration": "Variable-height embed and attention stages defined directly; factory/install wrappers omitted."
+        },
+        {
+          "upstream_path": "cuda_export/enhb/enhb_spec.py",
+          "git_blob": "d69cb92a2587ab12bf4d723aeebc445fcf3ed892",
+          "upstream_sha256": "bdeed7bac5edbc79a468ec6a4a14532781aba4cd6ae852690b5f7944d1606c7f",
+          "integration": "Allocation key-mask helper and post-exp multiplication integrated directly; wrapper/context patches omitted."
+        }
+      ]
+    },
+    "ref12_abi8.py": {
+      "upstream_path": "cuda_export/ref12_abi8.py",
+      "git_blob": "a471bc45a7969f9e411a44db7fa66f218dd6c843",
+      "upstream_sha256": "61b44c37cee58698fce68976179564150fef0c96f65dd37a0b771b244b47ed49",
+      "vendored_sha256": "62cc800e69358981b59df0f0dbb6baa44c7ca710a8dd2f1baa4ff74556cd189c",
+      "modifications": [
+        "package-relative import",
+        "package-relative import",
+        "Remove unreachable KN rounding and raw fixture capture; retain consumer ABI quantization and PS2 folded-producer semantics.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations."
+      ]
+    },
+    "fp8_lib.py": {
+      "upstream_path": "cuda_export/fp8_lib.py",
+      "git_blob": "5286495102ab30b40814ba45ecfebdba3271767d",
+      "upstream_sha256": "68807b3ce2dd4a13dd86416a060e5a6daae7f9c95934cbf095648c6fa2f3795f",
+      "vendored_sha256": "5835d306838e9e8ffa42b0a69803477a52e0c1e95eb48528cf4370d7eac5bb4b",
+      "modifications": [
+        "docstring: the data helpers are not vendored",
+        "drop the repository-root path and the os/sys/math/json imports used only by the data helpers",
+        "drop the model/data helpers, the dataset shard-order patch and the dataset-root remap (training-data access, internal default path)",
+        "Remove unused arithmetic self-test, activation/training helpers and calibration metadata; retain inference rounding and weight conversion.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations."
+      ]
+    },
+    "abi8_lib.py": {
+      "upstream_path": "cuda_export/abi8_lib.py",
+      "git_blob": "d20cb643d0f8ed3f329b8cd8ae42047373a7cc3e",
+      "upstream_sha256": "1731828f01a0ad98dcd76b325244e63f26f13448b340df20d711249cdad1b9f4",
+      "vendored_sha256": "89b25cdfbbf791a03100285e7b3a5843d5548cc6ceb9f6bbe121ab33f30f8e5f",
+      "modifications": [
+        "package-relative import",
+        "package-relative import (function-local) (x6)",
+        "Remove unused scale calibration, code/statistics diagnostics and registry metadata; retain bundle-driven ABI modes and the live folded PS2 epilogue.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations."
+      ]
+    },
+    "mxkn/mxkn_lib.py": {
+      "upstream_path": "cuda_export/mxkn_lib.py",
+      "git_blob": "2d4d770c036f686286665573df574005596ce9e6",
+      "upstream_sha256": "667f547fee267f0e7e12fc759cbc76673c6254ee41536fbeb0b667c6d8f16d75",
+      "vendored_sha256": "997f2a10695fa2a72e3ecb0068e717ee86a3dc1d74e312292f7897ca05eb3e1e",
+      "modifications": [
+        "prims loader: the lls entry point builds libmxkn_prims.so",
+        "prims loader: load PRIMS_PATH (set by the lls entry point after building libmxkn_prims.so for the current GPU) instead of building next to the module; the MXKN_ARCH / MXKN_CACHE switches are dropped",
+        "Remove unused fixture IO and primitive names; share allocation-mask context directly between inference modules, preserving primitive opcode IDs.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements. Move independent ctypes import to the header.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations.",
+        "Own the existing reentrant inference lock shared by estimate and the model runner."
+      ]
+    },
+    "mxkn/mxkn_chain.py": {
+      "upstream_path": "cuda_export/mxkn_chain.py",
+      "git_blob": "f393d1931f9999a39a03cbd06a5ac2070c03ddc9",
+      "upstream_sha256": "e97ea9bee881b356c9c1ebe3b5615b2bc4f3227762d5d102e9685d2441a221c9",
+      "vendored_sha256": "a429f669c43fb561f31df9888e8dd07b5eed211f88dd978e22fbeca715b65f14",
+      "modifications": [
+        "drop the module-directory sys.path set-up; package-relative import",
+        "package-relative import (function-local)",
+        "drop the fixture-writing CLI",
+        "Retain only the deployed free-running mx2c chain and final output; remove fixture inputs, alternate variants, timing and teacher forcing.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations.",
+        "Move final-stage packing into the model-owned runner and pass it through the chain; remove the global id-keyed cache and redundant golden forwarding wrapper."
+      ]
+    },
+    "mxkn/mxkn_g1.py": {
+      "upstream_path": "cuda_export/mxkn_g1.py",
+      "git_blob": "6cb3300f95534ceb43c9dcd570d787bdf8f85ef7",
+      "upstream_sha256": "0a9da0f6a91d1d6f0e48759493ad61b16087660ef50a8defd7bcc390e01fc7f8",
+      "vendored_sha256": "dee55123eaa61e7918a9b6d4cd5d0f6845de21c04dba86d0da0a438f15bbe09f",
+      "modifications": [
+        "drop the module-directory sys.path set-up; package-relative import",
+        "pin the sqrt guard form to the kernel default (fp32 guard); the MXKN_G1_GUARD_H2 / MXG1_GUARD_H2 environment switch is dropped",
+        "drop the kernel-dump gate",
+        "Fold allocation key masking into inference source; remove unused calibration guard and diagnostic outputs, preserving kernel arithmetic order.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations."
+      ]
+    },
+    "mxkn/mxkn_k2f8.py": {
+      "upstream_path": "cuda_export/mxkn_k2f8.py",
+      "git_blob": "0cc4984057cafa7242cef8468d75df2a8baed112",
+      "upstream_sha256": "3742e3d8aad7bc8a9dce8aa89919b1155e324bb9bbea15cac5bd692f145f6005",
+      "vendored_sha256": "a8b40df6645881a2bb5589e1d41eae1dc98b634ec544c1de2f39658045c2ba71",
+      "modifications": [
+        "drop the module-directory sys.path set-up; package-relative import",
+        "drop the fixture/compare CLI",
+        "Remove unused diagnostic outputs; preserve deployed K2 FP8 arithmetic.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations."
+      ]
+    },
+    "mxkn/mxkn_g2.py": {
+      "upstream_path": "cuda_export/mxkn_g2.py",
+      "git_blob": "e809a59d56e64cf345adb161248cc1c873ac8f86",
+      "upstream_sha256": "5798215accb56bc6ebfa6ab1a1d15fc74c7e66dbac69425366aeb091b1363d94",
+      "vendored_sha256": "e0b362c87d48b1e99fc10f92b4df002ad7ea274dc55d4a099e4fffb5883a841d",
+      "modifications": [
+        "drop the module-directory sys.path set-up; package-relative import",
+        "pin S2Q to its default (1, the current CUDA build); the MXKN_S2Q environment switch is dropped",
+        "drop the validation CLI",
+        "Fold replicate padding and allocation key masking into source; specialize fixed mx2c precision/guard switches and remove diagnostic outputs.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations."
+      ]
+    },
+    "mxkn/mxkn_k78.py": {
+      "upstream_path": "cuda_export/mxkn_k78.py",
+      "git_blob": "12597bd15e30d718047ba3a85c2dd10bc63da3dc",
+      "upstream_sha256": "225e4df3e16234574ff0da89cb69ba68ef7bc992fae2a7ad8e55dcfed65df25c",
+      "vendored_sha256": "2a31bf3bf836a40124ce0892adff7898514526787ead0e2f934288255205c588",
+      "modifications": [
+        "drop the module-directory sys.path set-up; package-relative import",
+        "drop the gate CLI",
+        "Retain shared arithmetic and GEMM16 helpers; remove the uncalled alternate K7/K8 execution graph.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations.",
+        "Use zero reciprocal coefficients for nonpositive polynomial widths without evaluating a zero division; preserve positive-width results."
+      ]
+    },
+    "mxkn/mxkn_k78b.py": {
+      "upstream_path": "cuda_export/mxkn_k78b.py",
+      "git_blob": "1c990c152a920635aa53446aa02ee359e55ca1c0",
+      "upstream_sha256": "13ab18cce06eb2e8347ecf4cbef1b27dfd4d93ec4810e91ffea0d1a5301f953e",
+      "vendored_sha256": "fa34d693b9611e65bc9e57717422b4a74bc0315a0ce38c599c0d57fe4c78ff6f",
+      "modifications": [
+        "drop the module-directory sys.path set-up; package-relative import",
+        "drop the gate CLI",
+        "Specialize deployed mx2c K7/K8 precision and PS2 layout; remove alternate FP8/diagnostic branches while retaining arithmetic order.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations.",
+        "Evaluate raw smooth-width fallbacks only when the exported smooth tensor is missing; preserve FP32 operation order."
+      ]
+    },
+    "mxkn/mxkn_g4b.py": {
+      "upstream_path": "cuda_export/mxkn_g4b.py",
+      "git_blob": "78a6310db1c284fbd91102bbd81ab4026715f8ca",
+      "upstream_sha256": "2960c711ecdf1224812a18e2bf952b450b6d50ad833962f976b213877f5eb56f",
+      "vendored_sha256": "aae420741c36631746fe255108ab572f111a302b46ea80784765bfc85614e6ca",
+      "modifications": [
+        "drop the module-directory sys.path set-up; package-relative import",
+        "drop the gate driver",
+        "Fold replicate padding and allocation key masking into source; specialize fixed mx2c precision/guard switches and remove unused alternate K9/diagnostic paths.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations.",
+        "Move final-stage packing into the model-owned runner and pass it through the chain; remove the global id-keyed cache and redundant golden forwarding wrapper.",
+        "Resolve all four G4 families from authoritative configuration, reject unsupported mixed families and use zero reciprocal coefficients for nonpositive widths."
+      ]
+    },
+    "mxkn/hc_lib.py": {
+      "upstream_path": "cuda_export/hc_lib.py",
+      "git_blob": "05472cafbaf33f9f8e4c02a16c1c0aa49c967ecd",
+      "upstream_sha256": "d3038db74702833276d74df19385338700883afafbb3b4997b14baab44f9b3a4",
+      "vendored_sha256": "5360c9b004b7e55fcffde68183f3c60d69506ea69dc36bf63e8d5a852c1e43b4",
+      "modifications": [
+        "keep the clamp-site registry only: drop the ref12_hc import and the module directory used by the calibration helpers",
+        "drop the calibration data, sample collection and fit helpers (and their ref12_ah softclamp patch); model T has no hc_tanh tensors",
+        "Remove unused site-parameter lookup; retain bundle-driven hard, smooth and polynomial numerics.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations."
+      ]
+    },
+    "mxkn/enhb_mxkn.py": {
+      "upstream_path": "cuda_export/enhb/enhb_mxkn.py",
+      "git_blob": "459d5d0af3b12168280475c5a4966369f1e4767c",
+      "upstream_sha256": "bc89a600329e6c705872cf57b2b736317d1038c9d78d4ec1eae8266da51c2e59",
+      "vendored_sha256": "0e5890ce8a554efd61b9eada780d4dd462e8bb18182f45983509bdc62a4ffd32",
+      "modifications": [
+        "docstring: the lls entry point builds the prims",
+        "drop the module-directory sys.path set-up; package-relative import",
+        "package-relative import of the QAT spec (function-local)",
+        "package-relative import (function-local)",
+        "drop load_bundle (reads deploy_meta.json and the state file through the non-vendored calib_fp8); lls passes the decoded bundle to cuda_params instead",
+        "Fold attention/replicate patches into their source modules; remove inspect/exec injection and unused diagnostic/configuration branches; preserve parameter packing.",
+        "Remove the test-only binary/JSON/index file exporter; the existing native SHA-256 qualification packs converted tensors in memory in the test.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations.",
+        "Move final-stage packing into the model-owned runner and pass it through the chain; remove the global id-keyed cache and redundant golden forwarding wrapper.",
+        "Use the resolved G4 clamp family and serialize the runner on the shared inference lock and captured CUDA device."
+      ]
+    },
+    "mxkn/mxkn_infer.py": {
+      "upstream_path": "cuda_export/enhb/mxkn_infer.py",
+      "git_blob": "c0b0a0617c474da5f037718a04d4c87219289c0b",
+      "upstream_sha256": "ed661722260153faf8d3afc8c6d89e5aa4238f6c1ddf424fcd08a3e2c4e301e4",
+      "vendored_sha256": "0f0e2a434a56a490b44102ea8c6916737ccffddd8836151bf6b0c9e166fe3092",
+      "modifications": [
+        "docstring: the module is imported from the aerial_lls package",
+        "place the band at the centred offset rounded down to a whole PRB, start = (rows - nsc) // 12 * 6, as cuPHY's mlBasedPrbAlignedSampleStart (docstring)",
+        "place the band at the centred offset rounded down to a whole PRB, start = (rows - nsc) // 12 * 6, as cuPHY's mlBasedPrbAlignedSampleStart",
+        "drop the module-directory sys.path set-up",
+        "keep the plans and the exact cuPHY wrapper (wrapper_in / wrapper_out); drop the bundle loader, infer, the MLsim adapter and the CLI, which the lls entry point replaces",
+        "Remove unused routing tables and externally supplied diagnostic normalizer; preserve native wrapper reduction and interpolation arithmetic.",
+        "Add postponed parameter/return type annotations and required typing imports; preserve numerical executable statements.",
+        "Apply Ruff import ordering, split semicolon statements and rename ambiguous local O variables while retaining compact numerical layout and unchanged numerical operations.",
+        "Promote gathered interpolation taps to FP32 before summation; preserve the normal FP32-output path.",
+        "Adapt the wrapper to the pinned F10 type-aware padding using the shared padding helper; include both edge samples in the CDM window RMS."
+      ]
+    },
+    "mxkn/mxkn_prims.cu": {
+      "upstream_path": "cuda_export/mxkn_prims.cu",
+      "git_blob": "eb8603dc6f82a395d68c95e59f24d4973b21346d",
+      "upstream_sha256": "ea103d7315c9262108f97f2f4aca105c9466b1ca72a610604527be6bbd6f1c33",
+      "vendored_sha256": "f74b109ceb3381424e3616d0d80f9117c922a2e241219221740a66759995038c",
+      "modifications": [
+        "Remove uncalled CUDA approximation helpers and unary/binary cases; preserve every surviving opcode ID, expression, launch, stream and error path."
+      ]
+    }
+  },
+  "not_vendored": {
+    "cuda_export/ref12.py": "fp32 v0 spec; patched by enhb_spec/ref12_varh but never called by the FP8/ABI8 chain",
+    "cuda_export/enhb/enhb_common.py": "model selection via sys.path and environment variables; nothing it defines is used by the chain",
+    "cuda_export/calib_fp8.py": "state-file loading and calibration; the loaded state is passed to ref12_hc_fp8.setup() instead",
+    "cuda_export/ref12_ah.py": "Calibration-only import; the packaged F10 parameters contain no hc_tanh tensors.",
+    "cuda_export/enhb/enhb_mxkn.py load_bundle()": "deploy-directory loader (deploy_meta.json + calib_fp8); mxkn/__init__.py passes the decoded bundle to cuda_params()",
+    "cuda_export/enhb/mxkn_infer.py model section": "bundle search, infer() and the MLsim adapter; mxkn/__init__.py estimate() calls the vendored wrapper_in / wrapper_out directly"
+  },
+  "arithmetic": "The existing inference subset is retained from the source revision recorded in commit. F10 uses the upstream bundle tensors with its final-head hc_hi clipped to 4.25 for the CUDA GELU polynomial domain; padding and RMS handling are adapted from wrapper_source. The matching parameter export is pinned separately from native execution qualification.",
+  "entry_point": "__init__.py (lls-maintained; build() / run()); mxkn/__init__.py (lls-maintained; build() / convert() / estimate(), builds libmxkn_prims.so from mxkn/mxkn_prims.cu with nvcc)",
+  "license_note": "The vendored ai-ran sources carry no license header upstream; the NVIDIA Apache-2.0 SPDX header is added on import.",
+  "model_commit": "79a421feed416334d24d23601b5287007669d7ec",
+  "model_deploy_dir": "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/deploy",
+  "wrapper_source": {
+    "commit": "e04b368dfd477283ec7e999aaa1c19ebf89fb2cc",
+    "path": "research/cuda_export/mlchest/mxkn_infer.py",
+    "sha256": "7d489f6839947dc361488650aeb1cd2676394009a2f637ea4202513f6af6e54e",
+    "changes": [
+      "Use type-aware edge-pair/replicate padding and include the selected padding in RMS normalization.",
+      "Infer the per-layer CDM flag from frequency-domain OCC port partners in the LLS allocation."
+    ],
+    "packaged_files": [
+      "padding.py",
+      "estimator.py",
+      "vendor/mxkn/mxkn_infer.py",
+      "vendor/mxkn/__init__.py"
+    ]
+  },
+  "bundle_source": {
+    "commit": "79a421feed416334d24d23601b5287007669d7ec",
+    "path": "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/bundle",
+    "readme_sha256": "acfcab78b6a6a7a1ee12d2f505d58b95d460172db1940ec328313d4dbc381118",
+    "converter_sha256": "0624570d6b1a5e42fd815b9228d892652e9ebc687c5e7b9e62f93472b5e3ad3b",
+    "import": "Copy the three tensor-only runtime payloads verbatim; omit the unused training launch configuration."
+  }
+}

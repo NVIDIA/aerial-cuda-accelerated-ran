@@ -36,14 +36,9 @@ namespace nv {
         int staticSsbSlotNum;
         int staticPucchSlotNum;
         bool duplicateConfigAllCells;
-        /// Number of cells per DL C-plane batch fired at EOM.
-        /// 0 means "unspecified/invalid" and falls back to one EOM batch for all accumulated DL cells.
-        uint8_t cplane_processing_dl_batch_size{};
-        /// Number of cells per UL C-plane batch fired at EOM.
-        /// 0 means "unspecified/invalid" and falls back to one EOM batch for all accumulated UL cells.
-        uint8_t cplane_processing_ul_batch_size{};
-        /// Precomputed max number of DL batches used as UL tx-id offset base.
-        uint8_t cplane_max_num_dl_batches{1};
+        uint8_t num_dl_cplane_workers{1}; ///< Cached DL C-plane worker pool size (max(l1_get_dl_cplane_worker_count(), 1)).
+        uint8_t num_ul_cplane_workers{1}; ///< Cached UL C-plane worker pool size (max(l1_get_ul_cplane_worker_count(), 1)).
+        uint8_t cplane_max_num_dl_batches{1}; ///< UL transaction-id offset (= num_dl_cplane_workers). DL/UL ranges are disjoint within one slot; the same batch_id is reused across ring slots.
         explicit phy_config_option():
         precoding_enabled(false),
         bf_enabled(false),
@@ -72,8 +67,8 @@ namespace nv {
         staticSsbSlotNum(std::move(other.staticSsbSlotNum)),
         staticPucchSlotNum(std::move(other.staticPucchSlotNum)),
         duplicateConfigAllCells(std::move(other.duplicateConfigAllCells)),
-        cplane_processing_dl_batch_size(other.cplane_processing_dl_batch_size),
-        cplane_processing_ul_batch_size(other.cplane_processing_ul_batch_size),
+        num_dl_cplane_workers(other.num_dl_cplane_workers),
+        num_ul_cplane_workers(other.num_ul_cplane_workers),
         cplane_max_num_dl_batches(other.cplane_max_num_dl_batches)
         {}
 

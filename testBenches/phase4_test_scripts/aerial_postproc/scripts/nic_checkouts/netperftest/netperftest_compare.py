@@ -16,17 +16,63 @@
 # limitations under the License.
 
 import argparse
+import html
 import pandas as pd
 import numpy as np
 import os
 from bokeh.io import output_file, save, show
 from bokeh.plotting import figure
 from bokeh.layouts import row, column
-from bokeh.models import HoverTool, ColumnDataSource
+from bokeh.models import HoverTool, ColumnDataSource, Div, Plot, Tabs
 from bokeh.palettes import Category10, Category20
 
 #Note - goal was to make netperftest_compare standalone, so copying comparison_legend, ccdf_comparison, and color_select into this file
 # from aerial_postproc.logplot import comparison_legend, ccdf_comparison
+
+#Re-expose plot titles as searchable HTML text.
+#Bokeh 3 always paints Figure.title on the canvas, out of reach of the browser's
+#find (Ctrl+F). Walk a finished layout and move each plot's title into a Div
+#above it, restoring both the text and its position in the document. Call once
+#on the root layout, immediately before save()/show().
+def add_html_titles(root, keep_canvas_title=False):
+    visited = set()
+
+    def walk(obj):
+        if obj is None or id(obj) in visited:
+            return obj
+        visited.add(id(obj))
+
+        if isinstance(obj, Plot):
+            title = getattr(obj, 'title', None)
+            text = getattr(title, 'text', None)
+            if not text:
+                return obj
+            div = Div(text='<b>%s</b>' % html.escape(text),
+                      styles={'font-size': title.text_font_size or '13px'})
+            if not keep_canvas_title:
+                obj.title = None      #the Div is the title now; do not draw it twice
+            col = column(div, obj)
+            #A caller that hides a plot (perfplotter stacks one figure per table row
+            #and toggles .visible from JS) must hide its title with it.
+            col.visible = obj.visible
+            obj.js_link('visible', col, 'visible')
+            return col
+
+        if isinstance(obj, Tabs):
+            for panel in obj.tabs:
+                panel.child = walk(panel.child)
+            return obj
+
+        children = getattr(obj, 'children', None)
+        if isinstance(children, list):
+            #GridBox children are (child, row, col[, rowspan, colspan]) tuples.
+            obj.children = [
+                (walk(c[0]),) + tuple(c[1:]) if isinstance(c, tuple) else walk(c)
+                for c in children
+            ]
+        return obj
+
+    return walk(root)
 
 
 def color_select(current_index,num_colors=10):
@@ -74,7 +120,7 @@ def threshold_legend(height=50,width=400,color_list=None):
 
     fig = figure(height=height,width=width)
     fig.rect(x=[box_width//2],y=[box_height//2],width=[box_width],height=[box_height],color='white')
-    fig.circle(x=[box_width//8],y=[box_height//2],color='black',size=6)
+    fig.scatter(x=[box_width//8],y=[box_height//2],color='black',size=6)
     fig.line(x=[box_width//8,box_width//8],y=[(box_height//2)+(box_height//4),(box_height//2)-(box_height//4)],color='black',line_dash='dashed')
     fig.text(text=['Thresholds'],x=[box_width/2],y=[box_height//2],text_font_size='16pt',text_align='center',text_baseline='middle')
 
@@ -141,7 +187,7 @@ def add_thresholds(fig,threshold_data,prefix):
             probability = float(key.lstrip(prefix))/100.0
             yy = 1.0 - probability
             xx = val
-            fig.circle(x=[xx],y=[yy],color='black',size=6)
+            fig.scatter(x=[xx],y=[yy],color='black',size=6)
 
             #Add vertical line denoting this as a threshold
             # ccdf_fig1.line(x=[xx,xx],y=[yy-line_height_decades*yy,yy+line_height_decades*yy],color='black')
@@ -250,12 +296,13 @@ def main(args):
         out_filename = args.out_filename
     else:
         out_filename = "result.html"
+    final_layout = add_html_titles(column(fig_list))
     output_file(filename=out_filename, title=os.path.split(__file__)[1])
     print("Writing output to %s"%out_filename)
     if(args.out_filename):
-        save(column(fig_list))
+        save(final_layout)
     else:
-        show(column(fig_list))
+        show(final_layout)
 
 
 if __name__ == "__main__":

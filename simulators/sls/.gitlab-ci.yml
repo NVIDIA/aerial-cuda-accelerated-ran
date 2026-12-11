@@ -1,0 +1,282 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "push"
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+stages:
+  - lint
+  - test
+  - deploy
+
+variables:
+  UV_CACHE_DIR: ".uv-cache"
+  UV_PYTHON_INSTALL_DIR: ".uv-python"
+  UV_LINK_MODE: "copy"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  # Branch that gets docs published to GitLab Pages.
+  PAGES_BRANCH: "main"
+  # MR previews are unlisted public sites; production publication remains separate.
+  FERN_PREVIEWS_ENABLED: "true"
+  FERN_PUBLISH_ENABLED: "false"
+
+.docs-changes:
+  rules:
+    - changes: &docs_changes
+        - LICENSE.txt
+        - README.md
+        - THIRD_PARTY_NOTICES.md
+        - docs/**/*
+        - src/aerial_sls/**/*
+        - params.toml
+        - mkdocs.yml
+        - fern/**/*
+        - pyproject.toml
+        - uv.lock
+        - .gitlab-ci.yml
+
+.fern-cli:
+  image: node:22
+  resource_group: fern-hosted
+  before_script:
+    - npm install -g "fern-api@$(node -p "JSON.parse(require('fs').readFileSync('fern/fern.config.json')).version")"
+
+default:
+  image: ghcr.io/astral-sh/uv:debian-slim
+  cache: []
+
+ruff:
+  stage: lint
+  script:
+    - uv sync --locked --only-group lint
+    - uv run --no-sync ruff check .
+    - uv run --no-sync ruff format --check .
+
+typecheck:
+  stage: lint
+  before_script:
+    - uv sync --locked --no-default-groups --group lint --group test
+  script:
+    - uv run --no-sync ty check
+
+complexity:
+  stage: lint
+  allow_failure: true
+  script:
+    - uv sync --locked --only-group complexity
+    - uv run --no-sync complexipy --output-format gitlab --output complexity-production.json
+  artifacts:
+    when: always
+    paths:
+      - complexity-production.json
+    reports:
+      codequality: complexity-production.json
+    expire_in: 7 days
+
+pytest:
+  stage: test
+  before_script:
+    - uv sync --locked --no-default-groups --group test
+  script:
+    - uv run --no-sync pytest -m "not slow"
+
+docs-pages-build:
+  stage: deploy
+  before_script:
+    - uv sync --locked --only-group docs
+  script:
+    - uv run --no-sync mkdocs build --strict --site-dir public
+    - cp LICENSE.txt README.md THIRD_PARTY_NOTICES.md public/
+  artifacts:
+    paths:
+      - public
+    expire_in: 7 days
+  rules:
+    - if: $CI_COMMIT_BRANCH == $PAGES_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+pages:
+  stage: deploy
+  needs:
+    - job: docs-pages-build
+      artifacts: true
+  script:
+    - test -f public/index.html
+    - test -f public/LICENSE.txt
+    - test -f public/README.md
+    - test -f public/THIRD_PARTY_NOTICES.md
+    - echo "Publishing to GitLab Pages"
+  artifacts:
+    paths:
+      - public
+  rules:
+    - if: $CI_COMMIT_BRANCH == $PAGES_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+docs-preview:
+  stage: deploy
+  before_script:
+    - uv sync --locked --only-group docs
+  variables:
+    PAGES_PREFIX: "mr-$CI_MERGE_REQUEST_IID"
+  script:
+    - uv run --no-sync mkdocs build --strict --site-dir public
+    - cp LICENSE.txt README.md THIRD_PARTY_NOTICES.md public/
+    - test -f public/index.html
+  pages:
+    path_prefix: "$PAGES_PREFIX"
+    expire_in: 1 week
+  artifacts:
+    paths:
+      - public
+    expire_in: 1 week
+  environment:
+    name: "docs-preview/mr-$CI_MERGE_REQUEST_IID"
+    url: "${CI_PAGES_URL}/${PAGES_PREFIX}"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *docs_changes
+
+fern-export:
+  stage: test
+  before_script:
+    - uv sync --locked --only-group docs
+  script:
+    - |
+      if [ -n "${FERN_TOKEN:-}" ]; then
+        uv run --no-sync python fern/scripts/prepare_fern.py --resolve-theme
+      else
+        uv run --no-sync python fern/scripts/prepare_fern.py
+      fi
+  artifacts:
+    paths:
+      - fern/docs.yml
+      - fern/generated/
+    expire_in: 1 week
+    access: developer
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *docs_changes
+
+fern-check:
+  extends: .fern-cli
+  stage: test
+  needs:
+    - job: fern-export
+      artifacts: true
+  script:
+    - node --test fern/tests/*.test.mjs
+    - fern check --warnings
+    - fern docs md check
+    - fern docs broken-links --strict
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *docs_changes
+
+fern-preview:
+  extends: .fern-cli
+  stage: deploy
+  needs:
+    - job: fern-export
+      artifacts: true
+    - job: fern-check
+  script:
+    - node fern/scripts/fern_ci.mjs preview
+  environment:
+    name: review/aerial-sls/$CI_MERGE_REQUEST_IID
+    url: $DOCS_PREVIEW_URL
+    deployment_tier: development
+    on_stop: fern-preview-stop
+    auto_stop_in: 1 week
+  artifacts:
+    paths:
+      - fern-preview.env
+      - fern/fern.config.json
+      - fern/scripts/fern_ci.mjs
+    reports:
+      dotenv: fern-preview.env
+    expire_in: 2 weeks
+  rules:
+    - if: '$FERN_PREVIEWS_ENABLED == "true" && $FERN_TOKEN && $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID'
+
+fern-auth:
+  extends: .fern-cli
+  stage: test
+  needs: []
+  script:
+    - node fern/scripts/fern_ci.mjs auth
+  rules:
+    - if: '$FERN_TOKEN && $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID'
+
+fern-preview-stop:
+  extends: .fern-cli
+  stage: deploy
+  variables:
+    GIT_STRATEGY: none
+  needs:
+    - job: fern-preview
+      artifacts: true
+  script:
+    - node fern/scripts/fern_ci.mjs stop
+  environment:
+    name: review/aerial-sls/$CI_MERGE_REQUEST_IID
+    action: stop
+  rules:
+    - if: '$FERN_PREVIEWS_ENABLED == "true" && $FERN_TOKEN && $CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_PROJECT_ID == $CI_PROJECT_ID'
+      when: manual
+      allow_failure: true
+
+fern-publish:
+  extends: .fern-cli
+  stage: deploy
+  interruptible: false
+  needs:
+    - job: fern-export
+      artifacts: true
+    - job: fern-check
+  script:
+    - fern generate --docs
+  rules:
+    - if: '$FERN_PUBLISH_ENABLED == "true" && $FERN_TOKEN && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      changes: *docs_changes
+
+fern-cleanup:
+  extends: .fern-cli
+  stage: deploy
+  interruptible: false
+  needs:
+    - job: fern-publish
+      optional: true
+  script:
+    - node fern/scripts/fern_ci.mjs cleanup
+  rules:
+    - if: '$FERN_PREVIEWS_ENABLED == "true" && $FERN_TOKEN && $REPO_TOKEN && $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+fern-cleanup-closed:
+  extends: .fern-cli
+  stage: deploy
+  interruptible: false
+  needs: []
+  script:
+    - node fern/scripts/fern_ci.mjs sweep
+  rules:
+    - if: '$FERN_PREVIEWS_ENABLED == "true" && $FERN_TOKEN && $REPO_TOKEN && $CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: true

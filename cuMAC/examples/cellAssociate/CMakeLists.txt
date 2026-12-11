@@ -20,4 +20,5 @@ target_link_libraries(cellAssociateTest PRIVATE cumac ${HDF5_CXX_LIBRARIES} chan
 
 enable_testing()
 add_test(NAME cellAssociateTest COMMAND cellAssociateTest)
+set_tests_properties(cellAssociateTest PROPERTIES LABELS requires-gpu)
 set_property(TEST cellAssociateTest PROPERTY -R "Success: CPU and GPU scheduling solutions match")

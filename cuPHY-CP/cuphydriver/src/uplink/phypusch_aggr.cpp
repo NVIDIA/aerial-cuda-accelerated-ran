@@ -19,6 +19,9 @@
 
 #include "phypusch_aggr.hpp"
 #include "cuda_driver_utils/cuda_driver_utils.hpp"
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <numeric>
 #include <span>
 #include "cuphydriver_api.hpp"
@@ -27,12 +30,24 @@
 #include "exceptions.hpp"
 #include "cuda_events.hpp"
 #include "cuphyoam.hpp"
+#include "ul_pcap_capture_thread.hpp"
 #include "cuphy.h"
+#include "pusch_ulpi_split.hpp"
+#include "ulpia_st9_rx.hpp"
+#include "ulpia_meas_conv.hpp"
+
+static_assert(nv::kNrTonesPerPrb == CUPHY_N_TONES_PER_PRB);
+static_assert(nv::kNrOfdmSymbolsPerSlot == OFDM_SYMBOLS_PER_SLOT);
+static_assert(nv::kMaxDmrsSymbols == N_MAX_DMRS_SYMS);
+static_assert(nv::kMaxDmrsSymbols == MAX_N_DMRSSYMS_SUPPORTED);
 
 // #define PUSCH_INPUT_BUFFER_DEBUG
 // #define PUSCH_H5DUMP
 
 void printParametersAggr(PhyDriverCtx* pdctx, const cuphyPuschCellGrpDynPrm_t* l2);
+
+
+
 
 PhyPuschAggr::PhyPuschAggr(
     phydriver_handle _pdh,
@@ -172,6 +187,7 @@ PhyPuschAggr::PhyPuschAggr(
         DataOut.totNumPayloadBytes     = totNumTbByte;
         DataOut.nPerCellTbDests        = 0;
         memset(DataOut.pPerCellTbPayloads, 0, sizeof(DataOut.pPerCellTbPayloads));
+        DataOut.packTbPayloadsToFapi   = 0;
         DataOut.pTaEsts                = bTaEst.addr();
         DataOut.pRsrp                  = bRsrp.addr();
         DataOut.pRssi                  = bRssi.addr();
@@ -249,13 +265,31 @@ PhyPuschAggr::PhyPuschAggr(
     // Data IN
     // Antenna dimension comes from runtime UL eAxC count.
     const int pusch_rx_ap_dim = static_cast<int>(pdctx->getMaxUlAntennaPorts());
+    nv::PuschUlpiaIqGeom const iq_ulpia = nv::pusch_ulpia_iq_geom(
+        static_cast<int>(ORAN_MAX_PRB),
+        static_cast<int>(MAX_ULPI_LAYERS));
+    nv::PuschUlpiaReeInvGeom const ree_ulpia = nv::pusch_ulpia_reeinv_geom(
+        static_cast<int>(ORAN_MAX_PRB),
+        static_cast<int>(MAX_ULPI_LAYERS),
+        nv::kMaxDmrsSymbols);
     for(int idx = 0; idx < UL_MAX_CELLS_PER_SLOT; idx++)
     {
         pusch_data_rx_desc[idx] = {CUPHY_C_16F, static_cast<int>(ORAN_MAX_PRB * CUPHY_N_TONES_PER_PRB), static_cast<int>(OFDM_SYMBOLS_PER_SLOT), pusch_rx_ap_dim, cuphy::tensor_flags::align_tight};
 
         DataIn.pTDataRx[idx].desc = pusch_data_rx_desc[idx].handle();
         DataIn.pTDataRx[idx].pAddr = nullptr;
+
+        pusch_ulpia_x_desc[idx] = {CUPHY_C_16F, iq_ulpia.n_freq, iq_ulpia.n_sym, iq_ulpia.n_layers, cuphy::tensor_flags::align_tight};
+        tPrmX_ULPIA[idx].desc  = pusch_ulpia_x_desc[idx].handle();
+        tPrmX_ULPIA[idx].pAddr = nullptr;
+
+        pusch_ulpia_reeinv_desc[idx] = {CUPHY_R_32F, ree_ulpia.n_sc, ree_ulpia.n_layers, ree_ulpia.n_prb, ree_ulpia.n_h, cuphy::tensor_flags::align_tight};
+        tPrmReeInv_ULPIA[idx].desc  = pusch_ulpia_reeinv_desc[idx].handle();
+        tPrmReeInv_ULPIA[idx].pAddr = nullptr;
     }
+    DataIn.pTX_ULPIA      = nullptr;
+    DataIn.pTReeInv_ULPIA = nullptr;
+    DataIn.pNoiseVarForDtx_ULPIA = nullptr;
     dyn_params.pDataIn = &DataIn;
 
     // Data OUT
@@ -452,7 +486,8 @@ void PhyPuschAggr::tvStatPrms(const char* tv_h5, int cell_idx)
     static_params.enableEarlyHarq         = pdctx->getPuschEarlyHarqEn();
     static_params.enableDeviceGraphLaunch = pdctx->getPuschDeviceGraphLaunchEn();
     static_params.enableBatchedMemcpy     = pdctx->getUseBatchedMemcpy();
-    static_params.openRanFunctionalSplitOption = PUSCH_7_2_A;
+    static_params.tbPayloadD2hPaceChunkBytes = pdctx->getPuschTbD2hPaceChunkBytes();
+    static_params.tbPayloadD2hPaceGapNs      = pdctx->getPuschTbD2hPaceGapNs();
     static_params.kernelSelOption              = PUSCH_ALL;
     static_params.uciKernelSelOption           = PUSCH_UCI_ALL;
      
@@ -474,6 +509,105 @@ void PhyPuschAggr::tvStatPrms(const char* tv_h5, int cell_idx)
     
     static_params.nMaxLdpcHetConfigs  = pdctx->getPuschMaxNumLdpcHetConfigs();
     static_params.nMaxTbPerNode       = pdctx->getPuschMaxNumTbPerNode();
+
+    // Component tests load these tables from the PUSCH TV. Phase-4 only opens cuPhyChEstCoeffs.h5,
+    // which carries the same RKHS datasets. Leaving pPuschRkhsPrms null faults puschRxChEst::init.
+    if(static_params.chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_RKHS)
+    {
+        cuphy::cuphyHDF5_struct rkhsPrmsCfg = cuphy::get_HDF5_struct(fInput, "rkhsPrms");
+        puschRkhsPrms.nZpSizes              = rkhsPrmsCfg.get_value_as<uint8_t>("nZpSizes");
+        puschRkhsPrms.nPrbSizes             = rkhsPrmsCfg.get_value_as<uint16_t>("nPrbSizes");
+        if(puschRkhsPrms.nPrbSizes == 0 || puschRkhsPrms.nPrbSizes > MAX_N_PRBS_SUPPORTED ||
+           puschRkhsPrms.nZpSizes == 0 || puschRkhsPrms.nZpSizes > NUM_RKHS_ZP)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Invalid RKHS table sizes nPrbSizes={} nZpSizes={}", puschRkhsPrms.nPrbSizes, puschRkhsPrms.nZpSizes);
+            PHYDRIVER_THROW_EXCEPTIONS(-1, "Invalid RKHS table sizes");
+        }
+
+        hdf5hpp::hdf5_dataset prbPrmsRkhsDset = fInput.open_dataset("prbRksPrms");
+        cpuBufferRkhsPrbPrms                  = std::move(cuphy::buffer<rkhsPrbPrms_t, cuphy::pinned_alloc>(puschRkhsPrms.nPrbSizes));
+        puschRkhsPrms.pPerPrbRkhsPrms         = cpuBufferRkhsPrbPrms.addr();
+
+        auto loadRkhsTensor = [&](const std::string& name, cuphyDataType_t type) {
+            cuphy::tensor_device tensor = cuphy::tensor_from_dataset(fInput.open_dataset(name.c_str()), type, cuphy::tensor_flags::align_tight, s_channel);
+            mf.addGpuRegularSize(tensor.desc().get_size_in_bytes());
+            return tensor;
+        };
+
+        rkhsCorrHalf.reserve(puschRkhsPrms.nPrbSizes);
+        rkhsEigVecCob.reserve(puschRkhsPrms.nPrbSizes);
+        rkhsCorr.reserve(puschRkhsPrms.nPrbSizes);
+        rkhsEigVal.reserve(puschRkhsPrms.nPrbSizes);
+        rkhsInterpCob.reserve(puschRkhsPrms.nPrbSizes);
+
+        for(int i = 0; i < puschRkhsPrms.nPrbSizes; ++i)
+        {
+            cuphy::cuphyHDF5_struct prbRkhsPrmsStruct = cuphy::get_HDF5_struct_index(prbPrmsRkhsDset, i);
+            rkhsPrbPrms_t&          prbPrms           = puschRkhsPrms.pPerPrbRkhsPrms[i];
+            const std::string       idx               = std::to_string(i + 1);
+
+            prbPrms.zpIdx        = prbRkhsPrmsStruct.get_value_as<uint8_t>("zpIdx");
+            if(prbPrms.zpIdx >= puschRkhsPrms.nZpSizes)
+            {
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Invalid RKHS zpIdx={} nZpSizes={} prbIndex={}", static_cast<unsigned>(prbPrms.zpIdx), static_cast<unsigned>(puschRkhsPrms.nZpSizes), i);
+                PHYDRIVER_THROW_EXCEPTIONS(-1, "Invalid RKHS zpIdx");
+            }
+            prbPrms.sumEigValues = static_cast<__half>(prbRkhsPrmsStruct.get_value_as<float>("sumEigValues"));
+
+            rkhsCorrHalf.push_back(loadRkhsTensor("corr_half_nZpDmrsSc" + idx, CUPHY_C_16F));
+            prbPrms.corr_half_nZpDmrsSc.desc  = rkhsCorrHalf.back().desc().handle();
+            prbPrms.corr_half_nZpDmrsSc.pAddr = rkhsCorrHalf.back().addr();
+
+            rkhsEigVecCob.push_back(loadRkhsTensor("eigVecCob" + idx, CUPHY_R_16F));
+            prbPrms.eigVecCob.desc  = rkhsEigVecCob.back().desc().handle();
+            prbPrms.eigVecCob.pAddr = rkhsEigVecCob.back().addr();
+
+            rkhsCorr.push_back(loadRkhsTensor("corr" + idx, CUPHY_C_16F));
+            prbPrms.corr.desc  = rkhsCorr.back().desc().handle();
+            prbPrms.corr.pAddr = rkhsCorr.back().addr();
+
+            rkhsEigVal.push_back(loadRkhsTensor("eigVal" + idx, CUPHY_R_16F));
+            prbPrms.eigVal.desc  = rkhsEigVal.back().desc().handle();
+            prbPrms.eigVal.pAddr = rkhsEigVal.back().addr();
+
+            rkhsInterpCob.push_back(loadRkhsTensor("interpCob" + idx, CUPHY_R_16F));
+            prbPrms.interpCob.desc  = rkhsInterpCob.back().desc().handle();
+            prbPrms.interpCob.pAddr = rkhsInterpCob.back().addr();
+        }
+
+        cpuBufferRkhsZpPrms          = std::move(cuphy::buffer<rkhsZpPrms_t, cuphy::pinned_alloc>(puschRkhsPrms.nZpSizes));
+        puschRkhsPrms.pPerZpRkhsPrms = cpuBufferRkhsZpPrms.addr();
+        rkhsZpInterpVec.reserve(puschRkhsPrms.nZpSizes);
+        rkhsZpDmrsScEigenVec.reserve(puschRkhsPrms.nZpSizes);
+        rkhsSecondStageTwiddle.reserve(puschRkhsPrms.nZpSizes);
+        rkhsSecondStageFourierPerm.reserve(puschRkhsPrms.nZpSizes);
+
+        for(int i = 0; i < puschRkhsPrms.nZpSizes; ++i)
+        {
+            rkhsZpPrms_t&     zpPrms = puschRkhsPrms.pPerZpRkhsPrms[i];
+            const std::string idx    = std::to_string(i);
+
+            rkhsZpInterpVec.push_back(loadRkhsTensor("zpInterpVec" + idx, CUPHY_R_16F));
+            zpPrms.zpInterpVec.desc  = rkhsZpInterpVec.back().desc().handle();
+            zpPrms.zpInterpVec.pAddr = rkhsZpInterpVec.back().addr();
+
+            rkhsZpDmrsScEigenVec.push_back(loadRkhsTensor("zpDmrsScEigenVec" + idx, CUPHY_R_16F));
+            zpPrms.zpDmrsScEigenVec.desc  = rkhsZpDmrsScEigenVec.back().desc().handle();
+            zpPrms.zpDmrsScEigenVec.pAddr = rkhsZpDmrsScEigenVec.back().addr();
+
+            rkhsSecondStageTwiddle.push_back(loadRkhsTensor("zpSecondStageTwiddleFactors" + idx, CUPHY_C_16F));
+            zpPrms.secondStageTwiddleFactors.desc  = rkhsSecondStageTwiddle.back().desc().handle();
+            zpPrms.secondStageTwiddleFactors.pAddr = rkhsSecondStageTwiddle.back().addr();
+
+            rkhsSecondStageFourierPerm.push_back(loadRkhsTensor("zpSecondStageFourierPerm" + idx, CUPHY_R_8U));
+            zpPrms.secondStageFourierPerm.desc  = rkhsSecondStageFourierPerm.back().desc().handle();
+            zpPrms.secondStageFourierPerm.pAddr = rkhsSecondStageFourierPerm.back().addr();
+        }
+
+        static_params.pPuschRkhsPrms = &puschRkhsPrms;
+        NVLOGC_FMT(TAG, "Loaded PUSCH RKHS parameters nPrbSizes={} nZpSizes={}", puschRkhsPrms.nPrbSizes, puschRkhsPrms.nZpSizes);
+    }
+
     NVLOGC_FMT(TAG, "{}: PUSCH enableDeviceGraphLaunch={} enableCsiP2Fapiv3 = {} nMaxLdpcHetConfigs = {}", __func__, static_params.enableDeviceGraphLaunch, static_params.enableCsiP2Fapiv3, static_params.nMaxLdpcHetConfigs);
     /********************************************************/
     //For the first scheduler kernel (pre-early-HARQ) set timeout to 1100us which is >= 400us before T0 (which is PUSCH UL worker start) + 640us after T0 (~440us for symbol-3 arrival + 200us for reorder latency).
@@ -519,6 +653,8 @@ int PhyPuschAggr::createPhyObj()
 
     size_t mapOffset = 0, mapParamsOffset = 0;
 
+    bool any_ulpi_e = false;
+
     for(uint32_t i = 0; i < cellCount; i++)
     {
         auto& cell_ptr = cell_list[i];
@@ -527,6 +663,12 @@ int PhyPuschAggr::createPhyObj()
         // Add only active cells here
         if(tmp_cell_id == DEFAULT_PHY_CELL_ID)
             continue;
+
+        // createPhyObj runs on every cell add; already-pushed cells skip below.
+        if (cell_ptr->get_ulpi_flags() == ULPI_FLAGS_ENABLED)
+        {
+            any_ulpi_e = true;
+        }
 
         if(static_params_cell.size() > 0)
         {
@@ -572,6 +714,7 @@ int PhyPuschAggr::createPhyObj()
         mapParamsOffset += CUPHY_MAX_NUM_CSI2_SIZE_MAPS_PER_CELL;
 #else 
         lastCell.pCsi2MapBuffer = nullptr;
+        lastCell.csi2MapBufferSize = 0;
         lastCell.pCsi2MapPrm = nullptr;
 #endif
 
@@ -620,6 +763,18 @@ int PhyPuschAggr::createPhyObj()
     static_params.pSymRxStatus                        = (uint32_t*)sym_ord_done_sig_arr->addrd();
     static_params.puschrxChestFactorySettingsFilename = pdctx->getPuschrxChestFactorySettingsFilename().c_str();
 
+    if (!static_params_cell.empty())
+    {
+        static_params.openRanFunctionalSplitOption =
+            any_ulpi_e ? PUSCH_ULPIA : PUSCH_7_2_A;
+        if (!any_ulpi_e)
+        {
+            DataIn.pTX_ULPIA      = nullptr;
+            DataIn.pTReeInv_ULPIA = nullptr;
+            DataIn.pNoiseVarForDtx_ULPIA = nullptr;
+        }
+    }
+
     /*
      * Create cuPHY object only if the desired number of cells
      * has been activated into cuphydriver.
@@ -627,7 +782,9 @@ int PhyPuschAggr::createPhyObj()
     if((int)static_params_cell.size() == (int)pdctx->getCellGroupNum())
     {
 #ifdef PUSCH_H5DUMP
-        std::string dbg_output_file = std::string("PUSCH_Debug") + std::to_string(id) + std::string(".h5");
+        // /tmp, not the CWD: the controller runs from /opt/nvidia/cuBB, which is not writable
+        // by the container user, and H5Fcreate failing there throws out of l1_cell_create.
+        std::string dbg_output_file = std::string("/tmp/PUSCH_Debug") + std::to_string(id) + std::string(".h5");
         debugFileH.reset(new hdf5hpp::hdf5_file(hdf5hpp::hdf5_file::create(dbg_output_file.c_str())));
         static_params.pDbg->pOutFileName             = dbg_output_file.c_str();
 #else
@@ -643,6 +800,12 @@ int PhyPuschAggr::createPhyObj()
         static_params.pWorkCancelInfo   = bWorkCancelInfo.addr();
         static_params.workCancelMode    = static_cast<cuphyPuschWorkCancelMode_t>(pdctx->getPuschWorkCancelMode()); // there was a check in yamlparser.cpp
         NVLOGI_FMT(TAG, "PUSCH workCancelMode set to {}", +static_params.workCancelMode);
+
+        if (static_params.openRanFunctionalSplitOption == PUSCH_ULPIA)
+        {
+            DataIn.pTX_ULPIA      = tPrmX_ULPIA;
+            DataIn.pTReeInv_ULPIA = tPrmReeInv_ULPIA;
+        }
 
         cuphyStatus_t createStatus = cuphyCreatePuschRx(&puschRxHndl, &static_params, s_channel);
         std::string cuphy_ch_create_name = "cuphyCreatePuschRx";            
@@ -693,10 +856,212 @@ slot_command_api::pusch_params* PhyPuschAggr::getDynParams()
     return aggr_slot_params->cgcmd->pusch.get();
 }
 
+nv::PuschUlpiaSlotLayout PhyPuschAggr::puschUlpiaSlotLayoutForDynIdx(uint16_t cell_dyn_idx)
+{
+    nv::PuschUlpiaSlotLayout layout{.n_layers = 0, .n_dmrs_syms = 0, .st9_prbs = 0, .st10_ues = 0};
+    const slot_command_api::pusch_params* pparms = getDynParams();
+    if(pparms != nullptr)
+    {
+        std::array<ulpia_st9_range, slot_command_api::MAX_PUSCH_UE_GROUPS> st9_ranges{};
+        uint32_t n_st9_ranges = 0;
+        const uint16_t n_grps = std::min<uint16_t>(
+            pparms->cell_grp_info.nUeGrps,
+            static_cast<uint16_t>(slot_command_api::MAX_PUSCH_UE_GROUPS));
+        for(uint16_t g = 0; g < n_grps; g++)
+        {
+            const auto& grp = pparms->ue_grp_info[g];
+            if(grp.pCellPrm == nullptr || grp.pCellPrm->cellPrmDynIdx != cell_dyn_idx)
+            {
+                continue;
+            }
+            layout.n_dmrs_syms = std::max<uint32_t>(
+                layout.n_dmrs_syms, static_cast<uint32_t>(__builtin_popcount(grp.dmrsSymLocBmsk)));
+            const uint16_t n_ues = std::min<uint16_t>(
+                grp.nUes, static_cast<uint16_t>(slot_command_api::MAX_PUSCH_UE_PER_TTI));
+            const ulpia_st9_range range = puschUlpiaGroupSt9Range(*pparms, g);
+            layout.n_layers = std::max<uint32_t>(layout.n_layers, range.n_layers);
+            layout.st10_ues += n_ues;
+            st9_ranges[n_st9_ranges++] = range;
+        }
+        layout.st9_prbs = ulpia_st9_expected_prbs(st9_ranges.data(), n_st9_ranges);
+    }
+    // Fall back to the maxima rather than emitting a zero-extent tensor when the slot
+    // command is not populated: a zero dim would be worse than over-description.
+    if(layout.n_layers == 0)    { layout.n_layers    = MAX_ULPI_LAYERS; }
+    if(layout.n_dmrs_syms == 0) { layout.n_dmrs_syms = nv::kMaxDmrsSymbols; }
+    return layout;
+}
+
+ulpia_st9_range PhyPuschAggr::puschUlpiaGroupSt9Range(const slot_command_api::pusch_params& params, uint16_t grp_idx)
+{
+    const auto& grp        = params.ue_grp_info[grp_idx];
+    uint32_t    grp_layers = 0;
+    const uint16_t n_ues = std::min<uint16_t>(grp.nUes, static_cast<uint16_t>(slot_command_api::MAX_PUSCH_UE_PER_TTI));
+    for(uint16_t u = 0; u < n_ues && grp.pUePrmIdxs != nullptr; u++)
+    {
+        const uint16_t ue_idx = grp.pUePrmIdxs[u];
+        if(ue_idx < slot_command_api::MAX_PUSCH_UE_PER_TTI)
+        {
+            grp_layers += params.ue_info[ue_idx].nUeLayers;
+        }
+    }
+    // The O-DU numbers a UE group's ports from 1 across all its UEs, and cuPHY demaps the sum of the
+    // group's UE layers, so a group covers layers 0 to grp_layers - 1 on its PRBs.
+    return ulpia_st9_range{.start_prb  = grp.startPrb,
+                           .num_prb    = grp.nPrb,
+                           .n_layers   = static_cast<uint8_t>(grp_layers),
+                           .ue_grp_idx = grp_idx};
+}
+
+uint32_t PhyPuschAggr::getPuschUlpiaSt9Ranges(uint16_t phyCellId, std::span<ulpia_st9_range> ranges)
+{
+    const slot_command_api::pusch_params* pparms       = getDynParams();
+    const std::optional<uint16_t>         cell_dyn_idx = puschUlpiaCellDynIdx(phyCellId);
+    if(pparms == nullptr || !cell_dyn_idx.has_value())
+    {
+        return 0;
+    }
+    const uint16_t n_grps = std::min<uint16_t>(pparms->cell_grp_info.nUeGrps,
+                                               static_cast<uint16_t>(slot_command_api::MAX_PUSCH_UE_GROUPS));
+    uint32_t n_ranges = 0;
+    for(uint16_t g = 0; g < n_grps && n_ranges < ranges.size(); g++)
+    {
+        const auto& grp = pparms->ue_grp_info[g];
+        if(grp.pCellPrm != nullptr && grp.pCellPrm->cellPrmDynIdx == *cell_dyn_idx)
+        {
+            ranges[n_ranges++] = puschUlpiaGroupSt9Range(*pparms, g);
+        }
+    }
+    return n_ranges;
+}
+
+uint32_t PhyPuschAggr::getPuschUlpiaExpectedUplanePrbs(uint16_t phyCellId)
+{
+    const slot_command_api::pusch_params* pparms       = getDynParams();
+    const std::optional<uint16_t>         cell_dyn_idx = puschUlpiaCellDynIdx(phyCellId);
+    if(pparms == nullptr || !cell_dyn_idx.has_value())
+    {
+        return 0;
+    }
+    const uint16_t n_grps = std::min<uint16_t>(pparms->cell_grp_info.nUeGrps,
+                                               static_cast<uint16_t>(slot_command_api::MAX_PUSCH_UE_GROUPS));
+    std::array<nv::PuschUlpiaUplaneGroup, slot_command_api::MAX_PUSCH_UE_GROUPS> groups{};
+    uint32_t n_groups = 0;
+    for(uint16_t g = 0; g < n_grps; g++)
+    {
+        const auto& grp = pparms->ue_grp_info[g];
+        if(grp.pCellPrm != nullptr && grp.pCellPrm->cellPrmDynIdx == *cell_dyn_idx)
+        {
+            groups[n_groups++] = nv::PuschUlpiaUplaneGroup{
+                .n_prb    = grp.nPrb,
+                .n_sym    = grp.nPuschSym,
+                .n_layers = puschUlpiaGroupSt9Range(*pparms, g).n_layers};
+        }
+    }
+    return nv::pusch_ulpia_expected_uplane_prbs(std::span<const nv::PuschUlpiaUplaneGroup>(groups.data(), n_groups));
+}
+
+std::optional<uint16_t> PhyPuschAggr::puschUlpiaCellDynIdx(uint16_t phyCellId)
+{
+    const slot_command_api::pusch_params* pparms = getDynParams();
+    if(pparms != nullptr)
+    {
+        // Same cell lookup as setup(): the cuPHY dynamic index of the cell's slot-command entry.
+        for(uint32_t dyn_idx = 0; dyn_idx < pparms->cell_grp_info.nCells; dyn_idx++)
+        {
+            const auto& cell_prm = pparms->cell_grp_info.pCellPrms[dyn_idx];
+            if(cell_prm.cellPrmStatIdx < static_params_cell.size() &&
+               static_params_cell[cell_prm.cellPrmStatIdx].phyCellId == phyCellId)
+            {
+                return cell_prm.cellPrmDynIdx;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+nv::PuschUlpiaSlotLayout PhyPuschAggr::getPuschUlpiaSlotLayout(uint16_t phyCellId)
+{
+    return puschUlpiaSlotLayoutForDynIdx(puschUlpiaCellDynIdx(phyCellId).value_or(UINT16_MAX));
+}
+
+void PhyPuschAggr::fillUlpiaMeasurements(const Cell& cell, const ulpia_st10_ue_meas* records,
+                                         const float* noise_var_grp)
+{
+    const slot_command_api::pusch_params* pparms = getDynParams();
+    const std::optional<uint16_t> cell_dyn_idx  = puschUlpiaCellDynIdx(cell.getPhyId());
+    if(pparms == nullptr || !cell_dyn_idx.has_value())
+    {
+        return;
+    }
+    const ulpia_meas_cell meas_cell{.cell_dyn_idx           = *cell_dyn_idx,
+                                    .mu                     = cell.getMu(),
+                                    .num_rx_ant             = cell.getRxAnt(),
+                                    .ul_gain_calibration_db = cell.getUlGainCalibration()};
+    const ulpia_pusch_meas_out out{.ta_us    = bTaEst.addr(),
+                                   .cfo_hz   = bCfo.addr(),
+                                   .rsrp_db  = bRsrp.addr(),
+                                   .rssi_db  = bRssi.addr(),
+                                   .num_ta   = static_cast<uint32_t>(bTaEst.size()),
+                                   .num_cfo  = static_cast<uint32_t>(bCfo.size()),
+                                   .num_rsrp = static_cast<uint32_t>(bRsrp.size()),
+                                   .num_rssi = static_cast<uint32_t>(bRssi.size())};
+    // TA, CFO, RSRP and RSSI come from ST10 only: a cell without ST10 keeps its buffers as they are.
+    if(cell.isUlpiaSt10DecodeEnabled())
+    {
+        // The records are GPU memory that the host maps, where each read is a PCIe read: copy the
+        // cell's records in one block instead of reading them field by field.
+        std::array<ulpia_st10_ue_meas, ULPIA_ST10_MAX_UES> local_records{};
+        const ulpia_st10_ue_meas* cell_records = nullptr;
+        if(records != nullptr)
+        {
+            const uint32_t n_records = std::min(ulpia_cell_num_ues(*pparms, *cell_dyn_idx), ULPIA_ST10_MAX_UES);
+            std::memcpy(local_records.data(), records, n_records * sizeof(ulpia_st10_ue_meas));
+            cell_records = local_records.data();
+        }
+        const uint32_t n_ues = ulpia_fill_pusch_meas(*pparms, meas_cell, cell_records, out);
+        NVLOGD_FMT(TAG, "[ULPI-A] Cell {} PUSCH measurements from ST10 for {} UEs{}", cell.getPhyId(), n_ues,
+                   (records == nullptr) ? " (no records: defaults)" : "");
+    }
+
+    // Post-EQ noise from ST9, which cuPHY does not compute on ULPI-A either. The L2 adapter reports this
+    // buffer as the PE noise (pNoiseVarPostEq, or pNoiseVarPreEq with pusch_sinr 2). The values are
+    // GPU memory that the host maps, where each read is a PCIe read: copy the span of the cell's UE
+    // groups in one block.
+    std::array<float, slot_command_api::MAX_PUSCH_UE_GROUPS> local_noise{};
+    const float* cell_noise = nullptr;
+    if(noise_var_grp != nullptr)
+    {
+        uint32_t grp_lo = slot_command_api::MAX_PUSCH_UE_GROUPS;
+        uint32_t grp_hi = 0;
+        const uint32_t n_cg_ues = std::min<uint32_t>(pparms->cell_grp_info.nUes, slot_command_api::MAX_PUSCH_UE_PER_TTI);
+        for(uint32_t ue = 0; ue < n_cg_ues; ++ue)
+        {
+            const cuphyPuschUePrm_t& ue_prm = pparms->ue_info[ue];
+            if(ue_prm.pUeGrpPrm != nullptr && ue_prm.pUeGrpPrm->pCellPrm != nullptr &&
+               ue_prm.pUeGrpPrm->pCellPrm->cellPrmDynIdx == *cell_dyn_idx &&
+               ue_prm.ueGrpIdx < slot_command_api::MAX_PUSCH_UE_GROUPS)
+            {
+                grp_lo = std::min<uint32_t>(grp_lo, ue_prm.ueGrpIdx);
+                grp_hi = std::max<uint32_t>(grp_hi, ue_prm.ueGrpIdx);
+            }
+        }
+        if(grp_lo <= grp_hi)
+        {
+            std::memcpy(&local_noise[grp_lo], noise_var_grp + grp_lo, (grp_hi - grp_lo + 1U) * sizeof(float));
+        }
+        cell_noise = local_noise.data();
+    }
+    static_cast<void>(ulpia_fill_pusch_noise(*pparms, *cell_dyn_idx, cell_noise, bNoiseIntfVar.addr(),
+                                             static_cast<uint32_t>(bNoiseIntfVar.size())));
+}
+
 
 int PhyPuschAggr::setup(
     const std::vector<Cell *>& aggr_cell_list,
     const std::vector<ULInputBuffer *>& aggr_ulbuf_st1,
+    const std::vector<ULInputBuffer *>& aggr_ulbuf_tx_ulpia,
+    const std::vector<ULInputBuffer *>& aggr_ulbuf_reeinv,
     cudaStream_t phase1_stream,
     cudaStream_t phase2_stream
 )
@@ -709,10 +1074,28 @@ int PhyPuschAggr::setup(
 
     slot_command_api::pusch_params* pparms = getDynParams();
 
+    // Scheduled ULPI-A tensor extents, for the pTX_ULPIA / pTReeInv_ULPIA descriptors below.
+    //
+    // cuPHY's standalone harness builds these tensors with tensor_from_dataset(), so their dims
+    // are the scheduled ones (n_layers 4, n_h 2 for the ULMIX TVs) rather than the compile-time
+    // maxima. n_layers and n_h are *inner* axes of ReeInv, so describing the buffer with
+    // MAX_ULPI_LAYERS / kMaxDmrsSymbols changes cuPHY's address arithmetic relative to that
+    // reference. Allocation stays at the maxima; only the description shrinks.
+    // Per cell, not per cell group. These extents describe each cell's own pTX_ULPIA /
+    // pTReeInv_ULPIA, and copyTensorPrm2Info() copies the derived strides straight into
+    // tInfoDataEq for eqMmseSoftDemapULPIAKernel, so borrowing another cell's geometry reads
+    // the right buffer at the wrong addresses. Taking the max over every UE in the cell group
+    // and popcount(ue_grp_info[0]) was correct only while a slot carried a single cell.
+
     // Log Dyn API parameters default to 0
     dyn_params_dbg.enableApiLogging = 0;
     dyn_params.pDbg = &dyn_params_dbg;
     dyn_params.pCellGrpDynPrm = &pparms->cell_grp_info;
+    // ULPI-A: this slot's UCI DTX noise from the ULPI-A order kernel (setUlpiaNoiseVarGrp()), used once.
+    // Without it cuPHY keeps its own value.
+    DataIn.pNoiseVarForDtx_ULPIA =
+        (static_params.openRanFunctionalSplitOption == PUSCH_ULPIA) ? ulpia_noise_var_grp_d : nullptr;
+    ulpia_noise_var_grp_d = nullptr;
 
     if(aggr_cell_list.size() == 0)
         return -1;
@@ -737,6 +1120,9 @@ int PhyPuschAggr::setup(
             }
             if(count != -1)
             {
+                const nv::PuschUlpiaSlotLayout layout_ulpia = puschUlpiaSlotLayoutForDynIdx(static_cast<uint16_t>(count));
+                const uint32_t sched_layers_ulpia    = layout_ulpia.n_layers;
+                const uint32_t sched_dmrs_syms_ulpia = layout_ulpia.n_dmrs_syms;
                 DataIn.pTDataRx[count].pAddr = aggr_ulbuf_st1[idx]->getBufD();
                 // Match order-kernel IQ layout: (pusch_prb_stride * tones, symbols, nRxAnt)
                 pusch_data_rx_desc[count].set(
@@ -746,6 +1132,60 @@ int PhyPuschAggr::setup(
                     static_cast<int>(aggr_cell_list[idx]->getRxAnt()),
                     cuphy::tensor_flags::align_tight);
                 DataIn.pTDataRx[count].desc = pusch_data_rx_desc[count].handle();
+                if(DataIn.pTX_ULPIA != nullptr)
+                {
+                    DataIn.pTX_ULPIA[count].pAddr = nullptr;
+                    if(idx < static_cast<int>(aggr_ulbuf_tx_ulpia.size()) &&
+                       aggr_ulbuf_tx_ulpia[idx] != nullptr)
+                    {
+                        DataIn.pTX_ULPIA[count].pAddr = aggr_ulbuf_tx_ulpia[idx]->getBufD();
+                        // ORAN_MAX_PRB, not getPuschPrbStride(). This must equal the PRB count
+                        // the buffer was allocated with in Cell's ctor and the count cuPHY's own
+                        // standalone harness derives from the dataset (datasets.cpp builds
+                        // pTX_ULPIA via tensor_from_dataset("X_ULPIA_input_fp16"), whose frequency
+                        // axis is 273*12). The legacy antenna stride is 272, one PRB short, so
+                        // the last PRB of every symbol spills into the next symbol's slot.
+                        nv::PuschUlpiaIqGeom const iq = nv::pusch_ulpia_iq_geom(
+                            static_cast<int>(ORAN_MAX_PRB),
+                            static_cast<int>(sched_layers_ulpia));
+                        pusch_ulpia_x_desc[count].set(
+                            CUPHY_C_16F,
+                            iq.n_freq,
+                            iq.n_sym,
+                            iq.n_layers,
+                            cuphy::tensor_flags::align_tight);
+                        DataIn.pTX_ULPIA[count].desc = pusch_ulpia_x_desc[count].handle();
+                        // Dims AND strides: copyTensorPrm2Info() copies the strides straight
+                        // into tInfoDataEq, and eqMmseSoftDemapULPIAKernel indexes with
+                        // strides[0]/[1]/[2] directly. A correct-looking dim triple with a
+                        // wrong stride reads the right buffer at the wrong addresses, which no
+                        // content check on our side can see.
+                    }
+                }
+                if(DataIn.pTReeInv_ULPIA != nullptr)
+                {
+                    DataIn.pTReeInv_ULPIA[count].pAddr = nullptr;
+                    if(idx < static_cast<int>(aggr_ulbuf_reeinv.size()) &&
+                       aggr_ulbuf_reeinv[idx] != nullptr)
+                    {
+                        DataIn.pTReeInv_ULPIA[count].pAddr = aggr_ulbuf_reeinv[idx]->getBufD();
+                        // N_PRB axis is ORAN_MAX_PRB, the same PRB count as pTX_ULPIA NF / tones
+                        // and as the allocation. cuPHY's standalone harness derives this from
+                        // Ree_inv_ULPIA_input, whose PRB axis is 273.
+                        nv::PuschUlpiaReeInvGeom const ree = nv::pusch_ulpia_reeinv_geom(
+                            static_cast<int>(ORAN_MAX_PRB),
+                            static_cast<int>(sched_layers_ulpia),
+                            static_cast<int>(sched_dmrs_syms_ulpia));
+                        pusch_ulpia_reeinv_desc[count].set(
+                            CUPHY_R_32F,
+                            ree.n_sc,
+                            ree.n_layers,
+                            ree.n_prb,
+                            ree.n_h,
+                            cuphy::tensor_flags::align_tight);
+                        DataIn.pTReeInv_ULPIA[count].desc = pusch_ulpia_reeinv_desc[count].handle();
+                    }
+                }
                 aggr_cell_list[idx]->setPuschDynPrmIndex(aggr_slot_params->si->slot_, count);
                 //NVLOGI_FMT(TAG, "PhyPuschAggr::setup - Cell {} cellPrmDynIdx {} ULBuffer {} at index {}",
                     //phyCellId,count,aggr_ulbuf_st1[idx]->getId(),idx);
@@ -829,6 +1269,29 @@ int PhyPuschAggr::setup(
     //struct slot_command_api::slot_indication* si = aggr_slot_params->si;
     //NVLOGD_FMT(TAG, "PhyPuschAggr{} SFN {}.{} setup", this_id, si->sfn_, si->slot_);
 
+    // Release HARQ buffers acquired by this setup attempt. includeCurrentHb covers
+    // hb_ptr after a successful allocate that has not yet been stored in hb_slot.
+    auto rollbackHarqSetup = [&](const bool includeCurrentHb) {
+        for (auto* hb : std::span(hb_slot.data(), hq_buffer_counter))
+        {
+            hb->refSub();
+            if(hb->getRefCount() <= 0)
+            {
+                hb_pool_m->bucketReleaseBuffer(hb);
+            }
+        }
+        if(includeCurrentHb && hb_ptr != nullptr)
+        {
+            hb_ptr->refSub();
+            if(hb_ptr->getRefCount() <= 0)
+            {
+                hb_pool_m->bucketReleaseBuffer(hb_ptr);
+            }
+            hb_ptr = nullptr;
+        }
+        hq_buffer_counter = 0;
+    };
+
     // Allocate HARQ buffers based on the calculated requirements from setupPhase 1
     for (int k=0; k < dyn_params.pCellGrpDynPrm->nUes; k++)
     {
@@ -851,6 +1314,8 @@ int PhyPuschAggr::setup(
                                         is_bundled_pdu,pusch_aggr_factor,si->sfn_,si->slot_))
             {
                 NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "bucketAllocateBuffer returned error ");
+                // Allocation failed before refAdd, so hb_ptr is not an acquired reference.
+                rollbackHarqSetup(false);
                 return -1;
             }
             dyn_params.pDataInOut->pHarqBuffersInOut[k] = hb_ptr->getAddr();
@@ -885,6 +1350,8 @@ int PhyPuschAggr::setup(
                         dyn_params.pCellGrpDynPrm->pUePrms[k].rnti,
                         cell_idx
                     );
+                    // hb_ptr was acquired above and is not in hb_slot yet.
+                    rollbackHarqSetup(true);
                     return -1;
                 }
             }
@@ -950,15 +1417,7 @@ int PhyPuschAggr::setup(
     if(setupStatus != CUPHY_STATUS_SUCCESS)
     {
         NVLOGE_FMT(TAG, AERIAL_CUPHY_API_EVENT, "cuphySetupPuschRx PUSCH_SETUP_PHASE_2 returned error {}", setupStatus);
-        for (auto* hb : std::span(hb_slot.data(), hq_buffer_counter))
-        {
-            hb->refSub();
-            if(hb->getRefCount() <= 0)
-            {
-                hb_pool_m->bucketReleaseBuffer(hb);
-            }
-        }
-        hq_buffer_counter = 0;
+        rollbackHarqSetup(false);
         return -1;
     }
 
@@ -1097,7 +1556,10 @@ int PhyPuschAggr::wait(int wait_ns)
 }
 #endif
 
-int PhyPuschAggr::validate(std::array<uint8_t,UL_MAX_CELLS_PER_SLOT>& cell_timeout_list,bool gpu_early_harq_timeout, const std::vector<ULInputBuffer *>& aggr_ulbuf_pcap_capture, const std::vector<ULInputBuffer *>& aggr_ulbuf_pcap_capture_ts)
+int PhyPuschAggr::validate(std::array<uint8_t,UL_MAX_CELLS_PER_SLOT>& cell_timeout_list, bool gpu_early_harq_timeout,
+                            const std::vector<Cell *>& aggr_cell_list,
+                            const std::vector<ULInputBuffer *>& aggr_ulbuf_pcap_capture,
+                            const std::vector<ULInputBuffer *>& aggr_ulbuf_pcap_capture_ts)
 {
     PhyDriverCtx* pdctx    = StaticConversion<PhyDriverCtx>(this->getPhyDriverHandler()).get();
 
@@ -1108,7 +1570,10 @@ int PhyPuschAggr::validate(std::array<uint8_t,UL_MAX_CELLS_PER_SLOT>& cell_timeo
 
     uint32_t* pStartOffsetsTbCrc  = static_cast<uint32_t*>(bStartOffsetsTbCrc.addr());
     uint64_t crc_error_cell_bitmask = 0;
-    for(uint32_t i = 0; i < totNumCbCrc; ++i)
+    // cuPHY packs live CB CRCs from index 0 and copies only DataOut.totNumCbs words to host;
+    // the tail of bCbCrcs is never written, so scanning the provisioned capacity is wasted work.
+    const uint32_t numCbCrcs = std::min(DataOut.totNumCbs, totNumCbCrc);
+    for(uint32_t i = 0; i < numCbCrcs; ++i)
     {
         if(pCbCrcs[i] != 0)
         {
@@ -1166,7 +1631,14 @@ int PhyPuschAggr::validate(std::array<uint8_t,UL_MAX_CELLS_PER_SLOT>& cell_timeo
                 cell_metrics_info[cellIdx].nTbCrc++;
                 if(pdctx->get_ul_pcap_capture_enable())
                 {
-                    crc_error_cell_bitmask |= (1ULL << cellIdx);
+                    if(cellIdx < static_params_cell.size())
+                    {
+                        Cell* const crc_cell = pdctx->getCellByPhyId(static_params_cell[cellIdx].phyCellId);
+                        if(crc_cell != nullptr)
+                        {
+                            crc_error_cell_bitmask |= 1ULL << crc_cell->getIdx();
+                        }
+                    }
                 }
             }
 #else
@@ -1176,7 +1648,14 @@ int PhyPuschAggr::validate(std::array<uint8_t,UL_MAX_CELLS_PER_SLOT>& cell_timeo
                 uint16_t cellIdx = uePrms.pUeGrpPrm->pCellPrm->cellPrmStatIdx;
                 if(pTbCrcs[offsetsTbCrc] != 0)
                 {
-                    crc_error_cell_bitmask |= (1ULL << cellIdx);
+                    if(cellIdx < static_params_cell.size())
+                    {
+                        Cell* const crc_cell = pdctx->getCellByPhyId(static_params_cell[cellIdx].phyCellId);
+                        if(crc_cell != nullptr)
+                        {
+                            crc_error_cell_bitmask |= 1ULL << crc_cell->getIdx();
+                        }
+                    }
                 }
             }
 #endif
@@ -1206,22 +1685,38 @@ int PhyPuschAggr::validate(std::array<uint8_t,UL_MAX_CELLS_PER_SLOT>& cell_timeo
         CuphyOAM *oam = CuphyOAM::getInstance();
         auto pcap_capture_cell_bitmask = oam->ul_pcap_arm_cell_bitmask.load();
         uint64_t capture_cells = crc_error_cell_bitmask & pcap_capture_cell_bitmask;
-        for (int i = 0; i < UL_MAX_CELLS_PER_SLOT; ++i)
+        for (std::size_t src = 0; src < aggr_cell_list.size(); ++src)
         {
-            uint64_t cell_mask = 1ULL << i;
-            if (capture_cells & cell_mask)
+            Cell* const cell = aggr_cell_list[src];
+            if(cell == nullptr)
             {
-                auto& capture_info = pdctx->ul_pcap_capture_context_info.ul_pcap_capture_info[pdctx->ul_pcap_capture_context_info.ul_pcap_capture_write_idx];
-                capture_info.mtu = pdctx->get_ul_pcap_capture_mtu();
-                capture_info.buffer_pointer = static_cast<uint8_t*>(aggr_ulbuf_pcap_capture[i]->getBufH());
-                capture_info.buffer_pointer_ts = static_cast<uint8_t*>(aggr_ulbuf_pcap_capture_ts[i]->getBufH());
-                capture_info.cell_id = i;
-                capture_info.sfn = aggr_slot_params->si->sfn_;
-                capture_info.slot = aggr_slot_params->si->slot_;
-                pdctx->ul_pcap_capture_context_info.ul_pcap_capture_write_idx = (pdctx->ul_pcap_capture_context_info.ul_pcap_capture_write_idx + 1) % UL_MAX_CELLS_PER_SLOT;
-                oam->ul_pcap_arm_cell_bitmask.fetch_and(~cell_mask, std::memory_order_release);
-                NVLOGC_FMT(TAG, "Cell {} Trigger Pcap capture for SFN {} Slot {}", i, aggr_slot_params->si->sfn_, aggr_slot_params->si->slot_);
+                continue;
             }
+            const uint32_t configured_idx = static_cast<uint32_t>(cell->getIdx());
+            const uint64_t cell_mask = 1ULL << configured_idx;
+            if((capture_cells & cell_mask) == 0 ||
+               src >= aggr_ulbuf_pcap_capture.size() ||
+               src >= aggr_ulbuf_pcap_capture_ts.size())
+            {
+                continue;
+            }
+            ULInputBuffer* const data_buf = aggr_ulbuf_pcap_capture[src];
+            ULInputBuffer* const ts_buf = aggr_ulbuf_pcap_capture_ts[src];
+            if(data_buf == nullptr || ts_buf == nullptr ||
+               !ul_pcap_sync_device_to_host(data_buf, ts_buf))
+            {
+                continue;
+            }
+            auto& capture_info = pdctx->ul_pcap_capture_context_info.ul_pcap_capture_info[pdctx->ul_pcap_capture_context_info.ul_pcap_capture_write_idx];
+            capture_info.mtu = pdctx->get_ul_pcap_capture_mtu();
+            capture_info.buffer_pointer = static_cast<uint8_t*>(data_buf->getBufH());
+            capture_info.buffer_pointer_ts = static_cast<uint8_t*>(ts_buf->getBufH());
+            capture_info.cell_id = configured_idx;
+            capture_info.sfn = aggr_slot_params->si->sfn_;
+            capture_info.slot = aggr_slot_params->si->slot_;
+            pdctx->ul_pcap_capture_context_info.ul_pcap_capture_write_idx = (pdctx->ul_pcap_capture_context_info.ul_pcap_capture_write_idx + 1) % UL_MAX_CELLS_PER_SLOT;
+            oam->ul_pcap_arm_cell_bitmask.fetch_and(~cell_mask, std::memory_order_release);
+            NVLOGC_FMT(TAG, "Cell {} Trigger Pcap capture for SFN {} Slot {}", configured_idx, aggr_slot_params->si->sfn_, aggr_slot_params->si->slot_);
         }
     }
 
@@ -1292,6 +1787,12 @@ int PhyPuschAggr::validate(std::array<uint8_t,UL_MAX_CELLS_PER_SLOT>& cell_timeo
 
     CuphyOAM *oam = CuphyOAM::getInstance();
     bool triggerH5Dump = false;
+    // Why the dump did or did not fire. Without this a silent no-op is indistinguishable from
+    // a dump that ran and wrote nothing, which is exactly what happened on the first attempt.
+    NVLOGC_FMT(TAG, "[H5DUMP] SFN {}.{} nTbCrcErrors={} nCbCrcErrors={} uciErr={} h5dumped={} nextCrc={} inProgress={}",
+               aggr_slot_params->si->sfn_, aggr_slot_params->si->slot_,
+               nTbCrcErrors, nCbCrcErrors, nUciErrorFlag ? 1 : 0, h5dumped ? 1 : 0,
+               oam->puschH5dumpNextCrc.load() ? 1 : 0, oam->puschH5dumpInProgress.load() ? 1 : 0);
     if((nTbCrcErrors != 0 || nCbCrcErrors != 0 || nUciErrorFlag) && h5dumped == false)
     {
         if(oam->puschH5DumpMutex.try_lock())
@@ -1343,12 +1844,64 @@ int PhyPuschAggr::cleanup()
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
     PhyChannel::cleanup();
 
+    // Slot abort / enqueue-error release paths call cleanup without callback().
+    // Those HARQ buffers were setInUse() at allocate and would otherwise stay
+    // in-flight forever, blocking later NDI=1 reuse of the same RNTI/HPID/cell.
+    // The zero-copy TB can also still be live with no HARQ buffers held.
+    //
+    // callback() only runs after the task has recorded signalRunCompletionEvent
+    // on the PUSCH streams. This path does not. run() may already have queued
+    // kernels that still read these buffers, so wait for both streams before
+    // either release. bucketReleaseBuffer() / releaseExternalTbBuffer() do not
+    // order against that GPU work.
+    const bool hold_harq = hq_buffer_counter > 0 && hb_pool_m != nullptr;
+    const bool hold_tb = m_extMsgBuffer.has_value() &&
+        (m_extMsgBuffer->data_buf != nullptr || m_extMsgBuffer->num_cells > 0);
+    if(hold_harq || hold_tb)
+    {
+        if(dyn_params.phase1Stream != nullptr)
+        {
+            CUDA_DRIVER_CHECK(cuStreamSynchronize(dyn_params.phase1Stream));
+        }
+        if(dyn_params.phase2Stream != nullptr && dyn_params.phase2Stream != dyn_params.phase1Stream)
+        {
+            CUDA_DRIVER_CHECK(cuStreamSynchronize(dyn_params.phase2Stream));
+        }
+    }
+    if(hold_harq)
+    {
+        NVLOGW_FMT(TAG,
+            "PhyPuschAggr{}: releasing {} HARQ buffer(s) left held at cleanup (callback skipped)",
+            this_id, hq_buffer_counter);
+        for(int k = 0; k < hq_buffer_counter; k++)
+        {
+            HarqBuffer* hb = hb_slot[k];
+            if(hb == nullptr)
+            {
+                continue;
+            }
+            hb->refSub();
+            if(hb->getRefCount() <= 0)
+            {
+                hb_pool_m->unsetInUse(hb);
+                hb_pool_m->bucketReleaseBuffer(hb);
+            }
+            hb_slot[k] = nullptr;
+        }
+    }
+    hq_buffer_counter = 0;
+
+    // Same for the zero-copy TB buffer: callback normally returns it to L2.
+    releaseExternalTbBuffer();
+
     nCbCrcErrors  = 0;
     nTbCrcErrors  = 0;
     nTbByteErrors = 0;
-    hq_buffer_counter = 0;
     okTimeout = false;
-    memset(bCbCrcs.addr(), 0, sizeof(uint32_t) * totNumCbCrc);
+    // Only the D2H copy writes bCbCrcs, and only its first DataOut.totNumCbs words (still this use's
+    // count: the object is not reserved again until release() clears active). The constructor zeroed
+    // the whole buffer and every cleanup() zeroes the prefix it finds, so the tail is already zero.
+    memset(bCbCrcs.addr(), 0, sizeof(uint32_t) * std::min(DataOut.totNumCbs, totNumCbCrc));
     memset(bTbCrcs.addr(), 1, sizeof(uint32_t) * totNumTbCrc);
     for(int sym_idx=0;sym_idx<ORAN_PUSCH_SYMBOLS_X_SLOT;sym_idx++){
         ACCESS_ONCE(*((uint32_t*)sym_ord_done_sig_arr->addrh()+sym_idx))=(uint32_t)SYM_RX_NOT_DONE;
@@ -1396,61 +1949,139 @@ uint8_t PhyPuschAggr::getPostEarlyHarqWaitKernelStatus()
  *
  * Requests a pre-allocated buffer from the L2 adapter via the registered
  * alloc_fn callback. On success, configures DataOut for either single-cell
- * direct D2H or multi-cell batched D2H. Falls back silently if no buffer
- * is available or the buffer is too small.
+ * direct D2H or multi-cell batched D2H. If YAML pusch_pack_tb_d2h_to_fapi is
+ * 1 (global, all cells), also sets packTbPayloadsToFapi so cuPHY D2H is
+ * per-PDU payload-only and FAPI skips memmove except CRC-fail compaction.
+ * If the YAML key is missing or 0, develop per-cell/bulk D2H + memmove is kept.
+ * Falls back to the internal buffer if no buffer is available or the buffer
+ * is too small. Each outcome is logged at WARN (shm_log_level 4) so a
+ * diagnostic run can see the reason. A previous buffer whose release failed
+ * stays held: this call does not reset it and does not allocate another.
  */
 void PhyPuschAggr::acquireExternalTbBuffer()
 {
-    m_extMsgBuffer.reset();
+    const uint16_t sfn  = (aggr_slot_params != nullptr && aggr_slot_params->si != nullptr)
+                              ? aggr_slot_params->si->sfn_
+                              : 0;
+    const uint16_t slot = (aggr_slot_params != nullptr && aggr_slot_params->si != nullptr)
+                              ? aggr_slot_params->si->slot_
+                              : 0;
+
+    // A slot whose UL callback did not run still holds its nvIPC messages.
+    // releaseExternalTbBuffer() returns them when the UL callback is available.
+    // If it cannot, it leaves m_extMsgBuffer set. Resetting that optional drops
+    // the messages without returning them to L2. Do not allocate another buffer
+    // until a later release (this function, callback, or cleanup) finishes.
+    releaseExternalTbBuffer();
+    if (m_extMsgBuffer.has_value())
+    {
+        DataOut.packTbPayloadsToFapi = 0;
+        NVLOGW_FMT(TAG, "UL TB zc fallback: prev_buf_held SFN {}.{}", sfn, slot);
+        return;
+    }
     DataOut.nPerCellTbDests = 0;
+    DataOut.packTbPayloadsToFapi = 0;
 
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(this->getPhyDriverHandler()).get();
     slot_command_api::ul_slot_callbacks ul_cb;
     if (!pdctx->getUlCb(ul_cb))
     {
+        NVLOGW_FMT(TAG, "UL TB zc fallback: no_ul_cb SFN {}.{}", sfn, slot);
         return;
     }
 
     slot_command_api::pusch_params* pparms = getDynParams();
     if (pparms == nullptr)
     {
+        NVLOGW_FMT(TAG, "UL TB zc fallback: no_pusch_params SFN {}.{}", sfn, slot);
         return;
     }
+
+    const uint16_t nCells = pparms->cell_grp_info.nCells;
+    const uint16_t nUes   = pparms->cell_grp_info.nUes;
 
     slot_command_api::ul_output_msg_buffer buf{};
     ul_cb.alloc_fn(ul_cb.alloc_fn_context, buf, *pparms);
 
     if (buf.data_buf == nullptr)
     {
+        const uint32_t numCells = buf.num_cells;
+        NVLOGW_FMT(TAG, "UL TB zc fallback: alloc_empty SFN {}.{} nCells={} nUes={} num_cells={}",
+                   sfn, slot, nCells, nUes, numCells);
         return;
     }
 
     // Compute required buffer size from per-UE TB sizes
     const uint32_t neededBytes = std::accumulate(
-        pparms->ue_tb_size, pparms->ue_tb_size + pparms->cell_grp_info.nUes, uint32_t{0});
+        pparms->ue_tb_size, pparms->ue_tb_size + nUes, uint32_t{0});
 
     // For multi-cell, each cell gets its own total_bytes-sized buffer, so total
     // available capacity is total_bytes * num_cells.  For single-cell the single
     // buffer must hold everything.
-    std::size_t availableBytes = buf.total_bytes;
-    if (buf.num_cells > 1)
+    const uint32_t numCellsAlloc = buf.num_cells;
+    const std::size_t bufBytes   = buf.total_bytes;
+    std::size_t availableBytes   = bufBytes;
+    if (numCellsAlloc > 1)
     {
-        availableBytes = buf.total_bytes * buf.num_cells;
+        availableBytes = bufBytes * numCellsAlloc;
     }
 
     if (availableBytes < neededBytes)
     {
-        NVLOGW_FMT(TAG, "External TB buffer too small ({} < {}), falling back to internal buffer",
-                   availableBytes, neededBytes);
+        NVLOGW_FMT(TAG,
+                   "UL TB zc fallback: too_small SFN {}.{} available={} needed={} nCells={} nUes={} num_cells={}",
+                   sfn, slot, availableBytes, neededBytes, nCells, nUes, numCellsAlloc);
         ul_cb.callback_fn(ul_cb.callback_fn_context, 0, buf,
                           *(aggr_slot_params->si), *pparms, nullptr, nullptr);
         return;
     }
 
+    // Pack mode writes each cell's payloads into that cell's own buffer, so every
+    // cell must fit in total_bytes; the group-wide check above can pass while one
+    // cell overflows. Not reachable with <= 8 PUSCH layers per cell and the
+    // 576000-byte cpu_data buffer (max ~320 KB per cell); it needs ~15+ full-band
+    // layers at max TBS on one cell.
+    const bool packTbToFapi = (pdctx->getPuschPackTbD2hToFapi() != 0);
+    if (packTbToFapi && numCellsAlloc == nCells && nCells > 1)
+    {
+        std::array<uint64_t, UL_MAX_CELLS_PER_SLOT> cellBytes{};
+        const cuphyPuschUePrm_t* pUePrms = pparms->cell_grp_info.pUePrms;
+        for (uint16_t u = 0; u < nUes; ++u)
+        {
+            const uint16_t c = pUePrms[u].pUeGrpPrm->pCellPrm->cellPrmDynIdx;
+            if (c >= nCells)
+            {
+                NVLOGW_FMT(TAG, "UL TB zc fallback: bad_cell_idx SFN {}.{} ue={} cell={} nCells={}",
+                           sfn, slot, u, c, nCells);
+                ul_cb.callback_fn(ul_cb.callback_fn_context, 0, buf,
+                                  *(aggr_slot_params->si), *pparms, nullptr, nullptr);
+                return;
+            }
+            cellBytes[c] += pparms->ue_tb_size[u];
+        }
+        for (uint16_t c = 0; c < nCells; ++c)
+        {
+            if (cellBytes[c] > bufBytes)
+            {
+                NVLOGW_FMT(TAG,
+                           "UL TB zc fallback: too_small_cell SFN {}.{} cell={} available={} needed={} nCells={} nUes={}",
+                           sfn, slot, c, bufBytes, cellBytes[c], nCells, nUes);
+                ul_cb.callback_fn(ul_cb.callback_fn_context, 0, buf,
+                                  *(aggr_slot_params->si), *pparms, nullptr, nullptr);
+                return;
+            }
+        }
+    }
+
     buf.zero_copy = true;
+    // Global YAML pusch_pack_tb_d2h_to_fapi: 1 enables per-PDU payload-only D2H
+    // for every cell in this group. 0 keeps develop per-cell/bulk D2H + FAPI memmove.
+    if (packTbToFapi)
+    {
+        DataOut.packTbPayloadsToFapi = 1;
+    }
     m_extMsgBuffer = std::move(buf);
 
-    const uint16_t nCells = pparms->cell_grp_info.nCells;
     if (m_extMsgBuffer->num_cells == nCells && nCells > 1)
     {
         DataOut.nPerCellTbDests = nCells;
@@ -1459,15 +2090,17 @@ void PhyPuschAggr::acquireExternalTbBuffer()
             DataOut.pPerCellTbPayloads[c] =
                 static_cast<uint8_t*>(m_extMsgBuffer->cell_ipc_msgs[c].data_buf);
         }
-        NVLOGD_FMT(TAG, "Using per-cell nvIPC buffers for batched TB D2H (nCells={}, total_bytes={}, needed={})",
-                   nCells, m_extMsgBuffer->total_bytes, neededBytes);
+        NVLOGD_FMT(TAG,
+                   "UL TB zc armed: per-cell SFN {}.{} nCells={} nUes={} total_bytes={} needed={} pack_tb_to_fapi={}",
+                   sfn, slot, nCells, nUes, bufBytes, neededBytes, DataOut.packTbPayloadsToFapi);
     }
     else
     {
         m_origTbPayloadsPtr = DataOut.pTbPayloads;
         DataOut.pTbPayloads = m_extMsgBuffer->data_buf;
-        NVLOGD_FMT(TAG, "Using external nvIPC buffer for TB D2H (size={}, needed={})",
-                   m_extMsgBuffer->total_bytes, neededBytes);
+        NVLOGD_FMT(TAG,
+                   "UL TB zc armed: single SFN {}.{} nCells={} nUes={} num_cells={} total_bytes={} needed={} pack_tb_to_fapi={}",
+                   sfn, slot, nCells, nUes, numCellsAlloc, bufBytes, neededBytes, DataOut.packTbPayloadsToFapi);
     }
 }
 
@@ -1494,15 +2127,35 @@ void PhyPuschAggr::releaseExternalTbBuffer()
     }
     DataOut.nPerCellTbDests = 0;
 
-    if (m_extMsgBuffer->data_buf != nullptr || m_extMsgBuffer->num_cells > 0)
+    if (m_extMsgBuffer->data_buf != nullptr || m_extMsgBuffer->num_cells > 0 || m_extMsgBuffer->num_ind_cells > 0)
     {
         PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(this->getPhyDriverHandler()).get();
         slot_command_api::ul_slot_callbacks ul_cb;
         slot_command_api::pusch_params* pparms = getDynParams();
+        // nullptr output is the L2 release path (release_ul_tb_buffer). It does not
+        // read the slot indication. Cleanup/abort can reach here after si is cleared;
+        // resetting the buffer without this call drops the nvIPC messages.
+        slot_command_api::slot_indication slot_fallback{};
+        const bool have_slot = aggr_slot_params != nullptr && aggr_slot_params->si != nullptr;
+        const slot_command_api::slot_indication& slot =
+            have_slot ? *(aggr_slot_params->si) : slot_fallback;
         if (pdctx->getUlCb(ul_cb) && pparms != nullptr)
         {
+            if (!have_slot)
+            {
+                NVLOGW_FMT(TAG, "UL TB zc release without slot indication; returning nvIPC buffer");
+            }
             ul_cb.callback_fn(ul_cb.callback_fn_context, 0, *m_extMsgBuffer,
-                              *(aggr_slot_params->si), *pparms, nullptr, nullptr);
+                              slot, *pparms, nullptr, nullptr);
+        }
+        else
+        {
+            // Keep the messages for a later release. Clear zero_copy so the next
+            // slot's callback does not send them as that slot's TB payload.
+            m_extMsgBuffer->zero_copy = false;
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                       "UL TB zc release skipped: no UL callback or PUSCH params; keeping external buffer");
+            return;
         }
     }
     m_extMsgBuffer.reset();
@@ -1528,12 +2181,29 @@ int PhyPuschAggr::callback(std::array<uint8_t,UL_MAX_CELLS_PER_SLOT>& cell_timeo
            pdctx->getDataLake()->notify(nTbCrcErrors, aggr_slot_params->si, pusch, &DataOut, &static_params);
         }
 
-        if (m_extMsgBuffer.has_value())
+        const uint16_t cbSfn  = si->sfn_;
+        const uint16_t cbSlot = si->slot_;
+        // zero_copy is set only when this slot armed the buffer. A buffer kept
+        // after a failed release has zero_copy cleared and must not be sent as
+        // this slot's TB. The release below retries returning those messages.
+        if (m_extMsgBuffer.has_value() && m_extMsgBuffer->zero_copy)
         {
+            const bool zcArmed     = m_extMsgBuffer->zero_copy;
+            const uint16_t nCells  = pusch->cell_grp_info.nCells;
+            NVLOGD_FMT(TAG, "UL TB zc callback: armed={} SFN {}.{} nCells={}",
+                       zcArmed, cbSfn, cbSlot, nCells);
             ul_cb.callback_fn(ul_cb.callback_fn_context, nTbCrcErrors, *m_extMsgBuffer, *(aggr_slot_params->si), *pusch, &DataOut, &static_params);
         }
         else
         {
+            if (m_extMsgBuffer.has_value())
+            {
+                NVLOGW_FMT(TAG, "UL TB zc callback: held_unreleased SFN {}.{}", cbSfn, cbSlot);
+            }
+            else
+            {
+                NVLOGW_FMT(TAG, "UL TB zc callback: empty_buf SFN {}.{}", cbSfn, cbSlot);
+            }
             slot_command_api::ul_output_msg_buffer emptyBuf{};
             ul_cb.callback_fn(ul_cb.callback_fn_context, nTbCrcErrors, emptyBuf, *(aggr_slot_params->si), *pusch, &DataOut, &static_params);
         }

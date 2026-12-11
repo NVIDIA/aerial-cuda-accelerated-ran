@@ -3,6 +3,88 @@
 This directory stores the shared PERF pattern TV registry used by MATLAB TV
 generation and POC2 launch-pattern generation.
 
+## Quick Start: Generating TVs and Launch Patterns
+
+`genPerfPattern` is the single entry point for generating a pattern's TVs
+(DLMIX/ULMIX/BFW H5 files) and, for [runnable POC2 patterns](#runnable-poc2-pattern),
+its launch-pattern (LP) YAML file in the same call.
+
+Always pass the numeric `pattern` value, not the `id` string — `genPerfPattern('81a')`
+is not valid; use the `pattern` value from that entry's YAML instead (e.g. `id: 81a`
+has `pattern: 81.1`). A numeric array generates multiple patterns in one call.
+
+### Option A: From MATLAB directly
+
+```matlab
+cd <5GModel root>/nr_matlab/
+startup
+
+genPerfPattern(59.3)        % pattern 59c
+genPerfPattern(79)          % pattern 79
+genPerfPattern([59.3 79])   % both 59c and 79 in one call
+```
+
+### Option B: From Python, via aerial_mcore
+
+`aerial_mcore` is the compiled Python binding for this same MATLAB code (see
+[`aerial_mcore/QuickStart.md`](../../../aerial_mcore/QuickStart.md) for install and
+MATLAB Runtime setup). Once installed:
+
+```python
+import aerial_mcore as NRSimulator
+import matlab
+
+eng = NRSimulator.initialize()
+# Use a thread-based parallel pool (8 workers) instead of the default process-based
+# pool: process-based auto-creation fails under the compiled/Python-invoked bridge
+# ("No Local MVM available for id: 0"), since it needs pool workers to attach back
+# to a local MATLAB session that doesn't exist in this context.
+eng.cfg_parfor(1, 8, nargout=0)
+
+eng.genPerfPattern(59.3)                       # pattern 59c
+eng.genPerfPattern(79)                         # pattern 79
+eng.genPerfPattern(matlab.double([59.3, 79]))  # both 59c and 79 in one call
+```
+
+A plain Python `list` is marshaled by the compiled bridge as a MATLAB cell array,
+not a numeric array — `genPerfPattern`/`genLP_POC2` only keep the cell's first
+element (`if iscell(caseSet); caseSet = caseSet{1}; end`), so a bare
+`eng.genPerfPattern([59.3, 79])` would silently generate only `59.3`. Wrap
+multi-pattern numeric input in `matlab.double(...)` as shown above.
+
+[`aerial_mcore/examples/genPerfTVs.py`](../../../aerial_mcore/examples/genPerfTVs.py)
+wraps the same call for command-line use, with four positional arguments
+(`pattern channel_set exec_cmd num_cells`) in the same order as `genPerfPattern`'s
+MATLAB signature. Omit `num_cells` to use each pattern's `compact_cells` count.
+Counts above `config_cells` raise an error before any files are generated. Use
+`launchPatternFile` as the channel set to generate only launch files. Its
+`pattern` argument accepts a single number or a comma-separated list (no spaces)
+to generate multiple patterns in one call:
+
+```bash
+cd <5GModel root>/aerial_mcore/examples
+
+python3 ./genPerfTVs.py 69 allChannels 1          # single pattern: 69, generate + execute
+python3 ./genPerfTVs.py 59.3,79 allChannels 1     # two patterns together: 59c and 79, generate + execute
+python3 ./genPerfTVs.py 59.3,79 dlmix 1           # same two patterns, DLMIX only
+python3 ./genPerfTVs.py 59.3,79 allChannels 0     # same two patterns, dry-run (print commands only)
+python3 ./genPerfTVs.py 103 allChannels 0 20     # preview 20-cell generation
+python3 ./genPerfTVs.py 103 launchPatternFile 1 20  # generate only 20-cell launch files
+```
+
+Rebuild and reinstall the compiled `aerial_mcore` package after changing the
+MATLAB functions so the Python bridge supports the cell-count argument.
+
+### Where generated files land
+
+Both TVs (H5) and LP YAML files are written to a `GPU_test_input/` directory
+**relative to the current working directory at call time** — not a fixed path.
+So the actual location depends on where you `cd`'d before running MATLAB or
+Python:
+
+- Option A (run from `<5GModel root>/nr_matlab/`) → `<5GModel root>/nr_matlab/GPU_test_input/`
+- Option B (run from `<5GModel root>/aerial_mcore/examples/`) → `<5GModel root>/aerial_mcore/examples/GPU_test_input/`
+
 `perfPatternTvYaml.m` loads `perf_pattern_helper.yaml`, expands the files listed
 in `pattern_files`, validates the combined pattern set, and serves the data to:
 
@@ -38,13 +120,13 @@ files through `genLP_POC2`.
 Example:
 
 ```yaml
-- id: 66a
-  pattern: 66.1
-  pattern_type: 64TR_nrSim_puschOnlyU
-  channel: channels_O
+- id: 66c
+  pattern: 66.3
+  pattern_type: 64TR_nrSim
+  channel: channels_M
   config_cells: 15
-  full_cells: 1
-  compact_cells: 1
+  full_cells: 3
+  compact_cells: 3
 ```
 
 ### TV-Generation-Only Pattern
@@ -139,7 +221,8 @@ Every pattern entry must define `config_cells`.
 
 Number of cells generated in full TV/LP generation modes. This can be smaller
 than `config_cells` when the full perf set intentionally generates only a subset
-of configured cells.
+of configured cells. `0` means the pattern is omitted from full table and
+launch-pattern generation.
 
 ### `compact_cells`
 
@@ -219,7 +302,7 @@ TV ownership explicit.
 Optional explicit POC2 TV anchors. Usually omitted because POC2 derives them
 from the side's `main` range.
 
-Use explicit values for special cases such as CA, multi-TV 80-slot patterns, or
+Use explicit values for special cases such as multi-TV 80-slot patterns, or
 patterns without a usable `main` DLMIX/ULMIX range.
 
 ### `dl_tv_delta`
@@ -281,13 +364,31 @@ command_args:
 ## Cell Count Rules
 
 - `config_cells` must be positive.
-- `full_cells` must be positive when present.
+- `full_cells` can be zero (omit from the full set) but cannot be negative.
 - `compact_cells` can be zero but cannot exceed `full_cells`.
 - `full_cells` cannot exceed `config_cells`.
 - TV range length must be divisible by the effective `config_cells`.
-- Direct `genLP_POC2(pattern)` uses `config_cells`.
-- Direct `genLP_POC2(pattern, nCells)` uses the requested count, clamped to
-  `config_cells` with a warning when requested count is too large.
+- `genPerfPattern` uses `compact_cells` unless a cell count is supplied.
+- A supplied count above `config_cells` raises an error, including in dry-run
+  and launch-only modes. All requested patterns are checked before generation.
+- Direct `genLP_POC2(pattern)` retains its `full_cells` default. An explicit
+  `genLP_POC2(pattern, nCells)` uses exactly `nCells` when it is within
+  `config_cells`, even if it exceeds `full_cells` or `compact_cells`. Counts
+  are never clamped.
+- `num_cells` selects cells from every TV configuration block. Different slot
+  configurations need separate TVs for the same cells. For example, pattern
+  103 at 20 cells needs 60 DLMIX TVs (three blocks) and 80 ULMIX TVs (four
+  blocks); the total TV count is not capped at 20.
+
+Pattern 69 has `full_cells=compact_cells=6` and `config_cells=15`, so direct
+calls follow these rules:
+
+```matlab
+genLP_POC2(69)      % default: launch files through 6 cells
+genLP_POC2(69, 10)  % override: launch files through 10 cells
+genLP_POC2(69, 15)  % accepted at config_cells
+genLP_POC2(69, 20)  % error before writing files: exceeds config_cells=15
+```
 
 ## Adding A Pattern
 

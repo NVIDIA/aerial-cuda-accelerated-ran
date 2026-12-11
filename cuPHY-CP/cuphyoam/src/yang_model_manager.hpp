@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -53,6 +53,7 @@ static const std::string PATH_DELAY_MANAGEMENT = "/o-ran-delay-management:delay-
 
 static constexpr char CELL_PARAM_RU_TYPE[] = "ru_type";
 static constexpr char CELL_PARAM_DST_MAC_ADDR[] = "dst_mac_addr";
+static constexpr char CELL_PARAM_SRC_MAC_ADDR[] = "src_mac_addr";
 static constexpr char CELL_PARAM_VLAN_ID[] = "vlan_id";
 static constexpr char CELL_PARAM_PCP[] = "pcp";
 static constexpr char CELL_PARAM_COMPRESSION_BITS[] = "compression_bits";

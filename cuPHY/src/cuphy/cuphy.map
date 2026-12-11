@@ -22,11 +22,13 @@
                   ch_est::ChannelEstimateGraphManager::*;
                   ch_est::ChestNodes::*;
                   ch_est::ChestSubSlotNodes::*;
+                  ch_est::MlBasedChestAdapter::*;
                   ch_est::puschRxChEst::*;
                   cuphy::LDPC_decoder::*;
                   cuphy::LDPC_decode_desc_set::*;
                   cuphy::LDPC_decode_config::*;
                   cuphy::LDPC_decode_desc::*;
+                  createBfwModule*;
                   cuphyCreateLdpcCbKernelChooser*;
                   cuphyDestroyLdpcCbKernelChooser*;
                   cuphyLdpcCbChooseKernel*;
@@ -43,6 +45,7 @@
                   cuphyLdpcCbPreparedLaunchDeinit*;
                };
                 cuphySetDelayKernelNodeParams;
+                cuphySetCopyPacingDelayKernelNodeParams;
                 cuphySetEmptyKernelNodeParams;
                 cuphySetGenericEmptyKernelNodeParams;
                 cuphySetGenericEmptyKernelNodeGridConstantParams;
@@ -58,7 +61,6 @@
                 cuphyGetTensorSizeInBytes;
                 cuphyGetDataTypeString;
                 cuphyConvertTensor;
-                cuphyChannelEst1DTimeFrequency;
                 cuphyPuschRxChEstGetDescrInfo;
                 cuphyCreateTrtEngine;
                 cuphyDestroyTrtEngine;
@@ -102,7 +104,6 @@
                 cuphyDescrambleStoreOutput;
                 cuphyDescrambleAllParams;
                 rate_matching;
-                cuphyErrorCorrectionLDPCDecode;
                 cuphyErrorCorrectionLDPCDecodeGetWorkspaceSize;
                 cuphyErrorCorrectionLDPCTransportBlockDecode;
                 cuphyErrorCorrectionLDPCDecodeSetNormalization;
@@ -113,10 +114,6 @@
                 cuphySetupLDPCEncode;
                 cuphyLDPCEncodeGetDescrInfo;
                 cuphySetTBParams;
-                cuphyUpdatePucchParamsFormat1;
-                cuphyPucchReceiverWorkspaceSize;
-                cuphyCopyPucchParamsToWorkspace;
-                cuphyPucchReceiver;
                 cuphyPrachReceiver;
                 cuphyPrachCreateGraph;
                 cuphyPrachUpdateGraph;

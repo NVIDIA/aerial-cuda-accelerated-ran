@@ -15,8 +15,6 @@
  * limitations under the License.
  */
 
-#include <iostream> // temp, remove
-
 #include "yaml-cpp/yaml.h"
 
 #include "ch_est_config_loader.hpp"
@@ -40,9 +38,64 @@ namespace {
         }
         return out;
     }
+
+    [[nodiscard]] ch_est::ChestFactoryKind parseChestFactoryKind(
+        const std::string_view factoryName) noexcept
+    {
+        if (factoryName == "trtengine") {
+            return ch_est::ChestFactoryKind::kTrtEngine;
+        }
+        if (factoryName == "ml_chest") {
+            return ch_est::ChestFactoryKind::kMlBased;
+        }
+        return ch_est::ChestFactoryKind::kUnknown;
+    }
 } // anonymous NS
 
 namespace ch_est {
+
+    namespace {
+
+        cuphyStatus_t loadChestFactoryKindFromConfig(const YAML::Node& config,
+                                                     const std::string& filename,
+                                                     ChestFactoryKind& factoryKind)
+        {
+            try {
+                const auto hasFactoryName = static_cast<bool>(config["chest_factory"]);
+                const auto factoryName = hasFactoryName ? config["chest_factory"].as<std::string>() : std::string{};
+                factoryKind = hasFactoryName ? parseChestFactoryKind(factoryName) : ChestFactoryKind::kTrtEngine;
+                if (factoryKind == ChestFactoryKind::kUnknown) {
+                    NVLOGE_FMT(NVLOG_PUSCH,
+                               AERIAL_CUPHY_EVENT,
+                               "Unsupported chest_factory '{}' in {}",
+                               factoryName,
+                               filename);
+                    return CUPHY_STATUS_INVALID_ARGUMENT;
+                }
+            } catch (const YAML::Exception& ex) {
+                NVLOGE_FMT(NVLOG_PUSCH,
+                           AERIAL_CUPHY_EVENT,
+                           "Failed to parse chest_factory data in {} err: {}",
+                           filename,
+                           ex.what());
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
+            return CUPHY_STATUS_SUCCESS;
+        }
+
+    } // namespace
+
+    cuphyStatus_t loadChestFactoryKind(const std::string& filename, ChestFactoryKind& factoryKind) {
+        factoryKind = ChestFactoryKind::kUnknown;
+        YAML::Node config;
+        try {
+            config = YAML::LoadFile(filename);
+        } catch (const YAML::Exception& error) {
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "Cannot parse file: {} err: {}", filename, error.what());
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
+        return loadChestFactoryKindFromConfig(config, filename, factoryKind);
+    }
 
     /**
      * const char*      name;

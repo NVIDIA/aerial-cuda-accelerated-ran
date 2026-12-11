@@ -19,8 +19,11 @@
 #define CONFIG_PARSER_H__
 #include <cstring>
 #include <libgen.h>
+#include <string_view>
+#include <vector>
 #include "ru_emulator.hpp"
 #include "hdf5hpp.hpp"
+#include "ulpi_profile.hpp"
 
 // RU Emulator YAML configuration keys
 #define YAML_RU_EMULATOR        "ru_emulator"                    //!< Root key for RU emulator configuration section
@@ -114,12 +117,37 @@
 #define YAML_SPLIT_SRS_TXQ "split_srs_txq"                       //!< Use split TX queues for SRS symbols
 #define YAML_UL_ONLY "ul_only"                                   //!< Uplink-only mode (no DL processing)
 #define YAML_ENABLE_PRECOMPUTED_TX "enable_precomputed_tx"       //!< Pre-compute UL TX messages from launch pattern
+#define YAML_PRACH_INTERLEAVE_UL_TX "prach_interleave_ul_tx"     //!< Non-mMIMO pre-computed TX: interleave PRACH with PUSCH/PUCCH by symbol
 #define YAML_ENABLE_SRS_EAXCID_PACING  "enable_srs_eaxcid_pacing" //!< Enable SRS eAxC ID pacing to limit simultaneous transmissions
 #define YAML_SRS_PACING_S3_SRS_SYMBOLS "srs_pacing_s3_srs_symbols" //!< Number of SRS symbols for scenario 3 pacing
 #define YAML_SRS_PACING_S4_SRS_SYMBOLS "srs_pacing_s4_srs_symbols" //!< Number of SRS symbols for scenario 4 pacing
 #define YAML_SRS_PACING_S5_SRS_SYMBOLS "srs_pacing_s5_srs_symbols" //!< Number of SRS symbols for scenario 5 pacing
 #define YAML_SRS_PACING_EAXCIDS_PER_TX_WINDOW "srs_pacing_eaxcids_per_tx_window" //!< Maximum eAxC IDs per TX window for SRS pacing
 #define YAML_SRS_PACING_EAXCIDS_PER_SYMBOL "srs_pacing_eaxcids_per_symbol" //!< Maximum eAxC IDs per symbol for SRS pacing
+
+// ULPI-A (DMRS-BF-EQ). Shared profile file is the same sidecar cuphycontroller uses.
+inline constexpr std::string_view YAML_ULPI_PROFILES_FILENAME = "ulpi_profiles_filename"; //!< Top-level sidecar filename (resolved under cuphycontroller/config)
+inline constexpr std::string_view YAML_ULPI_PROFILE = "ulpi_profile";                     //!< Per-cell named profile from the sidecar, or ulpi_disabled
+inline constexpr std::string_view YAML_ULPI_A_ENABLED = "ulpi_a_enabled";                 //!< Removed; kept so leftover configs fail loudly
+inline constexpr std::string_view YAML_ULPI_A = "ulpi_a";                                 //!< Emulator-wide RU-only ULPI-A knobs (DMRS forwarding)
+inline constexpr std::string_view YAML_ULPI_A_RX_EAXC_ID_GROUP = "rx-eaxc-id-group";       //!< Moved to ulpi_profiles.yaml
+inline constexpr std::string_view YAML_ULPI_A_UEID_LAYER_BITS = "ueid-layer-bits-configured"; //!< Moved to ulpi_profiles.yaml
+inline constexpr std::string_view YAML_ULPI_A_MAX_NUM_UES = "max-num-ues-supported";       //!< Moved to ulpi_profiles.yaml
+inline constexpr std::string_view YAML_ULPI_A_TA4_MIN_NS = "Ta4_min_ns_ulpia";             //!< Moved to ulpi_profiles.yaml
+inline constexpr std::string_view YAML_ULPI_A_TA4_MAX_NS = "Ta4_max_ns_ulpia";             //!< Moved to ulpi_profiles.yaml
+inline constexpr std::string_view YAML_ULPI_A_TA4_MIN_NS_2G = "Ta4_min_ns_ulpia_2g";       //!< Moved to ulpi_profiles.yaml
+inline constexpr std::string_view YAML_ULPI_A_TA4_MAX_NS_2G = "Ta4_max_ns_ulpia_2g";       //!< Moved to ulpi_profiles.yaml
+inline constexpr std::string_view YAML_ULPI_A_SINR_PER_PRB = "sinr-per-prb";               //!< Moved to ulpi_profiles.yaml (sinr-per-prb)
+inline constexpr std::string_view YAML_ULPI_A_SINR_SLOT_MASK = "sinr_slot_mask";           //!< Moved to ulpi_profiles.yaml (sinr-slot-mask)
+inline constexpr std::string_view YAML_ULPI_A_ST9_UNCOMPRESSED = "st9_uncompressed";       //!< Moved to ulpi_profiles.yaml (sinr-compression-method)
+inline constexpr std::string_view YAML_ULPI_A_ST10_ENABLED = "st10_enabled";               //!< Removed: ULPI-A always sends ST10 (ulpi_profiles.yaml)
+inline constexpr std::string_view YAML_ULPI_A_ST10_UNCOMPRESSED = "st10_uncompressed";     //!< Removed: ULPI-A always sends ST10 (ulpi_profiles.yaml)
+inline constexpr std::string_view YAML_ULPI_SINR_REPORTING_ENABLED = "sinr-reporting-enabled";   //!< Removed: ULPI-A always sends ST9 (ulpi_profiles.yaml)
+inline constexpr std::string_view YAML_ULPI_SINR_COMPRESSION_METHOD = "sinr-compression-method"; //!< ulpi_profiles.yaml only
+inline constexpr std::string_view YAML_ULPI_SINR_BITWIDTH = "sinr-bitwidth";                     //!< ulpi_profiles.yaml only
+inline constexpr std::string_view YAML_ULPI_SINR_SLOT_MASK = "sinr-slot-mask";                   //!< ulpi_profiles.yaml only
+inline constexpr std::string_view YAML_ULPI_RRM_MEAS_ENABLED = "rrm-meas-enabled";               //!< Removed: ULPI-A always sends ST10 (ulpi_profiles.yaml)
+inline constexpr std::string_view YAML_ULPI_A_PORT_REDUCED_DMRS = "port_reduced_dmrs_forwarding"; //!< Forward port-reduced DMRS REs (Phase 1 = true)
 
 // Aerial FH (Fronthaul) driver configuration keys
 #define YAML_AFH_TXQ_SIZE                       "aerial_fh_txq_size"                      //!< TX queue size
@@ -174,11 +202,13 @@
 #ifdef SUBMODULE_BUILD
     #define CONFIG_CUBB_ROOT_DIR_RELATIVE_NUM 2        //!< Relative directory depth for CUBB_HOME (submodule build)
     #define CONFIG_RE_YAML_FILE_PATH "config/"         //!< RU emulator config file path (submodule build)
+    #define CONFIG_CUPHYCONTROLLER_YAML_FILE_PATH "config/" //!< Staged cuphycontroller config (CUBB_HOME)
     #define CONFIG_LAUNCH_PATTERN_PATH "config/"       //!< Launch pattern path (submodule build)
     #define CONFIG_TEST_VECTOR_PATH "testMAC_tvs/"     //!< Test vector path (submodule build)
 #else
     #define CONFIG_CUBB_ROOT_DIR_RELATIVE_NUM 4        //!< Relative directory depth for CUBB_HOME (standalone build)
     #define CONFIG_RE_YAML_FILE_PATH "cuPHY-CP/ru-emulator/config/"   //!< RU emulator config file path (standalone)
+    #define CONFIG_CUPHYCONTROLLER_YAML_FILE_PATH "cuPHY-CP/cuphycontroller/config/" //!< Shared ULPI profiles live with cuphycontroller
     #define CONFIG_LAUNCH_PATTERN_PATH "testVectors/multi-cell/"      //!< Launch pattern path (standalone)
     #define CONFIG_TEST_VECTOR_PATH "testVectors/"     //!< Test vector path (standalone)
 #endif
@@ -189,9 +219,14 @@
  * @param[in] root YAML root node
  * @param[out] cell_configs Vector to populate with cell configurations
  * @param[out] num_cells Number of cells parsed
- * @param[in] lp_yaml_file Launch pattern YAML file path
+ * @param[in] ulpi_profiles Loaded shared ULPI-A profiles (may be empty)
+ * @param[in] ulpi_defaults RU-only ULPI-A knobs applied to every cell after profile resolve
  */
-void yaml_assign_cell_configs(yaml::node root, std::vector<struct cell_config>& cell_configs, int& num_cells, std::string lp_yaml_file);
+void yaml_assign_cell_configs(yaml::node root,
+                              std::vector<struct cell_config>& cell_configs,
+                              int& num_cells,
+                              const std::vector<ulpi_profile_config>& ulpi_profiles,
+                              const ru_ulpi_a_config& ulpi_defaults);
 
 /**
  * Parse and assign CPU core list from YAML
@@ -245,7 +280,7 @@ void try_yaml_assign_float(yaml::node& parent, std::string key, float& dest);
  * @param[in] key Key to look up
  * @param[out] dest Destination integer variable
  */
-void try_yaml_assign_int(yaml::node& parent, std::string key, int& dest);
+void try_yaml_assign_int(yaml::node& parent, std::string_view key, int& dest);
 
 /**
  * Try to assign string value from YAML node, with default if not found

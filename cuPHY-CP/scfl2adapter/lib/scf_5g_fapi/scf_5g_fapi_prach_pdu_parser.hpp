@@ -22,6 +22,7 @@
 
 #include <gsl-lite/gsl-lite.hpp>
 
+#include "scf_5g_fapi_l1_limits.hpp"
 #include "scf_5g_fapi_slot_concepts.hpp"
 #include "scf_5g_fapi_tags.hpp"
 #include "scf_5g_fapi.h"
@@ -64,11 +65,21 @@ public:
     void setup_cell(uint32_t cell_id) noexcept { cell_id_ = cell_id; }
 
     /**
+     * Sets the L1-limit admission of the next message's PRACH PDUs. A rejected
+     * PDU is dropped before any slot-command write; a PDU without occasions
+     * is not admitted and takes no capacity.
+     *
+     * @param[in] admission  Admission for the message's PRACH PDUs.
+     */
+    void set_l1_admission(const L1Admission<PrachL1Limit>& admission) noexcept { l1_admission_ = admission; }
+
+    /**
      * Process one PRACH PDU for the given sfn/slot.
      *
-     * Pipeline: fast-out on num_prach_ocas==0, compute_prach_params (pure
-     * core), apply_prach_to_slot_command (always-on shell), and
-     * apply_prach_fh_to_sym_prb_info (FH/order metadata).
+     * Pipeline: fast-out on num_prach_ocas==0, L1-limit admission,
+     * compute_prach_params (pure core), apply_prach_to_slot_command
+     * (always-on shell), and apply_prach_fh_to_sym_prb_info (FH/order
+     * metadata).
      *
      * Reads @c cell_id_ stashed by the most recent @ref setup_cell call to
      * resolve every module-view lookup (cell_sub_command, phy_config,
@@ -86,6 +97,7 @@ public:
 private:
     gsl_lite::not_null<V*> view_;    //!< Non-owning; must outlive this parser.
     uint32_t               cell_id_{}; //!< Stashed by setup_cell(); consumed by parse().
+    L1Admission<PrachL1Limit> l1_admission_; //!< Disabled until set for a message.
 };
 
 } // namespace scf_5g_fapi

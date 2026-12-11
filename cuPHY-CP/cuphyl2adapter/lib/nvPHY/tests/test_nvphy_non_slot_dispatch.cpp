@@ -31,6 +31,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <pthread.h>
+#include <sched.h>
 #include <string_view>
 #include <thread>
 
@@ -50,6 +52,7 @@ struct FakeRuntimeState final {
     std::atomic<std::size_t> process_count{0};
     std::atomic<int32_t> last_processed_msg_id{-1};
     std::atomic<int32_t> last_processed_cell_id{-1};
+    std::atomic<int> worker_policy{-1};
     std::atomic<std::size_t> next_record{0};
     std::atomic<std::size_t> next_processed_record{0};
     std::atomic<std::size_t> release_count{0};
@@ -88,6 +91,12 @@ void fake_process_item(void* context, std::uint16_t cell_id, nv::phy_mac_msg_des
         return;
     }
 
+    sched_param sch{};
+    int policy{-1};
+    if (pthread_getschedparam(pthread_self(), &policy, &sch) == 0)
+    {
+        state->worker_policy.store(policy, std::memory_order_release);
+    }
     state->last_processed_msg_id.store(msg.msg_id, std::memory_order_release);
     state->last_processed_cell_id.store(static_cast<int32_t>(cell_id), std::memory_order_release);
     const auto index = state->next_processed_record.fetch_add(std::size_t{1}, std::memory_order_acq_rel);
@@ -109,7 +118,6 @@ void fake_process_item(void* context, std::uint16_t cell_id, nv::phy_mac_msg_des
     nv::NonSlotLpThreadConfig config{};
     config.worker_cfg.name = "nonslot_lp";
     config.worker_cfg.cpu_affinity = -1;
-    config.worker_cfg.sched_priority = 0;
     return config;
 }
 
@@ -170,7 +178,7 @@ TEST(NonSlotLpExecutor, MoveContractQueuedWorkViolatesDepthPrecondition)
 
     std::array<std::byte, 16> buf{};
     auto msg = make_msg(SCF_FAPI_START_REQUEST, 0, buf.data());
-    memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
+    memtrace_arm_hotpath_thread();
     const bool enqueued = executor.enqueue(msg);
     memtrace_set_config(0);
     ASSERT_TRUE(enqueued);
@@ -212,7 +220,7 @@ TEST(NonSlotLpExecutor, TableDrivenFullPathAdmissionWorkerReleaseAndReject)
         std::array<std::byte, 16> msg_storage{};
         auto msg = make_msg(tc.msg_id, tc.cell_id, msg_storage.data());
 
-        memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
+        memtrace_arm_hotpath_thread();
         const bool accepted = executor.enqueue(msg);
         memtrace_set_config(0);
         EXPECT_EQ(accepted, tc.expect_accepted);
@@ -228,6 +236,7 @@ TEST(NonSlotLpExecutor, TableDrivenFullPathAdmissionWorkerReleaseAndReject)
                 EXPECT_EQ(state.process_count.load(std::memory_order_acquire), std::size_t{1});
                 EXPECT_EQ(state.last_processed_msg_id.load(std::memory_order_acquire), tc.msg_id);
                 EXPECT_EQ(state.last_processed_cell_id.load(std::memory_order_acquire), tc.cell_id);
+                EXPECT_EQ(state.worker_policy.load(std::memory_order_acquire), SCHED_OTHER);
             }
             else
             {
@@ -258,7 +267,7 @@ TEST(NonSlotLpExecutor, ConfigRequestRunsOnWorkerBeforeFollowingStart)
     auto config_msg = make_msg(SCF_FAPI_CONFIG_REQUEST, 0, config_storage.data());
     auto start_msg = make_msg(SCF_FAPI_START_REQUEST, 0, start_storage.data());
 
-    memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
+    memtrace_arm_hotpath_thread();
     const bool config_accepted = executor.enqueue(config_msg);
     const bool start_accepted = executor.enqueue(start_msg);
     memtrace_set_config(0);
@@ -282,6 +291,42 @@ TEST(NonSlotLpExecutor, ConfigRequestRunsOnWorkerBeforeFollowingStart)
     executor.stop();
 }
 
+TEST(NonSlotLpExecutor, WorkerRunsSchedOtherWhenCreatorIsFifo)
+{
+    // The worker must not inherit an RT policy from the thread that starts it.
+    FakeRuntimeState state{};
+    state.cell_count = 1;
+    bool fifo_permitted = false;
+
+    std::thread creator([&] {
+        const sched_param fifo_sch{.sched_priority = sched_get_priority_min(SCHED_FIFO)};
+        if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &fifo_sch) != 0)
+        {
+            return; // no CAP_SYS_NICE / RT budget in this environment
+        }
+        fifo_permitted = true;
+
+        nv::NonSlotLpExecutor executor(make_runtime(state), make_config());
+        executor.start();
+        std::array<std::byte, 16> storage{};
+        auto msg = make_msg(SCF_FAPI_START_REQUEST, 0, storage.data());
+        memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
+        const bool accepted = executor.enqueue(msg);
+        memtrace_set_config(0);
+        EXPECT_TRUE(accepted);
+        EXPECT_TRUE(wait_for_releases(state, std::size_t{1}));
+        executor.stop();
+    });
+    creator.join();
+
+    if (!fifo_permitted)
+    {
+        GTEST_SKIP() << "SCHED_FIFO not permitted; cannot exercise an RT creator thread";
+    }
+    EXPECT_EQ(state.process_count.load(std::memory_order_acquire), std::size_t{1});
+    EXPECT_EQ(state.worker_policy.load(std::memory_order_acquire), SCHED_OTHER);
+}
+
 TEST(NonSlotLpExecutor, DuplicateConfigRetryIsReleasedWhileOriginalPending)
 {
     FakeRuntimeState state{};
@@ -293,7 +338,7 @@ TEST(NonSlotLpExecutor, DuplicateConfigRetryIsReleasedWhileOriginalPending)
     auto first_config = make_msg(SCF_FAPI_CONFIG_REQUEST, 0, first_storage.data());
     auto retry_config = make_msg(SCF_FAPI_CONFIG_REQUEST, 0, retry_storage.data());
 
-    memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
+    memtrace_arm_hotpath_thread();
     const bool first_accepted = executor.enqueue(first_config);
     const bool retry_released = executor.enqueue(retry_config);
     memtrace_set_config(0);
@@ -312,7 +357,7 @@ TEST(NonSlotLpExecutor, DuplicateConfigRetryIsReleasedWhileOriginalPending)
 
     std::array<std::byte, 16> next_storage{};
     auto next_config = make_msg(SCF_FAPI_CONFIG_REQUEST, 0, next_storage.data());
-    memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
+    memtrace_arm_hotpath_thread();
     const bool next_accepted = executor.enqueue(next_config);
     memtrace_set_config(0);
 
@@ -333,7 +378,7 @@ TEST(NonSlotLpExecutor, OverflowRejectsProducerOwnedDescriptorAndStopDrainsAccep
     for (std::size_t i = 0; i < nv::NonSlotLpExecutor::kQueueCapacity; ++i)
     {
         auto msg = make_msg(SCF_FAPI_START_REQUEST, 0, msg_storage[i].data());
-        memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
+        memtrace_arm_hotpath_thread();
         const bool ok = executor.enqueue(msg);
         memtrace_set_config(0);
         ASSERT_TRUE(ok) << "enqueue index " << i;
@@ -344,7 +389,7 @@ TEST(NonSlotLpExecutor, OverflowRejectsProducerOwnedDescriptorAndStopDrainsAccep
     auto overflow_msg = make_msg(SCF_FAPI_START_REQUEST,
                                  0,
                                  msg_storage[nv::NonSlotLpExecutor::kQueueCapacity].data());
-    memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
+    memtrace_arm_hotpath_thread();
     const bool overflow_rejected = executor.enqueue(overflow_msg);
     memtrace_set_config(0);
     EXPECT_FALSE(overflow_rejected);
@@ -360,20 +405,54 @@ TEST(NonSlotLpExecutor, OverflowRejectsProducerOwnedDescriptorAndStopDrainsAccep
     EXPECT_EQ(state.release_count.load(std::memory_order_acquire), nv::NonSlotLpExecutor::kQueueCapacity);
 }
 
-// Routing membership: exactly CONFIG/START/STOP are owned by the nonslot_lp worker. Guards
+// testMAC sends ~23 CV_MEM_BANK_CONFIG.req per cell back to back. A burst from several cells configured
+// at once (more than the former 64-entry ring) must be accepted and then processed by the worker.
+TEST(NonSlotLpExecutor, CvMemBankBurstFromSeveralCellsFitsInQueue)
+{
+    constexpr std::size_t kCells        = 3;
+    constexpr std::size_t kReqsPerCell  = 23;
+    constexpr std::size_t kBurst        = kCells * kReqsPerCell;
+    static_assert(kBurst > 64);
+    static_assert(kBurst <= nv::NonSlotLpExecutor::kQueueCapacity);
+
+    FakeRuntimeState state{};
+    state.cell_count = kCells;
+    nv::NonSlotLpExecutor executor(make_runtime(state), make_config());
+    std::array<std::array<std::byte, 16>, kBurst> msg_storage{};
+
+    for (std::size_t i = 0; i < kBurst; ++i)
+    {
+        auto msg = make_msg(CV_MEM_BANK_CONFIG_REQUEST, static_cast<int32_t>(i / kReqsPerCell), msg_storage[i].data());
+        memtrace_arm_hotpath_thread();
+        const bool ok = executor.enqueue(msg);
+        memtrace_set_config(0);
+        ASSERT_TRUE(ok) << "enqueue index " << i;
+        EXPECT_EQ(msg.msg_buf, nullptr);
+    }
+    EXPECT_EQ(executor.depth(), kBurst);
+
+    executor.start();
+    ASSERT_TRUE(wait_for_releases(state, kBurst));
+    executor.stop();
+    EXPECT_EQ(state.process_count.load(std::memory_order_acquire), kBurst);
+    EXPECT_EQ(state.last_processed_msg_id.load(std::memory_order_acquire), CV_MEM_BANK_CONFIG_REQUEST);
+}
+
+// Routing membership: exactly CONFIG/START/STOP/CV_MEM_BANK_CONFIG are owned by the nonslot_lp worker. Guards
 // against the dispatch set silently changing -- a serial fallback branch reappearing, or a
 // message being added to / dropped from the worker path. is_parallel_nonslot_msg() in
 // nv_phy_slot_dispatch.cpp delegates to is_nonslot_lp_message(), so this also pins the
 // routing gate, not just the executor-side filter.
-TEST(NonSlotLpRouting, OnlyConfigStartStopAreWorkerOwned)
+TEST(NonSlotLpRouting, ConfigStartStopCvMemBankAreWorkerOwned)
 {
     EXPECT_TRUE(nv::is_nonslot_lp_message(SCF_FAPI_CONFIG_REQUEST));
     EXPECT_TRUE(nv::is_nonslot_lp_message(SCF_FAPI_START_REQUEST));
     EXPECT_TRUE(nv::is_nonslot_lp_message(SCF_FAPI_STOP_REQUEST));
+    // CV mem-bank config does one synchronous H2D copy per UE antenna pair; inline it stalls msg_processing.
+    EXPECT_TRUE(nv::is_nonslot_lp_message(CV_MEM_BANK_CONFIG_REQUEST));
 
-    // Immediate (PARAM, CV mem-bank), slot, and control-lane messages must never route to the worker.
+    // Immediate (PARAM), slot, and control-lane messages must never route to the worker.
     EXPECT_FALSE(nv::is_nonslot_lp_message(SCF_FAPI_PARAM_REQUEST));
-    EXPECT_FALSE(nv::is_nonslot_lp_message(CV_MEM_BANK_CONFIG_REQUEST));
     EXPECT_FALSE(nv::is_nonslot_lp_message(SCF_FAPI_DL_TTI_REQUEST));
     EXPECT_FALSE(nv::is_nonslot_lp_message(SCF_FAPI_SLOT_INDICATION));
     EXPECT_FALSE(nv::is_nonslot_lp_message(SCF_FAPI_ERROR_INDICATION));

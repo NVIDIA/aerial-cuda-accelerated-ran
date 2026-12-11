@@ -1,0 +1,10 @@
+# Python >= 3.11 (required by Sionna 2.2, used by tools/generate_dataset.py)
+# install a CUDA build of PyTorch first if needed: https://pytorch.org/get-started/locally/
+torch>=2.6   # torch.load(weights_only=True) is unsafe before 2.6 (CVE-2025-32434)
+pytorch-lightning>=2.4
+numpy
+tqdm
+# Muon optimizer (MIT, https://github.com/KellerJordan/Muon). Pinned to a commit: the PyPI release muon-optimizer 0.1.0
+# predates it and fails on convolution filters and on Lightning's optimizer.step(closure).
+muon-optimizer @ git+https://github.com/KellerJordan/Muon@f98f1cacc0263b04290753e32be8d498c1efc806
+sionna-no-rt==2.2.0

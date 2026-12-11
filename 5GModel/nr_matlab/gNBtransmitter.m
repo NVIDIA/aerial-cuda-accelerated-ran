@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -222,7 +222,7 @@ switch pduType
         pdu.SsbOffsetPointA = ssb.SsbOffsetPointA;
         pdu.bchPayloadFlag = 1;
         if (ssb.seed > 0) || isempty(ssb.mib)
-            rng(ssb.seed);
+            rng(ssb.seed, 'threefry');
             ssb.mib = num2str(round(rand(1, 24)));
         end
         payload =  bin2dec(num2str(ssb.mib));
@@ -355,11 +355,11 @@ switch pduType
                 % for test only. L2 should generate PN23 sequnce and provide to L1
                 nBits = 6*9*2;
                 DCI.PayloadSizeBits = nBits;
-                rng(DCI.seed);
+                rng(DCI.seed, 'threefry');
                 DCI.Payload = round(rand(1, DCI.PayloadSizeBits));
             else
                 if (DCI.seed > 0) || isempty(DCI.Payload)
-                    rng(DCI.seed);
+                    rng(DCI.seed, 'threefry');
                     DCI.Payload = round(rand(1, DCI.PayloadSizeBits));
                 end
             end
@@ -391,11 +391,14 @@ switch pduType
                 mcs_table = pdschTable.McsTable2;
             case 2
                 mcs_table = pdschTable.McsTable3;
+            case 3
+                mcs_table = pdschTable.McsTable4; % TS 38.214 Table 5.1.3.1-4
         end
         if mcs == 100
             qam = 2;
             codeRate = 1;
-        elseif (ismember(mcsTable, [1, 3, 4]) && mcs > 27) || ...
+        elseif (mcsTable == 3 && mcs > 26) || ...
+                (ismember(mcsTable, [1, 4, 5]) && mcs > 27) || ...
                 (ismember(mcsTable, [0, 2]) && mcs > 28)
             qam = pdsch.qamModOrder;
             codeRate = pdsch.targetCodeRate/10/1024;
@@ -461,7 +464,8 @@ switch pduType
             end
         end
         pdu.TBSize = ceil(TBS/8);
-        if (ismember(mcsTable, [1, 3, 4]) && mcs > 27) || ...
+        if (mcsTable == 3 && mcs > 26) || ...
+                (ismember(mcsTable, [1, 4, 5]) && mcs > 27) || ...
                 (ismember(mcsTable, [0, 2]) && mcs > 28)
             pdu.TBSize = pdsch.TBSize;
         end
@@ -530,7 +534,9 @@ switch pduType
         % for LBRM
         pdu.I_LBRM = pdsch.I_LBRM;
         pdu.maxLayers = pdsch.maxLayers;
-        if mcsTable == 1
+        if mcsTable == 3
+            pdu.maxQm = 10;
+        elseif mcsTable == 1
             pdu.maxQm = 8;
         else
             pdu.maxQm = 6;
@@ -541,13 +547,13 @@ switch pduType
         
         if pdsch.testModel
             % for test only. L2 should generate PN23 sequnce and provide to L1
-            rng(pdsch.seed); 
+            rng(pdsch.seed, 'threefry');
             nBits = Ninfo/codeRate;
             pdu.payload = round(rand(1, nBits));
             pdu.TBSize = ceil(nBits/8);
         else
             if (pdsch.seed > 0) || isempty(pdsch.payload)
-                rng(pdsch.seed);
+                rng(pdsch.seed, 'threefry');
                 pdu.payload = round(rand(1, pdu.TBSize*8));
             else
                 if (length(pdsch.payload) == pdu.TBSize*8)
@@ -608,12 +614,29 @@ switch pduType
         pdu.type  = 'bfw';
         pdu.bfwUL = bfw.bfwUL;
         
-        % convert unique ue Idxs to RNTI:
-        [pdu.RNTI, ~, layerIdxToUeIdxMap] = unique(bfw.ueIdxs,'stable');
-        pdu.srsChestBufferIndex = pdu.RNTI;
-        pdu.RNTI = pdu.RNTI + 1; % increment to ensure non-zero values
+        % Keep the SRS channel-estimate buffer index independent from RNTI.
+        [ueIdxs, ~, layerIdxToUeIdxMap] = unique(bfw.ueIdxs,'stable');
+        pdu.srsChestBufferIndex = ueIdxs;
+        if isfield(bfw, 'rntiByUeIdx')
+            pdu.RNTI = bfw.rntiByUeIdx(ueIdxs + 1);
+        else
+            pdu.RNTI = ueIdxs + 1; % legacy dense RNTI assignment
+        end
         layerIdxToUeIdxMap = layerIdxToUeIdxMap - 1; % convert to C 0 indexing
         pdu.nUes           = length(pdu.RNTI);
+
+        % Per-UE DL target SNR is exported in the FAPI BFW PDU. UL BFW keeps
+        % its legacy format and does not carry a target SNR.
+        if ~bfw.bfwUL && isfield(bfw, 'snrDb')
+            snrDb = single(bfw.snrDb(:));
+            if isscalar(snrDb)
+                snrDb = repmat(snrDb, pdu.nUes, 1);
+            end
+            if (length(snrDb) ~= pdu.nUes) || any(~isfinite(snrDb))
+                error('BFW snrDb must contain one finite value per UE');
+            end
+            pdu.snrDb = snrDb;
+        end
         
         % for now, set a trivial pdu indicies:
         pdu.pduIndex = 0 : (pdu.nUes - 1);

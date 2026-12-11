@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,8 +18,32 @@
 #include "gtest/gtest.h"
 #include "cuphy.h"
 #include "cuphy_api.h"
+#include <cuda.h>
 #include <vector>
 #include <memory>
+
+TEST(TrtEngineTest, FailedCreationClearsHandle)
+{
+    const auto initStatus = cuInit(0);
+    if (initStatus == CUDA_ERROR_NO_DEVICE) {
+        GTEST_SKIP() << "TensorRT engine construction requires a GPU";
+    }
+    ASSERT_EQ(initStatus, CUDA_SUCCESS) << "cuInit failed";
+
+    int devices = 0;
+    ASSERT_EQ(cuDeviceGetCount(&devices), CUDA_SUCCESS) << "cuDeviceGetCount failed";
+    if (devices == 0) {
+        GTEST_SKIP() << "TensorRT engine construction requires a GPU";
+    }
+
+    cuphyTrtTensorPrms_t input{"input", CUPHY_R_32F, 1, {1}};
+    cuphyTrtTensorPrms_t output{"output", CUPHY_R_32F, 1, {1}};
+    auto engine = reinterpret_cast<cuphyTrtEngineHndl_t>(&input);
+
+    EXPECT_EQ(cuphyCreateTrtEngine(&engine, "", 1, &input, 1, &output, 1, nullptr),
+              CUPHY_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(engine, nullptr);
+}
 
 class PrachValidationTest : public ::testing::Test 
 {

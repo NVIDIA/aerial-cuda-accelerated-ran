@@ -1,0 +1,7 @@
+NVIDIA Tools Extension (NVTX) headers
+Copyright (c) 2009-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+The corresponding complete license text is in NVTX-LICENSE.txt.
+Source: CUDA 13.3 nvtx3/nvToolsExt.h and the upstream NVTX release-v3 license.
+https://github.com/NVIDIA/NVTX/blob/release-v3/LICENSE.txt

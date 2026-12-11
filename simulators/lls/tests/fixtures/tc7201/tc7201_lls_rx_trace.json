@@ -1,0 +1,223 @@
+{
+  "case_id": 7201,
+  "cuphy_sha256": "0d28ec36b6bd79a28b24b40ec4d141e0cec8a55d5bea666cfce3372b49d89e51",
+  "datasets": {
+    "DataRx": {
+      "dtype": "complex64",
+      "shape": [
+        4,
+        14,
+        3276
+      ]
+    },
+    "X_tf": {
+      "dtype": "complex64",
+      "shape": [
+        4,
+        14,
+        3276
+      ]
+    },
+    "X_tf_fp16": {
+      "dtype": "complex64",
+      "shape": [
+        4,
+        14,
+        3276
+      ]
+    },
+    "cbErr0": {
+      "dtype": "uint32",
+      "shape": [
+        1,
+        5
+      ]
+    },
+    "fapi_IND1": {
+      "dtype": "[('idxPdu', '<u4'), ('type', '<u4'), ('TbCrcStatus', '<u4'), ('NumCb', '<u4'), ('UL_CQI', '<u4'), ('UL_CQI_POSTEQ', '<u4'), ('TimingAdvance', '<u4'), ('TimingAdvanceNano', '<i2'), ('RSSI', '<u4'), ('RSSI_ehq', '<u4'), ('RSRP', '<u4'), ('RSRP_ehq', '<u4'), ('sinrdB', '<i2'), ('sinrdB_ehq', '<i2'), ('postEqSinrdB', '<i2'), ('noiseVardB', '<i2'), ('postEqNoiseVardB', '<i2')]",
+      "shape": [
+        1
+      ]
+    },
+    "fapi_IND1_CbCrcStatus": {
+      "dtype": "uint8",
+      "shape": [
+        1,
+        1
+      ]
+    },
+    "fapi_PDU1_payload": {
+      "dtype": "uint8",
+      "shape": [
+        1,
+        2017
+      ]
+    },
+    "reference_ChEst_w_delay_est_H_LS_est_save0": {
+      "dtype": "complex64",
+      "shape": [
+        4,
+        1,
+        1638
+      ]
+    },
+    "reference_Eq_coef0": {
+      "dtype": "complex64",
+      "shape": [
+        3276,
+        4,
+        1,
+        1
+      ]
+    },
+    "reference_H_est0": {
+      "dtype": "complex64",
+      "shape": [
+        3276,
+        1,
+        4
+      ]
+    },
+    "reference_LLR_descr": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        85176
+      ]
+    },
+    "reference_TbCbs_est0": {
+      "dtype": "uint8",
+      "shape": [
+        5,
+        3520
+      ]
+    },
+    "reference_X_est0": {
+      "dtype": "complex64",
+      "shape": [
+        13,
+        3276
+      ]
+    },
+    "reference_derateCbs": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        91520
+      ]
+    },
+    "reference_derateCbsIndices": {
+      "dtype": "uint32",
+      "shape": [
+        1,
+        85176
+      ]
+    },
+    "reference_derateCbsIndicesSizes": {
+      "dtype": "uint32",
+      "shape": [
+        1,
+        5
+      ]
+    },
+    "reference_eqOutLLRs0": {
+      "dtype": "float32",
+      "shape": [
+        13,
+        3276,
+        1,
+        8
+      ]
+    },
+    "reference_ldpcNumItr": {
+      "dtype": "float64",
+      "shape": [
+        5,
+        1
+      ]
+    },
+    "reference_nCov0": {
+      "dtype": "complex64",
+      "shape": [
+        273,
+        4,
+        4
+      ]
+    },
+    "reference_noiseVardB": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1
+      ]
+    },
+    "reference_postEqNoiseVardB": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1
+      ]
+    },
+    "reference_postEqSinrdB": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1
+      ]
+    },
+    "reference_rmOutLLRs0": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        91520
+      ]
+    },
+    "reference_rsrpdB": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1
+      ]
+    },
+    "reference_rssi0": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1
+      ]
+    },
+    "reference_sinrdB": {
+      "dtype": "float32",
+      "shape": [
+        1,
+        1
+      ]
+    },
+    "tbErr": {
+      "dtype": "uint32",
+      "shape": [
+        1,
+        1
+      ]
+    },
+    "tb_data": {
+      "dtype": "uint8",
+      "shape": [
+        2020,
+        1
+      ]
+    },
+    "tb_payload": {
+      "dtype": "uint8",
+      "shape": [
+        2020,
+        1
+      ]
+    }
+  },
+  "fapi_sha256": "b945a58edb21c7d44dcd44d15a00c1a7deffd81a89d2ebca23b7134898be9521",
+  "schema": "lls.lls.tc7201.rx_trace.v1",
+  "source_command": "python -m LLS.test.testCompGenTV_pusch 7201 --mode genTV --workers 1 --device cuda:0 --fidelity exact --precision fp64 --noise-backend threefry",
+  "source_revision": "1a26deb20912426e54fdc8609f6808eabc72c711",
+  "trace_sha256": "b8d3edf68554ab70820ac193eba6c5c7663854c23968be4e889fd8b75dafa4e4"
+}

@@ -178,8 +178,9 @@ static std::vector<int> parse_p_spec(const std::string& s, int fallback)
 
 // Compare ref vs each DUT at ONE (BG, Z, p). ref_algo + duts already parsed.
 // Prints one 'LLR_DIFF algo<d> vs algo<ref> p=<p>: PASS|FAIL|N/A' line per DUT.
-// Returns 1 if any DUT FAILed, else 0 (the reference-unsupported case emits a
-// per-DUT N/A line and returns 0 -- it is not a DUT failure).
+// Returns 1 for an unexpected capture error or a failed comparison.
+// CUPHY_STATUS_NOT_SUPPORTED and CUPHY_STATUS_UNSUPPORTED_CONFIG yield N/A;
+// an empty APP dump also yields N/A.
 static int llr_diff_one_p(cuphy::context&         ctx,
                           cuphy::rng&             rng_gen,
                           int                     BG,
@@ -224,18 +225,47 @@ static int llr_diff_one_p(cuphy::context&         ctx,
     printf("\nllr_diff (TV-free): BG=%d Z=%d p=%d C=%d ref=algo%d, gates p99err<=%.3f snr>=%.1fdB\n",
            BG, Zc, nV_parity, C, ref_algo, p99errRmsThreshold, snrThreshold);
 
-    // Reference APP capture. If it fails (e.g. small Z NOT_SUPPORTED), emit a
-    // per-DUT N/A(reference) line so the sweep harness can mark REF-N/A, and
-    // move on to the next p rather than aborting the whole range.
+    enum class AppCaptureResult { Success, NotApplicable, Failure };
+    const auto capture = [&](int algo, std::vector<float>& app, std::string& error)
+    {
+        try
+        {
+            capture_app_device(ctx, tv.LLR_desc(), tv.LLR_addr(), BG, Zc, nV_parity, K, C,
+                               maxItr, clampValue, llr_type, algo, maxItr, app);
+            return AppCaptureResult::Success;
+        }
+        catch(const cuphy::cuphy_fn_exception& e)
+        {
+            error = e.what();
+            return (CUPHY_STATUS_NOT_SUPPORTED == e.status() ||
+                    CUPHY_STATUS_UNSUPPORTED_CONFIG == e.status()) ?
+                   AppCaptureResult::NotApplicable : AppCaptureResult::Failure;
+        }
+        catch(const std::exception& e)
+        {
+            error = e.what();
+            return AppCaptureResult::Failure;
+        }
+    };
+
+    // CUPHY_STATUS_NOT_SUPPORTED and CUPHY_STATUS_UNSUPPORTED_CONFIG during
+    // reference capture emit N/A(reference). Other capture errors fail.
     std::vector<float> h_APP_ref;
-    try
+    std::string capture_error;
+    const auto ref_result = capture(ref_algo, h_APP_ref, capture_error);
+    if(AppCaptureResult::Success != ref_result)
     {
-        capture_app_device(ctx, tv.LLR_desc(), tv.LLR_addr(), BG, Zc, nV_parity, K, C,
-                           maxItr, clampValue, llr_type, ref_algo, maxItr, h_APP_ref);
-    }
-    catch(const std::exception& e)
-    {
-        fprintf(stderr, "Reference algo%d p=%d failed to capture APP: %s\n", ref_algo, p, e.what());
+        fprintf(stderr, "Reference algo%d p=%d failed to capture APP: %s\n",
+                ref_algo, p, capture_error.c_str());
+        if(AppCaptureResult::Failure == ref_result)
+        {
+            for(int dut : duts)
+            {
+                printf("LLR_DIFF algo%d vs algo%d p=%d: FAIL (reference capture failed: %s)\n",
+                       dut, ref_algo, p, capture_error.c_str());
+            }
+            return 1;
+        }
         for(int dut : duts)
         {
             printf("LLR_DIFF algo%d vs algo%d p=%d: N/A (reference algo%d capture failed)\n",
@@ -282,17 +312,13 @@ static int llr_diff_one_p(cuphy::context&         ctx,
     for(int dut : duts)
     {
         std::vector<float> h_APP_dut;
-        try
+        const auto dut_result = capture(dut, h_APP_dut, capture_error);
+        if(AppCaptureResult::Success != dut_result)
         {
-            capture_app_device(ctx, tv.LLR_desc(), tv.LLR_addr(), BG, Zc, nV_parity, K, C,
-                               maxItr, clampValue, llr_type, dut, maxItr, h_APP_dut);
-        }
-        catch(const std::exception& e)
-        {
-            // Decoder gate (UNSUPPORTED_CONFIG) or other decode refusal. This occurs
-            // when the (BG, Z, p) is out of the range supported by this decoder.
-            // This is not a failure.
-            printf("LLR_DIFF algo%d vs algo%d p=%d: N/A (%s)\n", dut, ref_algo, p, e.what());
+            const bool failed = (AppCaptureResult::Failure == dut_result);
+            printf("LLR_DIFF algo%d vs algo%d p=%d: %s (%s)\n",
+                   dut, ref_algo, p, failed ? "FAIL" : "N/A", capture_error.c_str());
+            if(failed) { any_fail = 1; }
             continue;
         }
         if(APP_history_is_empty(h_APP_dut))
@@ -565,6 +591,41 @@ static int run_llr_diff_self_gen(cuphy::context&    ctx,
     return any_fail;
 }
 
+////////////////////////////////////////////////////////////////////////
+// zero_punctured_parity_rows()
+// Zero channel LLRs for the half-open parity-row interval [rowStart,rowEnd)
+// in every codeword. This changes only the example input; enabling the
+// punctured-row decoder schedule is controlled independently.
+static void zero_punctured_parity_rows(ldpc_decode_test_vec& tv,
+                                       int                   rowStart,
+                                       int                   rowEnd)
+{
+    const ldpc_decode_test_vec_config& cfg = tv.config();
+    if((rowStart < 0) || (rowStart >= rowEnd) || (rowEnd > cfg.mb))
+    {
+        throw std::runtime_error("Invalid punctured parity-row interval");
+    }
+
+    const int    numInfoNodes = (cfg.BG == 1) ? 22 : 10;
+    const size_t elemSize     = static_cast<size_t>(cuphy::get_element_size(tv.LLR_type()));
+    const size_t firstElem    = static_cast<size_t>(numInfoNodes + rowStart) * cfg.Z;
+    const size_t widthElems   = static_cast<size_t>(rowEnd - rowStart) * cfg.Z;
+    const size_t pitchElems   = static_cast<size_t>(tv.LLR_desc().get_stride(1));
+    const size_t inputElems   = static_cast<size_t>(tv.LLR_desc().get_dim(0));
+    if((elemSize == 0) || ((firstElem + widthElems) > inputElems))
+    {
+        throw std::runtime_error("Punctured parity-row interval exceeds the LLR tensor");
+    }
+
+    uint8_t* first = static_cast<uint8_t*>(tv.LLR_addr()) + (firstElem * elemSize);
+    CUDA_CHECK_EXCEPTION(cudaMemset2D(first,
+                                      pitchElems * elemSize,
+                                      0,
+                                      widthElems * elemSize,
+                                      cfg.num_cw));
+    CUDA_CHECK_EXCEPTION(cudaDeviceSynchronize());
+}
+
 int main(int argc, char* argv[])
 {
     int returnValue = 0;
@@ -583,10 +644,10 @@ int main(int argc, char* argv[])
             "  cuphy_ex_ldpc -g 1 -Z 384 -p 8 --llr_diff 40,55 -n 10 -S 12\n"
             "  # sweep a p-range in one process (amortizes CUDA init):\n"
             "  cuphy_ex_ldpc -g 1 -Z 384 --llr_diff 40,55 --llr_diff_prange 4,8 -n 10 -S 12\n"
-            "  # decode + BLER, TB interface (QPSK):\n"
-            "  cuphy_ex_ldpc -n 10 -Z 384 -w 2888 -p 4 -g 1 -r 1 -P -S 6.8615 -f fp16 -b -a 56\n"
-            "  # decode + BLER, TB interface (QAM256):\n"
-            "  cuphy_ex_ldpc -n 10 -Z 384 -w 2888 -p 4 -g 1 -r 1 -M QAM256 -S 24.745 -P -f fp16 -b -a 56"};
+            "  # decode + BLER (QPSK):\n"
+            "  cuphy_ex_ldpc -n 10 -Z 384 -w 2888 -p 4 -g 1 -r 1 -P -S 6.8615 -f fp16 -a 56\n"
+            "  # decode + BLER (QAM256):\n"
+            "  cuphy_ex_ldpc -n 10 -Z 384 -w 2888 -p 4 -g 1 -r 1 -M QAM256 -S 24.745 -P -f fp16 -a 56"};
 
         // Command line options
         std::string     inputFilename;
@@ -619,6 +680,9 @@ int main(int argc, char* argv[])
         bool            writeIterCount       = false;
         bool            etLatencyDebug       = false;
         bool            forceEtKernel        = false;
+        bool            skipPuncturedRows    = false;
+        int             puncturedRowStart    = -1;
+        int             puncturedRowEnd      = -1;
         bool            useGraph             = false;
         std::string     outputFilename;
         std::string     llrDiffArg;
@@ -657,7 +721,7 @@ int main(int argc, char* argv[])
             ->group("Execution (Common) Options");
 
         app.add_flag("-b", useTBInterface,
-            "Use the transport block LDPC interface (instead of the tensor interface)")
+            "Deprecated; has no effect.")
             ->group("Execution (Common) Options");
 
         app.add_flag("--graph", useGraph,
@@ -670,8 +734,7 @@ int main(int argc, char* argv[])
             "wrapping a SINGLE kernel launch offers no throughput or latency benefit, and\n"
             "this path is measurably SLOWER because re-deriving and re-installing the node\n"
             "parameters every run is host work the direct call does not do. Any timing or\n"
-            "throughput figure printed under '--graph' is meaningless as a decoder result.\n"
-            "Requires '-b'.")
+            "throughput figure printed under '--graph' is meaningless as a decoder result.")
             ->group("Execution (Common) Options");
 
         app.add_option("-c", max_block_cnt,
@@ -794,25 +857,42 @@ int main(int argc, char* argv[])
             "Per-iteration SNR(dB) pass floor for --llr_diff. (default: 30)")
             ->group("Execution (Common) Options");
 
-            app.add_flag("-x", enableEarlyTerm,
-                "Enable CRC-based early termination. When enabled, the decoder may exit\n"
-                "before reaching max_iterations if the CRC check passes. (TB interface only)")
-                ->group("Execution (Common) Options");
+        app.add_flag("-x", enableEarlyTerm,
+            "Enable CRC-based early termination. When enabled, the decoder may exit\n"
+            "before reaching max_iterations if the CRC check passes. (TB interface only)")
+            ->group("Execution (Common) Options");
 
-            app.add_flag("-y", writeIterCount,
-                "Write iteration count per codeblock to a buffer. Displays the number of\n"
-                "iterations used for each codeblock after decoding. (TB interface only)")
-                ->group("Execution (Common) Options");
+        app.add_flag("-y", writeIterCount,
+            "Write iteration count per codeblock to a buffer. Displays the number of\n"
+            "iterations used for each codeblock after decoding. (TB interface only)")
+            ->group("Execution (Common) Options");
 
-            app.add_flag("--et_latency_debug", etLatencyDebug,
-                "Exercise early-termination checks but force max-iteration latency. Implies -x.\n"
-                "The final iteration still runs the real CRC check. (TB interface only)")
-                ->group("Execution (Common) Options");
+        app.add_flag("--et_latency_debug", etLatencyDebug,
+            "Exercise early-termination checks but force max-iteration latency. Implies -x.\n"
+            "The final iteration still runs the real CRC check. (TB interface only)")
+            ->group("Execution (Common) Options");
 
-            app.add_flag("--force_et_kernel", forceEtKernel,
-                "Launch the accessory-capable LDPC kernel without enabling ET or other\n"
-                "accessories. Intended for compiled-in versus compiled-out timing.")
-                ->group("Execution (Common) Options");
+        app.add_flag("--force_et_kernel", forceEtKernel,
+            "Launch the accessory-capable LDPC kernel without enabling ET or other\n"
+            "accessories. Intended for compiled-in versus compiled-out timing.")
+            ->group("Execution (Common) Options");
+
+        app.add_option("--punctured_row_start", puncturedRowStart,
+            "First parity row whose generated/input LLRs are zeroed (inclusive). Must be\n"
+            "specified together with --punctured_row_end.")
+            ->check(CLI::Range(0, 46))
+            ->group("Execution (Common) Options");
+
+        app.add_option("--punctured_row_end", puncturedRowEnd,
+            "Last parity row whose generated/input LLRs are zeroed (exclusive). Must be\n"
+            "specified together with --punctured_row_start.")
+            ->check(CLI::Range(0, 46))
+            ->group("Execution (Common) Options");
+
+        app.add_flag("--skip_punctured_rows", skipPuncturedRows,
+            "Use the TB accessory kernel that skips the zeroed punctured-row interval.\n"
+            "Requires --punctured_row_start, --punctured_row_end, and -b.")
+            ->group("Execution (Common) Options");
 
         app.add_option("-g", BG,
             "Base graph used to generate input data (default: 1)")
@@ -904,6 +984,40 @@ int main(int argc, char* argv[])
 
         // Parse command line arguments
         CLI11_PARSE(app, argc, argv);
+        const bool hasPuncturedRowStart = (puncturedRowStart >= 0);
+        const bool hasPuncturedRowEnd   = (puncturedRowEnd >= 0);
+        if((hasPuncturedRowStart != hasPuncturedRowEnd) ||
+           (hasPuncturedRowStart && (puncturedRowStart >= puncturedRowEnd)))
+        {
+            NVLOGE_FMT(NVLOG_PUSCH,
+                       AERIAL_CUPHY_EVENT,
+                       "ERROR: punctured-row hole must provide a non-empty half-open "
+                       "interval with both --punctured_row_start and "
+                       "--punctured_row_end.");
+            return 1;
+        }
+        const bool zeroPuncturedRows = hasPuncturedRowStart;
+        if(skipPuncturedRows && !zeroPuncturedRows)
+        {
+            NVLOGE_FMT(NVLOG_PUSCH,
+                       AERIAL_CUPHY_EVENT,
+                       "ERROR: --skip_punctured_rows requires --punctured_row_start and "
+                       "--punctured_row_end.");
+            return 1;
+        }
+        if(skipPuncturedRows && !useTBInterface)
+        {
+            NVLOGE_FMT(NVLOG_PUSCH,
+                       AERIAL_CUPHY_EVENT,
+                       "ERROR: --skip_punctured_rows is supported only by the transport "
+                       "block interface. Add the '-b' option.");
+            return 1;
+        }
+
+        if(useTBInterface)
+        {
+            printf("NOTE: '-b' is deprecated and has no effect.\n");
+        }
 
         if(!ldpc_example::is_valid_clamp_value(llrType, clampValue))
         {
@@ -913,18 +1027,6 @@ int main(int argc, char* argv[])
                        clampValue,
                        cuphyGetDataTypeString(llrType),
                        ldpc_example::max_finite_clamp_value(llrType));
-            return 1;
-        }
-
-        //--------------------------------------------------------------
-        // The graph path exists only for the transport block interface:
-        // get_launch_config() builds a node for the decode_tb() kernel.
-        if(useGraph && !useTBInterface)
-        {
-            NVLOGE_FMT(NVLOG_PUSCH,
-                       AERIAL_CUPHY_EVENT,
-                       "ERROR: '--graph' drives the transport block decode path. "
-                       "Add the '-b' option.");
             return 1;
         }
 
@@ -1009,6 +1111,20 @@ int main(int argc, char* argv[])
         ldpc_decode_test_vec&              tv  = *ptv;
         const ldpc_decode_test_vec_config& tv_cfg = tv.config();
         tv.print_config();
+        if(zeroPuncturedRows)
+        {
+            if(puncturedRowEnd > tv_cfg.mb)
+            {
+                NVLOGE_FMT(NVLOG_PUSCH,
+                           AERIAL_CUPHY_EVENT,
+                           "ERROR: punctured-row end {} exceeds the configured parity-row "
+                           "count {}.",
+                           puncturedRowEnd,
+                           tv_cfg.mb);
+                return 1;
+            }
+            printf("Punctured-row LLR zero interval  = [%d,%d)\n", puncturedRowStart, puncturedRowEnd);
+        }
 
         //------------------------------------------------------------------
         // Allocate an output buffer for decoded bits
@@ -1059,11 +1175,10 @@ int main(int argc, char* argv[])
         //--------------------------------------------------------------
         // Preconditions of the BG1 band decoders.
         //
-        // These are checked here, in the example, because neither can be
-        // checked by the library: can_decode_config() sees the configuration
-        // descriptor, which says nothing about which decode interface the
-        // caller will use and carries no indication of whether the input LLRs
-        // are punctured. Only the harness knows both.
+        // Checked here, in the example, because the library cannot:
+        // can_decode_config() sees the configuration descriptor, which carries
+        // no indication of whether the input LLRs are punctured. Only the
+        // harness knows.
         {
             // The algorithms declare these themselves; ask rather than keep a
             // second copy here, which would go stale silently as algorithms are
@@ -1084,18 +1199,8 @@ int main(int argc, char* argv[])
                 }
                 reqs = 0;
             }
-            const bool needs_tb_interface    = (0 != (reqs & CUPHY_LDPC_ALGO_REQUIRES_TB_INTERFACE));
             const bool needs_punctured_input = (0 != (reqs & CUPHY_LDPC_ALGO_REQUIRES_PUNCTURED_INPUT));
             {
-                if(needs_tb_interface && !useTBInterface)
-                {
-                    NVLOGE_FMT(NVLOG_PUSCH,
-                               AERIAL_CUPHY_EVENT,
-                               "ERROR: algorithm {} is only implemented for the transport "
-                               "block interface. Add the '-b' option.",
-                               algoIndex);
-                    return 1;
-                }
                 // With '-i' the LLRs come from the file and '-P' plays no part
                 // in producing them, so the harness cannot know whether they
                 // are punctured. It is still the same trap, so say so and let
@@ -1128,8 +1233,7 @@ int main(int argc, char* argv[])
             }
         }
         //--------------------------------------------------------------
-        // Initialize an LDPC decode configuration. This is used for
-        // both the tensor and transport block interfaces.
+        // Initialize an LDPC transport block decode configuration.
         uint32_t decode_flags = chooseHighThroughput ? CUPHY_LDPC_DECODE_CHOOSE_THROUGHPUT : 0;
         if(writeSoftOutputs)
         {
@@ -1151,6 +1255,10 @@ int main(int argc, char* argv[])
         {
             decode_flags |= CUPHY_LDPC_DECODE_FORCE_ET_KERNEL;
         }
+        if(skipPuncturedRows)
+        {
+            decode_flags |= CUPHY_LDPC_DECODE_PUNCTURED_ROW_HOLE;
+        }
         cuphy::LDPC_decode_config dec_cfg(llrType,       // LLR type (fp16, fp32, ...)
                                           tv_cfg.mb,     // num parity nodes
                                           tv_cfg.Z,      // lifting size
@@ -1162,6 +1270,13 @@ int main(int argc, char* argv[])
                                           tv_cfg.BG,     // base graph
                                           algoIndex,     // algorithm index
                                           nullptr);      // workspace address
+        if(zeroPuncturedRows)
+        {
+            dec_cfg.punctured_row_start = static_cast<uint8_t>(puncturedRowStart);
+            dec_cfg.punctured_row_end   = static_cast<uint8_t>(puncturedRowEnd);
+            printf("Punctured-row processing         = %s\n",
+                   skipPuncturedRows ? "skip interval" : "process all rows");
+        }
         //--------------------------------------------------------------
         // If no normalization value was provided, query the library for
         // an appropriate value.
@@ -1186,10 +1301,8 @@ int main(int argc, char* argv[])
         }
         printf("\n");
         //--------------------------------------------------------------
-        // Initialize an LDPC decode descriptor structure. (This is only
-        // used when the transport block interface is selected.)
+        // Initialize an LDPC decode descriptor structure.
         LDPC_decode_desc dec_desc(dec_cfg, CUPHY_LDPC_DECODE_DESC_MAX_TB);
-        if(useTBInterface)
         {
                 // Get pointers for early termination / iteration count (if enabled)
                 uint32_t* pCrcType   = enableEarlyTerm ? &tCrcType(0) : nullptr;
@@ -1302,16 +1415,6 @@ int main(int argc, char* argv[])
             }
         }
         //--------------------------------------------------------------
-        // Initialize an LDPC decode tensor params structure. (This is
-        // only used when the tensor-based decoder interface is selected.)
-        LDPC_decode_tensor_params dec_tensor(dec_cfg,                 // LDPC configuration
-                                             tDecode.desc().handle(), // output descriptor
-                                             tDecode.addr(),          // output address
-                                             tv.LLR_desc().handle(),  // LLR descriptor
-                                             tv.LLR_addr(),           // LLR address
-                                             writeSoftOutputs ? tSoftOutputs.desc().handle() : nullptr, // Soft output descriptor (optional)
-                                             writeSoftOutputs ? tSoftOutputs.addr() : nullptr);         // Soft output address (optional)
-        //--------------------------------------------------------------
         // The graph that '--graph' decodes through. Built once, outside the
         // loop, because production builds it once too; only the node's
         // parameters are refreshed per run.
@@ -1329,6 +1432,10 @@ int main(int argc, char* argv[])
             //- - - - - - - - - - - - - - - - - - - - - - - - - - - - -
             // Generate test vector data
             tv.generate();
+            if(zeroPuncturedRows)
+            {
+                zero_punctured_parity_rows(tv, puncturedRowStart, puncturedRowEnd);
+            }
             //- - - - - - - - - - - - - - - - - - - - - - - - - - - - -
             // Warmup run
             if(!skipWarmup)
@@ -1337,13 +1444,9 @@ int main(int argc, char* argv[])
                 {
                     dec_graph->decode(dec, dec_desc);
                 }
-                else if(useTBInterface)
-                {
-                    dec.decode(dec_desc);
-                }
                 else
                 {
-                    dec.decode(dec_tensor);
+                    dec.decode(dec_desc);
                 }
             }
             cudaDeviceSynchronize();
@@ -1360,13 +1463,9 @@ int main(int argc, char* argv[])
                 {
                     dec_graph->decode(dec, dec_desc);
                 }
-                else if(useTBInterface)
-                {
-                    dec.decode(dec_desc);
-                }
                 else
                 {
-                    dec.decode(dec_tensor);
+                    dec.decode(dec_desc);
                 }
             }
             tmr.record_end();
@@ -1409,7 +1508,7 @@ int main(int argc, char* argv[])
 
             //--------------------------------------------------------------
             // Copy CRC results back to host and calculate secondary BLER
-            if(enableEarlyTerm && useTBInterface && crcOutputDevice)
+            if(enableEarlyTerm && crcOutputDevice)
             {
                 cudaMemcpy(&tCrcResultHost(0),
                            crcOutputDevice.get(),
@@ -1434,7 +1533,7 @@ int main(int argc, char* argv[])
 
             //--------------------------------------------------------------
             // Display iteration count histogram if requested (only with -y)
-            if(writeIterCount && useTBInterface)
+            if(writeIterCount)
             {
                 std::vector<int32_t> iter_histogram(numIterations + 1, 0);
 

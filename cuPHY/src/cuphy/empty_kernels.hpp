@@ -35,6 +35,17 @@ cuphyStatus_t CUPHYWINAPI internalCuphySetGenericEmptyKernelNodeParams(CUDA_KERN
  * @return CUPHY_STATUS_SUCCESS or CUPHY_STATUS_INVALID_ARGUMENT or CUPHY_STATUS_INTERNAL_ERROR
  */
 cuphyStatus_t CUPHYWINAPI internalCuphySetDelayKernelNodeParams(CUDA_KERNEL_NODE_PARAMS* pNodeParams, void** pKernelParams);
+/**
+ * Set kernel node parameters for the copy pacing delay kernel; see cuphySetCopyPacingDelayKernelNodeParams().
+ *
+ * @param[out] pNodeParams   Kernel node parameters to populate; func is set to NULL on failure.
+ * @param[in]  pKernelParams Kernel parameters: pKernelParams[0] points to a uint64_t delay in ns.
+ *                           May be NULL, in which case kernelParams is left NULL and must be
+ *                           supplied before the node is used or the kernel is launched.
+ * @return CUPHY_STATUS_SUCCESS, CUPHY_STATUS_INVALID_ARGUMENT (NULL pNodeParams, or NULL
+ *         pKernelParams[0]) or CUPHY_STATUS_INTERNAL_ERROR (kernel could not be resolved)
+ */
+cuphyStatus_t CUPHYWINAPI internalCuphySetCopyPacingDelayKernelNodeParams(CUDA_KERNEL_NODE_PARAMS* pNodeParams, void** pKernelParams);
 cuphyStatus_t CUPHYWINAPI internalCuphySetEmptyKernelNodeParams(CUDA_KERNEL_NODE_PARAMS* pNodeParams);
 cuphyStatus_t CUPHYWINAPI internalCuphySetWorkCancelKernelNodeParams(CUDA_KERNEL_NODE_PARAMS* pNodeParams, void** pKernelParams, uint8_t device_graph_launch);
 

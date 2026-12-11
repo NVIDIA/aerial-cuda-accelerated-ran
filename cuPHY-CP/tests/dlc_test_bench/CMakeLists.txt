@@ -39,16 +39,30 @@ add_executable(dlc_test_bench
     ru_emulator_wrapper.hpp
     pcap_writer.cpp
     pcap_writer.h
-    ${CUBB_HOME}/cuPHY-CP/cuphycontroller/src/yamlparser.cpp
-    ${CUBB_HOME}/cuPHY-CP/cuphycontroller/src/cuphydriver.cpp
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/cuphycontroller/src/yamlparser.cpp
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/cuphycontroller/src/ulpi_profile_parse.cpp
+    ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/cuphycontroller/src/cuphydriver.cpp
 )
+
+# ru_emulator_wrapper.cpp is the only TU here that instantiates RU_Emulator, so it must
+# match the cell ceiling ru_emulator_common was built with. Scoped to this source rather
+# than the target: the rest of dlc_test_bench links cuphydriver, which is built at
+# cuphy.h's default ceiling.
+if(ENABLE_20C AND NOT ENABLE_64C)
+    if(NOT ACAR_RU_EMULATOR_MAX_CELLS)
+        message(FATAL_ERROR "ACAR_RU_EMULATOR_MAX_CELLS is unset; cuPHY-CP/ru-emulator "
+                            "must be configured before cuPHY-CP/tests")
+    endif()
+    set_property(SOURCE ru_emulator_wrapper.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+        MAX_CELLS_PER_SLOT_OVERRIDE=${ACAR_RU_EMULATOR_MAX_CELLS})
+endif()
 
 # Add dependencies to ensure libraries are built before the test
 add_dependencies(dlc_test_bench cuphydriver scf_5g_fapi nvphy cuphyoamlib aerial_metrics app_config slot_command nvlog aerial-fh perf_metrics)
 
 find_package(CLI11 REQUIRED)
 # Add RU emulator specific libraries (from helper.cmake link_target function)
-target_link_libraries(dlc_test_bench PRIVATE slot_command nvlog yaml CUDA::cuda_driver aerial-fh cuphyoamlib app_config perf_metrics CLI11::CLI11)
+target_link_libraries(dlc_test_bench PRIVATE slot_command slot_command_test_support nvlog yaml CUDA::cuda_driver aerial-fh cuphyoamlib app_config perf_metrics CLI11::CLI11)
 
 # DPDK configuration (following project pattern)
 target_link_directories(dlc_test_bench PRIVATE ${DPDK_LIBRARY_DIRS})
@@ -80,28 +94,26 @@ target_link_libraries(dlc_test_bench
 # Include directories
 target_include_directories(dlc_test_bench
     PRIVATE
-        ${CUBB_HOME}/cuPHY-CP/tests/
-        ${CUBB_HOME}/cuPHY-CP/scfl2adapter/lib/scf_5g_fapi
-        ${CUBB_HOME}/cuPHY-CP/cuphydriver/include
-        ${CUBB_HOME}/cuPHY-CP/cuphycontroller/include
-        ${CUBB_HOME}/cuPHY-CP/compression_decompression/comp_decomp_lib/include
-        ${CUBB_HOME}/cuPHY-CP/aerial-fh-driver/lib
-        ${CUBB_HOME}/cuPHY-CP/aerial-fh-driver/include
-        ${CUBB_HOME}/cuPHY-CP/aerial-fh-driver/include/aerial-fh-driver
-        ${CUBB_HOME}/cuPHY-CP/testMAC/testMAC
-        ${CUBB_HOME}/cuPHY-CP/ru-emulator/ru_emulator
-        ${CUBB_HOME}/cuPHY/src
-        ${CUBB_HOME}/cuPHY/src/cuphy_channels
-        ${CUBB_HOME}/cuPHY-CP/data_lake
-        ${CUBB_HOME}/cuPHY-CP/external/clickhouse-cpp
+        ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/tests/
+        ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/scfl2adapter/lib/scf_5g_fapi
+        ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/cuphydriver/include
+        ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/cuphycontroller/include
+        ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/compression_decompression/comp_decomp_lib/include
+        ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/aerial-fh-driver/lib
+        ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/aerial-fh-driver/include
+        ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/aerial-fh-driver/include/aerial-fh-driver
+        ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/testMAC/testMAC
+        ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/ru-emulator/ru_emulator
+        ${aerial_sdk_SOURCE_DIR}/cuPHY/src
+        ${aerial_sdk_SOURCE_DIR}/cuPHY/src/cuphy_channels
+        ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/data_lake
         ${HDF5_INCLUDE_DIRS}
         /usr/local/include
         /usr/local/gdrcopy/include
 )
 
 # Additional include directories from cuphycontroller example
-target_include_directories(dlc_test_bench PUBLIC ${CUBB_HOME}/cuPHY-CP/cuphycontroller/include)
-target_include_directories(dlc_test_bench PUBLIC ${CUBB_HOME}/cuPHY-CP/cuphycontroller/lib/cuphydriver/include)
+target_include_directories(dlc_test_bench PUBLIC ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/cuphycontroller/include)
 
 
 # Add compile definitions if needed
@@ -123,7 +135,7 @@ install(TARGETS dlc_test_bench
 
 # Copy test data files
 install(FILES 
-    ${CMAKE_SOURCE_DIR}/testVectors/multi-cell/launch_pattern_F08_20C_59c.yaml
+    ${aerial_sdk_SOURCE_DIR}/testVectors/multi-cell/launch_pattern_F08_20C_59c.yaml
     DESTINATION share/testVectors/multi-cell
 )
 

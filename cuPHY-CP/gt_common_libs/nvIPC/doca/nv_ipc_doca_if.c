@@ -136,7 +136,7 @@ typedef struct
     atomic_uint ipc_total;       // Total IPC message count to forward
     atomic_uint ipc_forwarded;   // Forwarded IPC message count since forwarding start
     atomic_uint ipc_lost;        // Lost IPC message count since forwarding start
-    int32_t     queue_header[];
+    _Alignas(NVIPC_CACHE_LINE_SIZE) int32_t queue_header[]; // array_queue_header_t, cache-line aligned
 } forwarder_data_t;
 
 typedef struct {

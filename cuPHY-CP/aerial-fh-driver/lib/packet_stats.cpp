@@ -233,6 +233,15 @@ void Packet_Statistics::flush_counters(int num_cells, int packet_type)
             case ULUPacketCounterType::ULU_SRS:
                 fmt::format_to(out, "ULU TX SRS ");
                 break;
+            case ULUPacketCounterType::ULU_ULPIA:
+                fmt::format_to(out, "ULU TX ULPI-A ");
+                break;
+            case ULUPacketCounterType::ULC_TX_ST9:
+                fmt::format_to(out, "ULC TX ST9 ");
+                break;
+            case ULUPacketCounterType::ULC_TX_ST10:
+                fmt::format_to(out, "ULC TX ST10 ");
+                break;
             default:
                 break;
             }
@@ -278,6 +287,15 @@ void Packet_Statistics::flush_counters(int num_cells, int packet_type)
                 break;
             case ULUPacketCounterType::ULU_SRS:
                 fmt::format_to(out, "ULU TX SRS ");
+                break;
+            case ULUPacketCounterType::ULU_ULPIA:
+                fmt::format_to(out, "ULU TX ULPI-A ");
+                break;
+            case ULUPacketCounterType::ULC_TX_ST9:
+                fmt::format_to(out, "ULC TX ST9 ");
+                break;
+            case ULUPacketCounterType::ULC_TX_ST10:
+                fmt::format_to(out, "ULC TX ST10 ");
                 break;
             default:
                 break;

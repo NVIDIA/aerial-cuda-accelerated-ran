@@ -18,6 +18,10 @@
 #if !defined(LDPC_2_HPP_INCLUDED_)
 #define LDPC_2_HPP_INCLUDED_
 
+#include <cuda.h>
+#include "cuphy_internal.h"
+#include "kernel_launch.hpp"
+#include "memtrace.h"
 #include "ldpc.hpp"
 #include "ldpc2_et_context.cuh"
 #include "nrLDPC_templates.cuh"
@@ -26,6 +30,34 @@
 // Functions specific to the "LDPC2" family of implementations
 namespace ldpc2
 {
+
+using cuphy_utils::launch_kernel_driver;
+
+////////////////////////////////////////////////////////////////////////
+// debug_sync()
+// CUPHY_DEBUG builds only: waits for the kernel launched by decode_tb() and
+// reports a fault. Use through LDPC_DEBUG_SYNC().
+#if CUPHY_DEBUG
+[[nodiscard]] inline cuphyStatus_t debug_sync(cuphyStatus_t s, const char* file, int line)
+{
+    if(CUPHY_STATUS_SUCCESS != s)
+    {
+        return s;
+    }
+    const CUresult r = cuCtxSynchronize();
+    if(CUDA_SUCCESS != r)
+    {
+        const char* msg = nullptr;
+        cuGetErrorString(r, &msg);
+        DEBUG_PRINTF("CUDA STATUS (%s:%i): %s\n", file, line, msg ? msg : "unknown error");
+        return CUPHY_STATUS_INTERNAL_ERROR;
+    }
+    return s;
+}
+#define LDPC_DEBUG_SYNC(STATUS) ldpc2::debug_sync((STATUS), __FILE__, __LINE__)
+#else
+#define LDPC_DEBUG_SYNC(STATUS) (STATUS)
+#endif
 
 union word_t
 {
@@ -65,116 +97,6 @@ template <> inline __device__ const __nv_fp8x4_e5m2& word_t_as<__nv_fp8x4_e5m2>(
 template <> inline __device__ const __nv_fp8x4_e4m3& word_t_as<__nv_fp8x4_e4m3>(const word_t& w) { return w.fp8x4_e4m3; }
 
 ////////////////////////////////////////////////////////////////////////
-// LDPC_kernel_params
-struct LDPC_kernel_params
-{
-    const char* input_llr;
-    char*       out;
-    int         input_llr_stride_elements;
-    int         output_stride_words;
-    int         max_iterations;
-    int         outputs_per_codeword;       // The number of outputs/ints per codeword.
-    word_t      norm;
-    void*       workspace;
-    int         Z;
-    int         z2;
-    int         z4;
-    int         z8;
-    int         z16;
-    int         mbz8;
-    int         mbz16;
-    int         num_parity_nodes;
-    int         num_var_nodes;             // (1 == BG) ? (22 + mb) : (10 + mb)
-    int         K;                         // number of bits: (1 == BG) ? (22 * Z) : (10 * Z)
-    int         Kb;                        // num info nodes (22 for BG 1, {6, 8, 9, 10} for BG2)
-    int         KbZ;
-    int         Z_var;                     // Z * num_var_nodes
-    int         Z_var_szelem;              // Z * num_var_nodes * sizeof(app_t)
-    int         num_codewords;
-    int         soft_out_stride_elements;
-    float       clamp_value;
-    void*       soft_out;
-    LDPC_kernel_params(const cuphyLDPCDecodeConfigDesc_t& cfg,
-                       const_tensor_pair&                 tLLR,
-                       LDPC_output_t&                     tDst,
-                       const cuphy_optional<tensor_pair>& optSoftOutputs) :
-        input_llr((const char*)tLLR.second),
-        out((char*)tDst.addr()),
-        input_llr_stride_elements(tLLR.first.get().layout().strides[1]),
-        output_stride_words(tDst.layout().strides[0]),
-        max_iterations(cfg.max_iterations),
-        outputs_per_codeword(((cfg.Kb * cfg.Z) + 31) / 32),
-        workspace(cfg.workspace),
-        Z(cfg.Z),
-        z2(cfg.Z * 2),
-        z4(cfg.Z * 4),
-        z8(cfg.Z * 8),
-        z16(cfg.Z * 16),
-        mbz8(cfg.num_parity_nodes * cfg.Z * 8),
-        mbz16(cfg.num_parity_nodes * cfg.Z * 16),
-        num_parity_nodes(cfg.num_parity_nodes),
-        num_var_nodes(cfg.num_parity_nodes + ((1 == cfg.BG) ? 22 : 10)),
-        K((1 == cfg.BG) ? (22 * cfg.Z) : (10 * cfg.Z)),
-        Kb(cfg.Kb),
-        KbZ(cfg.Kb*cfg.Z),
-        Z_var(cfg.Z * num_var_nodes),
-        Z_var_szelem(cfg.Z * num_var_nodes * ((CUPHY_R_16F == cfg.llr_type) ?  2 : 4)),
-        num_codewords(tLLR.first.get().layout().dimensions[1]),
-        soft_out_stride_elements(static_cast<bool>(optSoftOutputs) ? optSoftOutputs.value().first.get().layout().strides[1] : 0),
-        clamp_value(cfg.clamp_value),
-        soft_out(static_cast<bool>(optSoftOutputs) ? optSoftOutputs.value().second : nullptr)
-    {
-        // When the LLR type is F32, we convert LLR values to FP16 when
-        // loading.
-        // The cuPHY API dictates that the config normalization should match
-        // the LLR type, so we convert to FP16 here if necessary.
-        norm.f16x2 = (CUPHY_R_32F == cfg.llr_type)                            ?
-                     static_cast<__half2_raw>(__float2half2_rn(cfg.norm.f32)) :
-                     cfg.norm.f16x2;
-    }
-    LDPC_kernel_params(const cuphyLDPCDecodeConfigDesc_t& cfg,
-                       int                                input_stride_elem,
-                       const void*                        input_addr,
-                       int                                out_stride_words,
-                       void*                              out_addr,
-                       int                                soft_out_stride_elem,
-                       void*                              soft_out_addr,
-                       int                                num_cw) :
-        input_llr((const char*)input_addr),
-        out((char*)out_addr),
-        input_llr_stride_elements(input_stride_elem),
-        output_stride_words(out_stride_words),
-        max_iterations(cfg.max_iterations),
-        outputs_per_codeword(((cfg.Kb * cfg.Z) + 31) / 32),
-        workspace(cfg.workspace),
-        Z(cfg.Z),
-        z2(cfg.Z * 2),
-        z4(cfg.Z * 4),
-        z8(cfg.Z * 8),
-        z16(cfg.Z * 16),
-        mbz8(cfg.num_parity_nodes * cfg.Z * 8),
-        mbz16(cfg.num_parity_nodes * cfg.Z * 16),
-        num_parity_nodes(cfg.num_parity_nodes),
-        num_var_nodes(cfg.num_parity_nodes + ((1 == cfg.BG) ? 22 : 10)),
-        K((1 == cfg.BG) ? (22 * cfg.Z) : (10 * cfg.Z)),
-        Kb(cfg.Kb),
-        KbZ(cfg.Kb*cfg.Z),
-        Z_var(cfg.Z * num_var_nodes),
-        Z_var_szelem(cfg.Z * num_var_nodes * ((CUPHY_R_16F == cfg.llr_type) ?  2 : 4)),
-        num_codewords(num_cw),
-        soft_out_stride_elements(soft_out_stride_elem),
-        clamp_value(cfg.clamp_value),
-        soft_out(soft_out_addr)
-    {
-        // When the LLR type is F32, we convert LLR values to FP16 when
-        // loading.
-        // The cuPHY API dictates that the config normalization should match
-        // the LLR type, so we convert to FP16 here if necessary.
-        norm.f16x2 = (CUPHY_R_32F == cfg.llr_type)                            ?
-                     static_cast<__half2_raw>(__float2half2_rn(cfg.norm.f32)) :
-                     cfg.norm.f16x2;
-    }
-};
 
 ////////////////////////////////////////////////////////////////////////
 // shmem_llr_buffer_size()
@@ -206,7 +128,8 @@ constexpr uint32_t LDPC_ACCESSORY_FEATURE_FLAGS =
     CUPHY_LDPC_DECODE_EARLY_TERM |
     CUPHY_LDPC_DECODE_WRITE_SOFT_OUTPUTS |
     CUPHY_LDPC_DECODE_WRITE_ITER_COUNT |
-    CUPHY_LDPC_DECODE_ET_LATENCY_DEBUG;
+    CUPHY_LDPC_DECODE_ET_LATENCY_DEBUG |
+    CUPHY_LDPC_DECODE_PUNCTURED_ROW_HOLE;
 
 ////////////////////////////////////////////////////////////////////////
 // use_accessory_kernel()
@@ -244,43 +167,24 @@ uint32_t shmem_size_for_selected_kernel(uint32_t size_with_et_context, uint32_t 
         size_with_et_context : size_with_et_context - sizeof(EtContextT);
 }
 
-#define LDPC_LAUNCH_TB_KERNEL(KERNEL, FLAGS, GRID, BLOCK, SHMEM, STREAM, ...) \
-    do                                                                        \
-    {                                                                         \
-        const uint32_t ldpc_kernel_shmem =                                    \
-            ldpc2::shmem_size_for_selected_kernel(SHMEM, FLAGS);              \
-        if(ldpc2::use_accessory_kernel(FLAGS))                                \
-        {                                                                     \
-            KERNEL<<<GRID, BLOCK, ldpc_kernel_shmem, STREAM>>>(__VA_ARGS__);  \
-        }                                                                     \
-        else                                                                  \
-        {                                                                     \
-            KERNEL##_no_accessories<<<GRID, BLOCK, ldpc_kernel_shmem,         \
-                STREAM>>>(__VA_ARGS__);                                       \
-        }                                                                     \
-    } while(false)
+// Both macros evaluate to the cuphyStatus_t of the launch.
+#define LDPC_LAUNCH_TB_KERNEL(KERNEL, FLAGS, GRID, BLOCK, SHMEM, STREAM, ...)  \
+    ldpc2::launch_kernel_driver(                                               \
+        ldpc2::use_accessory_kernel(FLAGS) ? KERNEL : KERNEL##_core, \
+        GRID, BLOCK, ldpc2::shmem_size_for_selected_kernel(SHMEM, FLAGS),      \
+        STREAM, __VA_ARGS__)
 
 #define LDPC_LAUNCH_TB_KERNEL_X2(KERNEL, FLAGS, GRID, BLOCK, SHMEM, STREAM, ...) \
-    do                                                                           \
-    {                                                                            \
-        const uint32_t ldpc_kernel_shmem =                                       \
-            ldpc2::shmem_size_for_selected_kernel<ldpc_et_context_x2_t>(         \
-                SHMEM, FLAGS);                                                   \
-        if(ldpc2::use_accessory_kernel(FLAGS))                                   \
-        {                                                                        \
-            KERNEL<<<GRID, BLOCK, ldpc_kernel_shmem, STREAM>>>(__VA_ARGS__);     \
-        }                                                                        \
-        else                                                                     \
-        {                                                                        \
-            KERNEL##_no_accessories<<<GRID, BLOCK, ldpc_kernel_shmem,            \
-                STREAM>>>(__VA_ARGS__);                                          \
-        }                                                                        \
-    } while(false)
+    ldpc2::launch_kernel_driver(                                                 \
+        ldpc2::use_accessory_kernel(FLAGS) ? KERNEL : KERNEL##_core,   \
+        GRID, BLOCK,                                                             \
+        ldpc2::shmem_size_for_selected_kernel<ldpc_et_context_x2_t>(SHMEM, FLAGS), \
+        STREAM, __VA_ARGS__)
 
 #define LDPC_TB_KERNEL_SYMBOL(KERNEL, FLAGS)                                   \
     (ldpc2::use_accessory_kernel(FLAGS) ?                                      \
         reinterpret_cast<const void*>(KERNEL) :                               \
-        reinterpret_cast<const void*>(KERNEL##_no_accessories))
+        reinterpret_cast<const void*>(KERNEL##_core))
 
 #define LDPC_GET_TB_KERNEL_FUNCTION(FUNCTION, KERNEL, FLAGS)                   \
     cudaGetFuncBySymbol(&(FUNCTION), LDPC_TB_KERNEL_SYMBOL(KERNEL, FLAGS))
@@ -324,12 +228,6 @@ uint32_t get_llr_buffer_size_from_parity_nodes(int BG,
     return (info_nodes + num_parity_nodes) * Z * sizeof(T);
 }
 
-template <int BG, typename T>
-CUDA_BOTH_INLINE
-uint32_t get_llr_buffer_size(const LDPC_kernel_params& params)
-{
-    return (max_info_nodes<BG>::value + params.num_parity_nodes) * params.Z * sizeof(T);
-}
 
 template <int BG, typename T>
 CUDA_BOTH_INLINE
@@ -338,13 +236,6 @@ uint32_t get_llr_buffer_size(const cuphyLDPCDecodeConfigDesc_t& cfg)
     return (max_info_nodes<BG>::value + cfg.num_parity_nodes) * cfg.Z * sizeof(T);
 }
 
-template <typename T>
-CUDA_BOTH_INLINE
-uint32_t get_llr_buffer_size(int BG, const LDPC_kernel_params& params)
-{
-    int info_nodes = (1 == BG) ? max_info_nodes<1>::value : max_info_nodes<2>::value;
-    return (info_nodes + params.num_parity_nodes) * params.Z * sizeof(T);
-}
 
 template <typename T>
 CUDA_BOTH_INLINE

@@ -28,7 +28,11 @@
  *   Group E — UE-group reuse: same vs different resource allocation drives nUeGrps
  *   Group F — DLSlotProcessor PDSCH path: single message and batch dispatch
  *   Group G — apply_pm_weights: PM weight insertion and guard paths
- *             (pm_enabled=true / mmimo=false required to invoke the function)
+ *             (pm_enabled=true / mmimo=false required to invoke the function);
+ *             SU-MIMO numPRGs!=1 reject (BfParamsInvalid + rollback);
+ *             MU-MIMO bypass of that reject (mmimo=true, numPRGs!=1 still parses)
+ *   Group H — L1-limit admission through DLSlotProcessor: per-message PDSCH
+ *             quotas, and no PDSCH cell for a message whose quota is 0
  *
  * All groups are table-driven: static case arrays + SCOPED_TRACE.
  *
@@ -45,8 +49,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <utility>
 #include <vector>
 
+#include "aerial/casts/casts.hpp"
 #include "scf_5g_fapi_dl_stats.hpp"
 #include "scf_5g_fapi_pdsch_pdu_parser.hpp"
 #include "scf_5g_fapi_dl_slot_processor.hpp"
@@ -55,6 +62,7 @@
 #include "nv_phy_config_option.hpp"
 #include "nv_phy_limit_errors.hpp"
 #include "scf_5g_fapi.h"
+#include "slot_command/slot_command_test_layout.hpp"
 
 // ---------------------------------------------------------------------------
 // Mock CellView (satisfies scf_5g_fapi::CellView)
@@ -106,7 +114,7 @@ struct MockDlModuleView
     std::array<uint16_t, slot_command_api::MAX_CELLS_PER_CELL_GROUP> stat_prm_idx_lookup_{};
     std::array<uint16_t, slot_command_api::MAX_CELLS_PER_CELL_GROUP> phy_cell_id_lookup_{};
 
-    mutable slot_command_api::slot_command     slot_cmd_{};
+    mutable slot_command_api::slot_command slot_cmd_{slot_command_api::make_test_slot_command_layout()};
     mutable slot_command_api::cell_sub_command cell_sub_cmd_{};
     mutable scf_5g_fapi::pm_weight_map_t       pm_map_{};
     mutable nv::phy_config_option              config_opt_{};
@@ -296,7 +304,7 @@ struct PdschPduParams
     uint8_t* ptr = buf.data();
 
     // ---- PDU header -------------------------------------------------------
-    auto* pdu = reinterpret_cast<scf_fapi_pdsch_pdu_t*>(ptr);
+    auto* pdu = aerial::casts::assume_cast<scf_fapi_pdsch_pdu_t>(ptr);
     pdu->pdu_bitmap    = p.pdu_bitmap;
     pdu->rnti          = p.rnti;
     pdu->bwp.bwp_start = p.bwp_start;
@@ -306,7 +314,7 @@ struct PdschPduParams
 
     // ---- Codewords --------------------------------------------------------
     for (uint8_t cw = 0; cw < p.num_codewords; ++cw) {
-        auto* cw_entry = reinterpret_cast<scf_fapi_pdsch_codeword_t*>(ptr);
+        auto* cw_entry = aerial::casts::assume_cast<scf_fapi_pdsch_codeword_t>(ptr);
         cw_entry->mcs_table        = p.mcs_table;
         cw_entry->mcs_index        = p.mcs_index;
         cw_entry->target_code_rate = p.target_code_rate;
@@ -317,7 +325,7 @@ struct PdschPduParams
     }
 
     // ---- PDU end ----------------------------------------------------------
-    auto* end = reinterpret_cast<scf_fapi_pdsch_pdu_end_t*>(ptr);
+    auto* end = aerial::casts::assume_cast<scf_fapi_pdsch_pdu_end_t>(ptr);
     end->data_scrambling_id      = p.data_scrambling_id;
     end->num_of_layers           = p.num_of_layers;
     end->ref_point               = p.ref_point;
@@ -335,9 +343,13 @@ struct PdschPduParams
 
     // ---- pm_bf fixed header (5 bytes) ------------------------------------
     // num_prgs : uint16_t, prg_size : uint16_t, dig_bf_interfaces : uint8_t
-    *reinterpret_cast<uint16_t*>(ptr)     = p.num_prgs;
-    *reinterpret_cast<uint16_t*>(ptr + 2) = p.prg_size;
-    *(ptr + 4)                            = p.dig_bf_interfaces;
+    // Assemble in a local buffer then one memcpy so the destination cursor is
+    // never indexed (clang bounds warning) and uint16 fields stay memcpy-aligned.
+    std::array<uint8_t, k_pm_bf_fixed> pm_bf_hdr{};
+    std::memcpy(&pm_bf_hdr[0], &p.num_prgs, sizeof(uint16_t));
+    std::memcpy(&pm_bf_hdr[2], &p.prg_size, sizeof(uint16_t));
+    pm_bf_hdr[4] = p.dig_bf_interfaces;
+    std::memcpy(ptr, pm_bf_hdr.data(), k_pm_bf_fixed);
     ptr += k_pm_bf_fixed;
 
     // ---- pm_bf variable section (pm_idx_and_beam_idx entries) ------------
@@ -347,7 +359,7 @@ struct PdschPduParams
     }
 
     // ---- tx_power ---------------------------------------------------------
-    auto* tx = reinterpret_cast<scf_fapi_tx_power_info_t*>(ptr);
+    auto* tx = aerial::casts::assume_cast<scf_fapi_tx_power_info_t>(ptr);
     tx->power_control_offset    = p.power_ctrl_offset;
     tx->power_control_offset_ss = p.power_ctrl_offset_ss;
 
@@ -393,7 +405,7 @@ struct FapiDlMsg
         buf.resize(total, 0u);
 
         // DL TTI request header
-        auto* req = reinterpret_cast<scf_fapi_dl_tti_req_t*>(buf.data() + hdr_sz);
+        auto* req = aerial::casts::assume_cast<scf_fapi_dl_tti_req_t>(buf.data() + hdr_sz);
         req->sfn      = sfn;
         req->slot     = slot;
         req->num_pdus = 1u;
@@ -403,7 +415,7 @@ struct FapiDlMsg
 #endif
 
         // Generic PDU header (wraps PDSCH body)
-        auto* gen = reinterpret_cast<scf_fapi_generic_pdu_info_t*>(
+        auto* gen = aerial::casts::assume_cast<scf_fapi_generic_pdu_info_t>(
             buf.data() + hdr_sz + req_sz);
         gen->pdu_type = static_cast<uint16_t>(DL_TTI_PDU_TYPE_PDSCH);
         gen->pdu_size = static_cast<uint16_t>(gen_hdr_sz + pdsch_body.size());
@@ -429,7 +441,7 @@ struct FapiDlNoPdschMsg
         const std::size_t req_sz = sizeof(scf_fapi_dl_tti_req_t);
         buf.resize(hdr_sz + req_sz, 0u);
 
-        auto* req = reinterpret_cast<scf_fapi_dl_tti_req_t*>(buf.data() + hdr_sz);
+        auto* req = aerial::casts::assume_cast<scf_fapi_dl_tti_req_t>(buf.data() + hdr_sz);
         req->sfn      = sfn;
         req->slot     = slot;
         req->num_pdus = 0u;
@@ -442,7 +454,7 @@ struct FapiDlNoPdschMsg
 
 [[nodiscard]] scf_fapi_generic_pdu_info_t* generic_pdu_header(FapiDlMsg& msg) noexcept
 {
-    return reinterpret_cast<scf_fapi_generic_pdu_info_t*>(
+    return aerial::casts::assume_cast<scf_fapi_generic_pdu_info_t>(
         msg.buf.data() + sizeof(scf_fapi_header_t) + sizeof(scf_fapi_dl_tti_req_t));
 }
 
@@ -460,6 +472,21 @@ struct FapiDlNoPdschMsg
 [[nodiscard]] slot_command_api::pdsch_params* get_params(MockDlModuleView& view)
 {
     return view.slot_cmd_.cell_groups.get_pdsch_params();
+}
+
+/**
+ * View a built body buffer as a PDSCH PDU (byte-buffer pun via assume_cast).
+ *
+ * @param[in]  body  Serialised PDSCH PDU body; must remain valid for the
+ *                   lifetime of the returned reference and be large enough
+ *                   to hold a packed @c scf_fapi_pdsch_pdu_t.
+ *
+ * @return  Const reference to the PDU overlay at @p body.data().
+ *          Return value must be checked.
+ */
+[[nodiscard]] const scf_fapi_pdsch_pdu_t& as_pdu(const std::vector<uint8_t>& body)
+{
+    return *aerial::casts::assume_cast<const scf_fapi_pdsch_pdu_t>(body.data());
 }
 
 // ===========================================================================
@@ -487,7 +514,7 @@ TEST(PdschPduParser, SetupCell_TableDriven)
         uint16_t         expected_slot;
     };
 
-    static constexpr std::array k_cases = std::to_array<Case>({
+    static constexpr std::array K_CASES = std::to_array<Case>({
         {
             "req slot used when no static override; csirs input NOT forwarded",
             3u, -1, 2u, 3u,
@@ -506,7 +533,7 @@ TEST(PdschPduParser, SetupCell_TableDriven)
         },
     });
 
-    for (const auto& tc : k_cases) {
+    for (const auto& tc : K_CASES) {
         SCOPED_TRACE(tc.description);
 
         // Arrange
@@ -598,7 +625,7 @@ TEST(PdschPduParser, SetupCell_SkipsOutOfRangeMessageCell)
     // input if the setup gate regresses.
     PdschPduParams p{};
     const auto body = build_pdsch_pdu_body(p);
-    const auto& pdu = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(body.data());
+    const auto& pdu = as_pdu(body);
     EXPECT_FALSE(parser.parse(/*sfn=*/0u, /*slot=*/0u, pdu));
 }
 
@@ -628,7 +655,7 @@ TEST(PdschPduParser, Parse_UeFields_TableDriven)
         uint8_t  ref_point;
     };
 
-    static constexpr std::array k_cases = std::to_array<Case>({
+    static constexpr std::array K_CASES = std::to_array<Case>({
         {
             "multi-layer UE, non-zero BWP start, two DMRS ports",
             0xABCDu, 5u, 2u, 99u, 0x0003u, 1u, 77u, 0u,
@@ -643,7 +670,7 @@ TEST(PdschPduParser, Parse_UeFields_TableDriven)
         },
     });
 
-    for (const auto& tc : k_cases) {
+    for (const auto& tc : K_CASES) {
         SCOPED_TRACE(tc.description);
 
         // Arrange
@@ -665,7 +692,7 @@ TEST(PdschPduParser, Parse_UeFields_TableDriven)
 
         // Act
         const auto body = build_pdsch_pdu_body(p);
-        const auto& pdu = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(body.data());
+        const auto& pdu = as_pdu(body);
         EXPECT_TRUE(parser.parse(0u, 0u, pdu));
 
         // Assert
@@ -700,7 +727,7 @@ TEST(PdschPduParser, Parse_CodewordFields_TableDriven)
     };
 
     // All cases use bwp_size=59 → n_PRB_LBRM=66 (LBRM tested in Group C).
-    static constexpr std::array k_cases = std::to_array<Case>({
+    static constexpr std::array K_CASES = std::to_array<Case>({
         {
             "256-QAM: mcs_idx=20 rv=0 tb=8000 → maxQm=8",
             1u, 20u, 948u, 8u, 0u, 8000u, 8u,
@@ -715,7 +742,7 @@ TEST(PdschPduParser, Parse_CodewordFields_TableDriven)
         },
     });
 
-    for (const auto& tc : k_cases) {
+    for (const auto& tc : K_CASES) {
         SCOPED_TRACE(tc.description);
 
         // Arrange
@@ -736,7 +763,7 @@ TEST(PdschPduParser, Parse_CodewordFields_TableDriven)
 
         // Act
         const auto body = build_pdsch_pdu_body(p);
-        const auto& pdu = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(body.data());
+        const auto& pdu = as_pdu(body);
         EXPECT_TRUE(parser.parse(0u, 0u, pdu));
 
         // Assert
@@ -758,6 +785,46 @@ TEST(PdschPduParser, Parse_CodewordFields_TableDriven)
     }
 }
 
+// maxQm is derived from the FAPI mcs_table via the McsTable wise_enum switch:
+// 256-QAM -> 8, 1024-QAM -> 10; every other table (and any unknown value)
+// falls back to the conservative 64-QAM order of 6.
+TEST(PdschPduParser, Parse_MaxQmForMcsTable_TableDriven)
+{
+    struct Case {
+        std::string_view description{};
+        std::uint8_t     mcs_table{};    ///< SCF FAPI mcs_table field.
+        std::uint8_t     expected_max_qm{};
+    };
+
+    static constexpr std::array K_CASES = std::to_array<Case>({
+        { "table 0 (up to 64-QAM) → maxQm=6",              0u,  6u },
+        { "table 1 (up to 256-QAM) → maxQm=8",             1u,  8u },
+        { "table 2 (low-SE, up to 64-QAM) → maxQm=6",      2u,  6u },
+        { "table 3 (up to 1024-QAM) → maxQm=10",           3u, 10u },
+        { "unknown table (4) → 64-QAM fallback, maxQm=6",  4u,  6u },
+    });
+
+    for (const auto& tc : K_CASES) {
+        SCOPED_TRACE(tc.description);
+
+        MockDlModuleView view{};
+        scf_5g_fapi::PdschPduParser<MockDlModuleView> parser{view};
+        scf_fapi_dl_tti_req_t req{};
+        parser.setup_cell(req, 0u);
+
+        PdschPduParams p{};
+        p.mcs_table = tc.mcs_table;
+        const auto body = build_pdsch_pdu_body(p);
+        const auto& pdu = as_pdu(body);
+        EXPECT_TRUE(parser.parse(0u, 0u, pdu));
+
+        auto* params = get_params(view);
+        ASSERT_NE(params, nullptr);
+        ASSERT_EQ(params->cell_grp_info.nCws, 1u);
+        EXPECT_EQ(params->ue_cw_info[0].maxQm, tc.expected_max_qm);
+    }
+}
+
 TEST(PdschPduParser, Parse_UeGroupFields_TableDriven)
 {
     struct Case {
@@ -769,7 +836,7 @@ TEST(PdschPduParser, Parse_UeGroupFields_TableDriven)
         uint16_t rb_size;
     };
 
-    static constexpr std::array k_cases = std::to_array<Case>({
+    static constexpr std::array K_CASES = std::to_array<Case>({
         {
             "non-zero DMRS pattern, sym 3–12, rb 10–34",
             0x0088u, 3u, 10u, 10u, 25u,
@@ -784,7 +851,7 @@ TEST(PdschPduParser, Parse_UeGroupFields_TableDriven)
         },
     });
 
-    for (const auto& tc : k_cases) {
+    for (const auto& tc : K_CASES) {
         SCOPED_TRACE(tc.description);
 
         // Arrange
@@ -805,7 +872,7 @@ TEST(PdschPduParser, Parse_UeGroupFields_TableDriven)
 
         // Act
         const auto body = build_pdsch_pdu_body(p);
-        const auto& pdu = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(body.data());
+        const auto& pdu = as_pdu(body);
         EXPECT_TRUE(parser.parse(0u, 0u, pdu));
 
         // Assert
@@ -842,7 +909,7 @@ TEST(PdschPduParser, LbrmLookup_TableDriven)
         uint16_t         expected_lbrm;
     };
 
-    static constexpr std::array k_lbrm_cases = std::to_array<LbrmCase>({
+    static constexpr std::array K_LBRM_CASES = std::to_array<LbrmCase>({
         {"BWP=25: first bucket (≤32 → 32)",         25u,  32u},
         {"BWP=32: exact first-bucket boundary",      32u,  32u},
         {"BWP=33: second bucket start (33–66 → 66)", 33u,  66u},
@@ -854,7 +921,7 @@ TEST(PdschPduParser, LbrmLookup_TableDriven)
         {"BWP=300: beyond table → clamped to 273",  300u, 273u},
     });
 
-    for (const auto& tc : k_lbrm_cases) {
+    for (const auto& tc : K_LBRM_CASES) {
         SCOPED_TRACE(tc.description);
 
         MockDlModuleView view{};
@@ -867,7 +934,7 @@ TEST(PdschPduParser, LbrmLookup_TableDriven)
         p.bwp_size = tc.bwp_size;
 
         const auto body = build_pdsch_pdu_body(p);
-        const auto& pdu = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(body.data());
+        const auto& pdu = as_pdu(body);
         EXPECT_TRUE(parser.parse(0u, 0u, pdu));
 
         auto* params = get_params(view);
@@ -922,7 +989,7 @@ TEST(PdschPduParser, PowerControlBeta_TableDriven)
         p.power_ctrl_offset_ss = tc.offset_ss;
 
         const auto body = build_pdsch_pdu_body(p);
-        const auto& pdu = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(body.data());
+        const auto& pdu = as_pdu(body);
         EXPECT_TRUE(parser.parse(0u, 0u, pdu));
 
         auto* params = get_params(view);
@@ -962,7 +1029,7 @@ TEST(PdschPduParser, UeGroupReuse_TableDriven)
         uint16_t expected_nue_grps;
     };
 
-    static constexpr std::array k_cases = std::to_array<Case>({
+    static constexpr std::array K_CASES = std::to_array<Case>({
         {
             "identical resource allocation → group reused (nUeGrps=1)",
             0u, 50u, 2u, 12u, 1u,
@@ -981,7 +1048,7 @@ TEST(PdschPduParser, UeGroupReuse_TableDriven)
         },
     });
 
-    for (const auto& tc : k_cases) {
+    for (const auto& tc : K_CASES) {
         SCOPED_TRACE(tc.description);
 
         // Arrange
@@ -1002,7 +1069,7 @@ TEST(PdschPduParser, UeGroupReuse_TableDriven)
         p1.tb_size         = 1000u;
 
         const auto body1 = build_pdsch_pdu_body(p1);
-        const auto& pdu1 = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(body1.data());
+        const auto& pdu1 = as_pdu(body1);
         EXPECT_TRUE(parser.parse(0u, 0u, pdu1));
 
         // Second UE — resource allocation varies by case
@@ -1015,7 +1082,7 @@ TEST(PdschPduParser, UeGroupReuse_TableDriven)
         p2.num_symbols      = tc.ue2_num_sym;
 
         const auto body2 = build_pdsch_pdu_body(p2);
-        const auto& pdu2 = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(body2.data());
+        const auto& pdu2 = as_pdu(body2);
         EXPECT_TRUE(parser.parse(0u, 0u, pdu2));
 
         // Assert
@@ -1084,7 +1151,7 @@ TEST(DLSlotProcessor, Process_Pdsch_TableDriven)
         uint16_t         expected_rnti;   ///< ue_info[0].rnti
     };
 
-    static constexpr std::array k_cases = std::to_array<Case>({
+    static constexpr std::array K_CASES = std::to_array<Case>({
         {
             "single msg sfn=2 slot=5 rnti=0x5678 → slot and rnti propagated",
             BatchSetup::SingleMsg, 2u, 5u, 0x5678u,
@@ -1107,7 +1174,7 @@ TEST(DLSlotProcessor, Process_Pdsch_TableDriven)
         },
     });
 
-    for (const auto& tc : k_cases) {
+    for (const auto& tc : K_CASES) {
         SCOPED_TRACE(tc.description);
 
         // Arrange
@@ -1331,7 +1398,7 @@ TEST(PdschPduParser, ApplyPmWeights_TableDriven)
         uint8_t          expected_enable_prcd_bf;
     };
 
-    static constexpr std::array k_cases = std::to_array<Case>({
+    static constexpr std::array K_CASES = std::to_array<Case>({
         {
             "empty pm_map, non-zero pm_idx → map miss, enablePrcdBf cleared",
             /*dig_bf_interfaces=*/ 1u, /*pm_idx=*/ 0x0001u,
@@ -1358,7 +1425,7 @@ TEST(PdschPduParser, ApplyPmWeights_TableDriven)
         },
     });
 
-    for (const auto& tc : k_cases) {
+    for (const auto& tc : K_CASES) {
         SCOPED_TRACE(tc.description);
 
         // Arrange
@@ -1396,8 +1463,7 @@ TEST(PdschPduParser, ApplyPmWeights_TableDriven)
         p.pm_idx_and_beam_idx[0] = tc.pm_idx;
 
         const auto pdu_body = build_pdsch_pdu_body(p);
-        const auto& pdu =
-            *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(pdu_body.data());
+        const auto& pdu = as_pdu(pdu_body);
 
         // Act
         const bool ok = parser.parse(0u, 0u, pdu);
@@ -1417,6 +1483,133 @@ TEST(PdschPduParser, ApplyPmWeights_TableDriven)
             EXPECT_EQ(params->pm_info[0].nPorts,           2u);
         }
     }
+}
+
+// ===========================================================================
+// Group G (negative) — SU-MIMO PM path rejects num_prgs != 1
+//
+// When pm_enabled && !mmimo, setup_beamforming() requires numPRGs==1 before
+// calling apply_pm_weights(). Other counts that still pass check_bf_pc_params()
+// must return false from parse() with UE/group/CW state rolled back — not
+// terminate via gsl_Expects in a noexcept helper.
+//
+// Per-case variables: num_prgs, dig_bf_interfaces
+// Expected:           parse() == false; nUes/nUeGrps/nCws/nPrecodingMatrices == 0
+// ===========================================================================
+
+TEST(PdschPduParser, ApplyPmWeights_RejectsInvalidNumPrgs_TableDriven)
+{
+    struct Case {
+        std::string_view description{};
+        uint16_t         num_prgs{};
+        uint8_t          dig_bf_interfaces{};
+    };
+
+    static constexpr std::array K_CASES = std::to_array<Case>({
+        {
+            "num_prgs == 0 → BfParamsInvalid before apply_pm_weights",
+            /*num_prgs=*/ 0u, /*dig_bf_interfaces=*/ 1u,
+        },
+        {
+            "num_prgs == 2 → BfParamsInvalid before apply_pm_weights",
+            /*num_prgs=*/ 2u, /*dig_bf_interfaces=*/ 1u,
+        },
+        {
+            "num_prgs == 3, dig_bf_interfaces == 0 → still rejected on PM path",
+            /*num_prgs=*/ 3u, /*dig_bf_interfaces=*/ 0u,
+        },
+    });
+
+    for (const auto& tc : K_CASES) {
+        SCOPED_TRACE(tc.description);
+
+        MockDlModuleView view{};
+        view.pm_enabled_    = true;
+        view.mmimo_enabled_ = false;  // enters SU-MIMO PM path
+
+        // Populate a map entry so a successful path would not fail on map miss;
+        // the num_prgs guard must reject before apply_pm_weights runs.
+        slot_command_api::pm_weights_t w{};
+        w.layers         = 1u;
+        w.ports          = 2u;
+        w.weights.nPorts = 2u;
+        view.pm_map_.emplace(0x0001u, w);
+
+        scf_5g_fapi::PdschPduParser<MockDlModuleView> parser{view};
+
+        scf_fapi_dl_tti_req_t req{};
+        req.slot = 0u;
+#ifdef SCF_FAPI_10_04
+        req.nPDUsOfEachType[DL_TTI_NPDUS_IDX_PDSCH] = 1u;
+#endif
+        parser.setup_cell(req, 0u);
+
+        PdschPduParams p{};
+        p.num_prgs          = tc.num_prgs;
+        p.dig_bf_interfaces = tc.dig_bf_interfaces;
+        const uint16_t n_entries =
+            static_cast<uint16_t>(p.num_prgs)
+            * static_cast<uint16_t>(p.dig_bf_interfaces + 1u);
+        p.pm_idx_and_beam_idx.assign(n_entries, 0x0001u);
+
+        const auto pdu_body = build_pdsch_pdu_body(p);
+        const auto& pdu = as_pdu(pdu_body);
+
+        const bool ok = parser.parse(0u, 0u, pdu);
+
+        EXPECT_FALSE(ok);
+
+        auto* params = get_params(view);
+        ASSERT_NE(params, nullptr);
+        EXPECT_EQ(params->cell_grp_info.nUes,                 0u);
+        EXPECT_EQ(params->cell_grp_info.nUeGrps,              0u);
+        EXPECT_EQ(params->cell_grp_info.nCws,                 0u);
+        EXPECT_EQ(params->cell_grp_info.nPrecodingMatrices,   0u);
+    }
+}
+
+// ===========================================================================
+// Group G (mmimo bypass) — MU-MIMO must NOT hit the SU-MIMO numPRGs==1 guard
+//
+// The reject above is gated on pm_enabled && !mmimo. With mmimo_enabled, a
+// non-unit num_prgs must still parse successfully (apply_pm_weights is skipped).
+// ===========================================================================
+
+// NOLINTNEXTLINE(readability-identifier-naming,hicpp-named-parameter,readability-named-parameter)
+TEST(PdschPduParser, ApplyPmWeights_MmimoSkipsNumPrgsGuard)
+{
+    MockDlModuleView view{};
+    view.pm_enabled_    = true;
+    view.mmimo_enabled_ = true;  // bypasses SU-MIMO numPRGs==1 guard
+
+    scf_5g_fapi::PdschPduParser<MockDlModuleView> parser{view};
+
+    scf_fapi_dl_tti_req_t req{};
+    req.slot = 0U;
+#ifdef SCF_FAPI_10_04
+    req.nPDUsOfEachType[DL_TTI_NPDUS_IDX_PDSCH] = 1U;
+#endif
+    parser.setup_cell(req, 0U);
+
+    // num_prgs != 1 would be rejected on the SU-MIMO PM path; mMIMO dynamic BFW
+    // (dig_bf_interfaces == 0) must not take that reject.
+    PdschPduParams p{};
+    p.num_prgs          = 2U;
+    p.dig_bf_interfaces = 0U;
+    p.pm_idx_and_beam_idx.assign(
+        static_cast<std::size_t>(p.num_prgs) * static_cast<std::size_t>(p.dig_bf_interfaces + 1U),
+        0x0001U);
+
+    const auto pdu_body = build_pdsch_pdu_body(p);
+    const auto& pdu = as_pdu(pdu_body);
+
+    ASSERT_TRUE(parser.parse(0U, 0U, pdu));
+
+    auto* params = get_params(view);
+    ASSERT_NE(params, nullptr);
+    EXPECT_EQ(params->cell_grp_info.nUes,               1U);
+    EXPECT_EQ(params->cell_grp_info.nPrecodingMatrices, 0U);  // apply_pm_weights skipped
+    EXPECT_EQ(params->ue_info[0].enablePrcdBf,          1U);  // pm_enabled, no PM apply clear
 }
 
 // ===========================================================================
@@ -1452,7 +1645,7 @@ TEST(PdschPduParser, FhParams_PopulatedOnSinglePdu)
 
     PdschPduParams p{};
     const auto pdu_body = build_pdsch_pdu_body(p);
-    const auto& pdu     = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(pdu_body.data());
+    const auto& pdu = as_pdu(pdu_body);
 
     // Act
     const bool ok = parser.parse(0u, req.slot, pdu);
@@ -1506,7 +1699,7 @@ TEST(PdschPduParser, FhParams_SkippedInDirectMode)
 
     PdschPduParams p{};
     const auto pdu_body = build_pdsch_pdu_body(p);
-    const auto& pdu     = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(pdu_body.data());
+    const auto& pdu = as_pdu(pdu_body);
 
     // Act
     const bool ok = parser.parse(0u, req.slot, pdu);
@@ -1548,8 +1741,8 @@ TEST(PdschPduParser, FhParams_MultiplePdusSameCell)
 
     const auto body1 = build_pdsch_pdu_body(p1);
     const auto body2 = build_pdsch_pdu_body(p2);
-    const auto& pdu1 = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(body1.data());
-    const auto& pdu2 = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(body2.data());
+    const auto& pdu1 = as_pdu(body1);
+    const auto& pdu2 = as_pdu(body2);
 
     // Act
     ASSERT_TRUE(parser.parse(0u, req.slot, pdu1));
@@ -1592,7 +1785,7 @@ TEST(PdschPduParser, FhParams_MmimoDynamicBfw_PreservesPointer)
     p.dig_bf_interfaces = 0u;  // dynamic BFW path → bfw pointer preserved
 
     const auto pdu_body = build_pdsch_pdu_body(p);
-    const auto& pdu = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(pdu_body.data());
+    const auto& pdu = as_pdu(pdu_body);
 
     // Act
     ASSERT_TRUE(parser.parse(0u, req.slot, pdu));
@@ -1630,7 +1823,7 @@ TEST(PdschPduParser, FhParams_MmimoStaticBfw_NullsPointer)
     p.pm_idx_and_beam_idx = {1u, 10u, 20u};  // numPRGs * (1 + digBFI) = 3 entries copied
 
     const auto pdu_body = build_pdsch_pdu_body(p);
-    const auto& pdu = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(pdu_body.data());
+    const auto& pdu = as_pdu(pdu_body);
 
     // Act
     ASSERT_TRUE(parser.parse(0u, req.slot, pdu));
@@ -1671,7 +1864,7 @@ TEST(PdschPduParser, FhParams_NonMmimo_NullBfw)
     p.pm_idx_and_beam_idx = {5u, 7u};  // 1 * 2 = 2 entries
 
     const auto pdu_body = build_pdsch_pdu_body(p);
-    const auto& pdu = *reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(pdu_body.data());
+    const auto& pdu = as_pdu(pdu_body);
 
     // Act
     ASSERT_TRUE(parser.parse(0u, req.slot, pdu));
@@ -1856,8 +2049,10 @@ TEST(FillPdschFhEntry, PmIdxAndBeamIdx_RejectsOversizedStaticList)
     cuphyPdschUeGrpPrm_t                ue_grp{};
     cuphyPdschUePrm_t                   ue{};
 
-    std::array<uint8_t, sizeof(scf_fapi_tx_precoding_beamforming_t)> pm_storage{};
-    auto& pm_bf = *reinterpret_cast<scf_fapi_tx_precoding_beamforming_t*>(pm_storage.data());
+    alignas(scf_fapi_tx_precoding_beamforming_t)
+        std::array<uint8_t, sizeof(scf_fapi_tx_precoding_beamforming_t)> pm_storage{};
+    auto& pm_bf = *aerial::casts::assume_cast<scf_fapi_tx_precoding_beamforming_t>(
+        pm_storage.data());
     pm_bf.num_prgs = static_cast<uint16_t>(
         scf_5g_fapi::detail::pm_idx_and_beam_idx_capacity() + 1u);
     pm_bf.dig_bf_interfaces = 0u;
@@ -1894,7 +2089,8 @@ TEST(FillPdschFhEntry, PmIdxAndBeamIdx_AllowsBoundaryStaticList)
         scf_5g_fapi::detail::pm_idx_and_beam_idx_capacity();
     std::vector<uint8_t> pm_storage(
         sizeof(scf_fapi_tx_precoding_beamforming_t) + k_capacity * sizeof(uint16_t));
-    auto& pm_bf = *reinterpret_cast<scf_fapi_tx_precoding_beamforming_t*>(pm_storage.data());
+    auto& pm_bf = *aerial::casts::assume_cast<scf_fapi_tx_precoding_beamforming_t>(
+        pm_storage.data());
     pm_bf.num_prgs = static_cast<uint16_t>(k_capacity);
     pm_bf.dig_bf_interfaces = 0u;
     for (std::size_t i = 0u; i < k_capacity; ++i)
@@ -1924,6 +2120,237 @@ TEST(FillPdschFhEntry, PmIdxAndBeamIdx_AllowsBoundaryStaticList)
     EXPECT_EQ(fh.pc_bf_arr[0].pm_idx_and_beam_idx[0], 0u);
     EXPECT_EQ(fh.pc_bf_arr[0].pm_idx_and_beam_idx[k_capacity - 1u],
               static_cast<uint16_t>(k_capacity - 1u));
+}
+
+// ===========================================================================
+// Group J — pdsch_params BFW-slot invariant (register_new_ue_group / bfw_slot_for_group)
+//
+// register_new_ue_group() must assign the pre-increment nue_grps_per_cell[cell] as
+// the group's BFW slot, record it in ue_grp_idx_bfw_id_map[grp_idx], and bump
+// both cell_grp_info.nUeGrps and the per-cell counter. bfw_slot_for_group() reads
+// the stored slot back. pdsch_params is large, so it is heap-allocated.
+// ===========================================================================
+
+TEST(PdschParams, RegisterNewUeGroup_TableDriven)
+{
+    struct Case {
+        std::string_view description{};
+        std::uint16_t    cell_idx{};       ///< local cell ordinal.
+        std::uint16_t    grp_idx{};        ///< UE-group index being created.
+        std::uint32_t    seed_per_cell{};  ///< nue_grps_per_cell[cell_idx] before the call.
+    };
+
+    static constexpr std::array K_CASES = std::to_array<Case>({
+        { "cell 0, first group on empty cell → slot 0",          0U, 0U, 0U },
+        { "cell 0, third group (two already on cell) → slot 2",   0U, 5U, 2U },
+        { "cell 3, per-cell counter independent of grp_idx",      3U, 7U, 1U },
+    });
+
+    for (const auto& tc : K_CASES) {
+        SCOPED_TRACE(tc.description);
+
+        auto params = std::make_unique<slot_command_api::pdsch_params>();
+        params->nue_grps_per_cell[tc.cell_idx] = tc.seed_per_cell;
+        // Contract: grp_idx == current nUeGrps (register_new_ue_group appends at the
+        // running count). The per-cell slot is still driven by seed_per_cell, so
+        // this keeps the "per-cell counter independent of grp_idx" cases meaningful.
+        params->cell_grp_info.nUeGrps = tc.grp_idx;
+        const auto n_ue_grps_before = params->cell_grp_info.nUeGrps;
+
+        const std::uint32_t slot = params->register_new_ue_group(tc.cell_idx, tc.grp_idx);
+
+        // Returned slot is the pre-increment per-cell counter.
+        EXPECT_EQ(slot, tc.seed_per_cell);
+        // Map entry records the assigned slot; bfw_slot_for_group reads it back.
+        EXPECT_EQ(params->ue_grp_idx_bfw_id_map[tc.grp_idx], tc.seed_per_cell);
+        EXPECT_EQ(params->bfw_slot_for_group(tc.grp_idx), tc.seed_per_cell);
+        // Both the global and per-cell group counts are bumped by one.
+        EXPECT_EQ(params->cell_grp_info.nUeGrps, n_ue_grps_before + 1U);
+        EXPECT_EQ(params->nue_grps_per_cell[tc.cell_idx], tc.seed_per_cell + 1U);
+    }
+}
+
+TEST(PdschParams, RegisterNewUeGroup_SequentialSlotsSameCell)
+{
+    // Registering N groups on one cell hands out slots 0..N-1 and leaves the
+    // per-cell counter at N; a different cell keeps its own independent count.
+    struct Case {
+        std::string_view description{};
+        std::uint16_t    cell_idx{};
+        std::uint16_t    grp_idx{};
+        std::uint32_t    expected_slot{};
+    };
+
+    static constexpr std::array K_CASES = std::to_array<Case>({
+        { "cell 0 group A → slot 0", 0U, 0U, 0U },
+        { "cell 0 group B → slot 1", 0U, 1U, 1U },
+        { "cell 1 group C → slot 0 (independent cell)", 1U, 2U, 0U },
+        { "cell 0 group D → slot 2 (cell 0 continues)", 0U, 3U, 2U },
+    });
+
+    auto params = std::make_unique<slot_command_api::pdsch_params>();
+    std::uint32_t expected_n_ue_grps = 0U;
+
+    for (const auto& tc : K_CASES) {
+        SCOPED_TRACE(tc.description);
+
+        const std::uint32_t slot = params->register_new_ue_group(tc.cell_idx, tc.grp_idx);
+        ++expected_n_ue_grps;
+
+        EXPECT_EQ(slot, tc.expected_slot);
+        EXPECT_EQ(params->bfw_slot_for_group(tc.grp_idx), tc.expected_slot);
+        EXPECT_EQ(params->cell_grp_info.nUeGrps, expected_n_ue_grps);
+    }
+}
+
+// ===========================================================================
+// Group H — L1-limit admission through DLSlotProcessor (table-driven)
+//
+// The plan's PDSCH count for a message sets its quota: the message admits its
+// first PDSCH PDUs up to the quota, and a message whose quota is 0 builds no
+// PDSCH cell. Admitted PDUs keep the TB offsets they would have without drops,
+// and only they count toward the published PDSCH bytes.
+// ===========================================================================
+
+constexpr uint32_t ADMISSION_TB_SIZE = 1000u;
+
+/**
+ * A DL_TTI message carrying one PDSCH PDU per RNTI. PDU k has pdu_index k
+ * and its own resource blocks.
+ */
+struct FapiDlPdschBurst
+{
+    std::vector<uint8_t> buf;   //!< The message bytes.
+    nv::phy_mac_msg_desc desc{}; //!< Descriptor pointing at @c buf.
+
+    /**
+     * Builds the message.
+     *
+     * @param[in] cell_id  Cell of the message.
+     * @param[in] rntis    RNTI of each PDSCH PDU, in PDU order.
+     */
+    FapiDlPdschBurst(const int32_t cell_id, const std::vector<uint16_t>& rntis)
+    {
+        constexpr std::size_t hdr_sz     = sizeof(scf_fapi_header_t);
+        constexpr std::size_t req_sz     = sizeof(scf_fapi_dl_tti_req_t);
+        constexpr std::size_t gen_hdr_sz = sizeof(scf_fapi_generic_pdu_info_t);
+
+        std::vector<std::vector<uint8_t>> bodies;
+        std::size_t total = hdr_sz + req_sz;
+        for (std::size_t k = 0u; k < rntis.size(); ++k) {
+            PdschPduParams p{};
+            p.rnti     = rntis[k];
+            p.tb_size  = ADMISSION_TB_SIZE;
+            p.rb_start = static_cast<uint16_t>(10u * k);
+            p.rb_size  = 10u;
+            auto body  = build_pdsch_pdu_body(p);
+            aerial::casts::assume_cast<scf_fapi_pdsch_pdu_t>(body.data())->pdu_index = static_cast<uint16_t>(k);
+            total += gen_hdr_sz + body.size();
+            bodies.push_back(std::move(body));
+        }
+        buf.resize(total, 0u);
+
+        auto* req     = aerial::casts::assume_cast<scf_fapi_dl_tti_req_t>(buf.data() + hdr_sz);
+        req->sfn      = 2u;
+        req->slot     = 5u;
+        req->num_pdus = static_cast<uint16_t>(rntis.size());
+#ifdef SCF_FAPI_10_04
+        req->nPDUsOfEachType[DL_TTI_NPDUS_IDX_PDSCH] = static_cast<uint16_t>(rntis.size());
+#endif
+        uint8_t* cur = buf.data() + hdr_sz + req_sz;
+        for (const auto& body : bodies) {
+            auto* gen     = aerial::casts::assume_cast<scf_fapi_generic_pdu_info_t>(cur);
+            gen->pdu_type = static_cast<uint16_t>(DL_TTI_PDU_TYPE_PDSCH);
+            gen->pdu_size = static_cast<uint16_t>(gen_hdr_sz + body.size());
+            std::memcpy(cur + gen_hdr_sz, body.data(), body.size());
+            cur += gen_hdr_sz + body.size();
+        }
+
+        desc.msg_buf = buf.data();
+        desc.msg_len = static_cast<int32_t>(buf.size());
+        desc.cell_id = cell_id;
+    }
+};
+
+TEST(DLSlotProcessor, Process_PdschL1Admission_TableDriven)
+{
+    struct Message {
+        int32_t               cell{};
+        std::vector<uint16_t> rntis{};    ///< One PDSCH PDU per RNTI.
+        uint16_t              planned{};  ///< PDSCH count the plan grants against.
+    };
+
+    struct Case {
+        std::string_view      description{};
+        bool                  enabled{true};
+        std::vector<Message>  messages{};
+        uint16_t              expected_n_cells{};
+        std::vector<uint16_t> expected_ue_rntis{};      ///< Registered UEs, in order.
+        std::vector<uint16_t> expected_dropped_rntis{}; ///< RNTIs the reports list, in order.
+    };
+
+    const std::array<Case, 3> cases{{
+        {"quota 2 of 3 PDUs → the first two admitted, the third reported", true,
+         {{0, {0x100u, 0x101u, 0x102u}, 2u}},
+         1u, {0x100u, 0x101u}, {0x102u}},
+        {"quota 0 → no PDSCH cell for that message, its PDUs reported", true,
+         {{0, {0x100u, 0x101u}, 2u}, {1, {0x200u, 0x201u}, 0u}},
+         1u, {0x100u, 0x101u}, {0x200u, 0x201u}},
+        {"admission disabled → every PDU registered, nothing reported", false,
+         {{0, {0x100u, 0x101u, 0x102u}, 2u}},
+         1u, {0x100u, 0x101u, 0x102u}, {}},
+    }};
+
+    for (const auto& tc : cases) {
+        SCOPED_TRACE(tc.description);
+
+        // Arrange
+        MockDlModuleView view{};
+        auto slot = std::make_unique<scf_5g_fapi::SlotL1Admission>();
+        slot->begin_slot(tc.enabled);
+
+        std::vector<FapiDlPdschBurst> messages;
+        messages.reserve(tc.messages.size());
+        std::vector<nv::phy_mac_msg_desc> descs;
+        for (const auto& m : tc.messages) {
+            const auto& msg = messages.emplace_back(m.cell, m.rntis);
+            nv::NvDlTtiPduCounts counts{};
+            counts.by_type[DL_TTI_NPDUS_IDX_PDSCH] = m.planned;
+            slot->add_dl_tti(static_cast<uint16_t>(descs.size()), nv::PhyCellId{m.cell}, counts);
+            descs.push_back(msg.desc);
+        }
+
+        // Act
+        scf_5g_fapi::DLSlotProcessor<MockDlModuleView> processor{view};
+        const auto result = processor.process<DL_TTI_PDU_TYPE_PDSCH>(
+            std::span<const nv::phy_mac_msg_desc>{descs}, {}, slot.get());
+
+        // Assert
+        ASSERT_TRUE(result.has_value());
+        auto* params = get_params(view);
+        ASSERT_NE(params, nullptr);
+        EXPECT_EQ(params->cell_grp_info.nCells, tc.expected_n_cells);
+        ASSERT_EQ(params->cell_grp_info.nUes, tc.expected_ue_rntis.size());
+        for (std::size_t k = 0u; k < tc.expected_ue_rntis.size(); ++k) {
+            EXPECT_EQ(params->ue_info[k].rnti, tc.expected_ue_rntis[k]) << "UE " << k;
+            EXPECT_EQ(params->ue_cw_info[k].tbStartOffset, k * ADMISSION_TB_SIZE) << "UE " << k;
+        }
+
+        uint64_t published_bytes = 0u;
+        for (const auto& stats : view.published_stats_) {
+            published_bytes += stats.bytes;
+        }
+        EXPECT_EQ(published_bytes, tc.expected_ue_rntis.size() * ADMISSION_TB_SIZE);
+
+        std::vector<uint16_t> dropped_rntis;
+        slot->for_each_report([&dropped_rntis](const scf_5g_fapi::L1LimitReport& report) {
+            EXPECT_EQ(report.error_code(), static_cast<uint8_t>(SCF_FAPI_PDSCH_L1_LIMIT_EXCEEDED));
+            report.for_each_pdu([&dropped_rntis](const scf_5g_fapi::RejectedPdu& pdu, uint8_t) {
+                dropped_rntis.push_back(pdu.rnti);
+            });
+        });
+        EXPECT_EQ(dropped_rntis, tc.expected_dropped_rntis);
+    }
 }
 
 } // namespace

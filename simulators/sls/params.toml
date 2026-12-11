@@ -1,0 +1,126 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Default aerial-sls configuration parameters.
+#
+# Each top-level [section] configures its corresponding block; omit any key to
+# use its default. Scheduler subsections retain policy-specific settings, and
+# scheduler.algorithm selects the one resolved into the active configuration.
+# The extra [runtime] section creates this simulation's RuntimeContext (device / dtype).
+# Memory preflight can be bypassed with the CLI flag --skip-memory-check;
+# this is a run option, not a TOML key, and history-growth checks remain enabled.
+#
+# This profile uses FDD downlink with greedy scheduling and CSI-RS feedback.
+
+[scene]
+num_tiers = 1                 # hex tiers; 0 -> 3 cells, 1 -> 21 cells, 2 -> 57 cells
+num_ues_cell = 10             # UEs per cell (numUEs = numCells * this)
+isd = 500.0                   # inter-site distance [m]; UMa supports 200-500, UMi uses 200
+carrier_frequency_ghz = 3.5   # carrier frequency [GHz]
+ue_speed_kmh = 3.0            # UE mobility speed [km/h]
+bs_ant = [12, 8]              # BS UPA shape [rows M, cols N]
+bs_subarray = [3, 1]          # elements per TXRU [rows, cols]; must divide bs_ant. [1,1] = none
+ue_ant = [1, 2]               # UE UPA shape [rows, cols]
+wrap_around = true            # toroidal link geometry (edge UEs keep a full interference
+                              # ring). Set false for plain Euclidean geometry on a finite
+                              # layout -- needed to compare fairly against gpu3gpp.
+
+[channel]
+backend = "auto"              # default; gpu3gpp when available, else native for UMa.
+                              # "native" = PyTorch implementation (UMa only).
+                              # "gpu3gpp" = CUDA path; installed by default on Linux/Windows.
+                              # UMi always requires gpu3gpp.
+model = "UMa"                 # "UMa" on either backend; "UMi" needs GPU3GPP and CUDA.
+release = 19                  # TR 38.901 revision of the UMa LSP table (Table 7.5-6): 19 (V19.2.0
+                              # 7-24 GHz update, what gpu3gpp uses) | 18 (pre-Rel-19). Native only.
+coherence_slots = 1           # 1 = re-evaluate the channel every slot
+freq_granularity = "subcarrier"  # channel CFR sampling: "subcarrier" (default; native+gpu3gpp) |
+                                 # "prb" | "prbg"  ("prb"/"prbg" are gpu3gpp-only; big GPU memory win at scale)
+rbs_per_prbg = 0                 # PRBG size in RBs for freq_granularity="prbg"; 0 -> scheduler allocation size (16)
+
+# One subtable per source ([csi.csirs], [csi.srs]) for mixed feedback; see the guide.
+[csi]
+type = "csirs"                # "perfect" | "csirs" | "srs"
+max_rank = 2                  # supported: 1 or 2; higher-rank codebooks are not implemented
+availability_rate_ms = 10.0   # CSI refresh period [ms]
+# cqi_granularity = "wideband"  # CSI-RS only; required by the baseline scheduler; derived when omitted
+
+[harq]
+mode = "off"                  # "off" | "chase" | "ir"
+max_retx = 4                  # max retransmissions per HARQ process
+min_delay_slots = 4           # minimum retry delay [wall-clock slots]; positive integer
+retx_csi_rank = "locked"      # rank a retransmitting UE reports: "locked" (Chase needs a
+                              # constant layer count across rounds) | "free" (re-select each report)
+
+[scheduler]
+algorithm = "greedy"         # RAT 0 greedy PF; "baseline" selects the RAT 1 scheduler
+# The baseline scheduler supports full-buffer and finite-file DL TDD, MU pairing, and optional HARQ.
+# It requires CSI-RS and SRS; leave dl_report_source unset or choose "csirs".
+allocation_size_rbs = 16      # PRBs per fixed scheduler PRBG; 4 for 20 MHz, 16 for 100 MHz
+max_total_ues = 16            # candidate target per cell/slot; all due retransmissions are retained
+max_mu_ues = 64               # max UEs in one MU group; sizes the per-allocation state
+num_threads = 0               # 0 -> one thread/cell on free-threaded Python, otherwise serial
+
+[scheduler.greedy]
+pf_exponent = 1.0             # finite, nonnegative PF history exponent; 0 ignores history
+rzf_regularization = 0.01     # dimensionless multiplier of the downlink Gram trace
+min_rcond = 0.01              # MU conditioning threshold in (0, 1]
+admission_metric = "nominal_tbs" # "nominal_tbs" (default) | "full_tb_delta" (complete-TB gain)
+conditioning_basis = "full_power" # "full_power" (default) | "directions" (unit-power columns)
+use_srs_channel = false       # TDD DL only: combine CSI-RS quality/rank with reciprocal SRS channels
+
+# This table is resolved only when scheduler.algorithm = "baseline".
+# Otherwise its settings are neither validated nor retained in the active config.
+[scheduler.baseline]
+precoding_size_rbs = 1        # PRBs sharing a precoder: 1 | 2 | 4 | 8 | 16
+# pf_window_slots requires a positive integer; booleans and floats are rejected.
+pf_window_slots = 100         # PF denominator horizon [slots]
+# rzf_regularization requires a positive, finite value.
+rzf_regularization = 0.01     # dimensionless multiplier of the channel Gram trace
+# max_layers_per_allocation requires a positive integer; its effective limit also
+# respects available BS ports and runtime capacity.
+max_layers_per_allocation = 16  # total spatial layers sharing an allocation's PRBs
+underfill_strategy = "zero-pad"  # only supported value; padding keeps the selected MCS and power
+
+[traffic]
+model = "full_buffer"         # "full_buffer" | "nfb"
+arrival_lambda = 50.0         # NFB Poisson rate [packets/s per UE]; mean interval 20 ms
+file_size_bytes = 5120        # NFB packet payload [bytes]; 5 KiB, shared across all UEs
+
+[phy]
+bandwidth_mhz = 100           # DL bandwidth [MHz]; @30kHz: 5..100, @15kHz: 5..50 (FR1)
+subcarrier_spacing_khz = 30   # 15 or 30; also sets slot duration (1 ms / 0.5 ms)
+tx_power_dbm = 44.0           # total cell power [dBm], all ports and usable carrier tones; before antenna gain
+abstraction_method = 2        # EESM PHY abstraction
+ce_error_model = false        # NMSE-based Gaussian CE error perturbation before MMSE-IRC
+sinr_gap_cqi_db = 0.5         # SINR gap [dB] for CQI calculation
+select_strong_interferers = false  # true = keep only strongest interferers
+# Optional DU/RU interface counts copied to LLS export metadata; no automatic default.
+# These do not change SLS physical antenna geometry or scheduler layer counts.
+# downlink_fronthaul_ports = 16
+# uplink_fronthaul_ports = 16
+# srs_fronthaul_ports = 64
+receiver_num_threads = 0        # 0 -> 3 workers on free-threaded Python, otherwise serial
+
+[simulation]
+duplex = "FDD"                # "FDD" | "TDD"
+direction = "dl"              # public runs currently require "dl"; "ul"/"both" are validation-gated
+num_slots = 1000              # simulated slots per trial
+tdd_pattern = "DDDSU"         # ignored for FDD; TDD: 5/10 D/U/S slots; S is a guard slot
+
+# --- runtime (simulation-owned device and precision) --------------------- #
+[runtime]
+device = "cpu"                # simulation tensor device
+dtype = "float64"             # real dtype: "float64" or "float32"

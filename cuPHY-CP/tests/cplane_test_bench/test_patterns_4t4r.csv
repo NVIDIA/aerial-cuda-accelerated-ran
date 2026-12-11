@@ -1,25 +1,32 @@
 # C-Plane Test Bench - 4T4R Test Patterns
-# Format: pattern_num (one per line, commas optional)
-# Lines starting with # are comments and will be ignored
+# Format: bench-scaled F08 string (one per line)
+#   F08_1C_<pattern>[_BFP9|_MODCOMP]_1P
+# Parsed by parse_test_config_params.sh with host CG1_CG1. The runner overlays
+# --dlc-tb=1, --num-cells=1, --max_cells 1 and drops --num-slots (launch-pattern
+# length, not CICD NS*). Lines starting with # are ignored.
 
 # 48/49/50/51 family
-48
-49
-50
-51
+F08_1C_48_1P
+F08_1C_49_1P
+F08_1C_50_1P
+F08_1C_51_1P
 
 # 59x family
-59b
-59c
-59d
-59e
+F08_1C_59b_1P
+F08_1C_59c_1P
+F08_1C_59d_1P
+F08_1C_59e_1P
 
 # 60x family
-60c
-60d
+F08_1C_60c_1P
+F08_1C_60d_1P
 
 # 62-65 family
-62c
-63c
-65c
-65d
+F08_1C_62c_1P
+F08_1C_63c_1P
+F08_1C_65c_1P
+F08_1C_65d_1P
+
+# 101 family
+F08_1C_101_1P
+F08_1C_103_1P

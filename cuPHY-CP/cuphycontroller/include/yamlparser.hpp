@@ -20,6 +20,8 @@
 
 #include "yaml.hpp"
 #include "cuphydriver_api.hpp"
+#include "slot_command/pucch_capacity_config.hpp"
+#include "ulpi_profile_parse.hpp"
 #include <vector>
 #include <iostream>
 #include <unordered_map>
@@ -31,6 +33,8 @@
 #define YAML_PARAM_L2ADAPTER_FILENAME "l2adapter_filename"
 #define YAML_PARAM_AERIAL_METRICS_BACKEND_ADDRESS "aerial_metrics_backend_address"
 #define YAML_PARAM_STANDALONE_FILENAME "standalone_filename"
+// Optional. Omitting it leaves ULPI-A unavailable to every cell in this configuration.
+#define YAML_PARAM_ULPI_PROFILES_FILENAME "ulpi_profiles_filename"
 
 #define YAML_PARAM_ENABLE_PTP_SVC_MONITORING "enable_ptp_svc_monitoring"
 #define YAML_PARAM_PTP_RMS_THRESHOLD "ptp_rms_threshold"
@@ -59,7 +63,9 @@
 #define YAML_PARAM_UL_ORDER_TIMEOUT_CPU_NS "ul_order_timeout_cpu_ns"
 #define YAML_PARAM_UL_ORDER_KERNEL_MODE "ul_order_kernel_mode"
 #define YAML_PARAM_UL_ORDER_TIMEOUT_GPU_NS "ul_order_timeout_gpu_ns"
-#define YAML_PARAM_UL_ORDER_TIMEOUT_GPU_SRS_NS "ul_order_timeout_gpu_srs_ns"
+#define YAML_PARAM_UL_ORDER_TIMEOUT_GPU_SRS_NS   "ul_order_timeout_gpu_srs_ns"
+#define YAML_PARAM_UL_ORDER_TIMEOUT_GPU_ULPIA_NS "ul_order_timeout_gpu_ulpia_ns"
+#define YAML_PARAM_UL_ORDER_TIMEOUT_FIRST_PKT_GPU_ULPIA_NS "ul_order_timeout_first_pkt_gpu_ulpia_ns"
 #define YAML_PARAM_UL_ORDER_TIMEOUT_LOG_INTERVAL_NS "ul_order_timeout_log_interval_ns"
 #define YAML_PARAM_UL_ORDER_TIMEOUT_GPU_LOG_ENABLE "ul_order_timeout_gpu_log_enable"
 #define YAML_PARAM_UL_SRS_AGGR3_TASK_LAUNCH_OFFSET_NS "ul_srs_aggr3_task_launch_offset_ns"
@@ -67,8 +73,6 @@
 #define YAML_PARAM_UL_ORDER_MAX_RX_PKTS    "ul_order_max_rx_pkts"
 #define YAML_PARAM_UL_ORDER_RX_PKTS_TIMEOUT_NS    "ul_order_rx_pkts_timeout_ns"
 #define YAML_PARAM_CPLANE_DISABLE "cplane_disable"
-#define YAML_PARAM_CPLANE_PROCESSING_DL_BATCH_SIZE "cplane_processing_dl_batch_size"
-#define YAML_PARAM_CPLANE_PROCESSING_UL_BATCH_SIZE "cplane_processing_ul_batch_size"
 #define YAML_PARAM_DPDK_THREAD "dpdk_thread"
 #define YAML_PARAM_DPDK_VERBOSE_LOGS "dpdk_verbose_logs"
 #define YAML_PARAM_ACCU_TX_SCHED_RES_NS "accu_tx_sched_res_ns"
@@ -103,6 +107,7 @@
 
 #define YAML_PARAM_PUSCH_WORKCANCELMODE "pusch_workCancelMode"
 #define YAML_PARAM_PUSCH_TDI "pusch_tdi"
+#define YAML_PARAM_PUSCH_PACK_TB_D2H_TO_FAPI "pusch_pack_tb_d2h_to_fapi"
 #define YAML_PARAM_PUSCH_CFO "pusch_cfo"
 #define YAML_PARAM_PUSCH_DFTSOFDM "pusch_dftsofdm"
 #define YAML_PARAM_PUSCH_TBSIZECHECK "pusch_tbsizecheck"
@@ -118,7 +123,6 @@
 #define YAML_PARAM_PUSCH_SINR "pusch_sinr"
 #define YAML_PARAM_PUSCH_WEIGHTED_AVERAGE_CFO "pusch_weighted_average_cfo"
 #define YAML_PARAM_PUXCH_POLAR_DCDR_LIST_SZ "puxch_polarDcdrListSz"
-#define YAML_PARAM_PUSCHRX_CHEST_FACTORY_SETTINGS_FILENAME "puschrx_chest_factory_settings_filename"
 
 #define YAML_PARAM_ENABLE_L1_PARAM_SANITY_CHECK "enable_l1_param_sanity_check"
 #define YAML_PARAM_ENABLE_CPU_TASK_TRACING "enable_cpu_task_tracing"
@@ -131,17 +135,22 @@
 #define YAML_PARAM_DATA_CONFIG "data_config"
 #define YAML_PARAM_DISABLE_EMPW      "disable_empw"
 #define YAML_PARAM_UL_RX_PKT_TRACING_LEVEL "ul_rx_pkt_tracing_level"
-#define YAML_PARAM_UL_RX_PKT_TRACING_LEVEL_SRS "ul_rx_pkt_tracing_level_srs"
+#define YAML_PARAM_UL_RX_PKT_TRACING_LEVEL_SRS   "ul_rx_pkt_tracing_level_srs"
 #define YAML_PARAM_UL_WARMUP_FRAME_COUNT "ul_warmup_frame_count"
 #define YAML_PARAM_PMU_METRICS "pmu_metrics"
 
 #define YAML_PARAM_ENABLE_H2D_COPY_THREAD "enable_h2d_copy_thread"
 #define YAML_PARAM_H2D_COPY_THREAD_CPU_AFFINITY "h2d_copy_thread_cpu_affinity"
 #define YAML_PARAM_H2D_COPY_THREAD_SCHED_PRIORITY "h2d_copy_thread_sched_priority"
+inline constexpr const char* YAML_PARAM_PDSCH_TB_SOURCE = "pdsch_tb_source";
+inline constexpr const char* YAML_VALUE_PDSCH_TB_SOURCE_L1_H2D = "l1_h2d";
+inline constexpr const char* YAML_VALUE_PDSCH_TB_SOURCE_L2_GPU_DATA = "l2_gpu_data";
 
 #define YAML_PARAM_MMIMO_ENABLE "mMIMO_enable" 
 #define YAML_PARAM_AGGR_OBJ_NON_AVAIL_TH "aggr_obj_non_avail_th"
+#define YAML_PARAM_ENABLE_L1_RECOVERY "enable_l1_recovery"
 #define YAML_PARAM_SPLIT_UL_CUDA_STREAMS "split_ul_cuda_streams"
+#define YAML_PARAM_PUSCH_STREAM1_PRIORITY "pusch_stream1_priority"
 #define YAML_PARAM_SERIALIZE_PUCCH_PUSCH "serialize_pucch_pusch"
 #define YAML_PARAM_DL_WAIT_TH_NS "dl_wait_th_ns"
 #define YAML_PARAM_SENDCPLANE_TIMING_ERROR_TH_NS "sendCPlane_timing_error_th_ns"
@@ -171,6 +180,11 @@
 #define YAML_PARAM_PUSCH_AGGR_PER_CTX "pusch_aggr_per_ctx"
 #define YAML_PARAM_PRACH_AGGR_PER_CTX "prach_aggr_per_ctx"
 #define YAML_PARAM_PUCCH_AGGR_PER_CTX "pucch_aggr_per_ctx"
+#define YAML_PARAM_PUCCH_MAX_F0_UCI_GRPS "pucch_max_f0_uci_grps"
+#define YAML_PARAM_PUCCH_MAX_F1_UCI_GRPS "pucch_max_f1_uci_grps"
+#define YAML_PARAM_PUCCH_MAX_F2_UCIS    "pucch_max_f2_ucis"
+#define YAML_PARAM_PUCCH_MAX_F3_UCIS    "pucch_max_f3_ucis"
+#define YAML_PARAM_PUCCH_MAX_F4_UCIS    "pucch_max_f4_ucis"
 #define YAML_PARAM_SRS_AGGR_PER_CTX "srs_aggr_per_ctx"
 #define YAML_PARAM_MAX_HARQ_POOLS "max_harq_pools"
 #define YAML_PARAM_MAX_HARQ_TX_COUNT_BUNDLED "max_harq_tx_count_bundled"
@@ -211,6 +225,11 @@
 #define YAML_PARAM_DYNAMIC_BEAM_ID_END "dynamic_beam_id_end"
 #define YAML_PARAM_BFW_C_PLANE_CHAINING_MODE "bfw_c_plane_chaining_mode"
 #define YAML_PARAM_ENABLE_TX_NOTIFICATION "enable_tx_notification"
+#define YAML_PARAM_PUSCH_TB_D2H_PACE_CHUNK_KB "pusch_tb_d2h_pace_chunk_kb"
+#define YAML_PARAM_PUSCH_TB_D2H_PACE_GAP_US "pusch_tb_d2h_pace_gap_us"
+#define YAML_PARAM_PDSCH_TB_H2D_PACE_CHUNK_KB "pdsch_tb_h2d_pace_chunk_kb"
+#define YAML_PARAM_PDSCH_TB_H2D_PACE_GAP_US "pdsch_tb_h2d_pace_gap_us"
+#define YAML_PARAM_PDSCH_TB_H2D_PACE_SLOT_MASK "pdsch_tb_h2d_pace_slot_mask"
 /*
  * Cells
  */
@@ -237,6 +256,11 @@
 #define YAML_PARAM_CELL_PUSCH_LDPC_USE_HALF "pusch_ldpc_use_half"
 #define YAML_PARAM_CELL_PUSCH_NMAXPRB "pusch_nMaxPrb"
 #define YAML_PARAM_CELL_PUSCH_NMAXRX "pusch_nMaxRx"
+// ULPI-A (DMRS-BF-EQ) PUSCH. ulpi_profile is optional: omit it or set ulpi_disabled for legacy
+// PUSCH. Any other value names an entry of the file given by YAML_PARAM_ULPI_PROFILES_FILENAME
+// and enables ULPI-A for that cell. enable_ulpi_a_pusch is rejected if still present.
+#define YAML_PARAM_CELL_ENABLE_ULPI_A_PUSCH "enable_ulpi_a_pusch"
+#define YAML_PARAM_CELL_ULPI_PROFILE "ulpi_profile"
 
 #define YAML_PARAM_CELL_DL_IQ_DATA_FMT "dl_iq_data_fmt"
 #define YAML_PARAM_CELL_UL_IQ_DATA_FMT "ul_iq_data_fmt"
@@ -324,6 +348,8 @@ struct cuphydriver_config
     uint32_t ul_order_timeout_cpu_ns;
     uint32_t ul_order_timeout_gpu_ns;
     uint32_t ul_order_timeout_gpu_srs_ns;
+    uint32_t ul_order_timeout_gpu_ulpia_ns;           ///< 0 = driver default (ULPIA_ORDER_KERNEL_WAIT_TIMEOUT_NS)
+    uint32_t ul_order_timeout_first_pkt_gpu_ulpia_ns; ///< 0 = driver default (ULPIA_ORDER_KERNEL_FIRST_PKT_TIMEOUT_NS)
     uint32_t ul_order_timeout_log_interval_ns;
     uint32_t ul_srs_aggr3_task_launch_offset_ns;
     uint32_t ul_srs_task1_order_launch_offset_ns;
@@ -332,8 +358,6 @@ struct cuphydriver_config
     uint32_t ul_order_max_rx_pkts;
     uint32_t ul_order_rx_pkts_timeout_ns;
     uint8_t cplane_disable;
-    uint16_t cplane_processing_dl_batch_size{};
-    uint16_t cplane_processing_ul_batch_size{};
     int profiler_sec;
     l1_log_level log_level;
     uint32_t dpdk_thread;
@@ -387,6 +411,7 @@ struct cuphydriver_config
     std::vector<struct nic_config> nics_list;
     uint8_t pusch_workCancelMode;
     uint8_t puschTdi;
+    uint8_t pusch_pack_tb_d2h_to_fapi{};
     uint8_t puschCfo;
     uint8_t puschDftSOfdm;
     uint8_t puschTbSizeCheck;
@@ -400,7 +425,10 @@ struct cuphydriver_config
     uint8_t puschRssi;
     uint8_t puschSinr;
     uint8_t puschWeightedAverageCfo;
-    std::string puschrxChestFactorySettingsFilename;
+    bool ml_chest_enabled{false}; //!< YAML ml_chest_enabled: 1 enables ML-based ChEst; 0 or absent uses conventional ChEst.
+    std::string puschrxChestFactorySettingsFilename{}; //!< Path to the PUSCH RX ChEst factory settings file; required when ML ChEst is enabled, otherwise empty or a TensorRT factory path.
+    bool ml_bfw_enable{false};
+    std::string ml_bfw_config_filename{};
     uint8_t puxchPolarDcdrListSz;
     int fix_beta_dl;
     uint8_t enable_l1_param_sanity_check;
@@ -420,9 +448,12 @@ struct cuphydriver_config
     uint32_t ul_warmup_frame_count;
     uint8_t pmu_metrics;
     struct h2d_copy_thread_config h2d_cpy_th_cfg;
+    PdschTbSource pdsch_tb_source{PdschTbSource::DriverH2D}; //!< YAML pdsch_tb_source: DriverH2D or L2StagedGpuData
     uint8_t mMIMO_enable;
     uint32_t aggr_obj_non_avail_th;
+    uint8_t enable_l1_recovery{0}; //!< 0 (default): exit on the first recovery cause; 1: recover from stalls (L1_RECOVERY)
     int split_ul_cuda_streams;
+    int pusch_stream1_priority{PUSCH_STREAM1_PRIORITY_DEFAULT};
     int serialize_pucch_pusch;
     std::vector<uint32_t> dl_wait_th_list;
     uint32_t sendCPlane_timing_error_th_ns;
@@ -440,6 +471,8 @@ struct cuphydriver_config
     uint8_t pusch_aggr_per_ctx;
     uint8_t prach_aggr_per_ctx;
     uint8_t pucch_aggr_per_ctx;
+    // Optional YAML overrides are resolved using the shared configuration policy.
+    slot_command_api::pucch_capacity pucch_cap{slot_command_api::default_pucch_capacity(1)};
     uint8_t srs_aggr_per_ctx;
     uint16_t max_harq_pools;
     uint16_t max_harq_tx_count_bundled;
@@ -476,10 +509,14 @@ struct cuphydriver_config
     uint8_t bfw_c_plane_chaining_mode;
     uint8_t enable_tx_notification;
     uint8_t notify_ul_harq_buffer_release;
+    uint32_t pusch_tb_d2h_pace_chunk_kb{0};  //!< PUSCH full-slot D2H pacing: max KiB per chunk; 0 disables pacing.
+    uint32_t pusch_tb_d2h_pace_gap_us{0};    //!< PUSCH full-slot D2H pacing: GPU-side gap between chunks in us; 0 disables pacing.
+    uint32_t pdsch_tb_h2d_pace_chunk_kb{0};  //!< PDSCH TB H2D pacing: max KiB per chunk; 0 disables pacing.
+    uint32_t pdsch_tb_h2d_pace_gap_us{0};    //!< PDSCH TB H2D pacing: GPU-side gap between chunks in us; 0 disables pacing.
+    uint16_t pdsch_tb_h2d_pace_slot_mask{0}; //!< PDSCH TB H2D pacing: bit k paces slots with slot % 10 == k; 0 disables pacing.
     /** Max UL antenna ports: max over all cells of max(PUSCH, PUCCH, PRACH, SRS) eAxC ID count. Set in parse_cell_configs(). */
     uint16_t max_ul_antenna_ports{0};
-    /** Max DL antenna ports: max over all cells of max(PDCCH, PDSCH, CSI_RS, PBCH) eAxC ID count. Set in parse_cell_configs(). */
-    uint16_t max_dl_antenna_ports{0};
+    uint16_t max_dl_antenna_ports{0}; //!< Max DL antenna ports: max over all cells of max(PDCCH, PDSCH, CSI_RS, PBCH) eAxC ID count, floored to the 16-port OAM headroom and capped at MAX_DL_EAXCIDS. Set in parse_cell_configs().
 };
 
 class YamlParser
@@ -552,10 +589,6 @@ public:
     uint32_t& get_cuphydriver_order_kernel_max_rx_pkts();
     uint32_t& get_cuphydriver_order_kernel_rx_pkts_timeout();
     uint8_t& get_cplane_disable();
-    /// Get configured DL C-plane batch size.
-    [[nodiscard]] const uint16_t& get_cplane_processing_dl_batch_size() const noexcept;
-    /// Get configured UL C-plane batch size.
-    [[nodiscard]] const uint16_t& get_cplane_processing_ul_batch_size() const noexcept;
     uint8_t&  get_cuphydriver_use_green_contexts();
     uint8_t&  get_cuphydriver_use_gc_workqueues();
     uint8_t&  get_cuphydriver_use_batched_memcpy();
@@ -578,6 +611,12 @@ public:
     struct slot_command_api::slot_command * get_cuphydriver_standalone_slot_command(int slot_num);
     uint8_t get_cuphydriver_pusch_workCancelMode() const;
     uint8_t get_cuphydriver_pusch_tdi() const;
+    /**
+     * YAML @c pusch_pack_tb_d2h_to_fapi for cuphydriver.
+     * @return 1 to pack PUSCH TB payloads FAPI-tight on D2H; 0 (default when the key is absent)
+     *         for per-cell span D2H plus FAPI memmove. Callers must check the result ([[nodiscard]]).
+     */
+    [[nodiscard]] uint8_t get_cuphydriver_pusch_pack_tb_d2h_to_fapi() const;
     uint8_t get_cuphydriver_pusch_cfo() const;
     uint8_t get_cuphydriver_pusch_dftsofdm() const;
     uint8_t get_cuphydriver_pusch_tbsizecheck() const;
@@ -592,7 +631,22 @@ public:
     uint8_t get_cuphydriver_pusch_rssi() const;
     uint8_t get_cuphydriver_pusch_sinr() const;
     uint8_t get_cuphydriver_pusch_weighted_average_cfo() const;
+    /** @return Parser-owned factory filename; empty for conventional ChEst. */
     [[nodiscard]] const std::string& get_cuphydriver_puschrx_chest_factory_settings_filename() const noexcept;
+    /**
+     * Return whether the controller enables ML-based DL beamforming.
+     *
+     * @return True when ml_bfw_enable is 1; false when it is 0 or absent,
+     *         selecting rZF and ignoring the settings filename. Callers must check the result.
+     */
+    [[nodiscard]] bool get_cuphydriver_ml_bfw_enable() const noexcept;
+    /**
+     * Return the configured ML-BFW settings filename.
+     *
+     * @return Parser-owned filename reference valid for the parser lifetime;
+     *         empty when ML-BFW is disabled. Callers must check the result.
+     */
+    [[nodiscard]] const std::string& get_cuphydriver_ml_bfw_config_filename() const noexcept;
     uint8_t get_cuphydriver_puxchPolarDcdrListSz() const;
     uint8_t get_cuphydriver_fix_beta_dl() const;
     uint8_t get_cuphydriver_enable_l1_param_sanity_check()const;    
@@ -608,16 +662,44 @@ public:
     uint8_t get_cuphydriver_enable_ok_tb() const;
     uint32_t get_cuphydriver_num_ok_tb_slot()const;    
     uint8_t get_cuphydriver_ul_rx_pkt_tracing_level() const;
-    uint8_t get_cuphydriver_ul_rx_pkt_tracing_level_srs() const;
+    uint8_t  get_cuphydriver_ul_rx_pkt_tracing_level_srs() const;
+    /**
+     * @brief ULPI-A order kernel no-packet timeout from YAML.
+     * @return Timeout in ns; 0 selects the driver default.
+     */
+    [[nodiscard]] uint32_t get_cuphydriver_ul_order_timeout_gpu_ulpia_ns() const;
+    /**
+     * @brief ULPI-A order kernel timeout measured from the first packet, from YAML.
+     * @return Timeout in ns; 0 selects the driver default.
+     */
+    [[nodiscard]] uint32_t get_cuphydriver_ul_order_timeout_first_pkt_gpu_ulpia_ns() const;
     uint32_t get_cuphydriver_ul_warmup_frame_count() const;
     uint8_t get_cuphydriver_pmu_metrics() const;
     struct h2d_copy_thread_config get_cuphydriver_h2d_cpy_th_cfg() const;
+    /**
+     * YAML @c pdsch_tb_source for cuphydriver.
+     * @return @c PdschTbSource::DriverH2D or @c PdschTbSource::L2StagedGpuData.
+     *         Callers must check the result ([[nodiscard]]).
+     */
+    [[nodiscard]] PdschTbSource get_cuphydriver_pdsch_tb_source() const;
     uint8_t& get_cuphydriver_mMIMO_enable();
     uint32_t& get_cuphydriver_aggr_obj_non_avail_th();
+    /**
+     * YAML @c enable_l1_recovery for cuphydriver.
+     * @return 1 enters L1_RECOVERY on a recovery cause; 0 (default, also when absent or
+     *         invalid) makes it a fatal exit.
+     */
+    [[nodiscard]] uint8_t get_cuphydriver_enable_l1_recovery() const;
     uint32_t& get_cuphydriver_sendCPlane_timing_error_th_ns();
     uint32_t& get_cuphydriver_sendCPlane_ulbfw_backoff_th_ns();
     uint32_t& get_cuphydriver_sendCPlane_dlbfw_backoff_th_ns();
     uint8_t get_cuphydriver_split_ul_cuda_streams();
+    /**
+     * Get the CUDA stream priority of the PUSCH STREAM1 streams.
+     *
+     * @return Configured pusch_stream1_priority (lower value = higher priority)
+     */
+    [[nodiscard]] int get_cuphydriver_pusch_stream1_priority() const noexcept;
     uint8_t get_cuphydriver_serialize_pucch_pusch();
     std::vector<uint32_t>& get_cuphydriver_dl_wait_th();
     uint16_t get_cuphydriver_forcedNumCsi2Bits();
@@ -630,6 +712,7 @@ public:
     uint8_t& get_pusch_aggr_per_ctx();
     uint8_t& get_prach_aggr_per_ctx();
     uint8_t& get_pucch_aggr_per_ctx();
+    const slot_command_api::pucch_capacity& get_pucch_capacity() const noexcept;
     uint8_t& get_srs_aggr_per_ctx();
     uint16_t& get_max_harq_pools();
     uint16_t& get_max_harq_tx_count_bundled();
@@ -663,6 +746,36 @@ public:
     [[nodiscard]] uint8_t get_ulc_alloc_cplane_bfw_txq();
     [[nodiscard]] uint8_t get_enable_tx_notification();
     [[nodiscard]] uint8_t get_notify_ul_harq_buffer_release() const;
+    /**
+     * PUSCH full-slot D2H pacing chunk size.
+     *
+     * @return Max KiB per chunk (pusch_tb_d2h_pace_chunk_kb); 0 disables pacing.
+     */
+    [[nodiscard]] uint32_t get_pusch_tb_d2h_pace_chunk_kb() const;
+    /**
+     * PUSCH full-slot D2H pacing gap.
+     *
+     * @return GPU-side gap between chunks in us (pusch_tb_d2h_pace_gap_us); 0 disables pacing.
+     */
+    [[nodiscard]] uint32_t get_pusch_tb_d2h_pace_gap_us() const;
+    /**
+     * PDSCH TB H2D pacing chunk size.
+     *
+     * @return Max KiB per chunk (pdsch_tb_h2d_pace_chunk_kb); 0 disables pacing.
+     */
+    [[nodiscard]] uint32_t get_pdsch_tb_h2d_pace_chunk_kb() const;
+    /**
+     * PDSCH TB H2D pacing gap.
+     *
+     * @return GPU-side gap between chunks in us (pdsch_tb_h2d_pace_gap_us); 0 disables pacing.
+     */
+    [[nodiscard]] uint32_t get_pdsch_tb_h2d_pace_gap_us() const;
+    /**
+     * PDSCH TB H2D pacing slot selection.
+     *
+     * @return Bitmask (pdsch_tb_h2d_pace_slot_mask) where bit k paces slots with slot % 10 == k; 0 disables pacing.
+     */
+    [[nodiscard]] uint16_t get_pdsch_tb_h2d_pace_slot_mask() const;
     /** Max UL antenna ports (max of UL eAxC counts over all cells). */
     [[nodiscard]] uint16_t get_max_ul_antenna_ports() const;
     /** Max DL antenna ports (max of DL eAxC counts over all cells). */
@@ -673,9 +786,36 @@ private:
     int parse_single_cell(yaml::node cell, std::string *p_unique_nic_info, size_t length);
     int parse_eAxC_to_beam_map(yaml::node node, const std::vector<slot_command_api::channel_type>& channels, cell_mplane_info& mplane_cfg);
 
+    /**
+     * Loads the ULPI-A profiles named by the top-level ulpi_profiles_filename key.
+     *
+     * A configuration without that key is not an error; it simply leaves ulpi_profiles empty, and
+     * any cell that then asks for ULPI-A fails in resolve_ulpi_profile_for_cell(). A named file
+     * that is missing is the same: warn, load nothing, and fail later if a cell names a real
+     * profile. That covers F08 CICD staging into CUBB_HOME before cicd-scripts copies the sidecar.
+     *
+     * @param[in] root The root node of the cuphycontroller configuration.
+     * @return Must be checked. 0 when the key is absent, the file is missing, or every profile loaded, -1 otherwise.
+     */
+    [[nodiscard]] int parse_ulpi_profiles(yaml::node root);
+
+    /**
+     * @brief Resolves one cell's ulpi_profile name onto mplane ulpi_flags / ulpi_profile.
+     *
+     * A named real profile enables ULPI-A (ST5 + SE10 + SE24 on the store-replay path).
+     * Unknown names and empty strings fail rather than falling back to legacy ST1.
+     *
+     * @param[in]     cell       The cell's node in the cells sequence.
+     * @param[in,out] mplane_cfg Receives ulpi_flags and ulpi_profile; mplane_id is already set.
+     * @return Must be checked. 0 when the cell's ULPI-A configuration is usable, -1 otherwise.
+     */
+    [[nodiscard]] int resolve_ulpi_profile_for_cell(yaml::node cell, cell_mplane_info& mplane_cfg) const;
+
     std::string l2adapter_config_filename;
     std::string cuphycontroller_config_filename;
     std::string standalone_config_filename;
+    std::string ulpi_profiles_filename{};
+    std::vector<ulpi_profile_config> ulpi_profiles{};
     std::vector<struct cell_phy_info> cell_configs;
     std::vector<::cell_mplane_info> mplane_configs;
     struct cuphydriver_config phydriver_config;

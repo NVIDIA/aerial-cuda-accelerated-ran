@@ -50,34 +50,41 @@ PhyPucchAggr::PhyPucchAggr(
     dbg_params.pOutFileName         = nullptr;
 #endif
 
-    pf0OutBuffer = std::move(cuphy::buffer<cuphyPucchF0F1UciOut_t, cuphy::pinned_alloc>(UL_MAX_CELLS_PER_SLOT * MAX_PUCCH_F0_UCIS));
-    pf1OutBuffer = std::move(cuphy::buffer<cuphyPucchF0F1UciOut_t, cuphy::pinned_alloc>(UL_MAX_CELLS_PER_SLOT* MAX_PUCCH_F1_UCIS));
+    // Size PUCCH output buffers from the configured aggregate UCI capacities
+    // (shared pool across all cells of the group), NOT from the cell count.
+    // F0/F1 buffers hold one entry per UCI (groups * per-group limit); the
+    // F23 combined buffers hold the sum of the F2 and F3 totals (F4 has no
+    // decoder, so no F4 host buffers). pucch_users is int; the sum of two
+    // uint16 totals (max 131070) is representable, so no explicit guard here.
+    const uint32_t nMaxCells = pdctx->getCellGroupNum();
+    const slot_command_api::pucch_capacity pucchCap = pdctx->getPucchCapacity();
+    const std::size_t nF0Ucis = slot_command_api::detail::pucch_uci_capacity(0, pucchCap);
+    const std::size_t nF1Ucis = slot_command_api::detail::pucch_uci_capacity(1, pucchCap);
+    const std::size_t nF23Ucis = static_cast<std::size_t>(pucchCap.nMaxF2Ucis)
+                              + static_cast<std::size_t>(pucchCap.nMaxF3Ucis);
 
-    // Calculate PUCCH user buffer size based on F2/F3 UCI limits
-    // With ENABLE_64C: MAX_CELLS_PER_SLOT=40, each cell supports 24 F2+F3 UCIs
-    // Total: 40 * 24 = 960 (matches CUPHY_PUCCH_F2_MAX_UCI and CUPHY_PUCCH_F3_MAX_UCI)
-#ifdef ENABLE_64C
-    pucch_users = 960;  // MAX_CELLS_PER_SLOT (40) * 24 UCIs per cell
-#else
-    pucch_users = 480;  // MAX_CELLS_PER_SLOT (20) * 24 UCIs per cell
-#endif
-    NVLOGI_FMT(TAG, "PhyPucchAggr: Allocating buffers for pucch_users={}", pucch_users);
+    pf0OutBuffer = cuphy::buffer<cuphyPucchF0F1UciOut_t, cuphy::pinned_alloc>(nF0Ucis);
+    pf1OutBuffer = cuphy::buffer<cuphyPucchF0F1UciOut_t, cuphy::pinned_alloc>(nF1Ucis);
+
+    pucch_users = static_cast<int>(nF23Ucis);
+    NVLOGI_FMT(TAG, "PhyPucchAggr: Allocating buffers for pucch_users={} (f0={} f1={} f2={} f3={})",
+               pucch_users, nF0Ucis, nF1Ucis, pucchCap.nMaxF2Ucis, pucchCap.nMaxF3Ucis);
     
-    bPucchF2OutOffsets = std::move(cuphy::buffer<cuphyPucchF234OutOffsets_t, cuphy::pinned_alloc>(pucch_users));
-    bPucchF3OutOffsets = std::move(cuphy::buffer<cuphyPucchF234OutOffsets_t, cuphy::pinned_alloc>(pucch_users));
-    bCrcFlags = std::move(cuphy::buffer<uint8_t, cuphy::pinned_alloc>(pucch_users));
-    bRssi     = std::move(cuphy::buffer<float, cuphy::pinned_alloc>(pucch_users));
-    bSnr      = std::move(cuphy::buffer<float, cuphy::pinned_alloc>(pucch_users));
-    bInterf   = std::move(cuphy::buffer<float, cuphy::pinned_alloc>(pucch_users));
-    bTaEst    = std::move(cuphy::buffer<float, cuphy::pinned_alloc>(pucch_users));
-    bRsrp     = std::move(cuphy::buffer<float, cuphy::pinned_alloc>(pucch_users));
-    bNumCsi2Bits = std::move(cuphy::buffer<uint16_t, cuphy::pinned_alloc>(pucch_users));
-    bHarqDetectionStatus = std::move(cuphy::buffer<uint8_t, cuphy::pinned_alloc>(pucch_users));
-    bCsiP1DetectionStatus = std::move(cuphy::buffer<uint8_t, cuphy::pinned_alloc>(pucch_users));
-    bCsiP2DetectionStatus = std::move(cuphy::buffer<uint8_t, cuphy::pinned_alloc>(pucch_users));
+    bPucchF2OutOffsets = cuphy::buffer<cuphyPucchF234OutOffsets_t, cuphy::pinned_alloc>(pucch_users);
+    bPucchF3OutOffsets = cuphy::buffer<cuphyPucchF234OutOffsets_t, cuphy::pinned_alloc>(pucch_users);
+    bCrcFlags = cuphy::buffer<uint8_t, cuphy::pinned_alloc>(pucch_users);
+    bRssi     = cuphy::buffer<float, cuphy::pinned_alloc>(pucch_users);
+    bSnr      = cuphy::buffer<float, cuphy::pinned_alloc>(pucch_users);
+    bInterf   = cuphy::buffer<float, cuphy::pinned_alloc>(pucch_users);
+    bTaEst    = cuphy::buffer<float, cuphy::pinned_alloc>(pucch_users);
+    bRsrp     = cuphy::buffer<float, cuphy::pinned_alloc>(pucch_users);
+    bNumCsi2Bits = cuphy::buffer<uint16_t, cuphy::pinned_alloc>(pucch_users);
+    bHarqDetectionStatus = cuphy::buffer<uint8_t, cuphy::pinned_alloc>(pucch_users);
+    bCsiP1DetectionStatus = cuphy::buffer<uint8_t, cuphy::pinned_alloc>(pucch_users);
+    bCsiP2DetectionStatus = cuphy::buffer<uint8_t, cuphy::pinned_alloc>(pucch_users);
     
     uint32_t  nUciPayloadBytes = MAX_N_PRBS_SUPPORTED * MAX_N_BBU_LAYERS_PUCCH_SUPPORTED * OFDM_SYMBOLS_PER_SLOT * CUPHY_N_TONES_PER_PRB * CUPHY_QAM_256;
-    bUciPayloads = std::move(cuphy::buffer<uint8_t, cuphy::pinned_alloc>(nUciPayloadBytes));
+    bUciPayloads = cuphy::buffer<uint8_t, cuphy::pinned_alloc>(nUciPayloadBytes);
 
     procModeBmsk = PUCCH_PROC_MODE_FULL_SLOT;
 
@@ -101,10 +108,15 @@ PhyPucchAggr::PhyPucchAggr(
 
     clearUciFlags();
 
-    DataIn.pTDataRx = (cuphyTensorPrm_t*) calloc(UL_MAX_CELLS_PER_SLOT, sizeof(cuphyTensorPrm_t));
+    // Size per-cell descriptor and tensor-param storage from the configured
+    // cell-group count. DataIn.pTDataRx borrows this vector's storage,
+    // replacing a raw calloc that had no matching free.
+    pucch_data_rx_desc.resize(nMaxCells);
+    tDataRx_storage.assign(nMaxCells, cuphyTensorPrm_t{});
+    DataIn.pTDataRx = tDataRx_storage.data();
     // Antenna dimension comes from runtime UL eAxC count.
     const int pucch_rx_ap_dim = static_cast<int>(pdctx->getMaxUlAntennaPorts());
-    for(int idx = 0; idx < UL_MAX_CELLS_PER_SLOT; idx++)
+    for(uint32_t idx = 0; idx < nMaxCells; idx++)
     {
         pucch_data_rx_desc[idx] = {CUPHY_C_16F, static_cast<int>(ORAN_MAX_PRB * CUPHY_N_TONES_PER_PRB), static_cast<int>(OFDM_SYMBOLS_PER_SLOT), pucch_rx_ap_dim, cuphy::tensor_flags::align_tight};
         DataIn.pTDataRx[idx].desc = pucch_data_rx_desc[idx].handle();
@@ -150,11 +162,11 @@ slot_command_api::pucch_params* PhyPucchAggr::getDynParams()
 int PhyPucchAggr::createPhyObj() 
 {
     PhyDriverCtx * pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
-    Cell* cell_list[MAX_CELLS_PER_SLOT];
+    std::vector<Cell*> cell_list(static_cast<std::size_t>(pdctx->getCellGroupNum()));
     uint32_t cellCount = 0;
     setCtx();
 
-    pdctx->getCellList(cell_list,&cellCount);
+    pdctx->getCellList(cell_list.data(), &cellCount, cell_list.size());
     if(cellCount == 0)
         return EINVAL;
 
@@ -197,6 +209,14 @@ int PhyPucchAggr::createPhyObj()
 
     static_params.nMaxCells            = static_params_cell.size();
     static_params.nMaxCellsPerSlot     = static_params_cell.size();
+    // Convert the single pucch_capacity value object to cuphyPucchStatPrms_t
+    // flat fields at the cuPHY driver boundary (the only conversion site).
+    const slot_command_api::pucch_capacity pucchCap = pdctx->getPucchCapacity();
+    static_params.nMaxF0UciGrps        = pucchCap.nMaxF0UciGrps;
+    static_params.nMaxF1UciGrps        = pucchCap.nMaxF1UciGrps;
+    static_params.nMaxF2Ucis           = pucchCap.nMaxF2Ucis;
+    static_params.nMaxF3Ucis           = pucchCap.nMaxF3Ucis;
+    static_params.nMaxF4Ucis           = pucchCap.nMaxF4Ucis;
     static_params.pCellStatPrms        = static_cast<cuphyCellStatPrm_t*>(static_params_cell.data());
     static_params.pDbg                 = &dbg_params;
     static_params.polarDcdrListSz      = pdctx->getPuxchPolarDcdrListSz();

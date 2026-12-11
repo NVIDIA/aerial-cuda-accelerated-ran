@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -145,6 +145,14 @@ int YangModelManager::parseEditConfig(uint16_t phy_id, std::string &cfg_str)
                             {
                                 uint64_t pcie_addr = encodePCIeAddr(nic_pcie_addr.value());
                                 d_value = pcie_addr;
+                                // Also apply the DU MAC itself for FAPI-to-C-plane
+                                // direct (Cell::src_eth_addr). Peer/Flow SA is already
+                                // per-NIC from cell create under that path.
+                                new_cell_config->attrs[CELL_PARAM_SRC_MAC_ADDR] =
+                                    static_cast<double>(encodeMACAddr(str_value));
+                                // Same YANG leaf owns both result keys so a failed
+                                // SRC_MAC update can unlink o-du-mac-address.
+                                refs[CELL_PARAM_SRC_MAC_ADDR] = it;
                             }
                             else
                             {
@@ -255,13 +263,36 @@ int YangModelManager::parseEditConfig(uint16_t phy_id, std::string &cfg_str)
                 node_to_del.insert(key);
             }
         }
+        // o-du-mac-address emits NIC + SRC_MAC; fail either → drop both keys so
+        // the shared leaf is unlinked and not merged as success.
+        const bool nic_failed =
+            new_cell_config->res.count(CELL_PARAM_NIC) &&
+            new_cell_config->res[CELL_PARAM_NIC] != 0;
+        const bool src_mac_failed =
+            new_cell_config->res.count(CELL_PARAM_SRC_MAC_ADDR) &&
+            new_cell_config->res[CELL_PARAM_SRC_MAC_ADDR] != 0;
+        if (nic_failed || src_mac_failed)
+        {
+            node_to_del.insert(CELL_PARAM_NIC);
+            node_to_del.insert(CELL_PARAM_SRC_MAC_ADDR);
+        }
 
+        // o-du-mac-address maps both CELL_PARAM_NIC and CELL_PARAM_SRC_MAC_ADDR
+        // to the same DataNode. Unlink each underlying node at most once.
+        std::unordered_set<std::string> unlinked_paths;
         for(auto & d : node_to_del)
         {
-            if(refs.find(d) != refs.end())
+            const auto rit = refs.find(d);
+            if(rit == refs.end() || !rit->second.has_value())
             {
-                refs[d]->unlink();
+                continue;
             }
+            const auto path = rit->second->path();
+            if(!unlinked_paths.insert(path).second)
+            {
+                continue;
+            }
+            rit->second->unlink();
         }
 
         //Merge into existing data tree

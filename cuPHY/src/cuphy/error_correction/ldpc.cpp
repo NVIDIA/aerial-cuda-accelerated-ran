@@ -19,6 +19,7 @@
 
 #include <cassert>
 #include <array>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -47,10 +48,15 @@
 #include "ldpc2_reg_box_plus_spec.hpp"
 #include "ldpc2_reg_box_plus_spec_high.hpp"
 #include "ldpc2_algo103.hpp"
+#include "ldpc2_algo103_clm_pairs.hpp"
 #include "ldpc2_algo201.hpp"
 #include "ldpc2_algo202.hpp"
 #include "ldpc2_algo203.hpp"
 #include "ldpc2_algo204.hpp"
+#include "ldpc2_algo205.hpp"
+#include "ldpc2_shuffled.hpp"
+#include "ldpc2_algo211.hpp"
+#include "ldpc2_algo212.hpp"
 #include "cuphy.hpp"
 
 namespace {
@@ -193,11 +199,18 @@ enum LDPC_ALGO
     LDPC_ALGO_SPLIT_INDEX_BP_X2_DESC_DYN         = 55,
     LDPC_ALGO_INDEX_BP_X2_LOWP                   = 56,
     // ------------------------------------------------------------------
+    // Point kernel, BG1 / p=4 / Z=384 only. Use shuffled schedule.
+    LDPC_ALGO_BG1_SHUFFLED_Z384_P4_X2            = 62,
+    // ------------------------------------------------------------------
     // Point kernel, BG1 / p=4 / Z=384 only. Kept apart from the 200-series
     // below because it IS a point solution rather than part of the
     // consolidated line: it exists for one commercially weighted config
     // and buys 19% there over the general kernel that also covers it.
     LDPC_ALGO_BG1_Z384_P4_X2                     = 103,
+    // ALGO 103 with the column-pair APP layout, CC 12.x only. Explicit
+    // selection only: no chooser returns it, so ALGO 103 stays the flat
+    // kernel on every compute capability.
+    LDPC_ALGO_BG1_Z384_P4_X2_CLM_PAIRS           = 104,
     // ------------------------------------------------------------------
     // 200-SERIES: the consolidated band decoders. Together they cover
     // every legal BG1 (p, Z) with p in 4..46 and Z in {256, 288, 320,
@@ -205,14 +218,16 @@ enum LDPC_ALGO
     //
     // THE DIGITS CARRY NO MEANING. They are sequential, and every
     // characteristic lives in the NAME instead, because semantic IDs go
-    // stale the first time a band edge moves.
+    // stale the first time a band edge moves. One ordering rule applies:
+    // a BG1 decoder takes a lower ID than its BG2 counterpart.
     //
     // Name grammar:  bg<BG>_z<zone>_<storage class>_x<CW per CTA>
-    //   z256up      the Z zone covered. It names the zone rather than
-    //               claiming to be Z-generic because the CTA mapping
-    //               (blockDim == Z, one CTA/SM) is what bounds it; a
-    //               Z < 256 family needs a different mapping and would
-    //               take its own token.
+    //   z32up       the Z zone covered: every 38.212 lifting in
+    //               [32, 384]. It names the zone rather than claiming to
+    //               be Z-generic, because the CTA mapping (blockDim == Z)
+    //               is what bounds it -- Z < 32 does need a different
+    //               mapping and has its own family. The token was z256up
+    //               while these four were declared over {256..384} only.
     //   storage     the C2V storage class -- the axis that actually
     //               forces specialization, and the one characteristic
     //               that does not move when a band edge does.
@@ -220,15 +235,34 @@ enum LDPC_ALGO
     //
     // The p band is deliberately NOT in the name; it is derived in each
     // kernel's can_decode_config() and stated once there.
-    LDPC_ALGO_BG1_Z256UP_BP_ALLREG_X2            = 201,
-    LDPC_ALGO_BG1_Z256UP_CMS_SHTAIL_X2           = 202,
-    LDPC_ALGO_BG1_Z256UP_BP_SHWIN_X2             = 203,
-    LDPC_ALGO_BG1_Z256UP_BP_GMEXT_X2             = 204,
+    LDPC_ALGO_BG1_Z32UP_BP_ALLREG_X2            = 201,
+    LDPC_ALGO_BG1_Z32UP_CMS_SHTAIL_X2           = 202,
+    LDPC_ALGO_BG1_Z32UP_BP_SHWIN_X2             = 203,
+    LDPC_ALGO_BG1_Z32UP_BP_GMEXT_X2             = 204,
+    // BG2 over the same zone. Within a family the BG1 decoders take the
+    // lower IDs and their BG2 counterparts the higher ones.
+    LDPC_ALGO_BG2_Z32UP_BP_ALLREG_X2            = 205,
+    // ------------------------------------------------------------------
+    // 210-219: the Z < 32 family, banded by LIFTING rather than by parity
+    // over a lifting zone, and the band decoders that serve BG2 below Z=32.
+    // They need their own zone token and their own CTA mapping: below Z=32
+    // the 200-series' blockDim == Z would be a SUB-WARP CTA, so here a CTA is
+    // one warp holding floor(32/Z) codewords along the lanes, x2 on top.
+    // The block is left with room to split by parity band the way 202, 203
+    // and 204 had to, should BG2's p=4..42 range require it.
+    //
+    // ALGO 33 (reg_index_fp_desc_dyn_small) is unmodified and remains the
+    // provider for everything these refuse -- fp32 and the ET/CRC
+    // accessory variants.
+    //
+    // 210 is unused: 211 is the BG1 decoder, so its BG2 counterpart is 212.
+    LDPC_ALGO_BG1_ZLT32_X2                       = 211,
+    LDPC_ALGO_BG2_ZLT32_X2                       = 212,
     // Sized to the highest ID + 1: algos_ is a std::vector densely indexed
-    // by algo ID, so algos_[204] would otherwise be an out-of-bounds write
-    // during registration. The gap leaves ~145 null slots (~1 KB) --
+    // by algo ID, so algos_[212] would otherwise be an out-of-bounds write
+    // during registration. The gaps leave ~150 null slots (~1 KB) --
     // harmless, but it is an array, not a map.
-    LDPC_NUM_ALGO = LDPC_ALGO_BG1_Z256UP_BP_GMEXT_X2 + 1
+    LDPC_NUM_ALGO = LDPC_ALGO_BG2_ZLT32_X2 + 1
 };
 
 ////////////////////////////////////////////////////////////////////////
@@ -256,11 +290,15 @@ template <> struct algo_index_map<LDPC_ALGO_INDEX_FP_X2_ALLREG>                 
 template <> struct algo_index_map<LDPC_ALGO_INDEX_FP_X2_ALLREG_REGAPP>          { typedef ldpc2::index_fp_x2_allreg_regapp          algo_t; };
 template <> struct algo_index_map<LDPC_ALGO_SPLIT_INDEX_BP_X2_DESC_DYN>         { typedef ldpc2::split_index_bp_x2_desc_dyn         algo_t; };
 template <> struct algo_index_map<LDPC_ALGO_INDEX_BP_X2_LOWP>                   { typedef ldpc2::index_bp_x2_lowp                   algo_t; };
+template <> struct algo_index_map<LDPC_ALGO_BG1_SHUFFLED_Z384_P4_X2>            { typedef ldpc2::bg1_shuffled_z384_p4_x2            algo_t; };
 template <> struct algo_index_map<LDPC_ALGO_BG1_Z384_P4_X2>                     { typedef ldpc2::bg1_z384_p4_x2                     algo_t; };
-template <> struct algo_index_map<LDPC_ALGO_BG1_Z256UP_BP_ALLREG_X2>            { typedef ldpc2::bg1_z256up_bp_allreg_x2            algo_t; };
-template <> struct algo_index_map<LDPC_ALGO_BG1_Z256UP_CMS_SHTAIL_X2>           { typedef ldpc2::bg1_z256up_cms_shtail_x2           algo_t; };
-template <> struct algo_index_map<LDPC_ALGO_BG1_Z256UP_BP_SHWIN_X2>             { typedef ldpc2::bg1_z256up_bp_shwin_x2             algo_t; };
-template <> struct algo_index_map<LDPC_ALGO_BG1_Z256UP_BP_GMEXT_X2>             { typedef ldpc2::bg1_z256up_bp_gmext_x2             algo_t; };
+template <> struct algo_index_map<LDPC_ALGO_BG1_Z32UP_BP_ALLREG_X2>            { typedef ldpc2::bg1_z32up_bp_allreg_x2            algo_t; };
+template <> struct algo_index_map<LDPC_ALGO_BG1_Z32UP_CMS_SHTAIL_X2>           { typedef ldpc2::bg1_z32up_cms_shtail_x2           algo_t; };
+template <> struct algo_index_map<LDPC_ALGO_BG1_Z32UP_BP_SHWIN_X2>             { typedef ldpc2::bg1_z32up_bp_shwin_x2             algo_t; };
+template <> struct algo_index_map<LDPC_ALGO_BG1_Z32UP_BP_GMEXT_X2>             { typedef ldpc2::bg1_z32up_bp_gmext_x2             algo_t; };
+template <> struct algo_index_map<LDPC_ALGO_BG2_Z32UP_BP_ALLREG_X2>            { typedef ldpc2::bg2_z32up_bp_allreg_x2            algo_t; };
+template <> struct algo_index_map<LDPC_ALGO_BG1_ZLT32_X2>                       { typedef ldpc2::bg1_zlt32_x2                       algo_t; };
+template <> struct algo_index_map<LDPC_ALGO_BG2_ZLT32_X2>                       { typedef ldpc2::bg2_zlt32_x2                       algo_t; };
 
 ////////////////////////////////////////////////////////////////////////
 // algo_factory
@@ -384,12 +422,9 @@ bool flag_choose_throughput(uint32_t flags)
 
 ////////////////////////////////////////////////////////////////////////
 // report_algo_unavailable()
-// A named algorithm that is not registered for this device's compute
-// capability returns CUPHY_STATUS_NOT_SUPPORTED from a null table slot, with
-// nothing to distinguish it from an algorithm that ran and declined the
-// configuration. Say which it was: the per-CC registration list in the
-// decoder constructor is the only thing that decides this, and a caller has
-// no way to see it.
+// A requested algorithm missing from this device's registration table fails
+// with CUPHY_STATUS_INVALID_ARGUMENT. Log the device capability so the caller
+// can tell which registration table rejected it.
 void report_algo_unavailable(const char* fn, int algoIndex, uint64_t cc)
 {
     const unsigned major = static_cast<unsigned>(cc >> 32);
@@ -625,6 +660,7 @@ decoder::decoder(const cuphy_i::context& ctx) :
             algo_factory<LDPC_ALGO_INDEX_FP_X2_ALLREG>                ::create(*this, algos_);
             algo_factory<LDPC_ALGO_SPLIT_INDEX_BP_X2_DESC_DYN>        ::create(*this, algos_);
             algo_factory<LDPC_ALGO_INDEX_BP_X2_LOWP>                  ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_Z384_P4_X2>                    ::create(*this, algos_);
             break;
         case CC_8_6:
             // Ampere (A102)
@@ -645,6 +681,7 @@ decoder::decoder(const cuphy_i::context& ctx) :
             algo_factory<LDPC_ALGO_INDEX_FP_X2_ALLREG>                ::create(*this, algos_);
             algo_factory<LDPC_ALGO_SPLIT_INDEX_BP_X2_DESC_DYN>        ::create(*this, algos_);
             algo_factory<LDPC_ALGO_INDEX_BP_X2_LOWP>                  ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_Z384_P4_X2>                    ::create(*this, algos_);
             break;
         case CC_8_9:
             // Ampere (AD102)
@@ -665,6 +702,7 @@ decoder::decoder(const cuphy_i::context& ctx) :
             algo_factory<LDPC_ALGO_INDEX_FP_X2_ALLREG>                ::create(*this, algos_);
             algo_factory<LDPC_ALGO_SPLIT_INDEX_BP_X2_DESC_DYN>        ::create(*this, algos_);
             algo_factory<LDPC_ALGO_INDEX_BP_X2_LOWP>                  ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_Z384_P4_X2>                    ::create(*this, algos_);
             break;
         case CC_9_0:
             // Hopper (H100)
@@ -687,15 +725,15 @@ decoder::decoder(const cuphy_i::context& ctx) :
             algo_factory<LDPC_ALGO_INDEX_FP_X2_ALLREG>                ::create(*this, algos_);
             algo_factory<LDPC_ALGO_SPLIT_INDEX_BP_X2_DESC_DYN>        ::create(*this, algos_);
             algo_factory<LDPC_ALGO_INDEX_BP_X2_LOWP>                  ::create(*this, algos_);
-            // Registered, not dispatched: choose_algo_sm90() never returns
-            // these. They are reachable only through an explicit algo
-            // selection, which is what lets a Hopper part measure them --
-            // all of the evidence behind them so far is GB203/sm120.
             algo_factory<LDPC_ALGO_BG1_Z384_P4_X2>                    ::create(*this, algos_);
-            algo_factory<LDPC_ALGO_BG1_Z256UP_BP_ALLREG_X2>           ::create(*this, algos_);
-            algo_factory<LDPC_ALGO_BG1_Z256UP_CMS_SHTAIL_X2>          ::create(*this, algos_);
-            algo_factory<LDPC_ALGO_BG1_Z256UP_BP_SHWIN_X2>            ::create(*this, algos_);
-            algo_factory<LDPC_ALGO_BG1_Z256UP_BP_GMEXT_X2>            ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_Z32UP_BP_ALLREG_X2>           ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_Z32UP_CMS_SHTAIL_X2>          ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_Z32UP_BP_SHWIN_X2>            ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_Z32UP_BP_GMEXT_X2>            ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG2_Z32UP_BP_ALLREG_X2>           ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_SHUFFLED_Z384_P4_X2>           ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_ZLT32_X2>                      ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG2_ZLT32_X2>                      ::create(*this, algos_);
             break;
         case CC_10_0:
         case CC_12_0:
@@ -721,17 +759,23 @@ decoder::decoder(const cuphy_i::context& ctx) :
             algo_factory<LDPC_ALGO_INDEX_FP_X2_ALLREG_REGAPP>         ::create(*this, algos_);
             algo_factory<LDPC_ALGO_SPLIT_INDEX_BP_X2_DESC_DYN>        ::create(*this, algos_);
             algo_factory<LDPC_ALGO_INDEX_BP_X2_LOWP>                  ::create(*this, algos_);
-            // Registered, not dispatched. choose_algo_sm100() (which
-            // choose_algo_sm120() currently delegates to) returns none of
-            // these, so nothing reaches them without an explicit algo
-            // selection. Wiring them into the dispatch is a separate
-            // change, with a separate class of evidence behind it.
             algo_factory<LDPC_ALGO_BG1_Z384_P4_X2>                    ::create(*this, algos_);
-            algo_factory<LDPC_ALGO_BG1_Z256UP_BP_ALLREG_X2>           ::create(*this, algos_);
-            algo_factory<LDPC_ALGO_BG1_Z256UP_CMS_SHTAIL_X2>          ::create(*this, algos_);
-            algo_factory<LDPC_ALGO_BG1_Z256UP_BP_SHWIN_X2>            ::create(*this, algos_);
-            algo_factory<LDPC_ALGO_BG1_Z256UP_BP_GMEXT_X2>            ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_Z32UP_BP_ALLREG_X2>           ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_Z32UP_CMS_SHTAIL_X2>          ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_Z32UP_BP_SHWIN_X2>            ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_Z32UP_BP_GMEXT_X2>            ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG2_Z32UP_BP_ALLREG_X2>           ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_SHUFFLED_Z384_P4_X2>           ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG1_ZLT32_X2>                      ::create(*this, algos_);
+            algo_factory<LDPC_ALGO_BG2_ZLT32_X2>                      ::create(*this, algos_);
             break;
+        }
+        // The column-pair version of ALGO 103 is registered on compute
+        // capability 12.x only (see bg1_z384_p4_x2_clm_pairs for why), as
+        // ALGO 104 beside the flat ALGO 103.
+        if((CC_12_0 == cc_) || (CC_12_1 == cc_))
+        {
+            algos_[LDPC_ALGO_BG1_Z384_P4_X2_CLM_PAIRS] = std::make_unique<ldpc2::bg1_z384_p4_x2_clm_pairs>(*this);
         }
     }
     catch(...)
@@ -1131,93 +1175,171 @@ int decoder::choose_algo_sm120(const cuphyLDPCDecodeConfigDesc_t& config) const
 }
 
 ////////////////////////////////////////////////////////////////////////
-// decoder::decode()
-cuphyStatus_t decoder::decode(const tensor_pair&                 tDst,
-                              const_tensor_pair&                 tLLR,
-                              const cuphy_optional<tensor_pair>& optSoftOutputs,
-                              const cuphyLDPCDecodeConfigDesc_t& config,
-                              cudaStream_t                       strm)
-
+// decoder::choose_band_algo_tb()
+int decoder::choose_band_algo_tb(const cuphyLDPCDecodeConfigDesc_t& config) const
 {
-#if !CUPHY_CLMAD_BUILD_ENABLED
-    if(config.flags & CUPHY_LDPC_DECODE_EARLY_TERM)
+    //------------------------------------------------------------------
+    // Accessory flags the band decoders tolerate. A whitelist, not a
+    // reject-list: these decoders implement no accessory feature, and a
+    // reject-list would silently go stale as new CUPHY_LDPC_DECODE_* flags
+    // are added. can_decode_config() screens the soft-output flag but not
+    // early termination, CRC writeback or iteration count, so they are
+    // screened here. CHOOSE_THROUGHPUT carries no output contract.
+    constexpr uint32_t TOLERATED_FLAGS = CUPHY_LDPC_DECODE_CHOOSE_THROUGHPUT;
+    if(0 != (config.flags & ~TOLERATED_FLAGS))
     {
-        return CUPHY_STATUS_UNSUPPORTED_CONFIG;
+        return -1;
     }
-#endif
-
-#if CUPHY_DEBUG
-    const int NUM_CW = tLLR.first.get().layout().dimensions[1];
-#endif // CUPHY_DEBUG
     //------------------------------------------------------------------
-    DEBUG_PRINTF("NCW = %i, BG = %i, N = %i, K = %i, Kb = %i, mb = %i, Z = %i, M = %i, R_trans = %.2f\n",
-                 NUM_CW, 
-                 config.BG,
-                 (config.Kb + config.num_parity_nodes) * config.Z,
-                 config.Kb * config.Z,
-                 config.Kb,
-                 config.num_parity_nodes,
-                 config.Z,
-                 config.num_parity_nodes * config.Z,
-                 static_cast<float>(config.Kb) / (config.Kb + config.num_parity_nodes - 2));
-    //------------------------------------------------------------------
-    const tensor_desc& tLLRDesc = tLLR.first.get();
-    const tensor_desc& tDstDesc = tDst.first.get();
-    //------------------------------------------------------------------
-    // Validate inputs
-    // We currently only support a 2-D tensor for input (i.e. an array
-    // of inputs). The output results buffer is currently linear (1-D),
-    // and thus only makes sense in that context.
-    if(tLLRDesc.layout().rank() > 2)
+    // BG1, Z=384, p=4 (ALGO 103). Measured ahead of the generic chooser's
+    // pick on both Hopper and Blackwell, so deliberately not gated on compute
+    // capability. can_decode_config() is the whole gate for the configuration,
+    // so the branch does not restate it; the null check covers architectures
+    // where the algorithm was never registered.
+    if(algos_[LDPC_ALGO_BG1_Z384_P4_X2] &&
+       algos_[LDPC_ALGO_BG1_Z384_P4_X2]->can_decode_config(*this, config))
     {
-        return CUPHY_STATUS_UNSUPPORTED_RANK;
+        return LDPC_ALGO_BG1_Z384_P4_X2;
     }
-    if((tDstDesc.type() != CUPHY_BIT) || (tDstDesc.layout().rank() > 2))
-    {
-        return CUPHY_STATUS_UNSUPPORTED_TYPE;
-    }
-    // Create a tensor ref that describes the output layout in 32-bit words.
-    tensor_layout_any wordLayout = word_layout_from_bit_layout(tDstDesc.layout());
-    LDPC_output_t     tOutWord(tDst.second,                                              // address
-                               LDPC_output_t::layout_t(wordLayout.dimensions.begin(),    // layout
-                                                       wordLayout.strides.begin() + 1)); // skip unit stride
     //------------------------------------------------------------------
-    // If the user doesn't specify an algorithm, choose one
-    int algoIndex = config.algo;
-    if(0 == algoIndex)
+    // Policy measured at 10 iterations: latency with 1 codeword, throughput
+    // with 2048 codewords. CHOOSE_THROUGHPUT selects the table, not batch size.
+    if(config.max_iterations < 1)
     {
-        algoIndex = choose_algo(config);
-        DEBUG_PRINTF("ldpc::decoder::decode() algorithm choice: %i\n", algoIndex);
+        return -1;
     }
-
-    //------------------------------------------------------------------
-    // Forward to the appropriate algorithm handler
-    cuphyStatus_t s = CUPHY_STATUS_NOT_SUPPORTED;
-    if((algoIndex >= 0) && (algoIndex < algos_.size()) && algos_[algoIndex].get())
+    struct legacy_region
     {
-        s = algos_[algoIndex]->decode(*this, tOutWord, tLLR, optSoftOutputs, config, strm);
-        if(algo_was_requested_and_refused(config, s))
-        {
-            report_algo_refusal("decode()",
-                                algoIndex,
-                                *algos_[algoIndex],
-                                *this,
-                                config);
-        }
+        int16_t BG;
+        int16_t min_Z;
+        int16_t max_Z;
+        int16_t min_p;
+        int16_t max_p;
+    };
+    // Legacy regions protect measured wins of at least 5% and include some
+    // boundary near ties to keep the ranges simple. Outside these regions,
+    // prefer a supported band decoder.
+    // Table columns: {BG, min_Z, max_Z, min_p, max_p}.
+    std::span<const legacy_region> legacy_regions;
+    const bool throughput = flag_choose_throughput(config.flags);
+    if((CC_9_0 == cc_) || (CC_10_0 == cc_))
+    {
+        // GH200-derived regions; SM100 shares this policy without device measurements.
+        static constexpr legacy_region LATENCY_LEGACY_REGIONS[] = {
+            {1,   2,   2,  9, 10},
+            {1,  32, 384, 12, 46},
+            {2,   2,   2,  5,  6},
+            {2,   2,   2, 21, 22},
+            {2,  32, 256,  4, 29},
+            {2, 288, 352,  4, 42},
+            {2, 384, 384,  4, 19},
+        };
+        static constexpr legacy_region THROUGHPUT_LEGACY_REGIONS[] = {
+            {1,  32, 208, 12, 22},
+            {1,  36,  36, 12, 34},
+            {1,  36,  40, 12, 31},
+            {1,  36,  44, 12, 29},
+            {1,  36,  48, 12, 27},
+            {1,  36,  56, 12, 26},
+            {1,  36,  60, 12, 23},
+            {1,  52,  60, 38, 39},
+            {1,  52,  60, 46, 46},
+            {1,  56,  64, 37, 38},
+            {1,  60,  64, 35, 38},
+            {1,  72,  72, 12, 28},
+            {1,  72,  88, 12, 26},
+            {1,  72, 352, 18, 23},
+            {1, 104, 104, 12, 26},
+            {1, 104, 112, 12, 25},
+            {1, 104, 112, 33, 36},
+            {1, 104, 120, 12, 24},
+            {1, 144, 144, 12, 28},
+            {1, 160, 176, 12, 26},
+            {1, 208, 224, 12, 36},
+            {1, 224, 256, 17, 32},
+            {1, 288, 288, 17, 28},
+            {1, 288, 320, 17, 26},
+            {1, 352, 352, 18, 24},
+            {2,  32,  32, 22, 27},
+            {2,  36, 144,  4,  6},
+            {2,  36, 384,  4,  4},
+            {2,  72,  88,  4, 29},
+            {2, 176, 192,  4,  6},
+        };
+        legacy_regions = throughput ? std::span<const legacy_region>(THROUGHPUT_LEGACY_REGIONS) :
+                                      std::span<const legacy_region>(LATENCY_LEGACY_REGIONS);
+    }
+    else if((CC_12_0 == cc_) || (CC_12_1 == cc_))
+    {
+        // GB203-derived preference regions shared by SM12.0 and SM12.1.
+        static constexpr legacy_region LATENCY_LEGACY_REGIONS[] = {
+            {1,  32, 128, 22, 46},
+            {1, 144, 144, 32, 35},
+            {1, 144, 224, 22, 27},
+            {1, 160, 160, 33, 34},
+            {1, 176, 176, 32, 33},
+            {2,   2,   2,  5,  6},
+            {2,  32,  40, 22, 29},
+            {2,  44,  44, 12, 12},
+            {2,  44,  44, 22, 28},
+            {2,  48,  48,  7,  7},
+            {2,  48, 160, 22, 29},
+            {2, 104, 104,  4,  4},
+            {2, 128, 128, 37, 37},
+            {2, 240, 240,  9,  9},
+            {2, 256, 256,  5,  5},
+            {2, 320, 320, 14, 14},
+        };
+        static constexpr legacy_region THROUGHPUT_LEGACY_REGIONS[] = {
+            {1,  32,  32, 22, 26},
+            {1,  96,  96, 15, 24},
+            {1, 128, 128, 15, 25},
+            {1, 192, 192, 22, 31},
+        };
+        legacy_regions = throughput ? std::span<const legacy_region>(THROUGHPUT_LEGACY_REGIONS) :
+                                      std::span<const legacy_region>(LATENCY_LEGACY_REGIONS);
     }
     else
     {
-        DEBUG_PRINTF("ldpc::decoder::decode() unexpected algorithm choice: CC = %lu, index = %i\n",
-                     cc_,
-                     algoIndex);
-        // Only when the caller named the algorithm; an odd index from
-        // automatic selection is a different problem and not the caller's.
-        if(0 != config.algo)
+        return -1;
+    }
+    for(const auto& region : legacy_regions)
+    {
+        if(config.BG == region.BG && config.Z >= region.min_Z && config.Z <= region.max_Z &&
+           config.num_parity_nodes >= region.min_p && config.num_parity_nodes <= region.max_p)
         {
-            report_algo_unavailable("decode()", algoIndex, cc_);
+            return -1;
         }
     }
-    return s;
+    static constexpr int BAND_ALGOS[] = {
+        LDPC_ALGO_BG1_Z32UP_BP_ALLREG_X2,
+        LDPC_ALGO_BG1_Z32UP_CMS_SHTAIL_X2,
+        LDPC_ALGO_BG1_Z32UP_BP_SHWIN_X2,
+        LDPC_ALGO_BG1_Z32UP_BP_GMEXT_X2,
+        LDPC_ALGO_BG2_Z32UP_BP_ALLREG_X2,
+        LDPC_ALGO_BG1_ZLT32_X2,
+        LDPC_ALGO_BG2_ZLT32_X2
+    };
+    for(int algoIndex : BAND_ALGOS)
+    {
+        if(algos_[algoIndex] && algos_[algoIndex]->can_decode_config(*this, config))
+        {
+            return algoIndex;
+        }
+    }
+    return -1;
+}
+
+////////////////////////////////////////////////////////////////////////
+// decoder::choose_algo_tb()
+int decoder::choose_algo_tb(const cuphyLDPCDecodeConfigDesc_t& config) const
+{
+    const int bandAlgo = choose_band_algo_tb(config);
+    if(bandAlgo >= 0)
+    {
+        return bandAlgo;
+    }
+    return choose_algo(config);
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -1246,7 +1368,8 @@ cuphyStatus_t decoder::decode_tb(const cuphyLDPCDecodeDesc_t&  decodeDesc,
 
     if(0 == algoIndex)
     {
-        algoIndex = choose_algo(decodeDesc.config);
+        // Transport block path: the band decoders are selectable here.
+        algoIndex = choose_algo_tb(decodeDesc.config);
     }
     //------------------------------------------------------------------
     // Forward to the appropriate algorithm handler
@@ -1273,6 +1396,10 @@ cuphyStatus_t decoder::decode_tb(const cuphyLDPCDecodeDesc_t&  decodeDesc,
         if(0 != decodeDesc.config.algo)
         {
             report_algo_unavailable("decode_tb()", algoIndex, cc_);
+            // An explicitly requested algorithm that is not registered on
+            // this device is a failed request, whether its ID is unknown or
+            // it is available only on another architecture.
+            s = CUPHY_STATUS_INVALID_ARGUMENT;
         }
     }
     return s;
@@ -1284,11 +1411,12 @@ std::pair<bool, size_t> decoder::workspace_size(const cuphyLDPCDecodeConfigDesc_
                                                 int                                numCodeWords) const
 {
     //------------------------------------------------------------------
-    // If the user doesn't specify an algorithm, choose one
+    // If the user doesn't specify an algorithm, choose the one decode_tb()
+    // and get_launch_config() would.
     int algoIndex = config.algo;
     if(0 == algoIndex)
     {
-        algoIndex = choose_algo(config);
+        algoIndex = choose_algo_tb(config);
     }
     //------------------------------------------------------------------
     if(algoIndex < 0)
@@ -1377,7 +1505,10 @@ cuphyStatus_t decoder::get_launch_config(cuphyLDPCDecodeLaunchConfig_t& launchCo
     // If the caller doesn't specify an algorithm, choose one
     if(0 == algoIndex)
     {
-        const auto chosenAlgoIndex = choose_algo(launchConfig.decode_desc.config);
+        // Transport block launch, so the band decoders apply. This is the
+        // path cuphyPuschRx uses: it takes a launch descriptor and drives a
+        // CUDA graph kernel node rather than calling decode_tb() directly.
+        const auto chosenAlgoIndex = choose_algo_tb(launchConfig.decode_desc.config);
         if(chosenAlgoIndex < 0)
         {
             return CUPHY_STATUS_UNSUPPORTED_CONFIG;
@@ -1410,6 +1541,7 @@ cuphyStatus_t decoder::get_launch_config(cuphyLDPCDecodeLaunchConfig_t& launchCo
         if(algoRequested)
         {
             report_algo_unavailable("get_launch_config()", algoIndex, cc_);
+            s = CUPHY_STATUS_INVALID_ARGUMENT;
         }
     }
     return s;

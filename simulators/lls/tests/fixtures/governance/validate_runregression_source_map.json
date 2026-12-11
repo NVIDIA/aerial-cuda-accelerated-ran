@@ -1,0 +1,49 @@
+{
+  "cli_name": "validate_runregression",
+  "destination_package": "aerial_lls.validation",
+  "ported_files": [
+    {
+      "destination": "src/aerial_lls/validation/artifact_compare.py",
+      "source": "5GModel/LLS/validation/artifact_compare.py"
+    },
+    {
+      "destination": "src/aerial_lls/validation/compare_h5.py",
+      "source": "lls/test/compare_h5.py"
+    },
+    {
+      "destination": "src/aerial_lls/validation/compare_options.py",
+      "source": "5GModel/LLS/validation/compare_options.py"
+    },
+    {
+      "destination": "src/aerial_lls/validation/compare_yaml.py",
+      "source": "lls/test/compare_yaml.py"
+    },
+    {
+      "destination": "src/aerial_lls/validation/compression.py",
+      "sources": [
+        "lls/fhComp/bfwBfpCompress.py",
+        "lls/fhComp/fh_bfp_compress.py",
+        "lls/fhComp/oranCalcBeta.py",
+        "lls/fhComp/oranCompress.py",
+        "lls/shared/fp16nv.py"
+      ]
+    },
+    {
+      "destination": "src/aerial_lls/validation/performance_report.py",
+      "source": "5GModel/LLS/validation/performance_report.py"
+    },
+    {
+      "destination": "src/aerial_lls/validation/pusch_bler_report.py",
+      "source": "5GModel/LLS/validation/pusch_bler_report.py"
+    },
+    {
+      "destination": "src/aerial_lls/validation/runregression_validation.py",
+      "source": "5GModel/LLS/validation/runregression_validation.py"
+    },
+    {
+      "destination": "src/aerial_lls/validation/validate_runregression.py",
+      "source": "5GModel/LLS/validation/validate_runregression.py"
+    }
+  ],
+  "source_revision": "1a26deb20912426e54fdc8609f6808eabc72c711"
+}

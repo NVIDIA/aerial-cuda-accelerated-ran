@@ -138,7 +138,8 @@ def _run_test_body(input_file, pdsch_config, csi_rs_config, cuda_stream, cupy):
         with cuda_stream:
             xtf = xtf.get(order='F')
 
-    ref_xtf = np.array(input_file["Xtf"]["re"]) + 1j * np.array(input_file["Xtf"]["im"])
+    xtf_ds = np.array(input_file["Xtf"])
+    ref_xtf = np.array(xtf_ds["re"], dtype=np.float32) + 1j * np.array(xtf_ds["im"], dtype=np.float32)
     if ref_xtf.ndim == 2:
         ref_xtf = ref_xtf[None]
     ref_xtf = ref_xtf.transpose(2, 1, 0)
@@ -150,4 +151,8 @@ def _run_test_body(input_file, pdsch_config, csi_rs_config, cuda_stream, cupy):
         precoding_matrices=precoding_matrices
     )
 
-    assert np.allclose(xtf, ref_xtf, atol=1e-3)
+    # Match cuPHY's component-wise FP16 reference check. Comparing complex
+    # magnitudes combines valid real and imaginary errors and can exceed the
+    # per-component tolerance.
+    assert np.allclose(xtf.real, ref_xtf.real, atol=1e-3)
+    assert np.allclose(xtf.imag, ref_xtf.imag, atol=1e-3)

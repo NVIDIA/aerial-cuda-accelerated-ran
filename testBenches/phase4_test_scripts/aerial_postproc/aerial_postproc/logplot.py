@@ -17,7 +17,15 @@
 
 from cmath import nan
 import numpy as np
-from bokeh.plotting import figure, show
+from bokeh.plotting import figure as _bokeh_figure, show
+
+def figure(**kwargs):
+    # bokeh 3.x rejects x_range=None / y_range=None; drop them so callers can
+    # pass through optional range parameters without conditional plumbing.
+    for k in ('x_range', 'y_range'):
+        if kwargs.get(k) is None:
+            kwargs.pop(k, None)
+    return _bokeh_figure(**kwargs)
 from bokeh.io import output_notebook
 from bokeh.palettes import d3
 from bokeh.models import Range1d, ColumnDataSource, DatetimeTickFormatter, Span, Label, CustomJS, LinearColorMapper, ColorBar, DataTable, TableColumn, NumberFormatter, Legend, FactorRange
@@ -33,18 +41,89 @@ from bokeh.models import (
     Span,
 )
 from bokeh.palettes import Category10, d3, Category20
-from bokeh.plotting import figure
 from bokeh.transform import dodge
 from bokeh.palettes import Category10
 from bokeh.palettes import Set1
 from bokeh.models import LabelSet, HoverTool
+from bokeh.models import Div, Plot, Tabs
 import pandas as pd
 
 import datetime
 import bisect
 import copy
+import html
 
 from aerial_postproc.logparse import NUM_20SLOT_GROUPS
+
+#Build a ColumnDataSource, rebasing any out-of-range int64 columns to a relative
+#float64 origin. Raw nanosecond epoch timestamps (e.g. t0_timestamp ~1.78e18) exceed
+#JavaScript's safe-integer range (2**53 ~9.0e15); BokehJS stores all numbers as float64,
+#so serializing them verbatim emits "out of range integer may result in loss of precision"
+#once per value. Rebasing to the column minimum brings the magnitude into a range where a
+#float64 is exact (<1ns), eliminating the warning without dropping or distorting the data.
+#Non-DataFrame inputs (e.g. plain dicts) are passed through to ColumnDataSource unchanged.
+def to_cds(data):
+    if hasattr(data, 'select_dtypes'):
+        data = data.copy()
+        for col in data.select_dtypes('int64').columns:
+            if len(data[col]) and data[col].abs().max() > 2**53:
+                data[col] = (data[col] - data[col].min()).astype('float64')
+    return ColumnDataSource(data)
+
+#Re-expose plot titles as searchable HTML text.
+#Under bokeh 2, fig.title.render_mode='css' emitted the title as a DOM node, so the
+#browser's find (Ctrl+F) could locate a plot by name -- the only way to navigate a
+#compare_logs.html holding hundreds of plots, which carries no other HTML text.
+#bokeh 3 removed render_mode and always paints the title on the canvas, out of reach
+#of find. Walk a finished layout and move each plot's title into a Div above it,
+#restoring both the text and its position in the document. Call once on the root
+#layout, immediately before save()/show().
+def add_html_titles(root, keep_canvas_title=False):
+    visited = set()
+
+    def walk(obj):
+        if obj is None or id(obj) in visited:
+            return obj
+        visited.add(id(obj))
+
+        if isinstance(obj, Plot):
+            title = getattr(obj, 'title', None)
+            text = getattr(title, 'text', None)
+            if not text:
+                return obj
+            div = Div(text='<b>%s</b>' % html.escape(text),
+                      styles={'font-size': title.text_font_size or '13px'})
+            if not keep_canvas_title:
+                obj.title = None      #the Div is the title now; do not draw it twice
+            col = column(div, obj)
+            #A caller that hides a plot (perfplotter stacks one figure per table row
+            #and toggles .visible from JS) must hide its title with it.
+            col.visible = obj.visible
+            obj.js_link('visible', col, 'visible')
+            return col
+
+        if isinstance(obj, Tabs):
+            for panel in obj.tabs:
+                panel.child = walk(panel.child)
+            return obj
+
+        children = getattr(obj, 'children', None)
+        if isinstance(children, list):
+            #GridBox children are (child, row, col[, rowspan, colspan]) tuples.
+            obj.children = [
+                (walk(c[0]),) + tuple(c[1:]) if isinstance(c, tuple) else walk(c)
+                for c in children
+            ]
+        return obj
+
+    return walk(root)
+
+#HoloViews' BoxWhisker outlier marker is drawn as a circle whose radius is given
+#in the plot's categorical-x data units (~1 unit per box), defaulting to 0.01.
+#That renders as a near-invisible sub-pixel speck once a plot has more than a
+#handful of boxes. 0.08 was picked empirically to render a small but clearly
+#visible dot across the range of box counts used in this file's plots.
+OUTLIER_RADIUS = 0.08
 
 def get_ref_t0(tir,t0_timestamp):
     """
@@ -55,7 +134,7 @@ def get_ref_t0(tir,t0_timestamp):
 def plot_task_extract(p, glyph_color, data, task, width):
 
     filtered_data = data[data.task == task]
-    source = ColumnDataSource(filtered_data)
+    source = to_cds(filtered_data)
 
     p.vbar(x='t0_datetime', width=width, bottom='start_deadline', top='end_deadline', source=source, color=glyph_color, legend_label=task, alpha=0.5)
 
@@ -66,7 +145,6 @@ def add_start_time_label(p):
         x_units="screen",
         y_units="screen",
         text="Unknown Start Time",
-        render_mode="css",
         border_line_color="black",
         border_line_alpha=1.0,
         background_fill_color="white",
@@ -103,8 +181,8 @@ def plot_all_tasks(df, df_ru=None):
         x_axis_type="datetime",
         tooltips=TOOLTIPS,
         tools="tap,crosshair,hover,xwheel_zoom,ywheel_zoom,xwheel_pan,ywheel_pan,box_zoom,reset",
-        plot_width=900,
-        plot_height=700,
+        width=900,
+        height=700,
     )
     p.add_layout(Legend(), 'right')
 
@@ -148,7 +226,7 @@ def plot_all_tasks(df, df_ru=None):
 def plot_task_extract_timeline(p, glyph_color, data, task, y_loc):
 
     filtered_data = data[data.task == task]
-    source = ColumnDataSource(filtered_data)
+    source = to_cds(filtered_data)
 
     if y_loc >= 0:
         y_loc = "cpu"
@@ -182,8 +260,8 @@ def plot_all_tasks_timeline(df, df_ru=None, x_range=None):
         x_axis_type="datetime",
         tooltips=TOOLTIPS,
         tools="tap,crosshair,hover,xwheel_zoom,ywheel_zoom,xwheel_pan,ywheel_pan,box_zoom,reset",
-        plot_width=900,
-        plot_height=700,
+        width=900,
+        height=700,
         x_range=x_range,
     )
     p.add_layout(Legend(), 'right')
@@ -225,12 +303,12 @@ def timeline_plot_generic(input_df,y_key,title="",height=600,width=1600,x_range=
                     x_axis_type="datetime",
                     tooltips=tooltips,
                     tools="tap,crosshair,hover,xwheel_zoom,ywheel_zoom,xwheel_pan,ywheel_pan,box_zoom,reset",
-                    plot_width=width, plot_height=height,
+                    width=width, height=height,
                     x_range=x_range)
     elif(TIR_PLOT):
         fig1 = figure(title=title,
                     tooltips=tooltips,
-                    plot_width=width, plot_height=height,
+                    width=width, height=height,
                     x_range=x_range)
     else:
         print("Unknown keys seen in timeline_plot_generic: %s"%input_df.columns)
@@ -243,7 +321,7 @@ def timeline_plot_generic(input_df,y_key,title="",height=600,width=1600,x_range=
 
     if(DATETIME_PLOT):
         for ii, y_val in enumerate(y_vals):
-            source = ColumnDataSource(temp_df[temp_df[y_key]==y_val])
+            source = to_cds(temp_df[temp_df[y_key]==y_val])
             color = color_select(ii,10)
             fig1.hbar(y='yy', height=0.8, left='start_datetime', right='end_datetime', source=source, color=color, line_width=1, line_color='black', legend_label='(%i) %s'%(ii,y_val))
 
@@ -254,7 +332,7 @@ def timeline_plot_generic(input_df,y_key,title="",height=600,width=1600,x_range=
 
     elif(TIR_PLOT):
         for ii, y_val in enumerate(y_vals):
-            source = ColumnDataSource(temp_df[temp_df[y_key]==y_val])
+            source = to_cds(temp_df[temp_df[y_key]==y_val])
             color = color_select(ii,10)
             fig1.hbar(y='yy', height=0.8, left='start_tir', right='end_tir', source=source, color=color, line_width=1, line_color='black', legend_label='(%i) %s'%(ii,y_val))
 
@@ -404,7 +482,7 @@ def plot_all_tasks_cpu_timeline(ti_subtask_df, l2_df, tick_df, testmac_df, x_ran
                       x_axis_type="datetime",
                       tooltips=TOOLTIPS,
                       tools="tap,crosshair,hover,xwheel_zoom,ywheel_zoom,xwheel_pan,ywheel_pan,box_zoom,reset",
-                      plot_width=1600, plot_height=600,
+                      width=1600, height=600,
                       x_range=x_range)
 
     if prep is None:
@@ -437,24 +515,24 @@ def plot_all_tasks_cpu_timeline(ti_subtask_df, l2_df, tick_df, testmac_df, x_ran
 
     if(not cpu_only):
         # Create the figure with both tasks and dl comms
-        source1 = ColumnDataSource(dl_task_df)
-        source2 = ColumnDataSource(ul_task_df)
-        source3 = ColumnDataSource(dl_comms_df)
-        source4 = ColumnDataSource(dl_comp_df)
-        source5 = ColumnDataSource(debug_task_df)
+        source1 = to_cds(dl_task_df)
+        source2 = to_cds(ul_task_df)
+        source3 = to_cds(dl_comms_df)
+        source4 = to_cds(dl_comp_df)
+        source5 = to_cds(debug_task_df)
         fig1.hbar(y='yy', height=0.8/lines_per_cpu, left='start_datetime', right='end_datetime', source=source1, color=DL_TASK_COLOR, line_width=1, line_color='black', legend_label='DL CPU Tasks')
         fig1.hbar(y='yy', height=0.8/lines_per_cpu, left='start_datetime', right='end_datetime', source=source2, color=UL_TASK_COLOR, line_width=1, line_color='black', legend_label='UL CPU Tasks')
         fig1.hbar(y='yy', height=0.8/lines_per_cpu, left='start_datetime', right='end_datetime', source=source3, color=DL_COMMS_COLOR, line_width=1, line_color='black', legend_label='DL Comm Task Breakout')
         fig1.hbar(y='yy', height=0.8/lines_per_cpu, left='start_datetime', right='end_datetime', source=source4, color=DL_COMP_COLOR, line_width=1, line_color='black', legend_label='DL Compression Breakout')
         fig1.hbar(y='yy', height=0.8/lines_per_cpu, left='start_datetime', right='end_datetime', source=source5, color=DL_DEBUG_TASK_COLOR, line_width=1, line_color='black', legend_label='Debug Task')
         if(enable_l2):
-            source6 = ColumnDataSource(l2_copy_df)
+            source6 = to_cds(l2_copy_df)
             fig1.hbar(y='yy', height=0.8/lines_per_cpu, left='start_datetime', right='end_datetime', source=source6, color=L2_COLOR, line_width=1, line_color='black', legend_label='L2A Processing')
         if(enable_tick):
-            source7 = ColumnDataSource(tick_copy_df)
+            source7 = to_cds(tick_copy_df)
             fig1.hbar(y='yy', height=0.8/lines_per_cpu, left='cpu_datetime', right='cpu_datetime', source=source7, color=TICK_COLOR, line_width=1, line_color='black', legend_label='Tick')
         if(enable_testmac):
-            source8 = ColumnDataSource(testmac_copy_df)
+            source8 = to_cds(testmac_copy_df)
             fig1.hbar(y='yy', height=0.8/lines_per_cpu, left='start_datetime', right='end_datetime', source=source8, color=TESTMAC_COLOR, line_width=1, line_color='black', legend_label='Testmac FAPI Send')
 
         # Configure figure
@@ -486,7 +564,7 @@ def plot_all_tasks_cpu_timeline(ti_subtask_df, l2_df, tick_df, testmac_df, x_ran
                 x_axis_type="datetime",
                 tooltips=TOOLTIPS2,
                 tools="tap,crosshair,hover,xwheel_zoom,ywheel_zoom,xwheel_pan,ywheel_pan,box_zoom,reset",
-                plot_width=1600, plot_height=300,
+                width=1600, height=300,
                 x_range=fig2_xrange)
 
     # Determines the total duration of overlap of the df row to the start/end datetimes
@@ -547,7 +625,7 @@ def plot_all_tasks_cpu_timeline(ti_subtask_df, l2_df, tick_df, testmac_df, x_ran
     current_t0 = min_t0
     current_slot = start_slot
     dl_task_df_nowait = dl_task_df[(~dl_task_df.subtask.str.startswith("Wait Slot End Task")) & (~dl_task_df.subtask.str.startswith("Wait Slot Channel End")) & (~dl_task_df.subtask.str.startswith("Compression Wait"))]
-    ul_task_df_nowait = ul_task_df[(~ul_task_df.subtask.str.startswith("Wait Channel End Task")) & (~ul_task_df.subtask.str.startswith("Wait Order")) & (~ul_task_df.subtask.str.startswith("Wait PUSCH")) & (~ul_task_df.subtask.str.startswith("Wait PUCCH")) & (~ul_task_df.subtask.str.startswith("Wait PRACH"))]
+    ul_task_df_nowait = ul_task_df[(~ul_task_df.subtask.str.startswith("Wait Channel End Task")) & (~ul_task_df.subtask.str.startswith("Wait Order")) & (~ul_task_df.subtask.str.startswith("Wait ULPI-A Order")) & (~ul_task_df.subtask.str.startswith("Wait PUSCH")) & (~ul_task_df.subtask.str.startswith("Wait PUCCH")) & (~ul_task_df.subtask.str.startswith("Wait PRACH"))]
     for ii in range(num_slots):
         if ii % 1000 == 0:
             print("%i of %i slots..." % (ii, num_slots))
@@ -566,7 +644,7 @@ def plot_all_tasks_cpu_timeline(ti_subtask_df, l2_df, tick_df, testmac_df, x_ran
         current_slot += 1
         current_slot %= NUM_20SLOT_GROUPS*20
 
-    source4 = ColumnDataSource({
+    source4 = to_cds({
         't0_datetime': t0_datetimes,
         'dlu_window_datetime': dlu_window_datetimes,
         'slot': slots,
@@ -579,7 +657,7 @@ def plot_all_tasks_cpu_timeline(ti_subtask_df, l2_df, tick_df, testmac_df, x_ran
         })
 
     fig2.line(y='dl_task_percentage', x='dlu_window_datetime', source=source4, color=DL_TASK_COLOR, legend_label="DL Task CPU %")
-    fig2.circle(y='dl_task_percentage', x='dlu_window_datetime', source=source4, color=DL_TASK_COLOR, legend_label="DL Task CPU %")
+    fig2.scatter(y='dl_task_percentage', x='dlu_window_datetime', source=source4, color=DL_TASK_COLOR, legend_label="DL Task CPU %")
     fig2.line(y='ul_task_percentage', x='t0_datetime', source=source4, color=UL_TASK_COLOR, legend_label="UL Task CPU %")
     fig2.line(y='dl_comms_percentage', x='dlu_window_datetime', source=source4, color=DL_COMMS_COLOR, legend_label="DL Comms CPU %")
     fig2.line(y='dl_comp_percentage', x='dlu_window_datetime', source=source4, color=DL_COMP_COLOR, legend_label="DL Comp CPU %")
@@ -599,7 +677,7 @@ def plot_all_tasks_cpu_timeline(ti_subtask_df, l2_df, tick_df, testmac_df, x_ran
     #     timestamp_list.append(current_timestamp)
     #     current_timestamp += FINE_INTERVAL_NS
     # datetime_list = [datetime.datetime.fromtimestamp(aa/1e9) for aa in timestamp_list]
-    # source5 = ColumnDataSource({
+    # source5 = to_cds({
     #     'fine_datetimes': datetime_list,
     #     'fine_percentages': percentage_list
     # })
@@ -622,7 +700,7 @@ def plot_all_tasks_cpu_timeline(ti_subtask_df, l2_df, tick_df, testmac_df, x_ran
                   'q99':q99_list,
                   'q50':q50_list,
                   'avg':avg_list}
-    table_source = ColumnDataSource(table_dict)
+    table_source = to_cds(table_dict)
     columns = [
         TableColumn(field='name', title='name'),
         TableColumn(field='q99', title='q99', formatter=NumberFormatter(format="0.0")),
@@ -678,14 +756,14 @@ def plot_gpu_data(df_gpu, field="duration", title="GPU Task Durations"):
     fig = figure(title=title)
     fig.x_range = Range1d(gpu_perf_data.slot.min() - 1, gpu_perf_data.slot.max() + 1)
     fig.y_range = Range1d(0, 1500)
-    fig.plot_height = 400
-    fig.plot_width = 400
+    fig.height = 400
+    fig.width = 400
 
     task_list = list(set(gpu_perf_data.task))
     task_list.sort()
 
     for ii, task in enumerate(task_list):
-        source = ColumnDataSource(gpu_perf_data[gpu_perf_data.task == task])
+        source = to_cds(gpu_perf_data[gpu_perf_data.task == task])
         spacing = 0.6 / len(task_list)
         center = -0.3 + ii * spacing
         fig.vbar(
@@ -709,14 +787,14 @@ def plot_pdsch_deadlines(df_gpu):
 
     fig = figure(title="PDSCH Deadlines", tooltips=TOOLTIPS)
     fig.y_range = Range1d(-1500, 500)
-    fig.plot_height = 400
-    fig.plot_width = 1200
+    fig.height = 400
+    fig.width = 1200
 
     # Prepare sfn/slot sorted PDSCH data and place in column data source
     pdsch_df = df_gpu[df_gpu.task == "PDSCH Aggr"]
     pdsch_df.sort_values(by=["sfn", "slot"])
     pdsch_df.reset_index()
-    source1 = ColumnDataSource(pdsch_df)
+    source1 = to_cds(pdsch_df)
 
     # Add field representing max_gpu_end[ii] - gpu_setup1_duration - gpu_setup2_duration - gpu_run_duration
     source1.data["deadline1"] = (
@@ -745,7 +823,7 @@ def plot_pdsch_deadlines(df_gpu):
     compression_df = df_gpu[df_gpu.task == "COMPRESSION DL"]
     compression_df.sort_values(by=["sfn", "slot"])
     compression_df.reset_index()
-    source2 = ColumnDataSource(compression_df)
+    source2 = to_cds(compression_df)
 
     # Add field representing previous compression timeline
     temp = [
@@ -791,7 +869,7 @@ def plot_pdsch_deadlines(df_gpu):
 
     # Add PDSCH data
     for ii in range(num_fields1):
-        fig.circle(
+        fig.scatter(
             x="tir",
             y=field_list1[ii],
             color=Category10[num_colors][ii % 10],
@@ -801,7 +879,7 @@ def plot_pdsch_deadlines(df_gpu):
 
     # Add compression data
     for ii in range(num_fields2):
-        fig.circle(
+        fig.scatter(
             x="tir",
             y=field_list2[ii],
             color=Category10[num_colors][(ii + num_fields1) % 10],
@@ -838,7 +916,7 @@ def plot_dl_late_packet_matrices(df_late_packet):
         )
 
         # Create 2D box plot
-        source1 = ColumnDataSource(lp_df)
+        source1 = to_cds(lp_df)
         TOOLTIPS = [
             ("late_packet_count", "@late_packet_count"),
             ("lp_percentage", "@lp_percentage"),
@@ -860,8 +938,8 @@ def plot_dl_late_packet_matrices(df_late_packet):
         )
         fig.xaxis.axis_label = "Symbol"
         fig.yaxis.axis_label = "Slot"
-        fig.plot_height = 400
-        fig.plot_width = 400
+        fig.height = 400
+        fig.width = 400
         fig.y_range = Range1d(-1,80)
         fig.x_range = Range1d(-1,14)
         fig_list.append(fig)
@@ -879,11 +957,13 @@ def plot_hist(p, line_color, data, legend_label):
     p.line(x=edges, y=hist, line_color=line_color, legend_label=legend_label)
 
 
-import holoviews as hv
-from holoviews import dim
-hv.extension('bokeh')
-
 def ti_boxplot(ti_df):
+    # Imported lazily: hv.extension('bokeh') registers a Panel JS extension
+    # bundle referenced by a relative path that only resolves under a
+    # Panel/Bokeh server, breaking standalone-saved HTML for callers that
+    # never render a HoloViews plot. Import only where actually used.
+    import holoviews as hv
+    hv.extension('bokeh')
 
     TOOLTIPS = [
         ("subtask", "@subtask"),
@@ -898,27 +978,28 @@ def ti_boxplot(ti_df):
         title = "CPU Subtask Durations (%s)"%task
         current_df = ti_df[ti_df.task == task].sort_values(by='sequence')
         boxwhisker = hv.BoxWhisker(current_df, ['sequence','subtask','slot'], 'duration', label=title)
-        boxwhisker.opts(show_legend=False, height=800, width=1600, box_fill_color='red')
+        boxwhisker.opts(show_legend=False, outlier_radius=OUTLIER_RADIUS, height=800, width=1600, box_fill_color='red')
         hover=HoverTool(tooltips=TOOLTIPS)
         boxwhisker.opts(tools=[hover])
         fig = hv.render(boxwhisker)
         fig.yaxis.axis_label = 'duration (usec)'
-        fig.title.render_mode = 'css'
         fig_list.append(fig)
 
     title = "All CPU Subtasks"
     boxwhisker = hv.BoxWhisker(ti_df, ['task','subtask','slot'], 'duration', label=title)
-    boxwhisker.opts(show_legend=False, height=800, width=len(task_list)*1600, box_fill_color='task', cmap='Set1')
+    boxwhisker.opts(show_legend=False, outlier_radius=OUTLIER_RADIUS, height=800, width=len(task_list)*1600, box_fill_color='task', cmap='Set1')
     hover=HoverTool(tooltips=TOOLTIPS)
     boxwhisker.opts(tools=[hover])
     fig = hv.render(boxwhisker)
     fig.yaxis.axis_label = 'duration (usec)'
-    fig.title.render_mode = 'css'
     fig_list.append(fig)
 
     return column(fig_list)
 
 def ti_start_time_plot_slotted(ti_df):
+    import holoviews as hv
+    hv.extension('bokeh')
+
     TOOLTIPS = [
         ("task", "@task"),
         ("subtask", "@subtask"),
@@ -928,7 +1009,7 @@ def ti_start_time_plot_slotted(ti_df):
     filtered_df = ti_df[ti_df.task.str.startswith("DL Task") & (ti_df.subtask=="Start Task")]
 
     boxwhisker = hv.BoxWhisker(filtered_df, ['task','slot'], 'start_deadline', label="Task Start Times (Distributions)")
-    boxwhisker.opts(show_legend=False, height=800, width=1600, box_fill_color='task', cmap='Set1')
+    boxwhisker.opts(show_legend=False, outlier_radius=OUTLIER_RADIUS, height=800, width=1600, box_fill_color='task', cmap='Set1')
     hover=HoverTool(tooltips=TOOLTIPS)
     boxwhisker.opts(tools=[hover])
     fig = hv.render(boxwhisker)
@@ -937,6 +1018,9 @@ def ti_start_time_plot_slotted(ti_df):
     return fig
 
 def l2times_plot_slotted(l2_df):
+    import holoviews as hv
+    hv.extension('bokeh')
+
     TOOLTIPS = [
         ("slot", "@slot"),
     ]
@@ -945,14 +1029,14 @@ def l2times_plot_slotted(l2_df):
     temp_df = l2_df.sort_values(by='slot')
 
     boxwhisker = hv.BoxWhisker(temp_df, ['slot'], 'start_deadline', label="TestMAC Completion Times")
-    boxwhisker.opts(show_legend=False, height=400, width=1600, box_fill_color='red', cmap='Set1')
+    boxwhisker.opts(show_legend=False, outlier_radius=OUTLIER_RADIUS, height=400, width=1600, box_fill_color='red', cmap='Set1')
     hover=HoverTool(tooltips=TOOLTIPS)
     boxwhisker.opts(tools=[hover])
     fig1 = hv.render(boxwhisker)
     fig1.yaxis.axis_label = 'Deadline Time (us)'
 
     boxwhisker = hv.BoxWhisker(temp_df, ['slot'], 'end_deadline', label="L2A Completion Times")
-    boxwhisker.opts(show_legend=False, height=400, width=1600, box_fill_color='red', cmap='Set1')
+    boxwhisker.opts(show_legend=False, outlier_radius=OUTLIER_RADIUS, height=400, width=1600, box_fill_color='red', cmap='Set1')
     hover=HoverTool(tooltips=TOOLTIPS)
     boxwhisker.opts(tools=[hover])
     fig2 = hv.render(boxwhisker)
@@ -977,8 +1061,8 @@ def ti_deadline_plot_raw(ti_df,l2_df):
     trigger_complete_subtask_name = 'Trigger synchronize'
     current_df = ti_df[(ti_df.task == debug_task_name) & (ti_df.subtask == trigger_complete_subtask_name)]
     if(len(current_df) > 0):
-        current_source = ColumnDataSource(current_df)
-        fig.circle(x='tir',y='end_deadline',source=current_source, color='red', line_color='yellow', legend_label='Trigger Kernel Completed')
+        current_source = to_cds(current_df)
+        fig.scatter(x='tir',y='end_deadline',source=current_source, color='red', line_color='yellow', legend_label='Trigger Kernel Completed')
 
     # Plot the raw deadline values for all "Start Task" subtasks (DL only)
     filtered_df = ti_df[ti_df.task.str.startswith("DL Task")]
@@ -986,26 +1070,26 @@ def ti_deadline_plot_raw(ti_df,l2_df):
     num_colors = min(max(3,len(task_list)),10)
     for ii,task in enumerate(task_list):
         current_df = filtered_df[(filtered_df.task==task) & (filtered_df.subtask=="Start Task")]
-        current_source = ColumnDataSource(current_df)
-        fig.circle(x='tir',y='start_deadline',source=current_source,color=Category10[num_colors][ii%num_colors],legend_label=task)
+        current_source = to_cds(current_df)
+        fig.scatter(x='tir',y='start_deadline',source=current_source,color=Category10[num_colors][ii%num_colors],legend_label=task)
 
     #Add in compression completion time
     current_df = filtered_df[(filtered_df.task=="DL Task GPU Comms") & (filtered_df.subtask=="Compression Wait") & (filtered_df.slot%10 == 9)]
-    current_source = ColumnDataSource(current_df)
-    fig.circle(x='tir',y='end_deadline',source=current_source,color='purple',line_color='black',size=9,legend_label='Compression Completed, *9')
+    current_source = to_cds(current_df)
+    fig.scatter(x='tir',y='end_deadline',source=current_source,color='purple',line_color='black',size=9,legend_label='Compression Completed, *9')
     current_df = filtered_df[(filtered_df.task=="DL Task GPU Comms") & (filtered_df.subtask=="Compression Wait") & (filtered_df.slot%10 == 6)]
-    current_source = ColumnDataSource(current_df)
-    fig.circle(x='tir',y='end_deadline',source=current_source,color='yellow',line_color='black',size=9,legend_label='Compression Completed, *6')
+    current_source = to_cds(current_df)
+    fig.scatter(x='tir',y='end_deadline',source=current_source,color='yellow',line_color='black',size=9,legend_label='Compression Completed, *6')
     current_df = filtered_df[(filtered_df.task=="DL Task GPU Comms") & (filtered_df.subtask=="Compression Wait") & (filtered_df.slot%10 != 9) & (filtered_df.slot%10 != 6)]
-    current_source = ColumnDataSource(current_df)
-    fig.circle(x='tir',y='end_deadline',source=current_source,color='green',line_color='black',size=9,legend_label='Compression Completed, other')
+    current_source = to_cds(current_df)
+    fig.scatter(x='tir',y='end_deadline',source=current_source,color='green',line_color='black',size=9,legend_label='Compression Completed, other')
 
 
     # Plot the raw deadline values for start/end of L2 processing (DL only)
     if(len(l2_df) > 0):
-        current_source = ColumnDataSource(l2_df[l2_df.dl_slot==True])
-        fig.circle(x='tir',y='start_deadline',source=current_source,color='black',legend_label='TestMAC Finished')
-        fig.circle(x='tir',y='end_deadline',source=current_source,color='blue',legend_label='L2A Finished')
+        current_source = to_cds(l2_df[l2_df.dl_slot==True])
+        fig.scatter(x='tir',y='start_deadline',source=current_source,color='black',legend_label='TestMAC Finished')
+        fig.scatter(x='tir',y='end_deadline',source=current_source,color='blue',legend_label='L2A Finished')
 
     fig.legend.click_policy = "hide"
     fig.yaxis.axis_label = "Deadline Time (usec)"
@@ -1031,12 +1115,12 @@ def late_slot_l2_plot(l2_df,lp_slot_df):
     num_colors = min(max(3,len(cells)),10)
     for ii,cell in enumerate(cells):
         merged_df = pd.merge(l2_df,lp_dlu_df[lp_dlu_df.cell==cell][['t0_timestamp','late_packet_count']],on=["t0_timestamp"],validate="one_to_one")
-        source = ColumnDataSource(merged_df)
-        fig1.circle(x='end_deadline',y='late_packet_count',source=source,color=Category10[num_colors][ii%num_colors],legend_label="Cell%i"%cell)
-        fig2.circle(x='slot',y='late_packet_count',source=source,color=Category10[num_colors][ii%num_colors],legend_label="Cell%i"%cell)
+        source = to_cds(merged_df)
+        fig1.scatter(x='end_deadline',y='late_packet_count',source=source,color=Category10[num_colors][ii%num_colors],legend_label="Cell%i"%cell)
+        fig2.scatter(x='slot',y='late_packet_count',source=source,color=Category10[num_colors][ii%num_colors],legend_label="Cell%i"%cell)
 
 
-    source = ColumnDataSource(lp_slot_df)
+    source = to_cds(lp_slot_df)
     fig1.legend.click_policy = "hide"
     fig1.yaxis.axis_label = "Late Packet Count"
     fig1.xaxis.axis_label = "L2A Completion Deadline Time (usec)"
@@ -1060,9 +1144,9 @@ def plot_late_slot_debug2(lp_slot_df,ti_df,symbol_timing_df, packet_timing_df):
     # Add plot that contain DLU late slots
     dlu_df = lp_slot_df[lp_slot_df.task=="DL U Plane"].copy()
     dlu_df['tir'] = (dlu_df.t0_timestamp - ref_t0)/1e9
-    source = ColumnDataSource(dlu_df)
+    source = to_cds(dlu_df)
     fig1 = figure(title="Late DLU Packets vs Time", tooltips=TOOLTIPS1, height=400, width=1600)
-    fig1.circle(x='tir', y='late_packet_count',source=source,color='black')
+    fig1.scatter(x='tir', y='late_packet_count',source=source,color='black')
     fig1.yaxis.axis_label = "Late Packets"
     fig1.xaxis.axis_label = "Time In Run"
 
@@ -1074,11 +1158,11 @@ def plot_late_slot_debug2(lp_slot_df,ti_df,symbol_timing_df, packet_timing_df):
     ]
     fig2 = figure(title="Trigger Kernel Deadlines", tooltips=TOOLTIPS2, height=400, width=1600)
     current_df = trigger_kernel_df[(trigger_kernel_df.slot != 39) & (trigger_kernel_df.slot%10 != 6)]
-    current_source = ColumnDataSource(current_df)
-    fig2.circle(x='tir',y='end_deadline',source=current_source,color='green',line_color='black',size=9,legend_label='Trigger Kernel Completed')
+    current_source = to_cds(current_df)
+    fig2.scatter(x='tir',y='end_deadline',source=current_source,color='green',line_color='black',size=9,legend_label='Trigger Kernel Completed')
     current_df = trigger_kernel_df[(trigger_kernel_df.slot == 39)]
-    current_source = ColumnDataSource(current_df)
-    fig2.circle(x='tir',y='end_deadline',source=current_source,color='red',line_color='black',size=9,legend_label='Trigger Kernel Completed (slot 39)')
+    current_source = to_cds(current_df)
+    fig2.scatter(x='tir',y='end_deadline',source=current_source,color='red',line_color='black',size=9,legend_label='Trigger Kernel Completed (slot 39)')
 
     fig2.legend.click_policy = "hide"
     fig2.yaxis.axis_label = "Deadline Time"
@@ -1104,9 +1188,9 @@ def plot_late_slot_debug2(lp_slot_df,ti_df,symbol_timing_df, packet_timing_df):
     temp_df.loc[temp_df.task=='DL U Plane','color'] = 'red'
     temp_df.loc[temp_df.task=='UL C Plane','color'] = 'green'
     temp_df.loc[temp_df.is_late==True,'color'] = 'black'
-    source1 = ColumnDataSource(temp_df[temp_df.task=='DL C Plane'])
-    source2 = ColumnDataSource(temp_df[temp_df.task=='DL U Plane'])
-    source3 = ColumnDataSource(temp_df[temp_df.task=='UL C Plane'])
+    source1 = to_cds(temp_df[temp_df.task=='DL C Plane'])
+    source2 = to_cds(temp_df[temp_df.task=='DL U Plane'])
+    source3 = to_cds(temp_df[temp_df.task=='UL C Plane'])
     fig3.hbar(y='yy', height=0.8, left='start_tir', right='end_tir', source=source1, color='color', line_width=1, line_color='black', legend_label='DL-C')
     fig3.hbar(y='yy', height=0.8, left='start_tir', right='end_tir', source=source2, color='color', line_width=1, line_color='black', legend_label='DL-U')
     fig3.hbar(y='yy', height=0.8, left='start_tir', right='end_tir', source=source3, color='color', line_width=1, line_color='black', legend_label='UL-C')
@@ -1130,7 +1214,7 @@ def plot_late_slot_debug2(lp_slot_df,ti_df,symbol_timing_df, packet_timing_df):
     #     merged_df['start_tir'] = (merged_df['actual_start_time'] - ref_t0) / 1e9
     #     merged_df['end_tir'] = (merged_df['actual_end_time'] - ref_t0) / 1e9
     #     merged_df['duration'] = (merged_df['end_tir'] - merged_df['start_tir'])*1e6
-    #     source = ColumnDataSource(merged_df)
+    #     source = to_cds(merged_df)
     #     fig4.hbar(y='cell', height=0.8, left='start_tir', right='end_tir', source=source, color='red',line_width=1, line_color='black', legend_label='DL-U')
 
     # fig4.yaxis.axis_label = "Cell"
@@ -1147,9 +1231,9 @@ def plot_late_slot_debug2(lp_slot_df,ti_df,symbol_timing_df, packet_timing_df):
     # temp_df.loc[temp_df.task=='DL U Plane','color'] = 'red'
     # temp_df.loc[temp_df.task=='UL C Plane','color'] = 'green'
     # temp_df.loc[temp_df.is_late==True,'color'] = 'black'
-    # source1 = ColumnDataSource(temp_df[temp_df.task=='DL C Plane'])
-    # source2 = ColumnDataSource(temp_df[temp_df.task=='DL U Plane'])
-    # source3 = ColumnDataSource(temp_df[temp_df.task=='UL C Plane'])
+    # source1 = to_cds(temp_df[temp_df.task=='DL C Plane'])
+    # source2 = to_cds(temp_df[temp_df.task=='DL U Plane'])
+    # source3 = to_cds(temp_df[temp_df.task=='UL C Plane'])
     # fig3.hbar(y='yy', height=0.8, left='start_tir', right='end_tir', source=source1, color='color', line_width=1, line_color='black', legend_label='DL-C')
     # fig3.hbar(y='yy', height=0.8, left='start_tir', right='end_tir', source=source2, color='color', line_width=1, line_color='black', legend_label='DL-U')
     # fig3.hbar(y='yy', height=0.8, left='start_tir', right='end_tir', source=source3, color='color', line_width=1, line_color='black', legend_label='UL-C')
@@ -1170,15 +1254,15 @@ def plot_late_slot_debug2(lp_slot_df,ti_df,symbol_timing_df, packet_timing_df):
     #     data1 = windows_df[windows_df.seq_num == 0] #Wait WQE
     #     data2 = windows_df[windows_df.seq_num == 1] #First Packet
     #     data3 = windows_df[windows_df.seq_num == 2] #Last Packet
-    #     source1 = ColumnDataSource(data1)
-    #     source2 = ColumnDataSource(data2)
-    #     source3 = ColumnDataSource(data3)
-    #     fig5.circle(source=source1,x='tir',y='desired_offset_usec',color=Category20[6][0],legend_label='Requested Offset')
-    #     fig5.circle(source=source1,x='tir',y='actual_offset_usec',color=Category20[6][1],legend_label='Actual Offset (Wait WQE)')
-    #     #fig5.circle(source=source2,x='tir',y='desired_offset_usec',color=Category20[6][2],legend_label='Requested Offset (first packet)')
-    #     fig5.circle(source=source2,x='tir',y='actual_offset_usec',color=Category20[6][3],legend_label='Actual Offset (first packet)')
-    #     #fig5.circle(source=source3,x='tir',y='desired_offset_usec',color=Category20[6][4],legend_label='Requested Offset (last packet)')
-    #     fig5.circle(source=source3,x='tir',y='actual_offset_usec',color=Category20[6][5],legend_label='Actual Offset (last packet)')
+    #     source1 = to_cds(data1)
+    #     source2 = to_cds(data2)
+    #     source3 = to_cds(data3)
+    #     fig5.scatter(source=source1,x='tir',y='desired_offset_usec',color=Category20[6][0],legend_label='Requested Offset')
+    #     fig5.scatter(source=source1,x='tir',y='actual_offset_usec',color=Category20[6][1],legend_label='Actual Offset (Wait WQE)')
+    #     #fig5.scatter(source=source2,x='tir',y='desired_offset_usec',color=Category20[6][2],legend_label='Requested Offset (first packet)')
+    #     fig5.scatter(source=source2,x='tir',y='actual_offset_usec',color=Category20[6][3],legend_label='Actual Offset (first packet)')
+    #     #fig5.scatter(source=source3,x='tir',y='desired_offset_usec',color=Category20[6][4],legend_label='Requested Offset (last packet)')
+    #     fig5.scatter(source=source3,x='tir',y='actual_offset_usec',color=Category20[6][5],legend_label='Actual Offset (last packet)')
     # fig5.legend.click_policy = "hide"
     # fig5.yaxis.axis_label = "DU TX Times (usec)"
     # fig5.xaxis.axis_label = "Time In Run"
@@ -1216,9 +1300,9 @@ def plot_late_slot_debug(lp_slot_df,ti_df,compression_df,symbol_timing_df,disabl
     # Add plot that contain DLU late slots
     dlu_df = lp_slot_df[lp_slot_df.task=="DL U Plane"].copy()
     dlu_df['tir'] = (dlu_df.t0_timestamp - ref_t0)/1e9
-    source = ColumnDataSource(dlu_df)
+    source = to_cds(dlu_df)
     fig1 = figure(title="Late DLU Packets vs Time", tooltips=TOOLTIPS1, height=400, width=1600)
-    fig1.circle(x='tir', y='late_packet_count',source=source,color='black')
+    fig1.scatter(x='tir', y='late_packet_count',source=source,color='black')
     fig1.yaxis.axis_label = "Late Packets"
     fig1.xaxis.axis_label = "Time In Run"
 
@@ -1229,23 +1313,23 @@ def plot_late_slot_debug(lp_slot_df,ti_df,compression_df,symbol_timing_df,disabl
     ]
     fig2 = figure(title="Slot Deadlines", tooltips=TOOLTIPS2, height=400, width=1600)
     current_df = ti_df[(ti_df.task=="DL Task GPU Comms") & (ti_df.subtask=="PDSCH Callback") & (ti_df.slot%10 != 9) & (ti_df.slot%10 != 6)]
-    current_source = ColumnDataSource(current_df)
-    fig2.circle(x='tir',y='end_deadline',source=current_source,color='green',line_color='black',size=9,legend_label='Compression Completed')
+    current_source = to_cds(current_df)
+    fig2.scatter(x='tir',y='end_deadline',source=current_source,color='green',line_color='black',size=9,legend_label='Compression Completed')
     current_df = ti_df[(ti_df.task=="DL Task GPU Comms") & (ti_df.subtask=="PDSCH Callback") & (ti_df.slot%10 == 9)]
-    current_source = ColumnDataSource(current_df)
-    fig2.circle(x='tir',y='end_deadline',source=current_source,color='red',line_color='black',size=9,legend_label='Compression Completed (*9 slot)')
+    current_source = to_cds(current_df)
+    fig2.scatter(x='tir',y='end_deadline',source=current_source,color='red',line_color='black',size=9,legend_label='Compression Completed (*9 slot)')
     current_df = ti_df[(ti_df.task=="DL Task GPU Comms") & (ti_df.subtask=="PDSCH Callback") & (ti_df.slot%10 == 6)]
-    current_source = ColumnDataSource(current_df)
-    fig2.circle(x='tir',y='end_deadline',source=current_source,color='yellow',line_color='black',size=9,legend_label='Compression Completed (*6 slot)')
+    current_source = to_cds(current_df)
+    fig2.scatter(x='tir',y='end_deadline',source=current_source,color='yellow',line_color='black',size=9,legend_label='Compression Completed (*6 slot)')
 
-    current_source = ColumnDataSource(merge1)
-    fig2.circle(x='tir',y='compression_start',source=current_source,color='orange',line_color='black',size=9,legend_label='Compression Start')
-    current_source = ColumnDataSource(merge1)
-    fig2.circle(x='tir',y='channel_stop',source=current_source,color='blue',line_color='black',size=9,legend_label='Channel Stop')
-    current_source = ColumnDataSource(merge1)
-    fig2.circle(x='tir',y='prepare_kernel_start',source=current_source,color='purple',line_color='black',size=9,legend_label='Prepare Kernel Start')
-    current_source = ColumnDataSource(merge1)
-    fig2.circle(x='tir',y='prepare_memsets_start',source=current_source,color='pink',line_color='black',size=9,legend_label='Prepare Memset Start')
+    current_source = to_cds(merge1)
+    fig2.scatter(x='tir',y='compression_start',source=current_source,color='orange',line_color='black',size=9,legend_label='Compression Start')
+    current_source = to_cds(merge1)
+    fig2.scatter(x='tir',y='channel_stop',source=current_source,color='blue',line_color='black',size=9,legend_label='Channel Stop')
+    current_source = to_cds(merge1)
+    fig2.scatter(x='tir',y='prepare_kernel_start',source=current_source,color='purple',line_color='black',size=9,legend_label='Prepare Kernel Start')
+    current_source = to_cds(merge1)
+    fig2.scatter(x='tir',y='prepare_memsets_start',source=current_source,color='pink',line_color='black',size=9,legend_label='Prepare Memset Start')
 
     fig2.legend.click_policy = "hide"
     fig2.yaxis.axis_label = "Deadline Time"
@@ -1256,11 +1340,11 @@ def plot_late_slot_debug(lp_slot_df,ti_df,compression_df,symbol_timing_df,disabl
     fig4 = figure(title="Compression Completion vs Late Packet Count (cell0)", tooltips=TOOLTIPS2, height=400, width=800)
     merge2 = pd.merge(pdsch_callback_df,lp_slot_df[(lp_slot_df.cell==0) & (lp_slot_df.task == 'DL U Plane')][['t0_timestamp','late_packet_count']],on=["t0_timestamp"],validate="one_to_one")
     current_df = merge2[(merge2.slot%10 == 9)]
-    current_source = ColumnDataSource(current_df)
-    fig4.circle(x='late_packet_count',y='end_deadline',source=current_source,color='red',line_color='black',size=9,legend_label='*9 slot')
+    current_source = to_cds(current_df)
+    fig4.scatter(x='late_packet_count',y='end_deadline',source=current_source,color='red',line_color='black',size=9,legend_label='*9 slot')
     current_df = merge2[(merge2.slot%10 == 6)]
-    current_source = ColumnDataSource(current_df)
-    fig4.circle(x='late_packet_count',y='end_deadline',source=current_source,color='yellow',line_color='black',size=9,legend_label='*6 slot')
+    current_source = to_cds(current_df)
+    fig4.scatter(x='late_packet_count',y='end_deadline',source=current_source,color='yellow',line_color='black',size=9,legend_label='*6 slot')
 
     fig4.legend.click_policy = "hide"
     fig4.yaxis.axis_label = "Compression Completion"
@@ -1286,9 +1370,9 @@ def plot_late_slot_debug(lp_slot_df,ti_df,compression_df,symbol_timing_df,disabl
         temp_df.loc[temp_df.task=='DL U Plane','color'] = 'red'
         temp_df.loc[temp_df.task=='UL C Plane','color'] = 'green'
         temp_df.loc[temp_df.is_late==True,'color'] = 'black'
-        source1 = ColumnDataSource(temp_df[temp_df.task=='DL C Plane'])
-        source2 = ColumnDataSource(temp_df[temp_df.task=='DL U Plane'])
-        source3 = ColumnDataSource(temp_df[temp_df.task=='UL C Plane'])
+        source1 = to_cds(temp_df[temp_df.task=='DL C Plane'])
+        source2 = to_cds(temp_df[temp_df.task=='DL U Plane'])
+        source3 = to_cds(temp_df[temp_df.task=='UL C Plane'])
         fig3.hbar(y='yy', height=0.8, left='start_tir', right='end_tir', source=source1, color='color', line_width=1, line_color='black', legend_label='DL-C')
         fig3.hbar(y='yy', height=0.8, left='start_tir', right='end_tir', source=source2, color='color', line_width=1, line_color='black', legend_label='DL-U')
         fig3.hbar(y='yy', height=0.8, left='start_tir', right='end_tir', source=source3, color='color', line_width=1, line_color='black', legend_label='UL-C')
@@ -1331,7 +1415,7 @@ def plot_late_slot_distributions(lp_slot_df):
         else:
             late_percentages.append(0.0)
 
-    source = ColumnDataSource({
+    source = to_cds({
         'zero':zeros,
         'slot':slots,
         'late_count':late_counts,
@@ -1349,6 +1433,8 @@ def plot_late_slot_distributions(lp_slot_df):
 
 
 def compression_boxplot(compression_df):
+    import holoviews as hv
+    hv.extension('bokeh')
 
     TOOLTIPS = [
         ("event", "@event"),
@@ -1357,7 +1443,7 @@ def compression_boxplot(compression_df):
     ]
     title = "Compression Event Durations"
     boxwhisker = hv.BoxWhisker(compression_df, ['event','slot'], 'duration', label=title)
-    boxwhisker.opts(show_legend=False, height=800, width=1600, box_fill_color='event', cmap='Set1')
+    boxwhisker.opts(show_legend=False, outlier_radius=OUTLIER_RADIUS, height=800, width=1600, box_fill_color='event', cmap='Set1')
     hover=HoverTool(tooltips=TOOLTIPS)
     boxwhisker.opts(tools=[hover])
     fig = hv.render(boxwhisker)
@@ -1395,11 +1481,10 @@ def whisker_comparison(df_list,yfield,groupby_list,title="",ylabel="",height=900
     boxwhisker = hv.BoxWhisker(concat_df, groupby_list, yfield, label=title)
     #Note: Using color mapping, so colors must be one to one with file_index and file_index must be evenly spaced
     # This means that file_index is not in line with the index of original df_list, but just increments for each valid set of data
-    boxwhisker.opts(show_legend=False, height=height, width=width, box_fill_color=dim('file_index').str(),cmap=truncated_cmap)
+    boxwhisker.opts(show_legend=False, outlier_radius=OUTLIER_RADIUS, height=height, width=width, box_fill_color=dim('file_index').str(),cmap=truncated_cmap)
     hover=HoverTool(tooltips=TOOLTIPS)
     boxwhisker.opts(tools=[hover])
     fig = hv.render(boxwhisker)
-    fig.title.render_mode = 'css'
 
     fig.yaxis.axis_label = ylabel
     fig.yaxis.axis_label_text_font_size = '16pt'
@@ -1418,14 +1503,14 @@ def whisker_comparison_legend(df_list,filename_list,disable_completion_line=True
         xx = 0
         yy = -2*ii
         fig.rect(x=xx,y=yy,width=box_width,height=box_height,color=Set1[num_colors][ii%num_colors])
-        source = ColumnDataSource(dict(x=[xx], y=[yy], text=[filename_list[ii]]))
+        source = to_cds(dict(x=[xx], y=[yy], text=[filename_list[ii]]))
         fig.text(source=source,text='text',x='x',y='y',text_font_size='16pt',text_align='center',text_baseline='middle')
 
     if(not disable_completion_line):
         xx = 0
         yy = -2*len(df_list)
         fig.line(x=[xx-box_width/2, xx+box_width/2],y=[yy-box_height/2, yy-box_height/2],color='black')
-        source = ColumnDataSource(dict(x=[xx], y=[yy], text=['Completion Deadline']))
+        source = to_cds(dict(x=[xx], y=[yy], text=['Completion Deadline']))
         fig.text(source=source,text='text',x='x',y='y',text_font_size='16pt',text_align='center',text_baseline='middle')
 
     fig.xgrid.visible = False
@@ -1451,7 +1536,7 @@ def comparison_legend(label_list,height=200,width=400,color_list=None,text_font_
             current_color = color_select(ii,len(label_list))
 
         fig.rect(x=xx,y=yy,width=box_width,height=box_height,color=current_color)
-        source = ColumnDataSource(dict(x=[xx], y=[yy], text=[label_list[ii]]))
+        source = to_cds(dict(x=[xx], y=[yy], text=[label_list[ii]]))
         fig.text(source=source,text='text',x='x',y='y',text_font_size=text_font_size,text_align='center',text_baseline='middle')
 
     fig.xgrid.visible = False
@@ -1492,7 +1577,6 @@ def ccdf_breakout(df,yfields,xdelta=1,xstart=-1500,xstop=0,title="",xlabel="",he
 
     fig.add_tools(HoverTool(tooltips="y: @y, x: @x", renderers=line_list, mode="hline"))
 
-    fig.title.render_mode = 'css'
     fig.yaxis.axis_label_text_font_size = '16pt'
     fig.xaxis.axis_label_text_font_size = '16pt'
     fig.xaxis.axis_label = xlabel
@@ -1534,7 +1618,6 @@ def ccdf_comparison(df_list,yfield,xdelta=1,xstart=-1500,xstop=0,ystart=0.5e-6,y
 
     fig.add_tools(HoverTool(tooltips="y: @y, x: @x", renderers=line_list, mode="hline"))
 
-    fig.title.render_mode = 'css'
     fig.yaxis.axis_label_text_font_size = '16pt'
     fig.xaxis.axis_label_text_font_size = '16pt'
     fig.xaxis.axis_label = xlabel
@@ -1562,7 +1645,7 @@ def bar_plot(input_df,xfield_list,yfield,yfield_name=None,title="",xlabel="",yla
     else:
         xx = list(input_df[xfield_list[0]].astype('str'))
     yy = list(input_df[yfield])
-    source = ColumnDataSource(data=dict(xx=xx, yy=yy))
+    source = to_cds(data=dict(xx=xx, yy=yy))
 
     if(enable_colors and len(xfield_list) > 1):
         #Use all but first field to color entries
@@ -1667,7 +1750,7 @@ def _bar_plot_multi_series(input_df_list, xfield_list, yfield, yfield_name=None,
         
         # Add series info for tooltips
         series_info = [label] * len(xx)
-        source = ColumnDataSource(data=dict(xx=xx, yy=yy, series=series_info))
+        source = to_cds(data=dict(xx=xx, yy=yy, series=series_info))
         
         # Calculate dodge offset
         dodge_offset = (i - (num_series - 1) / 2) * bar_width
@@ -1785,7 +1868,7 @@ def stats_plot(input_df,xfield,yfield,xdelta=0.0,yfield_name=None,title="",xlabe
     else:
         stats = {'xx':[aa for aa in input_df[xfield]],
                  'yy':[aa for aa in input_df[yfield]]}
-    source = ColumnDataSource(data=stats)
+    source = to_cds(data=stats)
 
     #Generate figure
     if(x_range):
@@ -1795,27 +1878,27 @@ def stats_plot(input_df,xfield,yfield,xdelta=0.0,yfield_name=None,title="",xlabe
 
     line_list = []
     if(COMPUTE_STATS):
-        cc1 = fig.circle(x='xx_bin', y='yy_min', width=0.9, source=source,color='green',legend_label='min')
-        cc2 = fig.circle(x='xx_bin', y='yy_max', width=0.9, source=source,color='red',legend_label='max')
-        cc3 = fig.circle(x='xx_bin', y='yy_med', width=0.9, source=source,color='blue',legend_label='median')
-        cc4 = fig.circle(x='xx_bin', y='yy_avg', width=0.9, source=source,color='orange',legend_label='average')
+        cc1 = fig.scatter(x='xx_bin', y='yy_min', size=6, source=source,color='green',legend_label='min')
+        cc2 = fig.scatter(x='xx_bin', y='yy_max', size=6, source=source,color='red',legend_label='max')
+        cc3 = fig.scatter(x='xx_bin', y='yy_med', size=6, source=source,color='blue',legend_label='median')
+        cc4 = fig.scatter(x='xx_bin', y='yy_avg', size=6, source=source,color='orange',legend_label='average')
         if(not disable_lines):
-            lin1 = fig.line(x='xx_bin', y='yy_med', width=0.9, source=source,color='blue')
+            lin1 = fig.line(x='xx_bin', y='yy_med', line_width=1, source=source,color='blue')
             line_list.append(lin1)
 
         if(enable_q01):
-            q01_cc1 = fig.circle(x='xx_bin', y='yy_q01', width=0.9, source=source,color='lightgreen',legend_label='1%')
+            q01_cc1 = fig.scatter(x='xx_bin', y='yy_q01', size=6, source=source,color='lightgreen',legend_label='1%')
             if(not disable_lines):
-                q01_lin1 = fig.line(x='xx_bin', y='yy_q01', width=0.9, source=source,color='lightgreen')
+                q01_lin1 = fig.line(x='xx_bin', y='yy_q01', line_width=1, source=source,color='lightgreen')
 
         if(enable_q99):
-            q99_cc1 = fig.circle(x='xx_bin', y='yy_q99', width=0.9, source=source,color='lightcoral',legend_label='99%')
+            q99_cc1 = fig.scatter(x='xx_bin', y='yy_q99', size=6, source=source,color='lightcoral',legend_label='99%')
             if(not disable_lines):
-                q99_lin1 = fig.line(x='xx_bin', y='yy_q99', width=0.9, source=source,color='lightcoral')
+                q99_lin1 = fig.line(x='xx_bin', y='yy_q99', line_width=1, source=source,color='lightcoral')
     else:
-        cc4 = fig.circle(x='xx', y='yy', width=0.9, source=source,color='blue',legend_label='val')
+        cc4 = fig.scatter(x='xx', y='yy', size=6, source=source,color='blue',legend_label='val')
         if(not disable_lines):
-            lin1 = fig.line(x='xx', y='yy', width=0.9, source=source,color='blue')
+            lin1 = fig.line(x='xx', y='yy', line_width=1, source=source,color='blue')
             line_list.append(lin1)
 
     fig.yaxis.axis_label_text_font_size = '16pt'

@@ -18,15 +18,18 @@
 #ifndef PHYDRIVER_CTX_H
 #define PHYDRIVER_CTX_H
 
+#include <atomic>
 #include <memory>
 #include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <condition_variable>
 #ifdef ENABLE_FAPI_STORE_REPLAY
 #include "prach_offload_reconfig.hpp"
 #endif
+#include "bfw_completion_gate.hpp"
 #include "constant.hpp"
 #include "cuphydriver_api.hpp"
 #include "worker.hpp"
@@ -65,12 +68,25 @@
 
 class FrameworkCPlaneService;
 
+namespace nv {
+struct MlBfwConfig;
+}
+
 // Current max. limit of green contexts used in cuphydriver. 7 green contexts are currently used.
 // Affects size of various vectors/arrays in PhyDriverCtx. Increase if you plan to add more green contexts.
 #define CURRENT_MAX_GREEN_CTXS 10
 
 #define CUPHYDRIVER_PDSCH_USE_BATCHED_COPY 1
 #define BATCHED_COPY_THREAD_COPY_GRANULARITY 20 // Used only when CUPHYDRIVER_PDSCH_USE_BATCHED_COPY is set; can set to something lower than cells scheduled to explore perf. Could use DL_MAX_CELLS_PER_SLOT instead too.
+
+#define USE_MEMSET_KERNEL_GRAPH 1  // 0 = legacy streams path, 1 = CUDA graph path (default)
+#define USE_MULTIPLE_WRITES_READY_FLAG_KERNEL 1 // 0 = one kernel launch (kernel_write kernel) per NIC (legacy), 1 = single kernel launch (kernel_multiple_writes kernel) for all NICs (default); launched after compression kernel to set GpuComm ready flags per NIC port
+
+#define USE_COMPRESSION_KERNEL_GRAPH 1  // 0 = legacy streams path, 1 = CUDA graph path (default). Applies to DL compression kernels
+#if USE_COMPRESSION_KERNEL_GRAPH && !USE_MULTIPLE_WRITES_READY_FLAG_KERNEL
+#error "USE_COMPRESSION_KERNEL_GRAPH requires USE_MULTIPLE_WRITES_READY_FLAG_KERNEL (the legacy per-NIC kernel_write path is not supported in the graph)"
+#endif
+#define SERIALIZE_COMPRESSION_KERNELS_IN_GRAPH 0 // 0 = compression kernel nodes run in parallel in the graph (default), 1 = serialized in the order of the streams path (BFP/no compression, then mod compression). Only applies if USE_COMPRESSION_KERNEL_GRAPH is 1
 
 void default_err_hndl(const char*);
 void default_inf_hndl(const char*);
@@ -126,6 +142,19 @@ typedef struct ok_tb_config_srs_info
     int cell_id;
 }ok_tb_config_srs_info_t;
 
+struct ok_tb_config_ulpia_info final
+{
+    uint32_t num_rx_packets[MAX_UL_SLOTS_OK_TB]{};   ///< Packets captured per slot (written by receive_kernel_for_test_bench)
+    uint32_t num_ulpia_prbs[MAX_UL_SLOTS_OK_TB]{};   ///< ULPI-A PRBs captured per slot
+    uint8_t  frameId[MAX_UL_SLOTS_OK_TB]{};          ///< O-RAN frameId of each captured slot
+    uint8_t  subframeId[MAX_UL_SLOTS_OK_TB]{};       ///< O-RAN subframeId of each captured slot
+    uint8_t  slotId[MAX_UL_SLOTS_OK_TB]{};           ///< O-RAN slotId of each captured slot
+    uint16_t ulpia_eAxC_map[MAX_AP_PER_SLOT_SRS]{};  ///< ULPI-A eAxC map (up to 32 layers)
+    uint32_t ulpia_eAxC_num{};                       ///< Number of valid entries in ulpia_eAxC_map
+    int      cell_id{};                              ///< Cell this test-bench capture belongs to
+};
+using ok_tb_config_ulpia_info_t = ok_tb_config_ulpia_info;
+
 typedef struct fapi_srs_stats_info
 {
     uint32_t slot_on_time_fapi_packets_srs;
@@ -149,13 +178,10 @@ public:
     PhyDriverCtx(const context_config& ctx_cfg);
     PhyDriverCtx(const context_config & ctx_cfg, bool minimal); 
     ~PhyDriverCtx();
+    [[nodiscard]] bool isMinimalPhyDriver() const;
     bool     isValidation();
     bool     isCPlaneDisabled() const;
     bool     isFapiToCplaneDirect() const;
-    /// Get effective DL C-plane batch size.
-    [[nodiscard]] uint8_t  getCplaneProcessingDlBatchSize() const;
-    /// Get effective UL C-plane batch size.
-    [[nodiscard]] uint8_t  getCplaneProcessingUlBatchSize() const;
     /// Get max concurrent C-plane transaction slots.
     [[nodiscard]] std::size_t getCplaneMaxConcurrentTransactions() const;
 
@@ -234,7 +260,31 @@ public:
     int     setCellPhyId(uint16_t c_phy_id_old, uint16_t c_phy_id_new, cell_id_t cell_id);
     int     removeCell(uint16_t cid);
     int     getCellNum();
-    int     getCellList(Cell **clist, uint32_t *pcellCount);
+
+    /**
+     * @brief Append the registered cells to @p clist, never writing past @p capacity.
+     *
+     * Callers size their destination by MAX_CELLS_PER_SLOT while the cell count comes from
+     * configuration, so the two can disagree; when they do this clamps instead of running
+     * off the end of the buffer.
+     *
+     * @param clist      destination array
+     * @param pcellCount in/out write cursor, advanced by the number of cells appended
+     * @param capacity   number of entries @p clist can hold
+     * @return 0 on success, -1 if more cells are registered than fit. On -1, @p clist is
+     *         filled to @p capacity and @p pcellCount is clamped to it, so the caller's
+     *         subsequent `for(i < *pcellCount)` loops stay in bounds.
+     */
+    int     getCellList(Cell **clist, uint32_t *pcellCount, size_t capacity);
+
+    /// Deduces @p capacity from the array extent so a call site cannot overstate it.
+    template <size_t N>
+    int     getCellList(Cell* (&clist)[N], uint32_t *pcellCount)
+    {
+        return getCellList(clist, pcellCount, N);
+    }
+
+    /// @return number of cell indices written, bounded by @p cell_idx_list.size().
     [[nodiscard]]
     int     getCellIdxList(std::array<uint32_t,MAX_CELLS_PER_SLOT>& cell_idx_list);
     uint8_t getUeMode() const;
@@ -284,9 +334,46 @@ public:
     [[nodiscard]] const OrderKernelFunctions& getOrderKernelFunctions() const { return order_kerns_; }
     [[nodiscard]] const GenericCudaKernelFunctions& getGenericKernelFunctions() const { return generic_kerns_; }
     [[nodiscard]] CUfunction getMemsetKernelDl() const { return memset_kernel_dl_; }
+    /**
+     * Return the memset graph exec handle for the given slot-derived index.
+     * @param[in] dl_buf_idx Slot derived index in [0, DL_HELPER_MEMSET_BUFFERS_PER_CTX).
+     * @return CUgraphExec handle; caller must check (clamping to 0 on OOB is logged).
+     */
+    [[nodiscard]] CUgraphExec getMemsetKernelGraphExec(uint32_t dl_buf_idx) const {
+        const uint32_t safe_idx = (dl_buf_idx < DL_HELPER_MEMSET_BUFFERS_PER_CTX) ? dl_buf_idx : 0U;
+        if (safe_idx != dl_buf_idx) {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                       "getMemsetKernelGraphExec: dl_buf_idx {} out of range, clamping to 0", dl_buf_idx);
+        }
+        return memset_kernel_graph_execs_[safe_idx];
+    }
+    /**
+     * Return the memset graph node handle for the given slot-derived index.
+     * @param[in] dl_buf_idx Slot derived index in [0, DL_HELPER_MEMSET_BUFFERS_PER_CTX).
+     * @return CUgraphNode handle; caller must check (clamping to 0 on OOB is logged).
+     */
+    [[nodiscard]] CUgraphNode getMemsetKernelGraphNode(uint32_t dl_buf_idx) const {
+        const uint32_t safe_idx = (dl_buf_idx < DL_HELPER_MEMSET_BUFFERS_PER_CTX) ? dl_buf_idx : 0U;
+        if (safe_idx != dl_buf_idx) {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                       "getMemsetKernelGraphNode: dl_buf_idx {} out of range, clamping to 0", dl_buf_idx);
+        }
+        return memset_kernel_graph_nodes_[safe_idx];
+    }
+    /**
+     * Return the DL compression graph helper object to use for a slot.
+     * @param[in] slot Slot number; the graph is chosen as slot & (DL_COMPRESSION_GRAPHS_PER_CTX - 1).
+     * @return Compression graph helper for the slot.
+     */
+    [[nodiscard]] CompressionKernelGraphHelper* getCompressionKernelGraph(uint32_t slot) {
+        return &compression_graph_helpers_[slot & (DL_COMPRESSION_GRAPHS_PER_CTX - 1)];
+    }
     [[nodiscard]] CUfunction getKernelWaitEqDl() const { return kernel_wait_eq_dl_; }
     uint32_t            getUlOrderTimeoutFirstPktGPU() const;
     uint32_t            getUlOrderTimeoutFirstPktGPUSrs() const;
+    [[nodiscard]] uint32_t getUlOrderTimeoutGPUUlpia() const;
+    [[nodiscard]] uint32_t getUlOrderTimeoutFirstPktGPUUlpia() const;
+    [[nodiscard]] uint64_t getUlUlpiaOrderKernelLaunchOffsetNs() const;
     HarqPoolManager *   getHarPoolManager() const;
     WAvgCfoPoolManager * getWAvgCfoPoolManager() const;
     CvSrsChestMemoryBank* getCvSrsChestMemoryBank() const;
@@ -327,6 +414,14 @@ public:
     int                 getMpsSmGpuComms() const;
 
     uint8_t             getPdschFallback() const;
+    /**
+     * Cached YAML @c pdsch_tb_source policy for this driver context.
+     *
+     * @return @c PdschTbSource::DriverH2D — CPU_DATA + H2D into @c pdsch_tb_buffer;
+     *         @c PdschTbSource::L2StagedGpuData — NVIPC @c GPU_DATA already on device
+     *         (skip Cell alloc and H2D). Callers must check the result ([[nodiscard]]).
+     */
+    [[nodiscard]] PdschTbSource getPdschTbSource() const noexcept;
     MpsCtx*             getUlCtx();
     void                setUlCtx();
     MpsCtx*             getDlCtx();
@@ -335,6 +430,8 @@ public:
     void                setGpuCommsCtx();
     cudaStream_t        getUlOrderStreamPd();
     cudaStream_t        getUlOrderStreamSrsPd();
+    /// @param slot_idx Slot index within the frame; selects the stream, wrapped internally.
+    [[nodiscard]] cudaStream_t getUlOrderStreamUlpiaPd(uint32_t slot_idx);
     cudaStream_t*       getUlOrderStreamsPusch();
     cudaStream_t*       getUlOrderStreamsPucch();
     cudaStream_t*       getUlOrderStreamsPrach();
@@ -348,14 +445,76 @@ public:
     PhyPrachAggr*       getNextPrachAggr(slot_params_aggr* aggr_slot_params);
     PhySrsAggr*         getNextSrsAggr(slot_params_aggr* aggr_slot_params);
     PhyDlBfwAggr*       getNextDlBfwAggr(slot_params_aggr* aggr_slot_params);
-    void                recordDlBFWCompletion(int slot);
+    /**
+     * Record DL BFW completion for (sfn,slot) on the DL BFW stream.
+     *
+     * Records the event first and publishes @p sfn afterwards, so an observed sfn
+     * implies the recording was already issued.
+     *
+     * @param[in] sfn  SFN the recording belongs to.
+     * @param[in] slot 3GPP slot index in [0, SLOTS_PER_FRAME). µ=1 only.
+     */
+    void                recordDlBFWCompletion(uint16_t sfn, int slot);
     int                 queryDlBFWCompletion(int slot);
     [[nodiscard]] CUresult            queryDlBFWCompletion_v2(int slot);
-    void                recordUlBFWCompletion(int slot);
+    /**
+     * Record UL BFW completion for (sfn,slot) on the UL BFW stream.
+     *
+     * Records the event first and publishes @p sfn afterwards, so an observed sfn
+     * implies the recording was already issued.
+     *
+     * @param[in] sfn  SFN the recording belongs to.
+     * @param[in] slot 3GPP slot index in [0, SLOTS_PER_FRAME). µ=1 only.
+     */
+    void                recordUlBFWCompletion(uint16_t sfn, int slot);
     int                 queryUlBFWCompletion(int slot);
+    inline static constexpr uint16_t BFW_SFN_NONE = 0xFFFFU;
+    /**
+     * Drop any recorded SFN for @p slot, so no earlier recording can satisfy the gate.
+     *
+     * Called when a new coefficient reservation for that slot begins. The SFN is only
+     * 10 bits, so without this a recording left from an earlier SFN cycle would alias
+     * onto a fresh reservation carrying the same SFN.
+     *
+     * @param[in] slot 3GPP slot index; out-of-range slots are ignored.
+     */
+    void                invalidateDlBFWCompletion(int slot);
+    /**
+     * UL counterpart of invalidateDlBFWCompletion.
+     *
+     * @param[in] slot 3GPP slot index; out-of-range slots are ignored.
+     */
+    void                invalidateUlBFWCompletion(int slot);
+    /**
+     * Wait until the DL BFW output recorded for (sfn,slot) is readable.
+     *
+     * Makes the DL CUDA context current before querying. Returns without spinning when
+     * the producer has not published that sfn.
+     *
+     * @param[in] sfn      SFN the recording must belong to.
+     * @param[in] slot     3GPP slot index in [0, SLOTS_PER_FRAME). µ=1 only;
+     *                     outside that range yields SlotOutOfRange.
+     * @param[in] deadline Absolute give-up time on the Time::nowNs clock.
+     * @return Ready when the weights are readable, otherwise SlotOutOfRange,
+     *         NotRecorded, QueryFailed or TimedOut.
+     */
+    [[nodiscard]] nv::BfwGateVerdict waitDlBFWCompletion(uint16_t sfn, int slot, t_ns deadline);
+    /**
+     * Wait until the UL BFW output recorded for (sfn,slot) is readable.
+     *
+     * Makes the UL CUDA context current before querying. Returns without spinning when
+     * the producer has not published that sfn.
+     *
+     * @param[in] sfn      SFN the recording must belong to.
+     * @param[in] slot     3GPP slot index in [0, SLOTS_PER_FRAME). µ=1 only;
+     *                     outside that range yields SlotOutOfRange.
+     * @param[in] deadline Absolute give-up time on the Time::nowNs clock.
+     * @return Ready when the weights are readable, otherwise SlotOutOfRange,
+     *         NotRecorded, QueryFailed or TimedOut.
+     */
+    [[nodiscard]] nv::BfwGateVerdict waitUlBFWCompletion(uint16_t sfn, int slot, t_ns deadline);
     PhyPdschAggr*       getNextPdschAggr(slot_params_aggr* aggr_slot_params);
     PhyPdcchAggr*       getNextPdcchDlAggr(slot_params_aggr* aggr_slot_params);
-    PhyPdcchAggr*       getNextPdcchUlAggr(slot_params_aggr* aggr_slot_params);
     PhyPbchAggr*        getNextPbchAggr(slot_params_aggr* aggr_slot_params);
     PhyCsiRsAggr*       getNextCsiRsAggr(slot_params_aggr* aggr_slot_params);
     void*               getDlHBuffersAddr(int index);
@@ -392,6 +551,12 @@ public:
 
     uint8_t             getPuschWorkCancelMode(void) const;
     uint8_t             getPuschTdi(void) const;
+    /**
+     * YAML @c pusch_pack_tb_d2h_to_fapi, applied to every cell.
+     * @return 1 to pack PUSCH TB payloads FAPI-tight on D2H; 0 for per-cell span D2H plus
+     *         FAPI memmove. Callers must check the result ([[nodiscard]]).
+     */
+    [[nodiscard]] uint8_t getPuschPackTbD2hToFapi(void) const;
     uint8_t             getPuschCfo(void) const;
     uint8_t             getPuschEqCoeffAlgo(void) const;
     uint8_t             getPuschChEstAlgo(void) const;
@@ -401,6 +566,8 @@ public:
     uint8_t             getPuschSinr(void) const;
     uint8_t             getPuschDftSOfdm(void) const;
     uint8_t             getPuschTbSizeCheck(void) const;
+    [[nodiscard]] uint32_t getPuschTbD2hPaceChunkBytes() const { return pusch_tb_d2h_pace_chunk_bytes; }
+    [[nodiscard]] uint32_t getPuschTbD2hPaceGapNs() const { return pusch_tb_d2h_pace_gap_ns; }
     uint8_t             getPuschEarlyHarqEn(void) const;
     uint8_t             getPuschDeviceGraphLaunchEn(void) const;
     void                setPuschEarlyHarqEn(bool is_early_harq_detection_enabled);
@@ -408,7 +575,22 @@ public:
     uint16_t            getPuschWaitTimeOutPostEarlyHarqUs(void) const;
     uint8_t             getPuxchPolarDcdrListSz(void) const;
     [[nodiscard]]
+    const slot_command_api::pucch_capacity& getPucchCapacity() const noexcept { return m_pucch_cap; }
+    [[nodiscard]]
     const std::string&  getPuschrxChestFactorySettingsFilename() const noexcept;
+    /**
+     * Store the immutable ML-BFW configuration resolved during driver startup.
+     *
+     * @param[in] config Configuration snapshot transferred into this context.
+     */
+    void                setMlBfwConfig(nv::MlBfwConfig config);
+    /**
+     * Return the ML-BFW configuration owned by this driver context.
+     *
+     * @return Context-owned configuration valid for the context lifetime.
+     */
+    [[nodiscard]]
+    const nv::MlBfwConfig& getMlBfwConfig() const noexcept;
     uint8_t             getNotifyUlHarqBufferRelease(void) const;
 
     bool                gpuCommDlEnabled(void) const;
@@ -509,6 +691,13 @@ public:
     
     uint8_t                 getmMIMO_enable() const;
     uint16_t                getNicMtu(uint32_t nic_index) const;
+    /**
+     * Resolve a NIC PCIe bus address to its index in nic_configs_.
+     *
+     * @param[in] nic_bus_addr NIC PCIe address (e.g. "0000:51:00.0").
+     * @return Index on success; std::nullopt when the NIC is not registered.
+     */
+    [[nodiscard]] std::optional<uint32_t> findNicIndexByName(const std::string& nic_bus_addr) const;
     uint8_t                 get_enable_srs() const;
     uint8_t                 get_enable_dl_core_affinity() const;
     uint8_t                 get_dlc_core_packing_scheme() const;
@@ -532,6 +721,7 @@ public:
     bool                    get_exit_dl_validation(){return exit_dl_validation.load();};
     Packet_Statistics*   getULPacketStatistics() {return &ul_stats;};
     Packet_Statistics*   getSRSPacketStatistics() {return &srs_stats;};
+    [[nodiscard]] Packet_Statistics*   getULPIAPacketStatistics() {return &ulpia_stats;};
     Packet_Statistics*   getDLPacketStatistics(int type) {return &dl_stats[type];};
     bool                    ru_health_check_enabled(void) const;
     uint32_t                get_max_ru_unhealthy_slots(void) const;
@@ -568,14 +758,19 @@ public:
     const uint32_t default_mib_cycle = 16*SLOTS_PER_FRAME;
 
     // Batched memcpy wrappers — m_h2dCopyMgr is non-null on every ctor path
-    // (the minimal ctor allocates a null-object instance).
-    void updateBatchedMemcpyInfo(void* dst_addr, const void* src_addr, std::size_t count)
+    // (the minimal ctor allocates a null-object instance). Helper index is
+    // slot % PDSCH_MAX_GPU_BUFFS (TB ring), matching FAPI slot_index.
+    void updateBatchedMemcpyInfo(uint8_t slot, void* dst_addr, const void* src_addr, std::size_t count)
     {
-        m_h2dCopyMgr->updateBatchedMemcpyInfo(dst_addr, src_addr, count);
+        m_h2dCopyMgr->updateBatchedMemcpyInfo(slot, dst_addr, src_addr, count);
     }
-    [[nodiscard]] cuphyStatus_t performBatchedMemcpy()
+    [[nodiscard]] cuphyStatus_t performBatchedMemcpy(uint8_t slot)
     {
-        return m_h2dCopyMgr->performBatchedMemcpy();
+        return m_h2dCopyMgr->performBatchedMemcpy(slot);
+    }
+    void resetBatchedMemcpyBatches(uint8_t slot)
+    {
+        m_h2dCopyMgr->resetBatchedMemcpyBatches(slot);
     }
     void resetBatchedMemcpyBatches()
     {
@@ -591,8 +786,10 @@ public:
     void resetL1RecoverySlots();
     uint8_t* getFhBufOkTb(uint8_t cell_idx) const;
     uint8_t* getFhBufOkTbSrs(uint8_t cell_idx) const;
+    [[nodiscard]] uint8_t* getFhBufOkTbUlpia(uint8_t cell_idx) const;
     ok_tb_config_info_t* getOkTbConfig(uint8_t cell_idx) const;
-    ok_tb_config_srs_info_t* getOkTbConfigSrs(uint8_t cell_idx) const;
+    ok_tb_config_srs_info_t*   getOkTbConfigSrs(uint8_t cell_idx) const;
+    [[nodiscard]] ok_tb_config_ulpia_info_t* getOkTbConfigUlpia(uint8_t cell_idx) const;
     uint32_t getConfigOkTbNumSlots() const;
     void setConfigOkTbNumSlots(uint32_t num_slots);
     uint32_t getConfigOkTbSrsNumSlots() const;
@@ -617,10 +814,35 @@ public:
 private:
     void init_gpu_resources(const context_config& ctx_cfg);
 
+    /**
+     * Shared body of waitDl/UlBFWCompletion.
+     *
+     * @p mps_ctx is made current only when a query will actually follow, so the
+     * reject paths cost no CUDA call.
+     *
+     * @param[in] recorded_sfn Per-slot SFN stamps for this direction.
+     * @param[in] events       Per-slot completion events for this direction.
+     * @param[in] mps_ctx      Context the events were created in.
+     * @param[in] sfn          SFN the recording must belong to.
+     * @param[in] slot         3GPP slot in [0, SLOTS_PER_FRAME). µ=1 only.
+     * @param[in] deadline     Absolute give-up time on the Time::nowNs clock.
+     * @return Ready when the weights are readable, otherwise SlotOutOfRange,
+     *         NotRecorded, QueryFailed or TimedOut.
+     */
+    nv::BfwGateVerdict waitBFWCompletion(std::array<std::atomic<uint16_t>,SLOTS_PER_FRAME> const& recorded_sfn,
+                                         std::array<cudaEvent_t,SLOTS_PER_FRAME> const&           events,
+                                         MpsCtx*                                                  mps_ctx,
+                                         uint16_t sfn, int slot, t_ns deadline);
+
     std::unique_ptr<PdschH2DCopyManager> m_h2dCopyMgr;
 
+    /// Per-3GPP-slot completion events. Sized for µ=1 (SLOTS_PER_FRAME = 20); other numerologies are not supported.
     std::array<cudaEvent_t,SLOTS_PER_FRAME> dlbfw_run_completion_event;
     std::array<cudaEvent_t,SLOTS_PER_FRAME> ulbfw_run_completion_event;
+    /// SFN of the last recording on the event at the same index; BFW_SFN_NONE = never recorded.
+    /// Published after cuEventRecord so a visible sfn implies the record was issued.
+    std::array<std::atomic<uint16_t>,SLOTS_PER_FRAME> dlbfw_recorded_sfn;
+    std::array<std::atomic<uint16_t>,SLOTS_PER_FRAME> ulbfw_recorded_sfn;
     //List of pre-allocated SlotMaps
     std::array<SlotMapUl*, SLOT_MAP_NUM> slot_map_ul_array;
     std::array<SlotMapDl*, SLOT_MAP_NUM> slot_map_dl_array;
@@ -636,6 +858,10 @@ private:
     std::unordered_map<cell_id_t, std::unique_ptr<Cell>> cell_map;
     //List of cells id <> cell Phy Id
     std::unordered_map<uint16_t, cell_id_t> cell_index_map;
+    // Cells whose creation reached CUDA/channel resource construction and then
+    // failed. They remain registered so CONFIG.request retries cannot recreate
+    // live resources before the whole context is torn down.
+    std::unordered_set<uint16_t> failed_cell_creation_ids;
     //List of associated workers
     std::unordered_map<worker_id, std::unique_ptr<Worker>> worker_ul_map;
     std::vector<worker_id> worker_ul_ordering;
@@ -671,7 +897,7 @@ private:
     int   slot_map_ul_index;
     int   slot_map_dl_index;
     Mutex mlock_task;
-    int   task_item_index;
+    std::atomic<uint32_t> task_item_index;
 
     std::array<OrderEntity*, ORDER_ENTITY_NUM> order_entity_list;
     // std::vector<std::unique_ptr<OrderEntity>> order_entity_list;
@@ -681,8 +907,6 @@ private:
     //Others
     bool cplane_disable;
     bool fapi_to_cplane_direct{};
-    uint8_t cplane_processing_dl_batch_size{};
-    uint8_t cplane_processing_ul_batch_size{};
     std::size_t cplane_max_concurrent_transactions{1};
     SlotMapDl* early_slot_map_dl_{nullptr};
     SlotMapUl* early_slot_map_ul_{nullptr};
@@ -742,10 +966,12 @@ private:
     // Order kernel timeout for CPU and GPU
     uint32_t ul_order_timeout_gpu_ns;
     uint32_t ul_order_timeout_gpu_srs_ns;
+    uint32_t ul_order_timeout_gpu_ulpia_ns;
     uint32_t ul_srs_aggr3_task_launch_offset_ns;
     uint32_t ul_srs_task1_order_launch_offset_ns{};
     uint32_t ul_order_timeout_first_pkt_gpu_ns;
     uint32_t ul_order_timeout_first_pkt_gpu_srs_ns;
+    uint32_t ul_order_timeout_first_pkt_gpu_ulpia_ns;
     uint32_t ul_order_timeout_log_interval_ns;
     uint32_t ul_order_timeout_cpu_ns;
     uint8_t ul_order_timeout_gpu_log_enable;
@@ -757,6 +983,21 @@ private:
     GenericCudaKernelFunctions generic_kerns_;
     CUfunction memset_kernel_dl_ = nullptr;
     CUfunction kernel_wait_eq_dl_ = nullptr;
+
+    // DL_HELPER_MEMSET_BUFFERS_PER_CTX graphs for launch_memset_kernel_or_graph
+    // d_buffers_addr is part of graph at build time; grid dims updated each slot via cuGraphExecNodeSetParams.
+    std::array<CUgraph,     DL_HELPER_MEMSET_BUFFERS_PER_CTX> memset_kernel_graphs_{};
+    std::array<CUgraphExec, DL_HELPER_MEMSET_BUFFERS_PER_CTX> memset_kernel_graph_execs_{};
+    std::array<CUgraphNode, DL_HELPER_MEMSET_BUFFERS_PER_CTX> memset_kernel_graph_nodes_{};
+    /** Build DL_HELPER_MEMSET_BUFFERS_PER_CTX CUDA graph execs for the memset kernel (called once at init). */
+    void build_memset_kernel_graphs();
+
+    // DL_COMPRESSION_GRAPHS_PER_CTX graphs for the DL compression kernels (only built if USE_COMPRESSION_KERNEL_GRAPH).
+    // Kernels, event record nodes are updated each slot, as needed.
+    std::array<CompressionKernelGraphHelper, DL_COMPRESSION_GRAPHS_PER_CTX> compression_graph_helpers_{};
+    CUevent compression_graph_placeholder_evt_{}; ///< Event the compression graph event record nodes are built with; updated per slot
+    /** Build DL_COMPRESSION_GRAPHS_PER_CTX CUDA graph execs for the DL compression kernels (called once at init, DL context current). */
+    void build_compression_kernel_graphs();
 
     //Gather metrics
     int prometheus_cpu_core;
@@ -786,6 +1027,7 @@ private:
     uint32_t mps_sm_gpu_comms;
 
     uint8_t pdsch_fallback;
+    PdschTbSource pdsch_tb_source{PdschTbSource::DriverH2D};
 
     cudaEvent_t                            gpu_comm_prepare_done;
 
@@ -802,6 +1044,7 @@ private:
     cudaStream_t                           stream_order_pd;
     cudaStream_t                           aggr_stream_ulbfw;
     cudaStream_t                           stream_order_srs_pd;
+    cudaStream_t                           stream_order_ulpia_pd[ULPIA_ORDER_STREAM_NUM];
     cudaStream_t                           aggr_stream_pusch[4];
     cudaStream_t                           aggr_stream_pucch[2];
     cudaStream_t                           aggr_stream_prach[2];
@@ -832,20 +1075,17 @@ private:
     Mutex                                  aggr_lock_cell_phy_dlbfw;
     Mutex                                  aggr_lock_cell_phy_pdsch;
     Mutex                                  aggr_lock_cell_phy_pdcch_dl;
-    Mutex                                  aggr_lock_cell_phy_pdcch_ul;
     Mutex                                  aggr_lock_cell_phy_pbch;
     Mutex                                  aggr_lock_cell_phy_csirs;
     std::vector<std::unique_ptr<PhyDlBfwAggr>> aggr_dlbfw_items;
     std::vector<std::unique_ptr<PhyPdschAggr>> aggr_pdsch_items;
     std::vector<std::unique_ptr<PhyPdcchAggr>> aggr_pdcch_dl_items;
-    std::vector<std::unique_ptr<PhyPdcchAggr>> aggr_pdcch_ul_items;
     std::vector<std::unique_ptr<PhyPbchAggr>> aggr_pbch_items;
     std::vector<std::unique_ptr<PhyCsiRsAggr>> aggr_csirs_items;
 
     int                                    aggr_last_dlbfw;
     int                                    aggr_last_pdsch;
     int                                    aggr_last_pdcch_dl;
-    int                                    aggr_last_pdcch_ul;
     int                                    aggr_last_pbch;
     int                                    aggr_last_csirs;
 
@@ -863,6 +1103,7 @@ private:
 
     uint8_t                                pusch_workCancelMode;
     uint8_t                                enable_pusch_tdi;
+    uint8_t                                enable_pusch_pack_tb_d2h_to_fapi{};
     uint8_t                                enable_pusch_cfo;
     uint8_t                                select_pusch_eqcoeffalgo;
     uint8_t                                select_pusch_chestalgo;
@@ -873,12 +1114,18 @@ private:
     uint8_t                                enable_weighted_average_cfo;
     uint8_t                                enable_pusch_dftsofdm;
     uint8_t                                enable_pusch_tbsizecheck;
+    uint32_t                               pusch_tb_d2h_pace_chunk_bytes{0};
+    uint32_t                               pusch_tb_d2h_pace_gap_ns{0};
     uint8_t                                pusch_earlyHarqEn;
     uint8_t                                pusch_deviceGraphLaunchEn;
     uint16_t                               pusch_waitTimeOutPreEarlyHarqUs;
     uint16_t                               pusch_waitTimeOutPostEarlyHarqUs;
     uint8_t                                mPuxchPolarDcdrListSz;
+    // Aggregate per-slot PUCCH UCI capacities (shared pool across all cells
+    // of the group); 0 disables that format. NOT derived from cell count.
+    slot_command_api::pucch_capacity                m_pucch_cap{};
     std::string                            mPuschrxChestFactorySettingsFilename;
+    std::unique_ptr<const nv::MlBfwConfig> ml_bfw_config_{};
     uint8_t                                notify_ul_harq_buffer_release;
     uint8_t                                enable_gpu_comm_dl;
     uint8_t                                enable_gpu_comm_via_cpu;
@@ -910,6 +1157,7 @@ private:
     uint8_t                                mCh_segment_proc_enable;
     uint32_t                               aggr_obj_non_avail_th;
     uint8_t                                split_ul_cuda_streams;
+    int                                    pusch_stream1_priority{PUSCH_STREAM1_PRIORITY_DEFAULT};
     uint8_t                                serialize_pucch_pusch;
     uint32_t                               sendCPlane_timing_error_th_ns;
     uint32_t                               sendCPlane_ulbfw_backoff_th_ns;
@@ -959,11 +1207,15 @@ private:
     uint8_t                                slot_advance;
     Packet_Statistics ul_stats;
     Packet_Statistics srs_stats;
+    Packet_Statistics ulpia_stats;   ///< ULPI-A equalized-IQ arrivals; separate from ul_stats because
+                                     ///< the ULPI-A order kernel scores against its own Ta4 window
     Packet_Statistics dl_stats[Packet_Statistics::MAX_DL_PACKET_TYPES];
     std::array<uint8_t*,UL_MAX_CELLS_PER_SLOT> fh_buf_ok_tb;
     std::array<uint8_t*,UL_MAX_CELLS_PER_SLOT> fh_buf_ok_tb_srs;
+    std::array<uint8_t*,UL_MAX_CELLS_PER_SLOT> fh_buf_ok_tb_ulpia;
     std::array<ok_tb_config_info_t*,UL_MAX_CELLS_PER_SLOT> config_ok_tb;
-    std::array<ok_tb_config_srs_info_t*,UL_MAX_CELLS_PER_SLOT> config_ok_tb_srs;
+    std::array<ok_tb_config_srs_info_t*,UL_MAX_CELLS_PER_SLOT>   config_ok_tb_srs;
+    std::array<ok_tb_config_ulpia_info_t*,UL_MAX_CELLS_PER_SLOT> config_ok_tb_ulpia;
     uint32_t                               config_ok_tb_num_slots;
     uint32_t                               config_ok_tb_srs_num_slots;
     uint32_t                               config_ok_tb_max_packet_size;

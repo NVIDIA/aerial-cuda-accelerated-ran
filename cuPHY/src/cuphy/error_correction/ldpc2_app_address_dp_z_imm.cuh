@@ -86,16 +86,6 @@ struct app_loc_address_dp_z_imm
     typedef BG_adj_desc<BG> bg_desc_t;
     //------------------------------------------------------------------
     // app_loc_address_dp_z_imm()
-    // Constructor using original LDPC_kernel_params struct
-    __device__
-    app_loc_address_dp_z_imm(const LDPC_kernel_params& params,
-                             const bg_desc_t&          bgd,
-                             unsigned int              t_idx) :
-        negZsz(to_word(make_short2(-Z_FIXED * static_cast<int>(sizeof(T)), 0))),
-        tIdx_tIdx(h0_h0(t_idx)),
-        tIdx_sz(static_cast<int>(t_idx) * static_cast<int>(sizeof(T)))
-    {
-    }
     //------------------------------------------------------------------
     // app_loc_address_dp_z_imm()
     // Constructor using descriptor config struct

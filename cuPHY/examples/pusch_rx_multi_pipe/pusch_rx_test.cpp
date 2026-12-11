@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <vector>
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <unistd.h>  /* For SYS_xxx definitions */
 #include <syscall.h> /* For SYS_xxx definitions */
@@ -30,6 +31,9 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
 #include "nvlog.hpp"
 
 
@@ -51,6 +55,169 @@ template <typename T>
 using ms = std::chrono::milliseconds;
 template <typename T>
 using us = std::chrono::microseconds;
+
+namespace
+{
+// Junk for the host run outputs: as a float it reads 3.4e38 and as a CRC it is
+// nonzero (a failure), so no checked result can match it by accident.
+constexpr int RUN_OUTPUT_JUNK_BYTE = 0x7F;
+} // namespace
+
+PuschRunIntegrity::PuschRunIntegrity(DynApiDataset& dataset, cudaStream_t strm) :
+    m_outputs(dataset.runOutputRegions())
+{
+    size_t total = 0;
+    for(const auto& region : m_outputs)
+    {
+        if(region.addr == static_cast<void*>(dataset.DataOut.pTbCrcs))
+        {
+            m_tbCrcOffset = total;
+            m_nTbCrcs     = region.bytes / sizeof(uint32_t);
+        }
+        total += region.bytes;
+    }
+    m_snapshot      = cuphy::buffer<uint8_t, cuphy::pinned_alloc>(total);
+    m_decoySnapshot = cuphy::buffer<uint8_t, cuphy::pinned_alloc>(total);
+
+    // Received samples, plus the ULPIA split's equalized samples and Ree inverses
+    // (entries with no tensor are skipped).
+    m_rx.reserve(dataset.tPrmDataRxVec.size() + dataset.tPrmXVec.size() + dataset.tPrmReeInvVec.size());
+    for(const auto* tensors : {&dataset.tPrmDataRxVec, &dataset.tPrmXVec, &dataset.tPrmReeInvVec})
+    {
+        for(const auto& tensor : *tensors)
+        {
+            addSamples(tensor, strm);
+        }
+    }
+    CUDA_CHECK_EXCEPTION(cudaStreamSynchronize(strm));
+}
+
+void PuschRunIntegrity::addSamples(const cuphyTensorPrm_t& tensor, cudaStream_t strm)
+{
+    if(tensor.pAddr == nullptr || tensor.desc == nullptr)
+    {
+        return;
+    }
+    size_t bytes = 0;
+    if(CUPHY_STATUS_SUCCESS != cuphyGetTensorSizeInBytes(tensor.desc, &bytes) || bytes == 0)
+    {
+        throw std::runtime_error("PuschRunIntegrity: cannot size an input sample tensor");
+    }
+    RxSamples samples;
+    samples.addr      = tensor.pAddr;
+    samples.bytes     = bytes;
+    samples.original  = cuphy::buffer<uint8_t, cuphy::device_alloc>(bytes);
+    samples.scrambled = cuphy::buffer<uint8_t, cuphy::device_alloc>(bytes);
+    const auto* src   = static_cast<const uint8_t*>(tensor.pAddr);
+    CUDA_CHECK_EXCEPTION(cudaMemcpyAsync(samples.original.addr(), src, bytes, cudaMemcpyDeviceToDevice, strm));
+    // The scrambled copy is the same samples rotated by 7919 (a prime) times 8
+    // bytes, which keeps every element whole (4 or 8 bytes) but moves antenna,
+    // symbol and PRB boundaries and the DMRS positions: the same statistics, but
+    // nothing in it decodes to the slot's data. (A rotation by half the buffer
+    // only swaps antennas, which still decodes.)
+    const size_t shift = ((size_t{7919} * 8) % bytes) & ~size_t{7};
+    if(shift == 0)
+    {
+        CUDA_CHECK_EXCEPTION(cudaMemsetAsync(samples.scrambled.addr(), 0x5A, bytes, strm));
+    }
+    else
+    {
+        CUDA_CHECK_EXCEPTION(cudaMemcpyAsync(samples.scrambled.addr(), src + shift, bytes - shift, cudaMemcpyDeviceToDevice, strm));
+        CUDA_CHECK_EXCEPTION(cudaMemcpyAsync(samples.scrambled.addr() + (bytes - shift), src, shift, cudaMemcpyDeviceToDevice, strm));
+    }
+    m_rx.push_back(std::move(samples));
+}
+
+void PuschRunIntegrity::poisonOutputs()
+{
+    for(const auto& region : m_outputs)
+    {
+        memset(region.addr, RUN_OUTPUT_JUNK_BYTE, region.bytes);
+    }
+}
+
+void PuschRunIntegrity::snapshotOutputs(cudaStream_t strm, Pass pass)
+{
+    uint8_t* dst    = (pass == Pass::DECOY) ? m_decoySnapshot.addr() : m_snapshot.addr();
+    size_t   offset = 0;
+    for(const auto& region : m_outputs)
+    {
+        CUDA_CHECK_EXCEPTION(cudaMemcpyAsync(dst + offset, region.addr, region.bytes, cudaMemcpyHostToHost, strm));
+        offset += region.bytes;
+    }
+    ((pass == Pass::DECOY) ? m_decoySnapshotTaken : m_snapshotTaken) = true;
+}
+
+uint32_t PuschRunIntegrity::checkDecoyTbCrcs() const
+{
+    if(!m_decoySnapshotTaken || !m_snapshotTaken)
+    {
+        throw std::runtime_error("Run output check FAILED: the decoy or the validated pass took no snapshot");
+    }
+    uint32_t checked = 0;
+    uint32_t decoded = 0;
+    for(size_t tb = 0; tb < m_nTbCrcs; ++tb)
+    {
+        uint32_t validCrc = 0;
+        uint32_t decoyCrc = 0;
+        memcpy(&validCrc, m_snapshot.addr() + m_tbCrcOffset + tb * sizeof(uint32_t), sizeof(uint32_t));
+        memcpy(&decoyCrc, m_decoySnapshot.addr() + m_tbCrcOffset + tb * sizeof(uint32_t), sizeof(uint32_t));
+        if(validCrc != 0) // fails in the validated pass, or not reported: nothing to compare
+        {
+            continue;
+        }
+        ++checked;
+        if(decoyCrc == 0)
+        {
+            ++decoded;
+        }
+    }
+    if(decoded > 0)
+    {
+        throw std::runtime_error("Run output check FAILED: " + std::to_string(decoded) + " of the " + std::to_string(checked) +
+                                 " TBs that pass their CRC also passed it in the decoy pass, run on scrambled samples, "
+                                 "so they were not decoded from the samples");
+    }
+    return checked;
+}
+
+void PuschRunIntegrity::checkOutputsMatchSnapshot(const char* when) const
+{
+    if(!m_snapshotTaken)
+    {
+        throw std::runtime_error(std::string("Run output check FAILED (") + when + "): no snapshot was taken at the end of the last iteration");
+    }
+    size_t offset = 0;
+    for(const auto& region : m_outputs)
+    {
+        const auto* now  = static_cast<const uint8_t*>(region.addr);
+        const auto* then = m_snapshot.addr() + offset;
+        const auto  diff = std::mismatch(now, now + region.bytes, then);
+        if(diff.first != now + region.bytes)
+        {
+            throw std::runtime_error(std::string("Run output check FAILED (") + when + "): " + region.name +
+                                     " changed after the last iteration's Run-P3 ended (first difference at byte " +
+                                     std::to_string(diff.first - now) + " of " + std::to_string(region.bytes) + ")");
+        }
+        offset += region.bytes;
+    }
+}
+
+void PuschRunIntegrity::scrambleRxSamples(cudaStream_t strm)
+{
+    for(auto& samples : m_rx)
+    {
+        CUDA_CHECK_EXCEPTION(cudaMemcpyAsync(samples.addr, samples.scrambled.addr(), samples.bytes, cudaMemcpyDeviceToDevice, strm));
+    }
+}
+
+void PuschRunIntegrity::restoreRxSamples(cudaStream_t strm)
+{
+    for(auto& samples : m_rx)
+    {
+        CUDA_CHECK_EXCEPTION(cudaMemcpyAsync(samples.addr, samples.original.addr(), samples.bytes, cudaMemcpyDeviceToDevice, strm));
+    }
+}
 
 PuschRxTest::PuschRxTest(std::string const& name, uint32_t nPuschRxInst, bool useCuCtxs, cudaStream_t& delayCuStrm, std::vector<int>& cuStrmPrios, bool& startSyncPt, std::mutex& cvStartSyncPtMutex, std::condition_variable& cvStartSyncPt, std::atomic<std::uint32_t>& atmSyncPtWaitCnt, std::vector<uint32_t>& mpsActiveThrdPcts, uint32_t harq_attempts, uint32_t ldpcLaunchMode, uint32_t nMaxLdpcHetConfigs, bool drmDebug, bool debug, bool debugEqualizer, bool useGreenCtxs, uint8_t nMaxTbPerNode, uint8_t openRanFunctionalSplitMode, uint8_t kernelSelMode, uint8_t uciKernelSelMode, uint32_t delayUs, uint32_t subSlotDelayUs, PuschRxTestOptions options) :
     m_name(name),
@@ -80,6 +247,9 @@ PuschRxTest::PuschRxTest(std::string const& name, uint32_t nPuschRxInst, bool us
     m_harqAttempts(harq_attempts),
     m_drmDebug(drmDebug),
     m_debugEqualizer(debugEqualizer),
+    m_validateFrontend(options.validateFrontend),
+    m_warmupSkipCount(options.warmupSkipCount),
+    m_checkRunOutputs(options.checkRunOutputs),
     m_delayCuStrm(delayCuStrm),
     m_atmEndProcCnt(0),
     m_evtTmrsSetup(nPuschRxInst),
@@ -215,7 +385,7 @@ void PuschRxTest::SpawnPipelineWrkrThrds(const std::string& trtYamlInput, const 
     }
 }
 
-void PuschRxTest::runTest(uint32_t instIdx, uint32_t transmission, uint32_t iterIdx, cuphy::pusch_rx &puschRxPipe, StaticApiDataset &staticApiDataset, DynApiDataset &dynApiDataset)
+void PuschRxTest::runTest(uint32_t instIdx, uint32_t transmission, uint32_t iterIdx, cuphy::pusch_rx &puschRxPipe, StaticApiDataset &staticApiDataset, DynApiDataset &dynApiDataset, PuschRunIntegrity *runIntegrity, bool decoy)
 {
     cuphy::stream& cuphyStrm      = m_cuphyStrms[instIdx];
     cudaStream_t cuStrm           = cuphyStrm.handle();
@@ -284,6 +454,13 @@ void PuschRxTest::runTest(uint32_t instIdx, uint32_t transmission, uint32_t iter
     puschRxPipe.setup(dynApiDataset.puschDynPrm, batchPrmHndl0);
     timePtStopSetup[puschSetupPhase] = Clock::now();
     evtTmrSetup[puschSetupPhase].record_end(cuStrm);
+
+    // Outside the timed windows: the slot's samples arrive only after setup, as
+    // in cuphydriver (see PuschRunIntegrity). A decoy pass keeps the scrambled ones.
+    if(runIntegrity != nullptr && !decoy)
+    {
+        runIntegrity->restoreRxSamples(cuStrm);
+    }
     
     //-------------------------------------------------------------------
     // Run Pipeline - sub-slot processing phase
@@ -294,13 +471,22 @@ void PuschRxTest::runTest(uint32_t instIdx, uint32_t transmission, uint32_t iter
     puschRxPipe.run(puschRunPhase);
     timePtStopRun[puschRunPhase] = Clock::now();
 
+    // With --check-run-outputs, Run-P1 ends when the library's sub-slot work has
+    // completed, on whichever stream it ran: the library records
+    // subSlotCompletedEvent after copying the early-HARQ results to the host.
+    // Waiting on an event that was never recorded (no sub-slot work) returns at once.
+    if(runIntegrity != nullptr && staticApiDataset.puschStatPrms.subSlotCompletedEvent != nullptr)
+    {
+        CUDA_CHECK_EXCEPTION(cudaStreamWaitEvent(cuStrm, staticApiDataset.puschStatPrms.subSlotCompletedEvent, 0));
+    }
+
     // printf("%s Pipeline[%d]: End processing\n", m_name.c_str(), instIdx);
     evtTmrRun[puschRunPhase].record_end(cuStrm);
     
     // copy early-HARQ results
     if(dynApiDataset.DataOut.isEarlyHarqPresent == 1)
     {
-        if (staticApiDataset.puschStatPrms.openRanFunctionalSplitOption!=PUSCH_7_2_E)
+        if (staticApiDataset.puschStatPrms.openRanFunctionalSplitOption!=PUSCH_ULPIA)
         {
             CUDA_CHECK_EXCEPTION(cudaMemcpyAsync(dynApiDataset.evalHarqDetectionStatus, dynApiDataset.DataOut.HarqDetectionStatus, dynApiDataset.totNumUes, cudaMemcpyHostToHost, cuStrm));
             CUDA_CHECK_EXCEPTION(cudaMemcpyAsync(dynApiDataset.evalUciCrcFlags, dynApiDataset.DataOut.pUciCrcFlags, dynApiDataset.nUciSegs, cudaMemcpyHostToHost, cuStrm));
@@ -345,6 +531,14 @@ void PuschRxTest::runTest(uint32_t instIdx, uint32_t transmission, uint32_t iter
     // printf("%s Pipeline[%d]: End processing\n", m_name.c_str(), instIdx);
     evtTmrRun[puschRunPhase].record_end(cuStrm);
     //-------------------------------------------------------------------
+
+    // Outside the timed windows: what the last iteration's host outputs hold when
+    // its Run-P3 ends, for the decoy and the validated pass. Validation later
+    // requires the outputs to still match the validated pass's snapshot.
+    if(runIntegrity != nullptr && iterIdx + 1 == m_nIterations)
+    {
+        runIntegrity->snapshotOutputs(cuStrm, decoy ? PuschRunIntegrity::Pass::DECOY : PuschRunIntegrity::Pass::VALIDATED);
+    }
 
     // Some updates including potentially expensive atomic increment before GPU completes
     m_atmEndProcCnt++;
@@ -535,12 +729,14 @@ void PuschRxTest::PipelineWrkrEntry(uint32_t instIdx, const std::string& trtYaml
         
         if (not trtYamlInput.empty()) {
             if (not std::filesystem::exists(trtYamlInput)) {
-                NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "TrtEngine YAML config file:{} - no such file",
+                NVLOGE_FMT(NVLOG_PUSCH,
+                           AERIAL_CUPHY_EVENT,
+                           "Chest factory YAML config file:{} - no such file",
                            trtYamlInput);
             }
             else
             {
-                NVLOGC_FMT(NVLOG_PUSCH, "TrtEngine YAML config file:{}, size {}", trtYamlInput, trtYamlInput.size());
+                NVLOGC_FMT(NVLOG_PUSCH, "Chest factory YAML config file:{}, size {}", trtYamlInput, trtYamlInput.size());
                 staticApiDataset.puschStatPrms.puschrxChestFactorySettingsFilename = trtYamlInput.c_str();
             }
         }
@@ -582,6 +778,11 @@ void PuschRxTest::PipelineWrkrEntry(uint32_t instIdx, const std::string& trtYaml
                 // Setup datasets
                 DynApiDataset dynApiDataset(m_inputFileNameVec[slotIdx], cuStrm, m_procModeBmsk, true, m_fp16Mode, 0, m_drmDebug, m_openRanFunctionalSplitMode);
                 EvalDataset   evalDataset(m_inputFileNameVec[slotIdx], cuStrm, 0, m_drmDebug);
+                std::unique_ptr<PuschRunIntegrity> runIntegrity;
+                if(m_checkRunOutputs)
+                {
+                    runIntegrity = std::make_unique<PuschRunIntegrity>(dynApiDataset, cuStrm);
+                }
                 //-------------------------------------------------------------------
                 // Pre-allocate HARQ buffers based on the calculated requirements from setupPhase 1
                 // Note: to avoid HARQ buffer allocation in critical path (requires memory allocation on host and device side) invoke a dummy
@@ -603,6 +804,13 @@ void PuschRxTest::PipelineWrkrEntry(uint32_t instIdx, const std::string& trtYaml
                     dynApiDataset.DataInOut.pFoCompensationBuffersInOut[k] = m_foCompensationBuffer[k].addr();
                 }
                     
+                // With --check-run-outputs, setup never sees the slot's samples, this call included
+                if(runIntegrity)
+                {
+                    runIntegrity->scrambleRxSamples(cuStrm);
+                    cuphyStrm.synchronize();
+                }
+
                 // Dummy call to setup pipeline - phase 1 to pre-allocate HARQ buffer
                 dynApiDataset.puschDynPrm.setupPhase = PUSCH_SETUP_PHASE_1;
                 cuphyStatus_t s = puschRxPipe.setup(dynApiDataset.puschDynPrm, nullptr);
@@ -641,11 +849,79 @@ void PuschRxTest::PipelineWrkrEntry(uint32_t instIdx, const std::string& trtYaml
                     dynApiDataset.DataInOut.pHarqBuffersInOut[k] = m_harqBuffers[k].addr();
                 }
 
+                // With --check-run-outputs: state that legitimately carries over
+                // from slot to slot, i.e., the weighted-average CFO buffers and,
+                // for retransmissions (ndi=0), the soft-combining HARQ buffers.
+                // It is saved before the decoy pass and restored after it, so the
+                // decoy changes nothing the validated pass may read. The decoy
+                // starts from zeroed ndi=0 HARQ buffers, so it cannot decode from
+                // the soft bits of earlier transmissions either.
+                struct CarriedState
+                {
+                    void*  addr;
+                    size_t bytes;
+                    bool   harq;
+                };
+                std::vector<CarriedState> carriedState;
+                for (int k=0; runIntegrity && k < dynApiDataset.cellGrpDynPrm.nUes; k++)
+                {
+                    carriedState.push_back({m_foCompensationBuffer[k].addr(), 2 * sizeof(float), false});
+                    if(!dynApiDataset.uePrmsVec[k].ndi && dynApiDataset.DataOut.h_harqBufferSizeInBytes[k] > 0)
+                    {
+                        carriedState.push_back({m_harqBuffers[k].addr(), dynApiDataset.DataOut.h_harqBufferSizeInBytes[k], true});
+                    }
+                }
+                size_t carriedStateBytes = 0;
+                for(const auto& region : carriedState)
+                {
+                    carriedStateBytes += region.bytes;
+                }
+                cuphy::buffer<uint8_t, cuphy::device_alloc> carriedStateBackup;
+                if(carriedStateBytes > 0)
+                {
+                    carriedStateBackup = cuphy::buffer<uint8_t, cuphy::device_alloc>(carriedStateBytes);
+                }
+                auto copyCarriedState = [&](bool save) {
+                    size_t offset = 0;
+                    for(const auto& region : carriedState)
+                    {
+                        uint8_t* backup = carriedStateBackup.addr() + offset;
+                        CUDA_CHECK_EXCEPTION(cudaMemcpyAsync(save ? backup : region.addr, save ? region.addr : backup, region.bytes, cudaMemcpyDeviceToDevice, cuStrm));
+                        if(save && region.harq)
+                        {
+                            CUDA_CHECK_EXCEPTION(cudaMemsetAsync(region.addr, 0, region.bytes, cuStrm));
+                        }
+                        offset += region.bytes;
+                    }
+                    cuphyStrm.synchronize();
+                };
+
                 cuphyStrm.synchronize();
 
                 //------------------------------------------------------------------
-                for(uint32_t i = 0; i < m_nIterations; ++i)
+                // m_nIterations timed passes. With --check-run-outputs, also a
+                // decoy pass on the scrambled samples just before the last one;
+                // it reuses the last pass's index, so the validated pass
+                // overwrites its timing (see PuschRunIntegrity).
+                const uint32_t nPasses = runIntegrity ? (m_nIterations + 1) : m_nIterations;
+                for(uint32_t pass = 0; pass < nPasses; ++pass)
                 {
+                    const bool     decoy = runIntegrity && (pass + 1 == m_nIterations);
+                    const uint32_t i     = std::min(pass, m_nIterations - 1);
+
+                    // Outside the timed windows: junk in the host run outputs, and
+                    // the scrambled samples until setup has finished.
+                    if(runIntegrity)
+                    {
+                        runIntegrity->poisonOutputs();
+                        runIntegrity->scrambleRxSamples(cuStrm);
+                        cuphyStrm.synchronize();
+                    }
+                    if(decoy)
+                    {
+                        copyCarriedState(true);
+                    }
+
                     //------------------------------------------------------------------
                     // First pipeline instance special handling to synchronize multiple pipelines
                     if(0 == instIdx)
@@ -700,7 +976,21 @@ void PuschRxTest::PipelineWrkrEntry(uint32_t instIdx, const std::string& trtYaml
                     }
 
                     //------------------------------------------------------------------
-                    runTest(instIdx, transmissions, i, puschRxPipe, staticApiDataset, dynApiDataset);
+                    runTest(instIdx, transmissions, i, puschRxPipe, staticApiDataset, dynApiDataset, runIntegrity.get(), decoy);
+                    if(decoy)
+                    {
+                        copyCarriedState(false);
+                    }
+                }
+
+                // With --check-run-outputs: everything validated below must be what
+                // the last pass's host outputs held when its Run-P3 ended, and every
+                // TB that passes must have failed in the decoy pass.
+                uint32_t decoyCheckedTbs = 0;
+                if(runIntegrity)
+                {
+                    runIntegrity->checkOutputsMatchSnapshot("after the timing loop");
+                    decoyCheckedTbs = runIntegrity->checkDecoyTbCrcs();
                 }
 
                 //---------------------------------------------------------------------------
@@ -720,9 +1010,33 @@ void PuschRxTest::PipelineWrkrEntry(uint32_t instIdx, const std::string& trtYaml
 
                 //---------------------------------------------------------------------------
                 // Verify internal pipeline probes
-                if(staticApiDataset.puschStatPrms.openRanFunctionalSplitOption!=PUSCH_7_2_E)
+                if(staticApiDataset.puschStatPrms.openRanFunctionalSplitOption!=PUSCH_ULPIA)
                 {
                     evalDataset.evalPuschRx(m_outputFileNameVec[instIdx], staticApiDataset, dynApiDataset, cuStrm);
+                }
+
+                //---------------------------------------------------------------------------
+                // Frontend correctness: compare EQ coefficients and LLRs against TV references.
+                if(m_validateFrontend)
+                {
+                    const bool frontendPassed =
+                        ValidateFrontendCorrectness(m_outputFileNameVec[instIdx], evalDataset);
+                    if(!frontendPassed)
+                    {
+                        NVLOGE_FMT(NVLOG_PUSCH,
+                                   AERIAL_CUPHY_EVENT,
+                                   "Frontend correctness validation FAILED");
+                    }
+                }
+
+                if(runIntegrity)
+                {
+                    runIntegrity->checkOutputsMatchSnapshot("after validation");
+                    printf("Run output check: PASS (%zu bytes of host run outputs, junk-filled before every pass, unchanged "
+                           "from the end of the last iteration's Run-P3 through validation; samples scrambled during setup; "
+                           "%u TBs that pass their CRC failed it in a decoy pass on scrambled samples)\n",
+                           runIntegrity->outputBytes(),
+                           decoyCheckedTbs);
                 }
 
                 if(m_useCuCtxs) CU_CHECK(cuCtxSynchronize());
@@ -768,6 +1082,7 @@ void PuschRxTest::WriteTimingJson() const
 
     cuphy::examples::timing::TimingReport report("cuphy_ex_pusch_rx_multi_pipe");
     report.add_metadata("iterations", static_cast<int64_t>(m_nIterations));
+    report.add_metadata("warmup_skip_count", static_cast<int64_t>(m_warmupSkipCount));
     report.add_metadata("pipelines", static_cast<int64_t>(m_nPuschRxInst));
     report.add_metadata("delay_ms", static_cast<int64_t>(m_delayMs));
     report.add_metadata("harq_attempts", static_cast<int64_t>(m_harqAttempts));
@@ -832,7 +1147,7 @@ void PuschRxTest::DisplayTiming(uint32_t instIdx, uint32_t slotIdx, uint32_t tra
     auto makeSetupSeries = [this](const std::string& name, const auto& samples, uint32_t phase)
     {
         timing::SampleSeries series(name);
-        for(uint32_t iterIdx = 0; iterIdx < m_nIterations; ++iterIdx)
+        for(uint32_t iterIdx = m_warmupSkipCount; iterIdx < m_nIterations; ++iterIdx)
         {
             series.add_sample(samples[iterIdx][phase]);
         }
@@ -844,7 +1159,7 @@ void PuschRxTest::DisplayTiming(uint32_t instIdx, uint32_t slotIdx, uint32_t tra
     auto makeTotalSeries = [this](const std::string& name, const auto& setupSamples, const auto& runSamples)
     {
         timing::SampleSeries series(name);
-        for(uint32_t iterIdx = 0; iterIdx < m_nIterations; ++iterIdx)
+        for(uint32_t iterIdx = m_warmupSkipCount; iterIdx < m_nIterations; ++iterIdx)
         {
             series.add_sample(setupSamples[iterIdx][PUSCH_SETUP_PHASE_1] +
                               setupSamples[iterIdx][PUSCH_SETUP_PHASE_2] +
@@ -898,6 +1213,7 @@ void PuschRxTest::DisplayTiming(uint32_t instIdx, uint32_t slotIdx, uint32_t tra
     timing::SummaryStats cpuTotalStats =
         summarizeAndRecord(makeTotalSeries("cpu.total", instElapsedTimeUsSetup, instElapsedTimeUsRun),
                            makeTags("cpu_clock", "total", "all"));
+    const uint32_t statsCount = m_nIterations - m_warmupSkipCount;
 
     printf("slot %u ---------------------------------------------------------------\n", slotIdx);
     //------------------------------------------------------------------------------------------------------
@@ -931,7 +1247,7 @@ void PuschRxTest::DisplayTiming(uint32_t instIdx, uint32_t slotIdx, uint32_t tra
         printf("%s Pipeline[%02d]: Metric - GPU Time usec (using CUDA events, over %04d runs)\n",
                m_name.c_str(),
                instIdx,
-               m_nIterations);
+               statsCount);
         for(const std::string& line : gpuTimingLines)
         {
             printf("%s Pipeline[%02d]:   %s\n", m_name.c_str(), instIdx, line.c_str());
@@ -948,7 +1264,7 @@ void PuschRxTest::DisplayTiming(uint32_t instIdx, uint32_t slotIdx, uint32_t tra
                m_name.c_str(),
                instIdx,
                m_delayMs,
-               m_nIterations);
+               statsCount);
         for(const std::string& line : cpuTimingLines)
         {
             printf("%s Pipeline[%02d]:   %s\n", m_name.c_str(), instIdx, line.c_str());
@@ -965,7 +1281,7 @@ void PuschRxTest::DisplayTiming(uint32_t instIdx, uint32_t slotIdx, uint32_t tra
             float accumCpuThrdNotifyDelayUs = 0.0f, accumIdealDelayKernelTimeUs = 0.0f;
             float maxCpuThrdNotifyDelayUs = std::numeric_limits<float>::min(), maxIdealDelayKernelTimeUs = std::numeric_limits<float>::min();
             float minCpuThrdNotifyDelayUs = std::numeric_limits<float>::max(), minIdealDelayKernelTimeUs = std::numeric_limits<float>::max();
-            for(uint32_t iterIdx = 0; iterIdx < m_nIterations; ++iterIdx)
+            for(uint32_t iterIdx = m_warmupSkipCount; iterIdx < m_nIterations; ++iterIdx)
             {                
                 // Start-event record to notify delay: delay in CPU thread signaling 
                 duration<float, std::micro> diff = m_dbgTimePts0[instIdx][iterIdx] - m_dbgStartTimePt[iterIdx];
@@ -989,14 +1305,14 @@ void PuschRxTest::DisplayTiming(uint32_t instIdx, uint32_t slotIdx, uint32_t tra
             printf("%s Pipeline[%02d]: Debug - start-event record to notify delay in usec (wall clock) %07.3f (%07.3f, %07.3f)\n",
                    m_name.c_str(),
                    instIdx,
-                   accumCpuThrdNotifyDelayUs/m_nIterations,
+                   accumCpuThrdNotifyDelayUs/statsCount,
                    minCpuThrdNotifyDelayUs,
                    maxCpuThrdNotifyDelayUs);
 
             printf("%s Pipeline[%02d]: Debug - start-event notify to pipelne launch start delay in usec (wall clock) %07.3f (%07.3f, %07.3f)\n",
                    m_name.c_str(),
                    instIdx,
-                   accumIdealDelayKernelTimeUs/m_nIterations,
+                   accumIdealDelayKernelTimeUs/statsCount,
                    minIdealDelayKernelTimeUs,
                    maxIdealDelayKernelTimeUs);
         }
@@ -1135,4 +1451,98 @@ void DisplayBler(EvalDataset& evalDataset, StaticApiDataset const& staticApiData
             exit(1);
         }
     }
+}
+
+
+bool ValidateFrontendCorrectness(const std::string& outputHdf5Path, EvalDataset& evalDataset)
+{
+    static constexpr double SNR_THRESH_EQCOEFF = 65.0;
+    static constexpr double SNR_THRESH_SOFTDEMAPPER = 61.0;
+
+    if(outputHdf5Path.empty())
+    {
+        printf("Frontend Validation: INCOMPLETE (no output HDF5 file specified)\n");
+        return false;
+    }
+    if(!std::filesystem::exists(outputHdf5Path))
+    {
+        printf("Frontend Validation: INCOMPLETE (output HDF5 file not found: %s)\n",
+               outputHdf5Path.c_str());
+        return false;
+    }
+
+    hdf5hpp::hdf5_file outFile = hdf5hpp::hdf5_file::open(outputHdf5Path.c_str(), true);
+    bool allPassed = true;
+    size_t validatedCount = 0;
+
+    const size_t nUeGrps = evalDataset.chEqCoefRef.size();
+    printf("Frontend Validation: checking %zu UE groups against test-vector references\n", nUeGrps);
+
+    for(size_t i = 0; i < nUeGrps; ++i)
+    {
+        const std::string coefName = "EqCoeff" + std::to_string(i);
+        const std::string llrName = "LLR" + std::to_string(i);
+
+        if(H5Lexists(outFile.id(), coefName.c_str(), H5P_DEFAULT) <= 0)
+        {
+            printf("  UE group %zu: %s not found in output -- FAIL\n", i, coefName.c_str());
+            allPassed = false;
+        }
+        else
+        {
+            auto& refCoef = evalDataset.chEqCoefRef[i];
+            hdf5hpp::hdf5_dataset coefDataset = outFile.open_dataset(coefName.c_str());
+            auto gpuCoef =
+                cuphy::typed_tensor_from_dataset<CUPHY_C_32F, cuphy::pinned_alloc>(coefDataset);
+
+            const double coefSnr = computeChEqCoefSnr(gpuCoef, refCoef);
+            const bool coefPassed = !std::isnan(coefSnr) && (coefSnr >= SNR_THRESH_EQCOEFF);
+            printf("  UE group %zu: EqCoef SNR = %.3f dB (threshold %.1f) -- %s\n",
+                   i,
+                   coefSnr,
+                   SNR_THRESH_EQCOEFF,
+                   coefPassed ? "PASS" : "FAIL");
+            allPassed = allPassed && coefPassed;
+            ++validatedCount;
+        }
+
+        if(i >= evalDataset.eqOutLLRsRef.size())
+        {
+            continue;
+        }
+        if(H5Lexists(outFile.id(), llrName.c_str(), H5P_DEFAULT) <= 0)
+        {
+            printf("  UE group %zu: %s not found in output -- FAIL\n", i, llrName.c_str());
+            allPassed = false;
+        }
+        else
+        {
+            auto& refLlr = evalDataset.eqOutLLRsRef[i];
+            hdf5hpp::hdf5_dataset llrDataset = outFile.open_dataset(llrName.c_str());
+            auto gpuLlr =
+                cuphy::typed_tensor_from_dataset<CUPHY_R_16F, cuphy::pinned_alloc>(llrDataset);
+
+            const double llrSnr = computeChEqLLRSnr(gpuLlr, refLlr);
+            const bool llrPassed =
+                !std::isnan(llrSnr) && (llrSnr >= SNR_THRESH_SOFTDEMAPPER);
+            printf("  UE group %zu: LLR SNR = %.3f dB (threshold %.1f) -- %s\n",
+                   i,
+                   llrSnr,
+                   SNR_THRESH_SOFTDEMAPPER,
+                   llrPassed ? "PASS" : "FAIL");
+            allPassed = allPassed && llrPassed;
+            ++validatedCount;
+        }
+    }
+
+    if(validatedCount == 0)
+    {
+        printf("Frontend Validation: INCOMPLETE (no data validated -- check output HDF5 contents)\n");
+        return false;
+    }
+
+    printf("Frontend Validation: %s (%zu checks)\n",
+           allPassed ? "ALL PASSED" : "FAILED",
+           validatedCount);
+    return allPassed;
 }

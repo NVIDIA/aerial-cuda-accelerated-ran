@@ -76,19 +76,6 @@ tb_token warp_find_block_tb_token(const cuphyLDPCDecodeDesc_t& decode_desc,
 }
 
 ////////////////////////////////////////////////////////////////////////
-// input_codeword_addr
-// Provides the input LLR address for a given index for the tensor-
-// based LDPC decoder interface. It is expected that the index will be
-// blockIdx.x for 1 codeword at a time, blockIdx.x * 2 for 2
-// 2 codewords at a time, blockIdx.x * 4 for 4 codewords at a time.
-template <typename T>
-struct input_codeword_addr
-{
-    static __device__ const void* get(const LDPC_kernel_params& params, int idx)
-    {
-        return static_cast<const void*>(params.input_llr + (idx * sizeof(T) * params.input_llr_stride_elements));
-    }
-};
 
 ////////////////////////////////////////////////////////////////////////
 // loader_token
@@ -115,21 +102,10 @@ struct ldpc_dec_loader_params
     float       clamp_value;         // clamp value
     //------------------------------------------------------------------
     // ldpc_dec_loader_params()
-    // Constructor using the LDPC_kernel_params structure for
     // initialization.
     // decodeIndex is an index into the set of codewords to be decoded.
     // For launches with a CTA per codeword, decodeIndex is simply
     // blockIdx.x.
-    __device__
-    ldpc_dec_loader_params(char*                     smem_dst,
-                           const LDPC_kernel_params& params,
-                           int                       decodeIndex) :
-        dst_smem(smem_dst),
-        src_gmem(input_codeword_addr<T>::get(params, decodeIndex * codewords_per_CTA<T>::value)),
-        num_cw_elements(get_num_LLRs(params)),
-        clamp_value(params.clamp_value)
-    {
-    }
     //------------------------------------------------------------------
     // ldpc_dec_loader_params()
     // Constructor using the cuphyLDPCDecodeDesc_t structure for
@@ -200,24 +176,10 @@ struct ldpc_dec_loader_params<__half2>
     float       clamp_value;         // clamp value
     //------------------------------------------------------------------
     // ldpc_dec_loader_params()
-    // Constructor using the LDPC_kernel_params structure for
     // initialization.
     // decodeIndex is an index into the set of codewords to be decoded.
     // For launches with a CTA per codeword, decodeIndex is simply
     // blockIdx.x.
-    __device__
-    ldpc_dec_loader_params(char*                     smem_dst,
-                           const LDPC_kernel_params& params,
-                           int                       decodeIndex) :
-        dst_smem(smem_dst),
-        // Source type is __half, but we are processing 2 at a time (__half2)
-        src_gmem(input_codeword_addr<__half>::get(params, decodeIndex * codewords_per_CTA<__half2>::value)),
-        max_cta_cw_index((decodeIndex*2 + 1) >= params.num_codewords ? 0 : 1),
-        src_stride_elements(params.input_llr_stride_elements),
-        num_cw_elements(get_num_LLRs(params)),
-        clamp_value(params.clamp_value)
-    {
-    }
     //------------------------------------------------------------------
     // ldpc_dec_loader_params()
     // decodeIndex is an index into the set of codewords to be decoded.
@@ -693,7 +655,29 @@ template <> struct llr_op_clamp<__nv_fp8_e4m3, uint4>
 // be used if the implementation fully unrolls, and for fp16 the
 // maximum is 34 (32-bit) registers. (Those values are for BG1 - the
 // values for BG2 are 52 and 26 respectively.)
-template <typename T, int BATCH_SIZE, template<typename, typename> class TLLROperator>
+// PARTIAL_LDG_TAIL: read the FINAL partial chunk of a codeword element by
+// element instead of with a whole llr_ldg_t.
+//
+// The in-loop guard below admits an offset within sizeof(llr_ldg_t) of the end
+// of the codeword while the load is that wide, so it reads past the end
+// whenever a codeword is not a whole number of llr_ldg_t -- i.e. when
+// Z * num_var_nodes * sizeof(__half) is not a multiple of sizeof(llr_ldg_t).
+// With blockDim == Z and Z >= 32 that product is always a multiple of 32 and
+// the case cannot arise, which is why this defaults OFF: every decoder at or
+// above Z=32 keeps its generated code byte for byte. The Z < 32 band decoders
+// (ALGO 211/212) turn it on; compute-sanitizer initcheck reports the over-read
+// at e.g. BG2 Z=30 p=11 and BG1 Z=30 p=13, and it is reachable in about a third
+// of each decoder's accepted (Z, p) region.
+//
+// NOT a clamp. Bounding the offset instead (min(offset, END - sizeof(llr_ldg_t)))
+// looks equivalent and is not: it makes the tail lanes re-read earlier bytes, so
+// the last elements of the codeword are never loaded at all, which decodes with
+// errors (seen at BG1 Z=7 p=4). It is also misaligned at odd Z, where llr_ldg_t
+// needs its natural alignment.
+template <typename T,
+          int BATCH_SIZE,
+          template<typename, typename> class TLLROperator,
+          bool PARTIAL_LDG_TAIL = false>
 struct llr_loader_variable_batch
 {
 public:
@@ -725,10 +709,36 @@ private:
                 int offset = batchLoadOffset + (ii * LLR_BYTES_PER_CTA_PER_LDG);
                 if(offset < LOAD_OFFSET_END)
                 {
-                    llr_[ii]   = *reinterpret_cast<const llr_ldg_t*>(gmem_c + offset);
-                    // Perform an operation on the LLR value (clamp, "None", ...)
-                    llr_sts_t storeValue = TLLROperator<app_elem_t, llr_sts_t>::apply(llr_[ii], params.clamp_value);
-                    *reinterpret_cast<llr_ldg_t*>(params.dst_smem + offset) = storeValue;
+                    const int bytes_remaining = LOAD_OFFSET_END - offset;
+                    if(bytes_remaining >= static_cast<int>(sizeof(llr_ldg_t)))
+                    {
+                        llr_[ii]   = *reinterpret_cast<const llr_ldg_t*>(gmem_c + offset);
+                        // Perform an operation on the LLR value (clamp, "None", ...)
+                        llr_sts_t storeValue = TLLROperator<app_elem_t, llr_sts_t>::apply(llr_[ii], params.clamp_value);
+                        *reinterpret_cast<llr_ldg_t*>(params.dst_smem + offset) = storeValue;
+                    }
+                    else
+                    {
+                        // A full llr_ldg_t store starting in the last 1–15 bytes
+                        // writes past the APP buffer (memcheck: STS.128). Copy
+                        // only the in-range prefix. Zero-filled padding is not
+                        // stored, and per-element clamp does not depend on it.
+                        llr_ldg_t src{};
+                        char* src_bytes = reinterpret_cast<char*>(&src);
+                        for(int b = 0; b < bytes_remaining; ++b)
+                        {
+                            src_bytes[b] = gmem_c[offset + b];
+                        }
+                        const llr_sts_t storeValue = TLLROperator<app_elem_t, llr_sts_t>::apply(src, params.clamp_value);
+                        const char* stored_bytes = reinterpret_cast<const char*>(&storeValue);
+                        const int store_bytes = bytes_remaining < static_cast<int>(sizeof(storeValue))
+                                                     ? bytes_remaining
+                                                     : static_cast<int>(sizeof(storeValue));
+                        for(int b = 0; b < store_bytes; ++b)
+                        {
+                            params.dst_smem[offset + b] = stored_bytes[b];
+                        }
+                    }
                 }
             }
             batchLoadOffset += LLR_BYTES_PER_CTA_PER_BATCH;
@@ -740,14 +750,6 @@ private:
 public:
     //------------------------------------------------------------------
     // load_sync()
-    __device__
-    static void load_sync(char*                     smem,
-                          const LDPC_kernel_params& kernelParams,
-                          int                       decodeIndex)
-    {
-        ldpc_dec_loader_params<T> params(smem, kernelParams, decodeIndex);
-        load_sync(params);
-    }
     //------------------------------------------------------------------
     // load_sync_token()
     // Load LLR data and return a token that locates the CTA codeword,
@@ -779,21 +781,6 @@ public:
     // Multiple codewords per CTA (small Z)
     // All threads cooperate to load data for each codeword, one at a
     // time.
-    __device__
-    static void load_sync_multi(char*                        smem,
-                                const LDPC_kernel_params&    kernelParams,
-                                const multi_codeword_config& cwConfig)
-    {
-        const int LLR_STRIDE_BYTES = round_up_to_next(get_num_LLRs(kernelParams) * sizeof(T),
-                                                      sizeof(ldpc_traits<T>::llr_sts_t));
-        for(int i = 0; i < cwConfig.cta_codeword_count; ++i)
-        {
-            ldpc_dec_loader_params<T> params(smem + (i * LLR_STRIDE_BYTES),
-                                             kernelParams,
-                                             cwConfig.cta_start_index + i);
-            load_sync(params);
-        }
-    }
     //------------------------------------------------------------------
     // load_sync()
     __device__
@@ -908,34 +895,11 @@ struct llr_loader_variable_batch_convert
     }
     //------------------------------------------------------------------
     // load_sync()
-    __device__
-    static void load_sync(char*                     smem,
-                          const LDPC_kernel_params& kernelParams,
-                          int                       decodeIndex)
-    {
-        ldpc_dec_loader_params<T> params(smem, kernelParams, decodeIndex);
-        load_sync(params);
-    }
     //------------------------------------------------------------------
     // load_sync_multi()
     // Multiple codewords per CTA (small Z)
     // All threads cooperate to load data for each codeword, one at a
     // time.
-    __device__
-    static void load_sync_multi(char*                        smem,
-                                const LDPC_kernel_params&    kernelParams,
-                                const multi_codeword_config& cwConfig)
-    {
-        const int LLR_STRIDE_BYTES = round_up_to_next(get_num_LLRs(kernelParams) * sizeof(T),
-                                                      sizeof(ldpc_traits<T>::llr_sts_t));
-        for(int i = 0; i < cwConfig.cta_codeword_count; ++i)
-        {
-            ldpc_dec_loader_params<T> params(smem + (i * LLR_STRIDE_BYTES),
-                                             kernelParams,
-                                             cwConfig.cta_start_index + i);
-            load_sync(params);
-        }
-    }
     //------------------------------------------------------------------
     // load_sync()
     __device__
@@ -1044,34 +1008,11 @@ struct llr_loader_variable_batch_pre_convert
     }
     //------------------------------------------------------------------
     // load_sync()
-    __device__
-    static void load_sync(char*                     smem,
-                          const LDPC_kernel_params& kernelParams,
-                          int                       decodeIndex)
-    {
-        ldpc_dec_loader_params<llr_src_t> params(smem, kernelParams, decodeIndex);
-        load_sync(params);
-    }
     //------------------------------------------------------------------
     // load_sync_multi()
     // Multiple codewords per CTA (small Z)
     // All threads cooperate to load data for each codeword, one at a
     // time.
-    __device__
-    static void load_sync_multi(char*                        smem,
-                                const LDPC_kernel_params&    kernelParams,
-                                const multi_codeword_config& cwConfig)
-    {
-        const int LLR_DST_STRIDE_BYTES = round_up_to_next(get_num_LLRs(kernelParams) * sizeof(llr_dst_t),
-                                                          sizeof(ldpc_traits<llr_dst_t>::llr_sts_t));
-        for(int i = 0; i < cwConfig.cta_codeword_count; ++i)
-        {
-            ldpc_dec_loader_params<llr_src_t> params(smem + (i * LLR_DST_STRIDE_BYTES),
-                                                     kernelParams,
-                                                     cwConfig.cta_start_index + i);
-            load_sync(params);
-        }
-    }
     //------------------------------------------------------------------
     // load_sync()
     __device__
@@ -1121,8 +1062,8 @@ struct llr_loader_variable_batch_pre_convert
 // ldpc_dec_loader_params params;
 // llr_loader_t::load_sync(params);
 //
-template <int BATCH_SIZE, template<typename, typename> class TLLROperator>
-struct llr_loader_variable_batch<__half2, BATCH_SIZE, TLLROperator>
+template <int BATCH_SIZE, template<typename, typename> class TLLROperator, bool PARTIAL_LDG_TAIL>
+struct llr_loader_variable_batch<__half2, BATCH_SIZE, TLLROperator, PARTIAL_LDG_TAIL>
 {
     typedef __half2 T;
     typedef typename ldpc_traits<T>::llr_ldg_t  llr_ldg_t;  // The type for LLR loads from global memory LLR.
@@ -1171,7 +1112,32 @@ struct llr_loader_variable_batch<__half2, BATCH_SIZE, TLLROperator>
                         int offset = batchLoadOffset + (ii * LLR_BYTES_PER_CTA_PER_LDG);
                         if(offset < LOAD_OFFSET_END)
                         {
-                            llr_ldg[iCW][ii]   = *reinterpret_cast<const llr_ldg_t*>(inputLLR[iCW] + offset);
+                            const int REMAINING = LOAD_OFFSET_END - offset;
+                            if(!PARTIAL_LDG_TAIL ||
+                               (REMAINING >= static_cast<int>(sizeof(llr_ldg_t))))
+                            {
+                                llr_ldg[iCW][ii] = *reinterpret_cast<const llr_ldg_t*>(inputLLR[iCW] + offset);
+                            }
+                            else
+                            {
+                                // Final partial chunk: take the elements that
+                                // exist and leave the rest at +0.0. Those lanes'
+                                // stores land past the codeword either way (the
+                                // STORE guard is per chunk, not per element), so
+                                // the value is never read back as APP -- but it
+                                // has to be DEFINED, which is the whole point.
+                                enum { LDG_ELEMS = sizeof(llr_ldg_t) / sizeof(app_elem_t) };
+                                union { llr_ldg_t w; unsigned short h[LDG_ELEMS]; } tail;
+                                const unsigned short* src =
+                                    reinterpret_cast<const unsigned short*>(inputLLR[iCW] + offset);
+                                const int n = REMAINING / static_cast<int>(sizeof(app_elem_t));
+                                #pragma unroll
+                                for(int k = 0; k < LDG_ELEMS; ++k)
+                                {
+                                    tail.h[k] = (k < n) ? src[k] : static_cast<unsigned short>(0);
+                                }
+                                llr_ldg[iCW][ii] = tail.w;
+                            }
                         }
                     }
                 }
@@ -1200,14 +1166,6 @@ struct llr_loader_variable_batch<__half2, BATCH_SIZE, TLLROperator>
     }
     //------------------------------------------------------------------
     // load_sync()
-    __device__
-    static void load_sync(char*                     smem,
-                          const LDPC_kernel_params& kernelParams,
-                          int                       decodeIndex)
-    {
-        ldpc_dec_loader_params<T> params(smem, kernelParams, decodeIndex);
-        load_sync(params);
-    }
     //------------------------------------------------------------------
     // load_sync()
     __device__

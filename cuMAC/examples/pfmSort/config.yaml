@@ -15,6 +15,7 @@
 
 # PFM sorting testbench configuration file
 ---
+GPU_DEVICE_IDX: 0 # CUDA device index; the -g command-line option overrides it
 SEED: 0 # randomness seed for PFM sorting
 NUM_SLOT: 1000 # number of test runs for PFM sorting
 NUM_CELL: 40 # number of cells for PFM sorting

@@ -698,9 +698,21 @@ static int copy_mbufs_to_nvipc(priv_data_t* priv_data, nvipc_hdr_t* head)
     }
     if(head->msg_len > priv_data->mbuf_payload_size)
     {
+        // The MSG continuation is appended in place after the first mbuf_payload_size bytes of the head mbuf.
+        // Bound it by the real room left in that mbuf (buf_len - data_off - nvipc header), not by the configured
+        // msg_payload_size, which is larger because the head mbuf also holds the headroom and the nvipc header.
+        struct rte_mbuf* head_mbuf = head->self;
+        int64_t          head_room = head_mbuf == NULL ? 0 : (int64_t)head_mbuf->buf_len - (int64_t)head_mbuf->data_off - (int64_t)sizeof(nvipc_hdr_t);
+        if(head_room < (int64_t)priv_data->mbuf_payload_size || (int64_t)head->msg_len > head_room)
+        {
+            NVLOGE_NO(TAG, AERIAL_NVIPC_API_EVENT, "%s: msg_len=%d exceeds head mbuf room=%ld mbuf_payload_size=%d",
+                    __func__, head->msg_len, (long)head_room, priv_data->mbuf_payload_size);
+            return -1;
+        }
+
         // Copy from the second mbuf for MSG part
         next = copy_mbuf_to_buf(priv_data, next, head->payload + priv_data->mbuf_payload_size,
-                head->msg_len - priv_data->mbuf_payload_size, priv_data->msg_payload_size - priv_data->mbuf_payload_size);
+                head->msg_len - priv_data->mbuf_payload_size, (uint32_t)(head_room - priv_data->mbuf_payload_size));
         if(next == (struct rte_mbuf*)-1)
         {
             return -1;

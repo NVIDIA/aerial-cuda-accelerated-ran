@@ -1,0 +1,25 @@
+{
+  "schema": "lls.benchmark-commands.v1",
+  "gpu_visibility": "CUDA_VISIBLE_DEVICES=4,5,6,7",
+  "physical_gpus": [4, 5, 6, 7],
+  "logical_gpus": [0, 1, 2, 3],
+  "repetitions": 3,
+  "aggregation": "median",
+  "commands": [
+    ".venv/bin/python -m pytest -q -m gpu tests/test_sim_api_gpu.py tests/test_dlmix_host_path.py tests/test_ulmix_architecture.py tests/test_runsim.py",
+    ".venv/bin/python -m aerial_lls.test.runRegression --level 3 --channel all --mode gentv --workers 4 --gpu-ids auto --execution fast --precision fp64 --noise-backend threefry --workdir /tmp/aerial_lls-arch-level3",
+    ".venv/bin/python -m aerial_lls.regression.applications.run_perfsim --help"
+  ],
+  "required_metrics": [
+    "resolve_seconds",
+    "preparation_seconds",
+    "first_run_seconds",
+    "steady_state_seconds",
+    "observer_seconds",
+    "total_seconds",
+    "peak_allocated_bytes",
+    "peak_reserved_bytes",
+    "explicit_synchronization_count",
+    "graph_capture_count"
+  ]
+}

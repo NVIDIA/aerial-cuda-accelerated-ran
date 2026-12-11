@@ -393,7 +393,6 @@ fapi_handler::fapi_handler(test_mac_configs* configs, launch_pattern* lp, ch8_co
     sched_info_ring = nv_ipc_ring_open(RING_TYPE_APP_INTERNAL, "scheduler", 256, sizeof(sched_info_t));
 
     ss_tick.store({.u32 = SFN_SLOT_INVALID});
-    ts_tick = 0;
     ss_fapi_last.u32 = 0;
 
     if ((schedule_time = stat_log_open("MAC_SCHED", STAT_MODE_COUNTER, 2000)) != NULL)
@@ -901,7 +900,7 @@ int fapi_handler::schedule_cell_update(uint64_t slot_counter)
                 get_cubb_root_path(top_dir);
 
                 char sys_cmd[2048];
-                int offset = snprintf(sys_cmd, 1024, "cd %s/build/cuPHY-CP/cuphyoam && ", top_dir);
+                int offset = snprintf(sys_cmd, 1024, "cd '%s' && ", CUPHYOAM_PYTHON_DIR);
                 offset += snprintf(sys_cmd + offset, 1024, "python3 %s/cuPHY-CP/cuphyoam/examples/aerial_cell_param_net_update.py", top_dir);
                 offset += snprintf(sys_cmd + offset, 1024, " %d %s %4X", param.cell_id + 1, param.mac.c_str(), (param.pcp << 13) + param.vlan);
 
@@ -990,7 +989,9 @@ void fapi_handler::static_ul_dl_scheduler(uint32_t sfn, uint32_t slot, uint64_t 
     struct timespec ts_now;
     nvlog_gettime_rt(&ts_now);
 
-    int64_t handle_delay = ts_start.tv_sec * 1000000000LL + ts_start.tv_nsec - ts_tick;
+    // ACQUIRE: pairs with release store in scf_fapi_handler::scheduler_thread_func()
+    const int64_t ts_tick_ns = ts_tick_.load(std::memory_order_acquire);
+    int64_t handle_delay = ts_start.tv_sec * 1000000000LL + ts_start.tv_nsec - ts_tick_ns;
     int64_t mac_sched_time = (ts_now.tv_sec * 1000000000LL + ts_now.tv_nsec - ts_tick_tai) / 1000; // us
 
     if (schedule_time != NULL)
@@ -999,7 +1000,7 @@ void fapi_handler::static_ul_dl_scheduler(uint32_t sfn, uint32_t slot, uint64_t 
     }
 
     NVLOGI_FMT(TAG, "SFN {}.{} slot_counter={} fapi_count={} scheduled in {} us - SLOT.ind handle delay={} tai_diff={}",
-            sfn, slot, slot_counter, fapi_count, mac_sched_time, handle_delay, ts_tick_tai - ts_tick);
+            sfn, slot, slot_counter, fapi_count, mac_sched_time, handle_delay, ts_tick_tai - ts_tick_ns);
 
     // Print throughput statistic info every second (print after finishing scheduling, do not include throughput of this slot)
     if(slot_counter > 0 && slot_counter % SLOTS_PER_SECOND == 0)

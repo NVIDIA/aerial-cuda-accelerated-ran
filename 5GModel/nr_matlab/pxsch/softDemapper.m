@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -81,92 +81,74 @@ for s = 1 : nl
     
     pam = qam / 2; %number of bits in PAM constellations
     
-    x_est_vec = zeros(Nf_data*nSym_data, 1);
-    N0_vec = zeros(Nf_data*nSym_data, 1);
-    %compute LLRs:
-    for f = 1 : Nf_data
-        for t = 1 : nSym_data
-            
-            %extract estimated symbol and error variance:
-%             x_est = X_est(freqIdx(f),t, portIdx(s) + 8*scid_vect(s));
-            x_est = X_est(freqIdx(f),t, s + nl_offset);
-%             x_est = X_est(freqIdx(f),t, portIdx(s));
-%             N0 = Ree(portIdx(s),freqIdx(f));
-
-            % Undo pi/2-BPSK rotation
-            if qam == 1 
-                if mod(f-1, 2) == 1
-                    x_est = x_est * exp(-1j*3*pi/4);
-                else
-                    x_est = x_est * exp(-1j*pi/4);
-                end
-            end
-            
-            if TdiMode == 0
-                N0 = Ree(s + nl_offset, freqIdx(f),1);
-            elseif TdiMode == 1
-                sym_idx = symAll(t);
-                for idx_dmrsPos = 1:length(dmrsIdx)
-                    if sym_idx <= dmrsIdx{idx_dmrsPos}(end)
-                        break;
-                    end
-                end
-                N0 = Ree(s + nl_offset, freqIdx(f), idx_dmrsPos);
-            elseif TdiMode == 2
-                N0 = Ree(s + nl_offset, freqIdx(f),t);
-            
-            end
-            
-            if SimCtrl.useCuphySoftDemapper == 0
-                if qam == 1
-                    llr = real(x_est);
-                else
-                    %estimate real/imag pam llrs:
-                    llr_real = max_pam_LLR(real(x_est),N0,d,pam);
-                    llr_imag = max_pam_LLR(imag(x_est),N0,d,pam);
-                    %combine into qam llrs:
-                    llr_matlab = zeros(qam,1);
-                    for j = 1 : pam
-                        llr_matlab(2*(j-1) + 1) = llr_real(j);
-                        llr_matlab(2*(j-1) + 2) = llr_imag(j);
-                    end
-                    llr = llr_matlab;
-                end
-            elseif SimCtrl.useCuphySoftDemapper == 1
-                llr_cuphy = cuPhySoftDemapper(x_est, T, qam, N0);
-                llr = llr_cuphy;
-            elseif SimCtrl.useCuphySoftDemapper == 2 % Model for cuPHY simplified soft demapper
-                idx_sym = (f-1)*nSym_data + t;
-                x_est_vec(idx_sym,1) = x_est;
-                N0_vec(idx_sym,1) = N0;
-                if (f == Nf_data) && (t == nSym_data) % trigger the simplified soft demapper                
-                    fp_flag = SimCtrl.fp_flag_pusch_demapper;
-                    fp_flag_out_llr = SimCtrl.fp_flag_pusch_demapper_out_llr;
-                    llr_cuphy = cuPhySimplifiedSoftDemapper_Varray(x_est_vec, qam, N0_vec, fp_flag, fp_flag_out_llr);
-                    llr = llr_cuphy.value;
-                end
-            elseif SimCtrl.useCuphySoftDemapper == 3
-                % use ML to infer the LLR
-                llr = llrNetSoftDemapper(x_est, T, qam, N0);
-            end
-            
-            %embed into global llr:
-%             LLR(1 : qam, portIdx(s) + 8*scid_vect(s),freqIdx(f),t) = llr;
-            if SimCtrl.useCuphySoftDemapper == 2
-                if (f == Nf_data) && (t == nSym_data)
-                    % force NaN to 1
-                    llr(isnan(llr)) = 1;
-                    LLR(1 : qam, s, freqIdx,:) = permute(reshape(llr, [qam, nSym_data, Nf_data]),[1,3,2]);
-                end
-            else
-                % force NaN to 1
-                llr(isnan(llr)) = 1;
-                LLR(1 : qam, s, freqIdx(f),t) = llr;
-            end
-        end
+    % Gather all symbols in frequency-major order (all times for f=1,
+    % followed by all times for f=2), matching the original nested loops.
+    x_est_grid = X_est(freqIdx,1:nSym_data,s + nl_offset);
+    if qam == 1
+        rotations = repmat(exp(-1j*pi/4),Nf_data,1);
+        rotations(2:2:end) = exp(-1j*3*pi/4);
+        x_est_grid = x_est_grid .* rotations;
     end
+    x_est_vec = reshape(x_est_grid.',[],1);
+
+    if TdiMode == 0
+        N0_grid = repmat(reshape(Ree(s + nl_offset,freqIdx,1),Nf_data,1),1,nSym_data);
+    elseif TdiMode == 1
+        dmrsPosition = zeros(1,nSym_data);
+        dmrsEnds = cellfun(@(x) x(end),dmrsIdx);
+        for t = 1:nSym_data
+            position = find(symAll(t) <= dmrsEnds,1);
+            if isempty(position)
+                position = length(dmrsIdx);
+            end
+            dmrsPosition(t) = position;
+        end
+        N0_grid = reshape(Ree(s + nl_offset,freqIdx,dmrsPosition),Nf_data,nSym_data);
+    elseif TdiMode == 2
+        N0_grid = reshape(Ree(s + nl_offset,freqIdx,1:nSym_data),Nf_data,nSym_data);
+    else
+        error('TdiMode is not supported');
+    end
+    N0_vec = reshape(N0_grid.',[],1);
+
+    % Store each demapper result in the preallocated output. Avoid a second
+    % qam-by-RE interleaving buffer for every layer in this hot path.
+    if SimCtrl.useCuphySoftDemapper == 0
+        if qam == 1
+            LLR(1,s,freqIdx,:) = permute(reshape(real(x_est_vec), ...
+                [1,nSym_data,Nf_data]),[1,3,2]);
+        else
+            llr_real = max_pam_LLR(real(x_est_vec),N0_vec,d,pam);
+            llr_imag = max_pam_LLR(imag(x_est_vec),N0_vec,d,pam);
+            LLR(1:2:qam,s,freqIdx,:) = permute(reshape(llr_real, ...
+                [pam,nSym_data,Nf_data]),[1,3,2]);
+            LLR(2:2:qam,s,freqIdx,:) = permute(reshape(llr_imag, ...
+                [pam,nSym_data,Nf_data]),[1,3,2]);
+        end
+    elseif SimCtrl.useCuphySoftDemapper == 1
+        LLR(1:qam,s,freqIdx,:) = permute(reshape( ...
+            cuPhySoftDemapper(x_est_vec,T,qam,N0_vec), ...
+            [qam,nSym_data,Nf_data]),[1,3,2]);
+    elseif SimCtrl.useCuphySoftDemapper == 2
+        fp_flag = SimCtrl.fp_flag_pusch_demapper;
+        fp_flag_out_llr = SimCtrl.fp_flag_pusch_demapper_out_llr;
+        llr_cuphy = cuPhySimplifiedSoftDemapper_Varray(x_est_vec,qam,N0_vec,fp_flag,fp_flag_out_llr);
+        LLR(1:qam,s,freqIdx,:) = permute(reshape(llr_cuphy.value, ...
+            [qam,nSym_data,Nf_data]),[1,3,2]);
+    elseif SimCtrl.useCuphySoftDemapper == 3
+        for idx = 1:numel(x_est_vec)
+            freqOffset = ceil(idx / nSym_data);
+            symOffset = mod(idx - 1,nSym_data) + 1;
+            LLR(1:qam,s,freqIdx(freqOffset),symOffset) = ...
+                llrNetSoftDemapper(x_est_vec(idx),T,qam,N0_vec(idx));
+        end
+    else
+        error('useCuphySoftDemapper is not supported');
+    end
+
 end
 
+LLR(isnan(LLR)) = 1;
 LLR = real(LLR);
 
 freqIdx = 12*(startPrb - 1) + 1 : 12*(startPrb + nPrb - 1);

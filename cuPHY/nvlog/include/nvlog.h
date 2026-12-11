@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -50,6 +50,7 @@ extern "C" {
 #define NVLOG_TAG_BASE_FH_DRIVER 600         // aerial-fh-driver
 #define NVLOG_TAG_BASE_FH_GENERATOR 650      // fh_generator
 #define NVLOG_TAG_BASE_COMPRESSION 700       // compression_decompression
+#define NVLOG_TAG_BASE_ORAN 750              // cuPHY-CP/oran
 #define NVLOG_TAG_BASE_CUPHY_OAM 800         // cuphyoam
 #define NVLOG_TAG_BASE_CUPHY 900             // cuPHY
 #define NVLOG_TAG_BASE_TESTBENCH 1000        // test bench (currently phase-3)
@@ -169,7 +170,11 @@ static inline void nvlog_gettimeofday_string(char* ts_buf, int32_t buf_size)
     {
         // String style: 01:00:00.123456, size = 8 + 7 = 15
         size_t size = strftime(ts_buf, sizeof("00:00:00"), "%H:%M:%S", &ptm);
-        size += snprintf(ts_buf + size, 8, ".%06ld", tv.tv_usec);
+        const int usec_n = snprintf(ts_buf + size, 8, ".%06ld", tv.tv_usec);
+        if(usec_n > 0)
+        {
+            size += (size_t)usec_n;
+        }
     }
 }
 

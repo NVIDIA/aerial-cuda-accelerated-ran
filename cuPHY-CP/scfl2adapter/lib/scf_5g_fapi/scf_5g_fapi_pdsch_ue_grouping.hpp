@@ -27,6 +27,7 @@
 
 #include "scf_5g_fapi.h"
 #include "scf_5g_fapi_tags.hpp"
+#include "scf_5g_fapi_pdsch_enums.hpp"
 #include "slot_command/slot_command.hpp"
 
 namespace scf_5g_fapi
@@ -72,11 +73,11 @@ concept UeGroupingPolicy = requires(
  *
  * ## Matching criteria
  *
- * **RA-Type 1** (resource_alloc == 1):
- *   pdschStartSym, nPdschSym, startPrb (bwp_start + rb_start), nPrb (rb_size).
- *
  * **RA-Type 0** (resource_alloc == 0):
  *   pdschStartSym, nPdschSym, startPrb (bwp_start), full rbBitmap.
+ *
+ * **RA-Type 1** (resource_alloc == 1; also unknown wire values):
+ *   pdschStartSym, nPdschSym, startPrb (bwp_start + rb_start), nPrb (rb_size).
  *
  * ## New-group init
  *
@@ -84,7 +85,8 @@ concept UeGroupingPolicy = requires(
  *   derive nPrb and fill ra_type0_info[] using C++20 std::countr_zero; sets
  *   startPrb = bwp_start.
  *
- * **RA-Type 1**: nPrb = rb_size, startPrb = bwp_start + rb_start.
+ * **RA-Type 1** (and unknown wire values): nPrb = rb_size,
+ *   startPrb = bwp_start + rb_start.
  */
 struct DefaultUeGroupingPolicy
 {
@@ -102,18 +104,19 @@ struct DefaultUeGroupingPolicy
         const scf_fapi_pdsch_pdu_end_t& end,
         const scf_fapi_pdsch_pdu_t&     pdu) noexcept
     {
-        if (end.resource_alloc == 1u) { // RA-Type 1 — contiguous PRBs
+        if (static_cast<ResourceAllocType>(end.resource_alloc) == ResourceAllocType::Type0) { // bitmap-described
             return grp.pdschStartSym == end.start_sym_index
                 && grp.nPdschSym    == end.num_symbols
-                && grp.startPrb     == static_cast<uint16_t>(pdu.bwp.bwp_start + end.rb_start)
-                && grp.nPrb         == end.rb_size;
+                && grp.startPrb     == pdu.bwp.bwp_start
+                && std::memcmp(grp.rbBitmap, end.rb_bitmap,
+                               sizeof(std::uint8_t) * MAX_RBMASK_BYTE_SIZE) == 0;
         }
-        // RA-Type 0 — bitmap-described allocation
+        // Non-Type0 (incl. unknown wire values) defaults to RA-Type 1 matching —
+        // same fallback as init_new_group().
         return grp.pdschStartSym == end.start_sym_index
             && grp.nPdschSym    == end.num_symbols
-            && grp.startPrb     == pdu.bwp.bwp_start
-            && std::memcmp(grp.rbBitmap, end.rb_bitmap,
-                           sizeof(uint8_t) * MAX_RBMASK_BYTE_SIZE) == 0;
+            && grp.startPrb     == static_cast<std::uint16_t>(pdu.bwp.bwp_start + end.rb_start)
+            && grp.nPrb         == end.rb_size;
     }
 
     /**
@@ -134,12 +137,12 @@ struct DefaultUeGroupingPolicy
     {
         grp.resourceAlloc = end.resource_alloc;
 
-        if (grp.resourceAlloc == 0u) { // RA-Type 0
+        if (static_cast<ResourceAllocType>(grp.resourceAlloc) == ResourceAllocType::Type0) { // bitmap-described
             std::memcpy(grp.rbBitmap, end.rb_bitmap,
-                        sizeof(uint8_t) * MAX_RBMASK_BYTE_SIZE);
+                        sizeof(std::uint8_t) * MAX_RBMASK_BYTE_SIZE);
             compute_ra_type0_prb_allocation(params, grp, grp_idx);
             grp.startPrb = pdu.bwp.bwp_start;
-        } else {                        // RA-Type 1
+        } else { // Non-Type0 (incl. unknown wire values) defaults to RA-Type 1 init.
             grp.nPrb     = end.rb_size;
             grp.startPrb = static_cast<uint16_t>(pdu.bwp.bwp_start + end.rb_start);
         }

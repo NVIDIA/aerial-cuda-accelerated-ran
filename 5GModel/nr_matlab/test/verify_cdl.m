@@ -90,6 +90,10 @@ end
 % read CDL config parameters
 cdlCfg = h5read(tvFileName,'/cdlCfg');
 delayProfile = char(cdlCfg.delayProfile);
+if ismember(delayProfile, 'DE')
+    error('verify_cdl:UnsupportedProfile', ...
+        'CDL-D/E verification is not supported by this MATLAB script. Use verify_cdl.py instead.');
+end
 DelaySpread = double(cdlCfg.delaySpread);
 nCell = double(cdlCfg.nCell);
 nUe = double(cdlCfg.nUe);
@@ -476,8 +480,9 @@ for cellIdx = 1 : nCell
                             if(sigLenPerAnt > 0)
                                 temp_rxSigOut = filter(timeChan_ref, 1, temp_sigIn);
                                 temp_rxSigOut = temp_rxSigOut(N_padding+1:end);
-                                temp_rxSigOut = circshift(temp_rxSigOut, delay_samp); % add delay
-                                rxTimeIdx = sigLenPerAnt*(rxIdx-1)+batchSampleIdx;
+                                % Shift across the complete signal, preserving batch CIR ownership.
+                                rxSampleIdx = mod(batchSampleIdx - 1 + delay_samp, sigLenPerAnt) + 1;
+                                rxTimeIdx = sigLenPerAnt*(rxIdx-1)+rxSampleIdx;
                                 rxSigOut_ref(rxTimeIdx) = rxSigOut_ref(rxTimeIdx) + temp_rxSigOut;
                             end
                         end

@@ -17,6 +17,10 @@
 
 #include "tv_parser.hpp"
 #include "ru_emulator.hpp"
+#include "mlbf/mlbf_mi_tv.hpp"
+#include "mlbf/mlbf_mi_ingress.hpp"
+#include <bit>
+#include <limits>
 #include <set>
 #include <unordered_map>
 #include <cstdlib>
@@ -158,6 +162,66 @@ private:
     hid_t dtype_ = -1;
     std::unordered_map<std::string, size_t> off_;
 };
+// True when the compound dataset has a member called name. Walks the member names, so a missing
+// optional field prints no HDF5 error stack.
+[[nodiscard]] bool compound_has_member(const hdf5hpp::hdf5_dataset& dset, const char* name)
+{
+    const hdf5hpp::hdf5_datatype type(H5Dget_type(dset.id()));
+    const int                    num_members = H5Tget_nmembers(type.id());
+    for(int m = 0; m < num_members; ++m)
+    {
+        if(type.get_member_name(m) == name)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Cell values of a TV for the ST10 conversion, or nothing when the TV has no mu or numRxAnt. Older
+// TVs have no ul_gain_calibration; the layer power is then invalid.
+[[nodiscard]] std::optional<ulpi_st10_tv_inputs> read_ulpi_st10_cell_inputs(hdf5hpp::hdf5_file& hdf5file)
+{
+    hdf5hpp::hdf5_dataset dset = hdf5file.open_dataset("Cell_Config");
+    if(!compound_has_member(dset, "mu") || !compound_has_member(dset, "numRxAnt"))
+    {
+        return std::nullopt;
+    }
+    ulpi_st10_tv_inputs        inputs{};
+    const hdf5hpp::hdf5_dataset_elem cell = dset[0];
+    inputs.mu                       = cell["mu"].as<uint8_t>();
+    inputs.num_rx_ant               = cell["numRxAnt"].as<uint32_t>();
+    if(compound_has_member(dset, "ul_gain_calibration"))
+    {
+        inputs.ul_gain_calibration_db = cell["ul_gain_calibration"].as<float>();
+    }
+    return inputs;
+}
+
+// Expected PUSCH PRB-symbols from the PRB map, so overlapping PUSCH PDUs are not
+// double-counted against merged O-RAN UL C-plane sections. Non-mMIMO omits the flow
+// multiplier because cell_configs num_ul_flows is applied at the completion check;
+// mMIMO counts unique (sym, prb, flow) tuples via bitmask.
+[[nodiscard]] uint32_t count_unique_pusch_prbs(const tv_info& tv, const bool mmimo) noexcept
+{
+    uint32_t total_prbs = 0;
+    for (int sym = 0; sym < OFDM_SYMBOLS_PER_SLOT; ++sym)
+    {
+        for (int prb = 0; prb < MAX_NUM_PRBS_PER_SYMBOL; ++prb)
+        {
+            if (mmimo)
+            {
+                total_prbs += static_cast<uint32_t>(std::popcount(tv.prb_num_flow_map[sym][prb]));
+            }
+            else if (tv.prb_map[sym][prb])
+            {
+                ++total_prbs;
+            }
+        }
+    }
+    return total_prbs;
+}
+
 } // namespace
 
 /**
@@ -533,6 +597,21 @@ void RU_Emulator::load_pusch_tvs()
         read_cell_cfg_from_tv(hdf5file, ul_tv_info, pusch_object.tv_names[i]);
         uint8_t numFlows = load_num_antenna_from_nr_tv(hdf5file);
 
+        // ST10: the cell values that convert each PUSCH PDU's measurements.
+        std::optional<ulpi_st10_tv_inputs> st10_cell_inputs;
+        int                                st10_pdus_missing_values = 0;
+        if(ulpi_a_cfg_.enabled && ulpi_a_cfg_.st10_reports.any())
+        {
+            st10_cell_inputs = read_ulpi_st10_cell_inputs(hdf5file);
+            if(!st10_cell_inputs)
+            {
+                re_warn("ULPI-A: TV {} Cell_Config has no mu or numRxAnt; its ST10 reports carry the "
+                        "invalid value",
+                        pusch_object.tv_names[i].c_str());
+            }
+        }
+        const bool load_st10 = st10_cell_inputs.has_value();
+
         int count = 1;
         std::string pdu = "PDU";
         bool pusch_found = false;
@@ -569,7 +648,7 @@ void RU_Emulator::load_pusch_tvs()
                 ul_tv_info.expected_beam_ids = pdu_beam_info.expected_beam_ids;
             }
 
-            pdu_info pdu_info;
+            pdu_info pdu_info{};
             const uint16_t bwpStart = rec.get<uint16_t>("BWPStart");
             pdu_info.startSym = rec.get<uint8_t>("StartSymbolIndex");
             pdu_info.numSym = rec.get<uint8_t>("NrOfSymbols");
@@ -579,12 +658,69 @@ void RU_Emulator::load_pusch_tvs()
             pdu_info.tb_size = rec.get<uint32_t>("TBSize");
             pdu_info.dmrsPorts = rec.get<uint8_t>("dmrsPorts");
             pdu_info.scid = rec.get<uint8_t>("SCID");
+            // ULPI-A metadata (optional HDF5 fields; default 0 when absent).
+            if(ulpi_a_cfg_.enabled)
+            {
+                // The O-DU bases each layer's ST5 ueId on the UE's ordinal among the slot's PUSCH
+                // PDUs (ueId = (ordinal << L) | layer), not on the RNTI. pdu_infos holds this TV's
+                // PUSCH PDUs in TV order, the order in which the L2 sends them.
+                pdu_info.ue_index = static_cast<uint16_t>(ul_tv_info.pdu_infos.size());
+                if(rec.has("DmrsSymbPos"))
+                {
+                    pdu_info.dmrs_symbol_mask = static_cast<uint16_t>(rec.get<uint32_t>("DmrsSymbPos"));
+                }
+                // SCID (0/1 sequence selector) != ulDmrsScramblingId; do not substitute.
+                if(rec.has("ulDmrsScramblingId"))
+                {
+                    pdu_info.scrambling_id = rec.get<uint16_t>("ulDmrsScramblingId");
+                }
+                pdu_info.n_scid = pdu_info.scid;
+                if(rec.has("numDmrsCdmGrpsNoData"))
+                {
+                    pdu_info.cdm_groups_no_data = rec.get<uint8_t>("numDmrsCdmGrpsNoData");
+                }
+                if(rec.has("TransformPrecoding"))
+                {
+                    pdu_info.transform_precoding =
+                        ulpi_transform_precoding_flag(rec.get<uint8_t>("TransformPrecoding"));
+                }
+                if(rec.has("SectionId"))
+                {
+                    pdu_info.section_id = rec.get<uint16_t>("SectionId");
+                    pdu_info.section_id_present = true;
+                }
+                else if(rec.has("sectionId"))
+                {
+                    pdu_info.section_id = rec.get<uint16_t>("sectionId");
+                    pdu_info.section_id_present = true;
+                }
+                if(load_st10)
+                {
+                    // ST10 values of this UE, from the PDU's cuPHY measurements. pdu_record::get<>()
+                    // reads integers only, so the float fields are read through HDF5.
+                    ulpi_st10_tv_inputs              st10 = *st10_cell_inputs;
+                    const hdf5hpp::hdf5_dataset_elem fields = dset_PDU[0];
+                    const auto read_f32 = [&rec, &fields](const char* name) -> std::optional<float>
+                    {
+                        return rec.has(name) ? std::optional<float>{fields[name].as<float>()} : std::nullopt;
+                    };
+                    st10.timing_offset_us = read_f32("toEstMicroSec");
+                    st10.freq_offset_hz   = read_f32("cfoEstHz");
+                    st10.rsrp_db          = read_f32("rsrpdB");
+                    st10.num_layers       = static_cast<uint32_t>(std::popcount(pdu_info.dmrsPorts));
+                    if(!st10.timing_offset_us || !st10.freq_offset_hz || !st10.rsrp_db ||
+                       !st10.ul_gain_calibration_db)
+                    {
+                        ++st10_pdus_missing_values;
+                    }
+                    pdu_info.ulpi_st10 = ulpi_st10_values_from_tv(st10);
+                }
+            }
             ul_tv_info.tb_size += pdu_info.tb_size;
 
             if (opt_enable_mmimo)
             {
                 fill_ul_flow_indices(rec, pdu_info, pdu_beam_info.digBFInterfaces);
-                ul_tv_info.numPrb += pdu_info.numPrb * pdu_info.numSym * pdu_info.flow_indices.size();
             }
 
             static const bool pusch_selfcheck = (std::getenv("RU_PDU_SELFCHECK") != nullptr);
@@ -616,21 +752,7 @@ void RU_Emulator::load_pusch_tvs()
             auto iter = std::find_if(ul_tv_info.pdu_infos.begin(), ul_tv_info.pdu_infos.end(), found);
             if(iter == ul_tv_info.pdu_infos.end())
             {
-                ++ul_tv_info.numSections;
-                /* Currently the numPrb calculation is based on the assuption that the
-                 * symbol range and prb range are the same for each PDU. Need to revisit
-                 * this implementation once we have different test case.
-                 */
-
-                /* Taking out flow multiplier because a 4 antenna TV could be configured for 2
-                 * antennas on the FH if there is no traffic on other antennas. Adding the
-                 * cell_configs num_ul_flow multiplier at the completion check
-                 */
-
-                if (!opt_enable_mmimo)
-                {
-                    ul_tv_info.numPrb += pdu_info.numPrb * pdu_info.numSym; // * pdu_info.numFlows;}
-                }
+                ++ul_tv_info.num_sections;
             }
 
             if (!pdu_beam_info.expected_beam_ids.empty())
@@ -643,8 +765,150 @@ void RU_Emulator::load_pusch_tvs()
             ul_tv_info.pdu_infos.emplace_back(std::move(pdu_info));
             count++;
         }
+        generate_prb_map(ul_tv_info, ul_tv_info.pdu_infos);
+        const auto total_prbs = count_unique_pusch_prbs(ul_tv_info, opt_enable_mmimo != 0);
+        if (total_prbs > std::numeric_limits<uint16_t>::max())
+        {
+            do_throw(sb() << "ERROR PUSCH TV " << pusch_object.tv_names[i]
+                          << " expects " << total_prbs
+                          << " PRB-symbols per slot; ul_tv_info::numPrb holds at most 65535");
+        }
+        ul_tv_info.numPrb = static_cast<uint16_t>(total_prbs);
         ul_tv_info.numFlows = numFlows;
         load_ul_qams(hdf5file, pusch_object, ul_tv_info, cell_configs, opt_oam_cell_ctrl_cmd);
+
+        // Equalized IQ for ULPI-A: 5GModel X_ULPIA_input(_fp16) — same tensors cuPHY
+        // consumes as pTX_ULPIA. No separate X_eq_* TV family. When absent, handle_sect5
+        // falls back to antenna-domain X_tf_* slots.
+        if(ulpi_a_cfg_.enabled)
+        {
+            ul_tv_info.eq_slot_index = -1;
+
+            auto try_load_ulpia = [&](int fmt, const char* dset) -> bool
+            {
+                if(!hdf5file.is_valid_dataset(dset))
+                {
+                    return false;
+                }
+                hdf5hpp::hdf5_dataset meta = hdf5file.open_dataset(dset);
+                const auto dims = meta.get_dataspace().get_dimensions();
+                // MATLAB size(X_ULPIA)=(nSc,nSym,nLayers); hdf5_write_nv fliplr -> [nLayers,nSym,nSc].
+                if(dims.size() < 3 || dims[0] == 0 || dims[1] == 0 || dims[2] == 0 ||
+                   (dims[2] % 12U) != 0U)
+                {
+                    re_warn("ULPI-A: {} has unexpected dims; skipping", dset);
+                    return false;
+                }
+                const auto n_layers = static_cast<size_t>(dims[0]);
+                const auto n_sym    = static_cast<size_t>(dims[1]);
+                const auto n_prb    = static_cast<size_t>(dims[2] / 12U);
+                if(n_sym > SLOT_NUM_SYMS)
+                {
+                    re_warn("ULPI-A: {} nSym {} > SLOT_NUM_SYMS; skipping", dset, n_sym);
+                    return false;
+                }
+                Dataset d = std::move(load_tv_datasets_single(hdf5file, " ", dset));
+                auto& eq_slots = pusch_object.eq_slots[fmt];
+                while(eq_slots.size() <= static_cast<size_t>(i))
+                {
+                    eq_slots.emplace_back(0);
+                }
+                eq_slots[static_cast<size_t>(i)] =
+                    dataset_to_slot(std::move(d), n_layers, 0, n_sym, PRB_SIZE_16F, n_prb, 0);
+                return true;
+            };
+
+            // Pre-compressed equalized IQ, loaded exactly the way the antenna path loads
+            // X_tf_cSamples_bfp9/14: a flat uint8 blob already packed to the wire format.
+            // The emulator never compresses at TX, so without these the fp16 slot (48 B/PRB)
+            // would ship under a BFP9 header (28 B/PRB) and the O-DU would decompress
+            // misaligned payload. The blob carries no dimensions, so geometry comes from the
+            // fp16 twin, which is why this runs after try_load_ulpia succeeds.
+            auto try_load_ulpia_packed = [&](int fmt, const char* dset, size_t prb_size,
+                                           size_t n_layers, size_t n_sym, size_t n_prb) -> bool
+            {
+                if(!hdf5file.is_valid_dataset(dset))
+                {
+                    return false;
+                }
+                Dataset d = std::move(load_tv_datasets_single(hdf5file, " ", dset));
+                auto& eq_slots = pusch_object.eq_slots[fmt];
+                while(eq_slots.size() <= static_cast<size_t>(i))
+                {
+                    eq_slots.emplace_back(0);
+                }
+                eq_slots[static_cast<size_t>(i)] =
+                    dataset_to_slot(std::move(d), n_layers, 0, n_sym, prb_size, n_prb, 0);
+                return true;
+            };
+
+            // Load the pre-compressed equalized IQ, exactly as the antenna path loads
+            // X_tf_cSamples_bfp9/14: the emulator never compresses at TX, it ships the
+            // dataset bytes that already match the wire format. Loading only fp16 (48 B/PRB)
+            // while the C-plane advertises BFP9 (28 B/PRB) makes the O-DU decompress
+            // misaligned payload, which decodes to garbage and fails every TB CRC.
+            // fp16 is still loaded last as the uncompressed fallback.
+            const bool got_fp16  = try_load_ulpia(BFP_NO_COMPRESSION, "X_ULPIA_input_fp16");
+            bool got_bfp9  = false;
+            bool got_bfp14 = false;
+            if(got_fp16)
+            {
+                const Slot& eq16 = pusch_object.eq_slots[BFP_NO_COMPRESSION][static_cast<size_t>(i)];
+                const size_t n_layers = eq16.ptrs.size();
+                const size_t n_sym    = n_layers > 0 ? eq16.ptrs[0].size() : 0;
+                const size_t n_prb    = (n_layers > 0 && n_sym > 0) ? eq16.ptrs[0][0].size() : 0;
+                got_bfp9  = try_load_ulpia_packed(BFP_COMPRESSION_9_BITS,
+                                                "X_ULPIA_input_cSamples_bfp9", PRB_SIZE_9F,
+                                                n_layers, n_sym, n_prb);
+                got_bfp14 = try_load_ulpia_packed(BFP_COMPRESSION_14_BITS,
+                                                "X_ULPIA_input_cSamples_bfp14", PRB_SIZE_14F,
+                                                n_layers, n_sym, n_prb);
+            }
+            if(got_bfp9 || got_bfp14 || got_fp16)
+            {
+                ul_tv_info.eq_slot_index = i;
+                re_info("ULPI-A: loaded equalized IQ for TV {} (eq_slot_index={}) "
+                        "bfp9={} bfp14={} fp16={}",
+                        pusch_object.tv_names[i].c_str(), ul_tv_info.eq_slot_index,
+                        got_bfp9, got_bfp14, got_fp16);
+            }
+            else
+            {
+                re_warn("ULPI-A: TV {} has no X_ULPIA_input_* dataset; equalized U-Plane will "
+                        "fall back to antenna X_tf_*",
+                        pusch_object.tv_names[i].c_str());
+            }
+
+            // ST9: post-equalization SINR per layer and PRB, from the 1/Ree tensor that cuPHY takes
+            // as its ULPI-A input. MATLAB size (12, nLayers, nPrb, nDmrsPos) is written in reverse,
+            // so the HDF5 dims are [nDmrsPos][nPrb][nLayers][12], or [nPrb][nLayers][12] with one
+            // DMRS position (the writer drops a trailing singleton dimension).
+            static constexpr const char* kSt9SinrDataset = "Ree_inv_ULPIA_input";
+            if(ulpi_a_cfg_.sinr_reporting_enabled && hdf5file.is_valid_dataset(kSt9SinrDataset))
+            {
+                hdf5hpp::hdf5_dataset meta = hdf5file.open_dataset(kSt9SinrDataset);
+                const auto hdf5_dims = meta.get_dataspace().get_dimensions();
+                const std::vector<size_t> dims(hdf5_dims.begin(), hdf5_dims.end());
+                const Dataset d = load_tv_datasets_single(hdf5file, " ", kSt9SinrDataset);
+                std::vector<float> ree_inv(d.size / sizeof(float));
+                std::memcpy(ree_inv.data(), d.data.get(), ree_inv.size() * sizeof(float));
+                ul_tv_info.ulpi_st9_sinr = ulpi_st9_sinr_table::from_ree_inv(ree_inv, dims);
+            }
+            if(ulpi_a_cfg_.sinr_reporting_enabled && ul_tv_info.ulpi_st9_sinr.empty())
+            {
+                re_warn("ULPI-A: TV {} has no usable {} (float, [nDmrsPos][nPrb][nLayers][12] or "
+                        "[nPrb][nLayers][12]); ST9 is not sent for it",
+                        pusch_object.tv_names[i].c_str(), kSt9SinrDataset);
+            }
+
+            if(st10_pdus_missing_values > 0)
+            {
+                re_warn("ULPI-A: TV {}: {} PUSCH PDU(s) lack toEstMicroSec, cfoEstHz or rsrpdB, or the "
+                        "cell lacks ul_gain_calibration; those ST10 reports carry the invalid value",
+                        pusch_object.tv_names[i].c_str(), st10_pdus_missing_values);
+            }
+        }
+
         pusch_object.tv_info.emplace_back(ul_tv_info);
         hdf5file.close();
 
@@ -667,7 +931,7 @@ void RU_Emulator::load_prach_tvs()
         std::string pdu = "PDU";
         std::string ro_config = "RO_Config_";
         bool prach_found = false;
-        uint8_t numFlows = opt_enable_mmimo? 0 : load_num_antenna_from_nr_tv(hdf5file);
+        uint8_t numFlows = 0;
 
         while(1)
         {
@@ -717,6 +981,10 @@ void RU_Emulator::load_prach_tvs()
             {
                 get_ul_ports(pdu_pars, pdu_info);
                 numFlows = pdu_pars["digBFInterfaces"].as<uint16_t>();
+            }
+            else
+            {
+                numFlows = pdu_info.numFlows;
             }
 
             for(int i = 0; i < IQ_DATA_FMT_MAX; ++i)
@@ -942,7 +1210,7 @@ void RU_Emulator::load_pucch_tvs()
             auto iter = std::find_if(ul_tv_info.pdu_infos.begin(), ul_tv_info.pdu_infos.end(), found);
             if(iter == ul_tv_info.pdu_infos.end())
             {
-                ++ul_tv_info.numSections;
+                ++ul_tv_info.num_sections;
                 /* Currently the numPrb calculation is based on the assuption that the
                  * symbol range and prb range are the same for each PDU. Need to revisit
                  * this implementation once we have different test case.
@@ -1092,7 +1360,7 @@ void RU_Emulator::load_srs_tvs()
         std::string dataset_name;
         hdf5hpp::hdf5_file hdf5file = hdf5hpp::hdf5_file::open(srs_object.tv_names[i].c_str());
         read_cell_cfg_from_tv(hdf5file, ul_tv_info, srs_object.tv_names[i]);
-        uint8_t numFlows = load_num_antenna_from_nr_tv(hdf5file);
+        uint8_t numFlows = load_num_antenna_from_nr_tv_srs(hdf5file);
 
         int count = 1;
         std::string pdu = "PDU";
@@ -1180,7 +1448,7 @@ void RU_Emulator::load_srs_tvs()
                         auto iter = std::find_if(ul_tv_info.fss_pdu_infos[frame][slot].begin(), ul_tv_info.fss_pdu_infos[frame][slot].end(), found);
                         if(iter == ul_tv_info.fss_pdu_infos[frame][slot].end())
                         {
-                            ++ul_tv_info.numSections;
+                            ++ul_tv_info.num_sections;
                             /* Currently the numPrb calculation is based on the assuption that the
                              * symbol range and prb range are the same for each PDU. Need to revisit
                              * this implementation once we have different test case.
@@ -2651,6 +2919,11 @@ void RU_Emulator::generate_prb_map(struct tv_info &tv_info_, std::vector<pdu_inf
 void RU_Emulator::load_bfw_tvs(bool dirDL)
 {
     auto& tv_object = (dirDL) ? bfw_dl_object : bfw_ul_object;
+    const bool ml_mi = dirDL && opt_mlbfw;
+    if(ml_mi)
+    {
+        mlbf_mi_references_.resize(tv_object.tv_names.size());
+    }
     for(int i = 0; i < tv_object.tv_names.size(); ++i)
     {
         hdf5hpp::hdf5_file hdf5file = hdf5hpp::hdf5_file::open(tv_object.tv_names[i].c_str());
@@ -2784,13 +3057,126 @@ void RU_Emulator::load_bfw_tvs(bool dirDL)
                 }
             }
 #endif
+            if(ml_mi)
+            {
+                load_mlbf_mi_reference(hdf5file, dset_string, i,
+                    ru::mlbf::GroupIndex(tv_info.bfw_infos.size()), bfw_info);
+            }
             tv_info.bfw_infos.push_back(bfw_info);
         }
 
-        load_bfw_qams(hdf5file, tv_object);
+        if(!ml_mi)
+        {
+            load_bfw_qams(hdf5file, tv_object);
+        }
         tv_object.tv_info.emplace_back(tv_info);
         hdf5file.close();
     }
+    if(ml_mi)
+    {
+        setup_mlbf_mi_validators();
+    }
+}
+
+void RU_Emulator::load_mlbf_mi_reference(hdf5hpp::hdf5_file& file, const std::string& pdu_name,
+    std::size_t tv_index, ru::mlbf::GroupIndex group, const bfw_info& info)
+{
+    try
+    {
+#ifdef CUPHY_ENABLE_FLEXIBLE_BFW_PRB_GRPS
+        constexpr auto mapping = ru::mlbf::PrgMapping::flexible;
+#else
+        constexpr auto mapping = ru::mlbf::PrgMapping::fixed;
+#endif
+        auto reference = ru::mlbf::load_reference(file, pdu_name, group, mapping);
+        for(std::size_t slot = 0; slot < bfw_dl_object.launch_pattern.size(); ++slot)
+        {
+            for(int cell = 0; cell < opt_num_cells; ++cell)
+            {
+                if(info.portMask[cell][slot] != 0 &&
+                   static_cast<std::size_t>(__builtin_popcountll(info.portMask[cell][slot])) != reference.layers())
+                {
+                    throw std::runtime_error("MLBF MI PDSCH flow count does not match BFW layers");
+                }
+            }
+        }
+        re_cons("MLBF_MI_REFERENCE tv={} dataset=bfwMlUeGrp{} antennas={} ues={} layers={} prgs={} reference_mi={:.9f}",
+            bfw_dl_object.tv_names[tv_index], group.get(), reference.antennas(),
+            reference.ues(), reference.layers(), reference.prgs(), reference.mi());
+        mlbf_mi_references_[tv_index].push_back(std::move(reference));
+    }
+    catch(const std::exception& error)
+    {
+        do_throw("MLBF MI TV " + bfw_dl_object.tv_names[tv_index] + " " + pdu_name + ": " + error.what());
+    }
+}
+
+void RU_Emulator::setup_mlbf_mi_validators()
+{
+    for(int cell = 0; cell < opt_num_cells; ++cell)
+    {
+        ru::mlbf::Validator::Schedule schedule(bfw_dl_object.launch_pattern.size());
+        for(std::size_t slot = 0; slot < schedule.size(); ++slot)
+        {
+            const auto found = bfw_dl_object.launch_pattern[slot].find(cell);
+            if(found == bfw_dl_object.launch_pattern[slot].end())
+            {
+                continue;
+            }
+            const auto tv = found->second;
+            const auto& infos = bfw_dl_object.tv_info.at(tv).bfw_infos;
+            std::vector<ru::mlbf::GroupMapping> mappings;
+            mappings.reserve(infos.size());
+            for(std::size_t group = 0; group < infos.size(); ++group)
+            {
+                const auto& reference = mlbf_mi_references_.at(tv).at(group);
+                const ru::mlbf::GroupMapping mapping{
+                    .flows = infos[group].portMask[cell][slot], .layers = reference.layers(),
+                    .start_prb = infos[group].rbStart, .prbs = infos[group].rbSize};
+                if(!ru::mlbf::valid_group_mapping(mapping, mappings))
+                {
+                    do_throw("MLBF MI scheduled group has missing/mismatched PDSCH flows or overlapping PRB allocations");
+                }
+                mappings.push_back(mapping);
+                schedule[slot].push_back(&reference);
+            }
+        }
+        mlbf_mi_validators_[cell] = std::make_unique<ru::mlbf::BackgroundValidator>(
+            ru::mlbf::RadioCycleSlots(ORAN_MAX_FRAME_ID * ORAN_MAX_SUBFRAME_ID * (max_slot_id + 1)),
+            std::move(schedule),
+            [this, cell, initialized = false, counts = std::array<uint64_t,
+                ru::mlbf::ERROR_COUNT>{}](const ru::mlbf::ScoringEvent& event) mutable {
+                if(!initialized)
+                {
+                    nvlog_fmtlog_thread_init("ru_mlbf_mi");
+                    initialized = true;
+                }
+                if(!event.result)
+                {
+                    auto& count = counts[static_cast<std::size_t>(event.result.error())];
+                    ++count;
+                    if(count <= 8 || (count & (count - 1)) == 0)
+                    {
+                        re_warn("MLBF MI scoring failed: cell={} slot={} pattern_slot={} group={} layer={} prg={} reason={} count={}",
+                            cell, event.location.slot.get(), event.location.pattern_slot.get(), event.location.group.get(),
+                            event.location.layer.get(), event.location.first_prg.get(), ru::mlbf::error_name(event.result.error()), count);
+                    }
+                }
+                else if(*event.result == ru::mlbf::Result::good_slot)
+                {
+                    ++bfw_dl_object.good_slot_counters[cell];
+                    ++bfw_dl_object.throughput_slot_counters[cell];
+                    ++bfw_dl_object.total_slot_counters[cell];
+                }
+                else if(*event.result == ru::mlbf::Result::bad_slot)
+                {
+                    ++bfw_dl_object.error_slot_counters[cell];
+                    ++bfw_dl_object.total_slot_counters[cell];
+                }
+            });
+    }
+    re_cons("MLBF_MI_CONFIG version=1 cells={} reference=uncompressed dataset=bfwMlUeGrp criterion=loss_pct_le_1 noise=1 power=unit_per_prg scoring=background queue_capacity={}",
+        opt_num_cells, ru::mlbf::BackgroundValidator::QUEUE_CAPACITY);
 }
 
 Slot dataset_to_slot(Dataset d, size_t num_ante, size_t start_symbol, size_t num_symbols, size_t prb_sz, size_t tv_prbs_per_symbol, size_t start_prb)
@@ -2993,7 +3379,8 @@ int load_num_antenna_from_nr_tv_zp_csi_rs(hdf5hpp::hdf5_file& hdf5file)
 
 int load_num_antenna_from_nr_prach_tv(hdf5hpp::hdf5_file& hdf5file, std::string dset)
 {
-    hdf5hpp::hdf5_dataset ds = hdf5file.open_dataset(dset.c_str());
+    const std::string fp16Dset = dset + "_fp16";
+    hdf5hpp::hdf5_dataset ds = hdf5file.open_dataset(fp16Dset.c_str());
 
     if(ds.get_dataspace().get_dimensions().size() < 2)
     {

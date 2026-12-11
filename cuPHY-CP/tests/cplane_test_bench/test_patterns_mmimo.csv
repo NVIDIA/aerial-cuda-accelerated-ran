@@ -1,12 +1,17 @@
 # C-Plane Test Bench - mMIMO Test Patterns
-# Format: pattern_num (one per line, commas optional)
-# Lines starting with # are comments and will be ignored
+# Format: bench-scaled F08 string (one per line)
+#   F08_1C_<pattern>[_BFP9|_MODCOMP]_1P
+# Parsed by parse_test_config_params.sh with host CG1_CG1. The runner overlays
+# --dlc-tb=1, --num-cells=1, --max_cells 1 and drops --num-slots. Compression
+# comes from the string (MODCOMP vs BFP9), not a hardcoded -o 4.
+# Pattern 79 has both compressions: BFP9 is the standalone CSI-RS remask gate
+# (CICD F08_3C_79_BFP9_*). Lines starting with # are ignored.
 
-# mMIMO patterns
-79
-69
-69b
-89
-87
-81c
-81d
+F08_1C_79_MODCOMP_1P
+F08_1C_79_BFP9_1P
+F08_1C_69_MODCOMP_1P
+F08_1C_69b_MODCOMP_1P
+F08_1C_89_MODCOMP_1P
+F08_1C_87_MODCOMP_1P
+F08_1C_81c_MODCOMP_1P
+F08_1C_81d_MODCOMP_1P

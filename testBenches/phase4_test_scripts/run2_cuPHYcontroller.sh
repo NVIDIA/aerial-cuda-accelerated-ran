@@ -48,6 +48,7 @@ show_usage() {
   echo "run the cuPHY controller on the DU side, with options to enable nsys profiling or memory tracing."
   echo
   echo "Options:"
+  echo "  --mig-profile 1g.16gb            Run on one MIG instance of this profile; this script creates and removes it"
   echo "  --build_dir <build-directory>    Specify the build directory to use."
   echo "  --config_dir <path>              Specify the path to the directory containing config files. (default: "\$cuBB_SDK")"
   echo "                                   the testBenches scripts will modify configuration files and write output files to this location"
@@ -90,10 +91,16 @@ NSYS_EXEC=nsys # will be overwritten if the user specifies the --nsys_exec <path
 NSYS_TRACE_TYPE="cuda" # will be overwritten if the user specifies the --nsys_trace <nsys -t options> option
 GDB_SCRIPT=""
 TIMEOUT=0
+MIG_PROFILE=""
 
 #parse input
 while [[ $# -gt 0 ]]; do
     case $1 in
+        --mig-profile)
+          [[ "${2:-}" == "1g.16gb" ]] || { echo "Unsupported MIG profile" >&2; exit 1; }
+          MIG_PROFILE="$2"
+          shift 2
+          ;;
         --build_dir=*)
           BUILD_DIR="${1#*=}"
           shift
@@ -301,6 +308,9 @@ if [[ ! -v TEST_CONFIG_DONE ]]; then
     exit 1
 fi
 
+source "$SCRIPT_DIR/select_du_gpu.sh"
+select_du_gpu || exit 1
+
 #-------------------------------------------------------------------------------------------------------
 #verify if setup1_DU.sh has been run before running cuPHY-controller
 for ((p=0; p<${NUM_PORTS:-1}; p++)); do
@@ -320,6 +330,10 @@ for ((p=0; p<${NUM_PORTS:-1}; p++)); do
 done
 
 #----------------------------------------------------------------------------------
+# YAML GPU index is the nvidia-smi ordinal. Keep PCI bus order for the MPS
+# daemon started below and for cuphycontroller (sudo -E).
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+
 if [ "$NSYS_ENABLED" = true ]; then
   # number of time slot from test_config_summary.sh
   #issue a warning for large number of time slots when nsys profiling enabled
@@ -339,12 +353,55 @@ restart_mps() {
     # Stop existing MPS
     stop_mps
 
-    # Start MPS
+    # Start MPS on the same PCI-bus ordinals the YAML index uses.
+    # select_du_gpu exports CUDA_DEVICE_ORDER; set it again so a restarted
+    # daemon cannot come up under CUDA's FASTEST_FIRST default.
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID
     export CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps
     export CUDA_MPS_LOG_DIRECTORY=/var/log/nvidia-mps
     sudo -E nvidia-cuda-mps-control -d
     sudo -E echo start_server -uid 0 | sudo -E nvidia-cuda-mps-control
 }
+#----------------------------------------------------------------------------------
+# The DU's GPU must be whole before any test starts. A MIG test then runs on one
+# instance that this script creates and removes (see du_mig.sh).
+source "$SCRIPT_DIR/du_mig.sh"
+
+run2_mig_exit() {
+    local rc=$?
+    trap - EXIT
+    stop_mps
+    du_mig_leave || { [[ $rc -eq 0 ]] && rc=1; }
+    exit "$rc"
+}
+
+# Refuse an unsupported MIG request before anything touches MPS or the GPU.
+# test_config.sh sized the controller for one MIG profile, or for the whole GPU;
+# a launch with a different --mig-profile would run with the wrong sizing.
+if [[ "${TEST_MIG_PROFILE:-}" != "$MIG_PROFILE" ]]; then
+    echo "Error: test_config.sh sized this test for MIG profile '${TEST_MIG_PROFILE:-none}'," \
+         "but run2 was given '${MIG_PROFILE:-none}'. Run both with the same --mig-profile." >&2
+    exit 1
+fi
+if [[ -n "$MIG_PROFILE" ]]; then
+    [[ "${CUPHY_HOST_TYPE:-}" == "_MGX1" ]] || {
+        echo "--mig-profile requires an MGX1 DU" >&2; exit 1;
+    }
+    # This script's exit trap would replace the monitors' trace_cleanup trap.
+    [[ "$PERF_TRACE_ENABLED" != true && "$BPFTRACE_ENABLED" != true ]] || {
+        echo "--mig-profile cannot be combined with --perf_trace or --bpftrace" >&2; exit 1;
+    }
+fi
+
+stop_mps
+du_mig_require_whole_gpu || exit 1
+
+if [[ -n "$MIG_PROFILE" ]]; then
+    trap run2_mig_exit EXIT
+    du_mig_enter "$MIG_PROFILE" "$CUPHY_YAML" "$L2A_YAML" "$TESTMAC_YAML" || exit 1
+    du_mig_publish || exit 1
+fi
+
 #----------------------------------------------------------------------------------
 GREEN_CONTEXTS_MODE=$(grep "^USE_GREEN_CONTEXT" "$TEST_CONFIG_FILE" | sed 's/.*="//;s/";*$//')
 if [ "$GREEN_CONTEXTS_MODE" = "1" ]; then

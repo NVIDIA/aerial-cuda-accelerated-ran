@@ -26,6 +26,7 @@ function mapping = hdf5_load_chEst_map(filename)
     %   mapping   - Structure with fields:
     %               .pdu_indices   - Array of PDU indices that have channel estimates
     %               .rntis         - Array of corresponding RNTI values
+    %               .chestBufIdx   - Array of 0-based SRS chest-buffer indices
     %               .hest_fields   - Cell array of IND*_Hest field names
     %               .startValidPrg - Array of starting valid PRG indices (for padding)
     %               .nValidPrg     - Array of number of valid PRGs (SRS estimated PRGs)
@@ -59,6 +60,7 @@ function mapping = hdf5_load_chEst_map(filename)
     % Initialize output arrays
     pdu_indices = [];
     rntis = [];
+    chestBufIdxs = [];
     valid_hest_fields = {};
     startValidPrgs = [];
     nValidPrgs = [];
@@ -92,9 +94,16 @@ function mapping = hdf5_load_chEst_map(filename)
                     if isfield(pdu_data, 'RNTI')
                         rnti = pdu_data.RNTI;
                         
-                        % Store mapping information
+                        % Store mapping information. Chest buffer is assigned
+                        % before a start-RNTI shift, so it can differ from RNTI-1.
                         pdu_indices(end+1) = ind_number;
                         rntis(end+1) = rnti;
+                        if isfield(pdu_data, 'srsChestBufferIndex')
+                            chestBuf = double(pdu_data.srsChestBufferIndex);
+                            chestBufIdxs(end+1) = chestBuf(1);
+                        else
+                            chestBufIdxs(end+1) = double(rnti) - 1;
+                        end
                         valid_hest_fields{end+1} = hest_field;
                         
                         % Compute startValidPrg and nValidPrg from PDU parameters
@@ -121,6 +130,7 @@ function mapping = hdf5_load_chEst_map(filename)
     mapping = struct();
     mapping.pdu_indices = pdu_indices;
     mapping.rntis = rntis;
+    mapping.chestBufIdx = chestBufIdxs;
     mapping.hest_fields = valid_hest_fields;
     mapping.startValidPrg = startValidPrgs;
     mapping.nValidPrg = nValidPrgs;

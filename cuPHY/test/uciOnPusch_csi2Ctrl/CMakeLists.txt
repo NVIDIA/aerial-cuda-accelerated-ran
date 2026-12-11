@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,6 +22,7 @@ target_compile_options(test_uciOnPusch_csi2Ctrl PRIVATE $<$<COMPILE_LANGUAGE:CUD
                        -lineinfo
                        >)
 add_test(NAME test_uciOnPusch_csi2Ctrl COMMAND test_uciOnPusch_csi2Ctrl)
+cuphy_label_gpu_tests(test_uciOnPusch_csi2Ctrl)
 
 #                        --keep
 

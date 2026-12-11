@@ -26,7 +26,7 @@
 //
 //   0               N               2N              3N              4N
 //   +---------------+---------------+---------------+---------------+
-//   | internal      | leaf          | SC            | fast-SSC      |
+//   | internal      | leaf          | list decoder  | SC decoder    |
 //   | node types    | types         | op list       | op list       |
 //   +---------------+---------------+---------------+---------------+
 //   |<----- treeTypesBytes(N) ----->|< opListBytes >|< opListBytes >|
@@ -36,10 +36,12 @@
 //             [2, N) and the N leaf types [N, 2N). Entries 0 and 1 are both
 //             unused -- index 1 is the root, whose type is never queried
 //             (the walk stops at stage n-1), and index 0 has no node at all
-//   [2N, 3N)  SC operation list, consumed by the list decoder. Prunes only
-//             uniform subtrees (all-frozen or all-info), i.e. simplified SC
-//   [3N, 4N)  fast-SSC operation list, consumed by the SC decoder. As above
-//             but REP and SPC subtrees stay fused as single entries
+//   [2N, 3N)  operation list for the LIST decoder: uniform subtrees
+//             (all-frozen or all-info) and REP subtrees are fused, SPC
+//             subtrees are traversed -- fusing those costs the list BLER
+//   [3N, 4N)  operation list for the SC decoder: as above, but SPC subtrees
+//             stay fused too, which is free for a decoder holding no
+//             candidates (fast-SSC)
 //
 // Both lists are emitted one byte per visited node in leaf order and are at
 // most N entries long, which is why one N-byte region each is always enough.

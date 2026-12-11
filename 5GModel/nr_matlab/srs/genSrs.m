@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -224,7 +224,6 @@ SrsParams = formatU32Struct(SrsParams);
 
 h5File  = H5F.create([tvDirName filesep TVname '.h5'], 'H5F_ACC_TRUNC', 'H5P_DEFAULT', 'H5P_DEFAULT');
 hdf5_write_nv(h5File, 'SrsParams', SrsParams);
-hdf5_write_nv(h5File, 'X_tf', single(Xtf));
 hdf5_write_nv(h5File, 'X_tf_fp16', complex(single(Xtf)),'fp16');
 H5F.close(h5File);
 

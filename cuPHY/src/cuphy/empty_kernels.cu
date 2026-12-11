@@ -316,6 +316,52 @@ __global__ void delay_kernel_us(uint32_t delay_us)
     };
 }
 
+// Copy pacing gap: a delay kernel that waits for gap_ns, so the next copy chunk
+// enqueued on the same stream starts gap_ns after the previous one completes.
+// Only thread 0 waits; __nanosleep keeps that thread from spinning on the
+// timer at full rate between checks.
+__global__ void copy_pacing_delay_kernel_ns(uint64_t gap_ns)
+{
+    if(threadIdx.x != 0)
+    {
+        return;
+    }
+    const uint64_t start_time = __globaltimer();
+    while((__globaltimer() - start_time) < gap_ns)
+    {
+        __nanosleep(500);
+    }
+}
+
+cuphyStatus_t CUPHYWINAPI internalCuphySetCopyPacingDelayKernelNodeParams(CUDA_KERNEL_NODE_PARAMS* pNodeParams, void** pKernelParams)
+{
+    if((pNodeParams == nullptr) || ((pKernelParams != nullptr) && (pKernelParams[0] == nullptr)))
+    {
+        return CUPHY_STATUS_INVALID_ARGUMENT;
+    }
+    MemtraceDisableScope md;
+    const cudaError_t e = cudaGetFuncBySymbol(&pNodeParams->func, reinterpret_cast<const void*>(copy_pacing_delay_kernel_ns));
+
+    pNodeParams->gridDimX       = 1;
+    pNodeParams->gridDimY       = 1;
+    pNodeParams->gridDimZ       = 1;
+    pNodeParams->blockDimX      = 32;
+    pNodeParams->blockDimY      = 1;
+    pNodeParams->blockDimZ      = 1;
+    pNodeParams->kernelParams   = pKernelParams;
+    pNodeParams->sharedMemBytes = 0;
+    pNodeParams->extra          = nullptr;
+    pNodeParams->kern           = nullptr;
+    pNodeParams->ctx            = nullptr;
+
+    if(cudaSuccess != e)
+    {
+        pNodeParams->func = nullptr;
+        return CUPHY_STATUS_INTERNAL_ERROR;
+    }
+    return CUPHY_STATUS_SUCCESS;
+}
+
 cuphyStatus_t CUPHYWINAPI internalCuphySetDelayKernelNodeParams(CUDA_KERNEL_NODE_PARAMS* pNodeParams, void** pKernelParams)
 {
 

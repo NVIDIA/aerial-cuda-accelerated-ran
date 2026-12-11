@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -39,6 +39,22 @@ void launchKernelsImpl(cudaStream_t                                             
                        gsl_lite::span<const cuphyPuschRxChEstLaunchCfgs_t>                launchCfgs,
                        std::uint32_t                                                 startChEstInstIdx = 0,
                        const CUDA_KERNEL_NODE_PARAMS cuphyPuschRxChEstLaunchCfg_t::* kernelDriver      = &cuphyPuschRxChEstLaunchCfg_t::kernelNodeParamsDriver);
+
+/**
+ * Launch the full-slot primary kernels, starting from the same launch index as graph mode.
+ *
+ * Algorithms that use the fused pre-kernel work list start at the full-slot pre launch selected
+ * during setup: the ordinary launch, or the remainder after a sub-slot launch. Their later launch
+ * indices carry no primary kernel. Other algorithms launch every time instance.
+ * @param[in] stream Stream to use for launching the kernels
+ * @param[in] launchCfgs launch configs, non-owning view
+ * @param[in] chEstAlgo configured channel-estimation algorithm
+ * @param[in] fullSlotPreLaunchIdx full-slot fused pre launch index selected during setup
+ */
+void launchFullSlotKernelsImpl(cudaStream_t                                   stream,
+                               gsl_lite::span<const cuphyPuschRxChEstLaunchCfgs_t> launchCfgs,
+                               cuphyPuschChEstAlgoType_t                      chEstAlgo,
+                               std::uint32_t                                  fullSlotPreLaunchIdx);
 
 /**
  * @brief Launch kernels from launchCfgs[0]. I.e. slot 0 only.

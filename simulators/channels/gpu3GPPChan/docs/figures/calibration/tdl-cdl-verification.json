@@ -1,0 +1,968 @@
+{
+  "status": "PASS",
+  "run_counts": {
+    "TDL runs": {
+      "total": 21,
+      "passed": 21,
+      "failed": 0
+    },
+    "CDL runs": {
+      "total": 19,
+      "passed": 19,
+      "failed": 0
+    },
+    "Verify": {
+      "total": 109,
+      "passed": 109,
+      "failed": 0
+    }
+  },
+  "focused_pytest": {
+    "passed": 113,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "seconds": 84.365
+  },
+  "summary": [
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "h5_comparisons": 37,
+      "maximum_absolute_error": 2.51989e-06,
+      "limit": 0.002
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "h5_comparisons": 18,
+      "maximum_absolute_error": 0.002953896,
+      "limit": 0.015
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "h5_comparisons": 28,
+      "maximum_absolute_error": 1.917929e-06,
+      "limit": 0.002
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "h5_comparisons": 18,
+      "maximum_absolute_error": 0.002612101,
+      "limit": 0.015
+    }
+  ],
+  "h5_comparisons": [
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_4x4_A30_dopp5_cfo200_runMode0_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.236e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_4x4_A30_dopp10_cfo200_runMode0_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.37797e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_4x4_A30_dopp5_cfo200_runMode1_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.656362e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_4x4_A30_dopp10_cfo200_runMode1_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.37797e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_2cell1Ue_2x2_A30_dopp5_cfo200_runMode1_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.581423e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_2cell1Ue_2x2_A30_dopp10_cfo200_runMode1_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.172273e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_2cell2Ue_4x4_A30_dopp5_cfo200_runMode0_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.599583e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_2cell2Ue_4x4_A30_dopp10_cfo200_runMode0_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.917929e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 9.339624e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 9.990159e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 1.08404e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 8.713788e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 9.51706e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 8.560879e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 8.629978e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 7.798625e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 9.01217e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.041756e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 1.033887e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 1.0537e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_A10_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 7.971183e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_A10_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 7.253131e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_A10_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 7.216593e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D10_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 9.127149e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D10_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 7.719114e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D10_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 8.54768e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_8x8_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 2.069241e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_8x8_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 2.51989e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_8x8_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 2.221231e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K-10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.168452e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K-10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 1.398606e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K-10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 1.074289e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K-10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.239839e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K-10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 1.482785e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K-10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 1.39865e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K-10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 0.001963301,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K-10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 0.002061784,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K-10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 0.001774916,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K-10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 0.001625904,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K-10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 0.001656443,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K-10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 0.001871232,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.028955e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K0_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 1.103171e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K0_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 1.045504e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 8.971019e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K0_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 1.006009e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K0_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 1.009391e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 0.002647512,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K0_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 0.002406178,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K0_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 0.002297291,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 0.001713167,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K0_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 0.001785637,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K0_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 0.00157688,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.063648e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 1.00306e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 1.015442e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.109483e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 1.172504e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 1.354041e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 0.002282399,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 0.002125776,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_D30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 0.002953896,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 0.002197229,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 0.002152107,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_D30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 0.002327302,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K-10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.123556e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K-10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 1.075222e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K-10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 1.048293e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K-10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.353363e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K-10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 1.439915e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K-10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 1.426889e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K-10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 0.002154551,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K-10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 0.001999957,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K-10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 0.00162038,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K-10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 0.001748294,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K-10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 0.001914608,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K-10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 0.002122487,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 9.928647e-07,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K0_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 1.039575e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K0_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 1.103811e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.092304e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K0_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 1.333698e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K0_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 1.23141e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 0.001666685,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K0_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 0.002459145,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K0_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 0.002081679,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K0_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 0.001871024,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K0_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 0.001678868,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K0_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 0.002612101,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.286308e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 1.232052e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 32,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_full_K10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 1.35151e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 1.345536e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 1.331444e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 32,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_K10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 1.366534e-06,
+      "threshold": 0.002,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 0.002201505,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 0.00224116,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "TDL",
+      "precision": 16,
+      "file": "tdlChan_1cell1Ue_2x2_E30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_full_K10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 0.002829199,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K10_TTI0.h5",
+      "tti": 0,
+      "max_absolute_error": 0.002184793,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K10_TTI2.h5",
+      "tti": 2,
+      "max_absolute_error": 0.00251491,
+      "threshold": 0.015,
+      "status": "PASS"
+    },
+    {
+      "channel": "CDL",
+      "precision": 16,
+      "file": "cdlChan_1cell1Ue_2x2_E30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP16_swap0_K10_TTI3.h5",
+      "tti": 3,
+      "max_absolute_error": 0.002516709,
+      "threshold": 0.015,
+      "status": "PASS"
+    }
+  ]
+}

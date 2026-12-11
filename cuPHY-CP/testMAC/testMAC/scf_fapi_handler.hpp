@@ -21,11 +21,17 @@
 #include <thread>
 #include <memory>
 #include <vector>
+#include <condition_variable>
+#include <array>
+#include <cstdint>
+#include <mutex>
 
 #include "scf_5g_fapi.h"
 
 #include "fapi_handler.hpp"
 #include "scf_5g_fapi_msg_helpers.hpp"
+
+struct GpuTbCopy;
 
 // Schedule item structure for each FAPI message.
 typedef struct {
@@ -123,6 +129,8 @@ protected:
     int build_slot_fapi_request(int cell_id, sfn_slot_t ss, fapi_group_t group_id, nv::phy_mac_msg_desc& msg_desc);
 
     int send_slot_response(int cell_id, sfn_slot_t& ss);
+    [[nodiscard]] int build_slot_response(int cell_id, sfn_slot_t ss, nv::phy_mac_msg_desc& msg_desc);
+    void prebuild_slot_responses(sfn_slot_t ss);
 
     void validate_indication_timing(int cell_id, uint64_t handle_start_time, int sfn, int slot, int deadline_ns, timing_t& summary_timing, timing_t& thrputs_timing);
 
@@ -178,6 +186,75 @@ protected:
     int64_t tx_data_stop_ns_ = -1;
     int64_t ul_tti_start_ns_ = -1;
     int64_t ul_tti_stop_ns_ = -1;
+
+private:
+    /**
+     * Queue Mode-B @c commit_slot for @p slot on mac_tb_h2d.
+     * @param[in] slot Slot whose ring to launch.
+     * @param[in] t0   SLOT.ind timestamp for Mode B target/deadline.
+     */
+    void gpu_tb_copy_enqueue(uint16_t slot, int64_t t0);
+
+    /** mac_tb_h2d worker: waits for jobs and calls @c GpuTbCopy::commit_slot. */
+    void gpu_tb_copy_thread_func();
+
+    /** Stop mac_tb_h2d, drain the queue, and join the worker thread. */
+    void stop_gpu_tb_copy_worker();
+
+    // Written on fapi_builder (stage); Mode A commit on builder; Mode B commit on
+    // mac_tb_h2d. Read on mac_sched (query → send gate).
+    std::unique_ptr<GpuTbCopy> gpu_tb_copy_;
+    // Per-slot H2D-ready gate sampled in schedule_fapi_reqs(ts_offset>=0); mac_sched only.
+    bool gpu_tx_data_ok_ = true;
+    // Builder: skip commit/enqueue after wait_idle fail; still post fapi_sched_ready.
+    bool gpu_tb_skip_publish_{false};
+
+    struct GpuTbCopyJob final
+    {
+        uint16_t slot{}; //!< Slot index for @c commit_slot
+        int64_t  t0{};   //!< SLOT.ind timestamp (ns)
+    };
+    /** Fixed FIFO for mac_tb_h2d jobs. No heap; full drop is fail-closed (no event → send gate blocks). */
+    struct GpuTbCopyJobRing final
+    {
+        static constexpr std::size_t CAPACITY =
+            static_cast<std::size_t>(FAPI_SCHED_BUFFER_SIZE);
+        static_assert((CAPACITY & (CAPACITY - 1U)) == 0U,
+                      "GpuTbCopyJobRing capacity must be a power of two");
+
+        [[nodiscard]] bool empty() const noexcept { return size_ == 0U; }
+
+        [[nodiscard]] bool try_push(GpuTbCopyJob job) noexcept
+        {
+            if(size_ == CAPACITY)
+            {
+                return false;
+            }
+            buf_[tail_] = job;
+            tail_       = (tail_ + 1U) & (CAPACITY - 1U);
+            ++size_;
+            return true;
+        }
+
+        [[nodiscard]] GpuTbCopyJob pop() noexcept
+        {
+            const GpuTbCopyJob job = buf_[head_];
+            head_                  = (head_ + 1U) & (CAPACITY - 1U);
+            --size_;
+            return job;
+        }
+
+    private:
+        std::array<GpuTbCopyJob, CAPACITY> buf_{};
+        std::size_t                         head_{};
+        std::size_t                         tail_{};
+        std::size_t                         size_{};
+    };
+    std::mutex                   gpu_tb_copy_mu_;
+    std::condition_variable      gpu_tb_copy_cv_;
+    GpuTbCopyJobRing             gpu_tb_copy_jobs_;
+    bool                         gpu_tb_copy_stop_{false};
+    std::thread                  gpu_tb_copy_thread_;
 };
 
 #endif /* _SCF_FAPI_HANDLER_HPP_ */

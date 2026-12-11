@@ -60,7 +60,7 @@ struct Params {
     std::vector<float>     ueAntSpacingConst;      //!< UE antenna spacing (wavelengths), 4 elements {dg_H, dg_V, d_H, d_V}.
     std::vector<float>     ueAntPolarAnglesConst;  //!< UE polarization angles in degrees, P entries (typically 2).
     int                    ueAntPatternConst;      //!< UE element pattern id.
-    std::vector<float>     vDirectionConst;        //!< UE velocity direction {azimuth, zenith} in degrees, 2 elements.
+    std::vector<float>     vDirectionConst;        //!< UE velocity direction {zenith, azimuth} in degrees, 2 elements.
 
     int nPrbsPerGrpConst;                   //!< PRBs per PRB-group (RBG). Must be > 0.
     int nPrbGrpsConst;                      //!< Number of PRB-groups. Must be > 0.

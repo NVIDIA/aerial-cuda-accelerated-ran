@@ -2219,11 +2219,11 @@ case 109 %%40 slot pattern: 64TR SRS + BFW + PDSCH/PUSCH on all slots (DDDSUUDDD
         nCell = 2;
         nSlot = 40;
         LP = [];
-        LP.Cell_Configs = {'TVnr_0609_gNB_FAPI_s24.h5','TVnr_0502_gNB_FAPI_s0.h5'};
+        LP.Cell_Configs = {'TVnr_0609_gNB_FAPI_s24.h5','TVnr_0482_gNB_FAPI_s0.h5'};
         LP = init_launchPattern(LP, nSlot, nCell);
-        LP.SCHED{1}.config{2}.channels = {'TVnr_0502_gNB_FAPI_s0.h5'};
-        LP.SCHED{7}.config{1}.channels = {'TVnr_0500_gNB_FAPI_s6.h5'};
-        LP.SCHED{8}.config{1}.channels = {'TVnr_0501_gNB_FAPI_s7.h5'};
+        LP.SCHED{1}.config{2}.channels = {'TVnr_0482_gNB_FAPI_s0.h5'};
+        LP.SCHED{7}.config{1}.channels = {'TVnr_0480_gNB_FAPI_s6.h5'};
+        LP.SCHED{8}.config{1}.channels = {'TVnr_0481_gNB_FAPI_s7.h5'};
         LP.SCHED{25}.config{1}.channels = {'TVnr_0609_gNB_FAPI_s24.h5'};
         LP.SCHED{35}.config{1}.channels = {'TVnr_0611_gNB_FAPI_s34.h5'};
     case 507 % bug 5098017
@@ -2475,7 +2475,7 @@ case 109 %%40 slot pattern: 64TR SRS + BFW + PDSCH/PUSCH on all slots (DDDSUUDDD
         LP.SCHED{22}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0341_gNB_FAPI_s1.h5'};
         LP.SCHED{23}.config{1}.channels = {'TVnr_0342_gNB_FAPI_s2.h5'};
         LP.SCHED{24}.config{1}.channels = {'TVnr_9279_gNB_FAPI_s0.h5'};
-        LP.SCHED{25}.config{1}.channels = {'TVnr_9279_gNB_FAPI_s0.h5','TVnr_0744_gNB_FAPI_s4.h5'};
+        LP.SCHED{25}.config{1}.channels = {'TVnr_9821_gNB_FAPI_s0.h5','TVnr_0744_gNB_FAPI_s4.h5'};
         LP.SCHED{26}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0745_gNB_FAPI_s5.h5'};
         LP.SCHED{27}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0346_gNB_FAPI_s6.h5'};
         LP.SCHED{28}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0347_gNB_FAPI_s7.h5'};
@@ -2484,8 +2484,8 @@ case 109 %%40 slot pattern: 64TR SRS + BFW + PDSCH/PUSCH on all slots (DDDSUUDDD
         LP.SCHED{31}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0350_gNB_FAPI_s10.h5'};
         LP.SCHED{32}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0351_gNB_FAPI_s11.h5'};
         LP.SCHED{33}.config{1}.channels = {'TVnr_0352_gNB_FAPI_s12.h5'};
-        LP.SCHED{34}.config{1}.channels = {'TVnr_9279_gNB_FAPI_s0.h5'};
-        LP.SCHED{35}.config{1}.channels = {'TVnr_9279_gNB_FAPI_s0.h5','TVnr_0754_gNB_FAPI_s14.h5'};
+        LP.SCHED{34}.config{1}.channels = {'TVnr_9823_gNB_FAPI_s0.h5'};
+        LP.SCHED{35}.config{1}.channels = {'TVnr_9825_gNB_FAPI_s0.h5','TVnr_0754_gNB_FAPI_s14.h5'};
         LP.SCHED{36}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0755_gNB_FAPI_s15.h5'};
         LP.SCHED{37}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0356_gNB_FAPI_s16.h5'};
         LP.SCHED{38}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0357_gNB_FAPI_s17.h5'};
@@ -2504,7 +2504,7 @@ case 109 %%40 slot pattern: 64TR SRS + BFW + PDSCH/PUSCH on all slots (DDDSUUDDD
         LP.SCHED{22}.config{1}.channels = {'TVnr_9284_gNB_FAPI_s0.h5','TVnr_0361_gNB_FAPI_s1.h5'};
         LP.SCHED{23}.config{1}.channels = {                           'TVnr_0362_gNB_FAPI_s2.h5'};
         LP.SCHED{24}.config{1}.channels = {'TVnr_9283_gNB_FAPI_s0.h5'};
-        LP.SCHED{25}.config{1}.channels = {'TVnr_9283_gNB_FAPI_s0.h5','TVnr_0764_gNB_FAPI_s4.h5'};
+        LP.SCHED{25}.config{1}.channels = {'TVnr_9827_gNB_FAPI_s0.h5','TVnr_0764_gNB_FAPI_s4.h5'};
         LP.SCHED{26}.config{1}.channels = {'TVnr_9284_gNB_FAPI_s0.h5','TVnr_0765_gNB_FAPI_s5.h5'};
         LP.SCHED{27}.config{1}.channels = {'TVnr_9284_gNB_FAPI_s0.h5','TVnr_0366_gNB_FAPI_s6.h5'};
         LP.SCHED{28}.config{1}.channels = {'TVnr_9284_gNB_FAPI_s0.h5','TVnr_0367_gNB_FAPI_s7.h5'};
@@ -2513,8 +2513,8 @@ case 109 %%40 slot pattern: 64TR SRS + BFW + PDSCH/PUSCH on all slots (DDDSUUDDD
         LP.SCHED{31}.config{1}.channels = {'TVnr_9284_gNB_FAPI_s0.h5','TVnr_0370_gNB_FAPI_s10.h5'};
         LP.SCHED{32}.config{1}.channels = {'TVnr_9284_gNB_FAPI_s0.h5','TVnr_0371_gNB_FAPI_s11.h5'};
         LP.SCHED{33}.config{1}.channels = {                           'TVnr_0372_gNB_FAPI_s12.h5'};
-        LP.SCHED{34}.config{1}.channels = {'TVnr_9283_gNB_FAPI_s0.h5'};
-        LP.SCHED{35}.config{1}.channels = {'TVnr_9283_gNB_FAPI_s0.h5','TVnr_0774_gNB_FAPI_s14.h5'};
+        LP.SCHED{34}.config{1}.channels = {'TVnr_9829_gNB_FAPI_s0.h5'};
+        LP.SCHED{35}.config{1}.channels = {'TVnr_9831_gNB_FAPI_s0.h5','TVnr_0774_gNB_FAPI_s14.h5'};
         LP.SCHED{36}.config{1}.channels = {'TVnr_9284_gNB_FAPI_s0.h5','TVnr_0775_gNB_FAPI_s15.h5'};
         LP.SCHED{37}.config{1}.channels = {'TVnr_9284_gNB_FAPI_s0.h5','TVnr_0376_gNB_FAPI_s16.h5'};
         LP.SCHED{38}.config{1}.channels = {'TVnr_9284_gNB_FAPI_s0.h5','TVnr_0377_gNB_FAPI_s17.h5'};
@@ -2533,7 +2533,7 @@ case 109 %%40 slot pattern: 64TR SRS + BFW + PDSCH/PUSCH on all slots (DDDSUUDDD
         LP.SCHED{22}.config{1}.channels = {'TVnr_9286_gNB_FAPI_s0.h5','TVnr_0381_gNB_FAPI_s1.h5'};
         LP.SCHED{23}.config{1}.channels = {                           'TVnr_0382_gNB_FAPI_s2.h5'};
         LP.SCHED{24}.config{1}.channels = {'TVnr_9285_gNB_FAPI_s0.h5'};
-        LP.SCHED{25}.config{1}.channels = {'TVnr_9285_gNB_FAPI_s0.h5','TVnr_0784_gNB_FAPI_s4.h5'};
+        LP.SCHED{25}.config{1}.channels = {'TVnr_9833_gNB_FAPI_s0.h5','TVnr_0784_gNB_FAPI_s4.h5'};
         LP.SCHED{26}.config{1}.channels = {'TVnr_9286_gNB_FAPI_s0.h5','TVnr_0785_gNB_FAPI_s5.h5'};
         LP.SCHED{27}.config{1}.channels = {'TVnr_9286_gNB_FAPI_s0.h5','TVnr_0386_gNB_FAPI_s6.h5'};
         LP.SCHED{28}.config{1}.channels = {'TVnr_9286_gNB_FAPI_s0.h5','TVnr_0387_gNB_FAPI_s7.h5'};
@@ -2542,8 +2542,8 @@ case 109 %%40 slot pattern: 64TR SRS + BFW + PDSCH/PUSCH on all slots (DDDSUUDDD
         LP.SCHED{31}.config{1}.channels = {'TVnr_9286_gNB_FAPI_s0.h5','TVnr_0390_gNB_FAPI_s10.h5'};
         LP.SCHED{32}.config{1}.channels = {'TVnr_9286_gNB_FAPI_s0.h5','TVnr_0391_gNB_FAPI_s11.h5'};
         LP.SCHED{33}.config{1}.channels = {                           'TVnr_0392_gNB_FAPI_s12.h5'};
-        LP.SCHED{34}.config{1}.channels = {'TVnr_9285_gNB_FAPI_s0.h5'};
-        LP.SCHED{35}.config{1}.channels = {'TVnr_9285_gNB_FAPI_s0.h5','TVnr_0794_gNB_FAPI_s14.h5'};
+        LP.SCHED{34}.config{1}.channels = {'TVnr_9835_gNB_FAPI_s0.h5'};
+        LP.SCHED{35}.config{1}.channels = {'TVnr_9837_gNB_FAPI_s0.h5','TVnr_0794_gNB_FAPI_s14.h5'};
         LP.SCHED{36}.config{1}.channels = {'TVnr_9286_gNB_FAPI_s0.h5','TVnr_0795_gNB_FAPI_s15.h5'};
         LP.SCHED{37}.config{1}.channels = {'TVnr_9286_gNB_FAPI_s0.h5','TVnr_0396_gNB_FAPI_s16.h5'};
         LP.SCHED{38}.config{1}.channels = {'TVnr_9286_gNB_FAPI_s0.h5','TVnr_0397_gNB_FAPI_s17.h5'};
@@ -2562,7 +2562,7 @@ case 109 %%40 slot pattern: 64TR SRS + BFW + PDSCH/PUSCH on all slots (DDDSUUDDD
         LP.SCHED{22}.config{1}.channels = {'TVnr_9288_gNB_FAPI_s0.h5','TVnr_0401_gNB_FAPI_s1.h5'};
         LP.SCHED{23}.config{1}.channels = {                           'TVnr_0402_gNB_FAPI_s2.h5'};
         LP.SCHED{24}.config{1}.channels = {'TVnr_9287_gNB_FAPI_s0.h5'};
-        LP.SCHED{25}.config{1}.channels = {'TVnr_9287_gNB_FAPI_s0.h5','TVnr_0804_gNB_FAPI_s4.h5'};
+        LP.SCHED{25}.config{1}.channels = {'TVnr_9839_gNB_FAPI_s0.h5','TVnr_0804_gNB_FAPI_s4.h5'};
         LP.SCHED{26}.config{1}.channels = {'TVnr_9288_gNB_FAPI_s0.h5','TVnr_0805_gNB_FAPI_s5.h5'};
         LP.SCHED{27}.config{1}.channels = {'TVnr_9288_gNB_FAPI_s0.h5','TVnr_0406_gNB_FAPI_s6.h5'};
         LP.SCHED{28}.config{1}.channels = {'TVnr_9288_gNB_FAPI_s0.h5','TVnr_0407_gNB_FAPI_s7.h5'};
@@ -2571,8 +2571,8 @@ case 109 %%40 slot pattern: 64TR SRS + BFW + PDSCH/PUSCH on all slots (DDDSUUDDD
         LP.SCHED{31}.config{1}.channels = {'TVnr_9288_gNB_FAPI_s0.h5','TVnr_0410_gNB_FAPI_s10.h5'};
         LP.SCHED{32}.config{1}.channels = {'TVnr_9288_gNB_FAPI_s0.h5','TVnr_0411_gNB_FAPI_s11.h5'};
         LP.SCHED{33}.config{1}.channels = {                           'TVnr_0412_gNB_FAPI_s12.h5'};
-        LP.SCHED{34}.config{1}.channels = {'TVnr_9287_gNB_FAPI_s0.h5'};
-        LP.SCHED{35}.config{1}.channels = {'TVnr_9287_gNB_FAPI_s0.h5','TVnr_0814_gNB_FAPI_s14.h5'};
+        LP.SCHED{34}.config{1}.channels = {'TVnr_9841_gNB_FAPI_s0.h5'};
+        LP.SCHED{35}.config{1}.channels = {'TVnr_9843_gNB_FAPI_s0.h5','TVnr_0814_gNB_FAPI_s14.h5'};
         LP.SCHED{36}.config{1}.channels = {'TVnr_9288_gNB_FAPI_s0.h5','TVnr_0815_gNB_FAPI_s15.h5'};
         LP.SCHED{37}.config{1}.channels = {'TVnr_9288_gNB_FAPI_s0.h5','TVnr_0416_gNB_FAPI_s16.h5'};
         LP.SCHED{38}.config{1}.channels = {'TVnr_9288_gNB_FAPI_s0.h5','TVnr_0417_gNB_FAPI_s17.h5'};
@@ -3815,7 +3815,7 @@ case 109 %%40 slot pattern: 64TR SRS + BFW + PDSCH/PUSCH on all slots (DDDSUUDDD
         LP.SCHED{22}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0341_gNB_FAPI_s1.h5'};
         LP.SCHED{23}.config{1}.channels = {'TVnr_0342_gNB_FAPI_s2.h5'};
         LP.SCHED{24}.config{1}.channels = {'TVnr_9279_gNB_FAPI_s0.h5'};
-        LP.SCHED{25}.config{1}.channels = {'TVnr_9279_gNB_FAPI_s0.h5','TVnr_0744_gNB_FAPI_s4.h5'};
+        LP.SCHED{25}.config{1}.channels = {'TVnr_9821_gNB_FAPI_s0.h5','TVnr_0744_gNB_FAPI_s4.h5'};
         LP.SCHED{26}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0745_gNB_FAPI_s5.h5'};
         LP.SCHED{27}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_DLMIX_20736_gNB_FAPI_s6.h5'};
         LP.SCHED{28}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_DLMIX_20737_gNB_FAPI_s7.h5'};
@@ -3824,8 +3824,8 @@ case 109 %%40 slot pattern: 64TR SRS + BFW + PDSCH/PUSCH on all slots (DDDSUUDDD
         LP.SCHED{31}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0350_gNB_FAPI_s10.h5'};
         LP.SCHED{32}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0351_gNB_FAPI_s11.h5'};
         LP.SCHED{33}.config{1}.channels = {'TVnr_0352_gNB_FAPI_s12.h5'};
-        LP.SCHED{34}.config{1}.channels = {'TVnr_9279_gNB_FAPI_s0.h5'};
-        LP.SCHED{35}.config{1}.channels = {'TVnr_9279_gNB_FAPI_s0.h5','TVnr_0754_gNB_FAPI_s14.h5'};
+        LP.SCHED{34}.config{1}.channels = {'TVnr_9823_gNB_FAPI_s0.h5'};
+        LP.SCHED{35}.config{1}.channels = {'TVnr_9825_gNB_FAPI_s0.h5','TVnr_0754_gNB_FAPI_s14.h5'};
         LP.SCHED{36}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0755_gNB_FAPI_s15.h5'};
         LP.SCHED{37}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0356_gNB_FAPI_s16.h5'};
         LP.SCHED{38}.config{1}.channels = {'TVnr_9280_gNB_FAPI_s0.h5','TVnr_0357_gNB_FAPI_s17.h5'};

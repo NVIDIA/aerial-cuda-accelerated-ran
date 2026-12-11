@@ -49,10 +49,20 @@ void* exit_handler::exit_watchdog_thread_func(void* arg)
         NVLOGE_FMT(TAG, AERIAL_SYSTEM_API_EVENT, "sem_wait(&exit_watchdog_sem) failed: {}", std::strerror(errno));
     }
 
+    if (self->exit_watchdog_stop_requested_.load())
+    {
+        return nullptr;
+    }
+
     NVLOGC_FMT(TAG, "[exit_watchdog] thread received exiting notification, wait for {} seconds to force exit", EXIT_WATCHDOG_SLEEP_SEC);
 
     // Sleep several seconds to let main thread exit
     sleep(EXIT_WATCHDOG_SLEEP_SEC);
+
+    if (self->exit_watchdog_stop_requested_.load())
+    {
+        return nullptr;
+    }
 
     NVLOGC_FMT(TAG, "[exit_watchdog] thread closed FMT log after and force exit");
 
@@ -74,14 +84,36 @@ int exit_handler::start_exit_watchdog_thread(int cpu_id)
 {
     exit_watchdog_cpu_core = cpu_id;
 
+    // Discard a stop notification left queued when the previous watchdog was already sleeping.
+    while (sem_trywait(&exit_watchdog_sem) == 0) {}
+
+    exit_watchdog_stop_requested_.store(false);
+
     if (pthread_create(&exit_watchdog_thread, nullptr, exit_watchdog_thread_func, this) != 0) {
         NVLOGE_FMT(TAG, AERIAL_SYSTEM_API_EVENT, "pthread_create(&exit_watchdog_thread) failed: {}", std::strerror(errno));
         return -1;
     }
 
-    // Detach exit watchdog thread to avoid zombie thread
-    pthread_detach(exit_watchdog_thread);
     return 0;
+}
+
+void exit_handler::stop_exit_watchdog_thread()
+{
+    if (exit_watchdog_thread == 0)
+    {
+        return;
+    }
+
+    exit_watchdog_stop_requested_.store(true);
+    sem_post(&exit_watchdog_sem);
+
+    // The forced-exit path closes nvlog from the watchdog itself.
+    if (pthread_equal(pthread_self(), exit_watchdog_thread) == 0)
+    {
+        pthread_join(exit_watchdog_thread, nullptr);
+    }
+
+    exit_watchdog_thread = 0;
 }
 
 exit_handler::exit_handler()
@@ -97,6 +129,7 @@ exit_handler::exit_handler()
 exit_handler::~exit_handler()
 {
     exit_handler_flag=L1_RUNNING;
+    stop_exit_watchdog_thread();
 
     // Destroy exit watchdog semaphore
     if (sem_destroy(&exit_watchdog_sem) != 0) {
@@ -113,6 +146,11 @@ void exit_handler::set_exit_handler_flag(l1_state val)
         // Post the semaphore to wake up the exit watchdog thread to force exit the application after waiting
         sem_post(&exit_watchdog_sem);
     }
+}
+
+bool exit_handler::try_transition_l1_state(l1_state from, const l1_state to)
+{
+    return exit_handler_flag.compare_exchange_strong(from, to);
 }
 
 uint32_t exit_handler::get_l1_state()

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,6 +16,8 @@
  */
 
 #include "fh.hpp"
+#include <algorithm>
+#include <unordered_map>
 
 void RU_Emulator::open_fh_driver(){
     aerial_fh::FronthaulInfo fh_info{};
@@ -92,6 +94,7 @@ void RU_Emulator::add_nics(){
         {
             nic_info.txq_count += num_srs_txqs;
         }
+        nic_info.txq_count += num_ulpi_txqs;
 
         nic_info.txq_size = opt_afh_txq_size;
         nic_info.rxq_size = opt_afh_rxq_size;
@@ -145,6 +148,8 @@ void RU_Emulator::add_peers(){
         {
             peer_info.txq_count_uplane += num_srs_txqs;
         }
+        peer_info.txq_count_uplane += num_ulpi_txqs;
+
         peer_info.txq_count_uplane_gpu = 0;
         peer_info.rx_mode = aerial_fh::RxApiMode::HYBRID;
         peer_info.vlan.tci = cell_conf.vlan;
@@ -168,6 +173,26 @@ void RU_Emulator::add_peers(){
         for(auto eAxC : cell_conf.eAxC_SRS_list)
         {
             eAxC_list_srs.push_back(eAxC);
+        }
+
+        // ULPI-A: only representative eAxCs need C-Plane RX rules (ST5 arrives there).
+        // Member eAxCs are U-Plane TX endpoints only — see add_flows() / ulpi_peer_flow_map_.
+        // This runs before uplink_set/has_overlap/eAxC_list_dl are derived below so that a
+        // representative that also appears in the SRS or DL list takes part in the existing
+        // overlap handling, instead of reaching add_peer() in two lists at once.
+        if(cell_conf.ulpi_a.enabled != 0)
+        {
+            const auto reps = ulpi_collect_representative_eaxcs(cell_conf.ulpi_a);
+            for(const uint16_t eaxc : reps)
+            {
+                if(std::find(eAxC_list_uplink.begin(), eAxC_list_uplink.end(), eaxc) ==
+                   eAxC_list_uplink.end())
+                {
+                    eAxC_list_uplink.push_back(eaxc);
+                }
+            }
+            re_info("ULPI-A: peer {} C-Plane RX rules include {} representative eAxC(s)",
+                    static_cast<int>(peer_id_counter), static_cast<int>(reps.size()));
         }
 
         bool has_overlap = false; //Assume that if there is overlap then the SRS is not enabled
@@ -194,7 +219,11 @@ void RU_Emulator::add_peers(){
             enable_srs = false;
             peer_info.enable_srs = enable_srs;
             eAxC_list_srs.clear();
-            eAxC_list_uplink.clear();
+            // Keep eAxC_list_uplink. Legacy rte_flow HYBRID C-plane used a
+            // single RTC catch-all (no pc_id), so clearing UL was harmless.
+            // DOCA Flow installs one RTC rule per eAxC; clearing UL left cells
+            // whose DL eaxcs are a subset of UL with an empty C-plane list
+            // (second+ cells often hit this), so only peer0 got C-plane rules.
         }
         else if(opt_enable_mmimo)
         {
@@ -202,8 +231,11 @@ void RU_Emulator::add_peers(){
             peer_info.enable_srs = enable_srs;
         }
 
-        // Note: eAxC_list_dl is unused for now
-        auto ret = aerial_fh::add_peer(nic_list[cell_conf.nic_index], &peer_info, &peer, eAxC_list_uplink, eAxC_list_srs, eAxC_list_dl);
+        // Note: eAxC_list_dl is unused for now.  eAxC_list_ulpia is empty here: the RU
+        // emulator's ULPI-A eAxC handling lands with the emulator work; this
+        // call is updated alongside the add_peer signature so the tree keeps building.
+        std::vector<uint16_t> eAxC_list_ulpia;
+        auto ret = aerial_fh::add_peer(nic_list[cell_conf.nic_index], &peer_info, &peer, eAxC_list_uplink, eAxC_list_srs, eAxC_list_ulpia, eAxC_list_dl);
         if(ret)
         {
             do_throw(sb() << "Failed to add Peer " << peer_info.id << "\n");
@@ -308,6 +340,8 @@ void RU_Emulator::add_flows(){
         ul_peer_flow_map.emplace_back(std::vector<aerial_fh::FlowHandle>());
         peer_flow_map_prach.emplace_back(std::vector<aerial_fh::FlowHandle>());
         peer_flow_map_srs.emplace_back(std::vector<aerial_fh::FlowHandle>());
+        ulpi_peer_flow_map_.emplace_back();
+        ulpi_cplane_flow_map_.emplace_back();
     }
 
     // Add UL Section type 1 flows
@@ -330,6 +364,79 @@ void RU_Emulator::add_flows(){
                 do_throw(sb() << "Failed to add U-Plane Flow" << "\n");
             }
             ul_peer_flow_map[i].emplace_back(flow);
+        }
+    }
+
+    // ULPI-A equalized U-Plane TX flows for every port-list eAxC (representative +
+    // members). C-Plane RX rules cover representatives only (add_peers); members are
+    // TX endpoints for per-layer equalized IQ (RU→DU) and still need FlowHandles.
+    for(int i = 0; i < opt_num_cells; ++i)
+    {
+        if(cell_configs[i].ulpi_a.enabled == 0)
+        {
+            continue;
+        }
+        const auto ulpi_eaxcs = ulpi_collect_port_list_eaxcs(cell_configs[i].ulpi_a);
+        for(uint16_t eaxc : ulpi_eaxcs)
+        {
+            auto ul_it = std::find(cell_configs[i].eAxC_UL.begin(),
+                                   cell_configs[i].eAxC_UL.end(),
+                                   static_cast<int>(eaxc));
+            if(ul_it != cell_configs[i].eAxC_UL.end())
+            {
+                const auto flow_idx =
+                    static_cast<size_t>(ul_it - cell_configs[i].eAxC_UL.begin());
+                if(flow_idx < ul_peer_flow_map[i].size())
+                {
+                    ulpi_peer_flow_map_[i][eaxc] = ul_peer_flow_map[i][flow_idx];
+                    re_info("ULPI-A: cell {} eAxC {} aliases existing eAxC_UL U-Plane flow",
+                            i, eaxc);
+                    continue;
+                }
+            }
+
+            aerial_fh::FlowHandle flow{};
+            aerial_fh::FlowInfo flowinfo{};
+            aerial_fh::VlanTci vlan_tci;
+            vlan_tci.tci = cell_configs[i].vlan;
+            flowinfo.flow_rx_mode = aerial_fh::FlowRxApiMode::TXONLY;
+            flowinfo.eAxC = eaxc;
+            flowinfo.type = aerial_fh::FlowType::UPLANE;
+            flowinfo.vlan_tag = vlan_tci;
+            auto ret = aerial_fh::add_flow(peer_list[i], &flowinfo, &flow);
+            if(ret != 0)
+            {
+                do_throw(sb() << "Failed to add ULPI-A U-Plane Flow for eAxC " << eaxc
+                              << " cell " << i << "\n");
+            }
+            ulpi_peer_flow_map_[i][eaxc] = flow;
+            re_info("ULPI-A: cell {} registered U-Plane TX flow for eAxC {}", i, eaxc);
+        }
+
+        // ST9 SINR and ST10 measurement reports go to the O-DU as C-plane messages on the layer's
+        // eAxC. A TX-only C-plane flow gives them the eCPRI real-time control header; it needs no
+        // RX queue.
+        if(!cell_configs[i].ulpi_a.sinr_reporting_enabled && !cell_configs[i].ulpi_a.st10_reports.any())
+        {
+            continue;
+        }
+        for(uint16_t eaxc : ulpi_eaxcs)
+        {
+            aerial_fh::FlowHandle flow{};
+            aerial_fh::FlowInfo flowinfo{};
+            aerial_fh::VlanTci vlan_tci;
+            vlan_tci.tci = cell_configs[i].vlan;
+            flowinfo.flow_rx_mode = aerial_fh::FlowRxApiMode::TXONLY;
+            flowinfo.eAxC = eaxc;
+            flowinfo.type = aerial_fh::FlowType::CPLANE;
+            flowinfo.vlan_tag = vlan_tci;
+            if(aerial_fh::add_flow(peer_list[i], &flowinfo, &flow) != 0)
+            {
+                do_throw(sb() << "Failed to add ULPI-A C-Plane Flow for eAxC " << eaxc
+                              << " cell " << i << "\n");
+            }
+            ulpi_cplane_flow_map_[i][eaxc] = flow;
+            re_info("ULPI-A: cell {} registered C-Plane TX flow for ST9/ST10 on eAxC {}", i, eaxc);
         }
     }
 

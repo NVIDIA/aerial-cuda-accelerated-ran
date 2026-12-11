@@ -1,0 +1,9 @@
+# Versions the test suite (python -m pytest tests) and the README quickstart were last run with.
+# Use with:  pip install -r requirements.txt -c constraints.txt
+# requirements.txt keeps the lower bounds; newer releases are expected to work but are untested here.
+# The Sionna data generator (tools/generate_dataset.py) is pinned in requirements.txt itself and
+# is not part of this set.
+torch==2.11.0
+pytorch-lightning==2.6.1
+numpy==2.2.6
+tqdm==4.67.3

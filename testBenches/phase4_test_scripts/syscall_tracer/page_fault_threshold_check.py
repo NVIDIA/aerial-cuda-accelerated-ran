@@ -16,9 +16,10 @@
 # limitations under the License.
 
 # Gate a PERF test run on the total number of page faults observed during the
-# trace window. A correctly pinned / memory-locked real-time PHY pipeline should
-# take zero page faults in steady state, so the default threshold is 0: any page
-# fault (user + kernel) fails the gate.
+# trace window. The controller locks memory with mlockall(MCL_ONFAULT), so pages
+# are pinned on first touch and a bounded number of first-touch faults lands on
+# the worker threads. The default threshold allows for those while still failing
+# on recurring faults (user + kernel), which grow with run length.
 #
 # Inputs:
 #   -i, --input <path>      page_fault_summary.txt written by page_fault_summary.py
@@ -36,10 +37,9 @@ import argparse
 import sys
 from pathlib import Path
 
-# Default maximum acceptable page-fault count. Zero means "no page faults are
-# tolerated": a locked-memory, pre-faulted real-time pipeline should not fault
-# during the steady-state trace window, so any fault is a regression.
-PAGE_FAULT_THRESHOLD_DEFAULT = 0
+# Default maximum acceptable page-fault count. Sized to about twice the
+# first-touch faults observed with MCL_ONFAULT (~50 over a 60K-slot PERF run).
+PAGE_FAULT_THRESHOLD_DEFAULT = 100
 
 # Markers emitted by page_fault_summary.py.
 SUMMARY_TABLE_MARKER = "Summary table (thread x page fault class)"

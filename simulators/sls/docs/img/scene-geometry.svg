@@ -1,0 +1,63 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 360" role="img" aria-labelledby="title desc">
+  <title id="title">Scene geometry contract</title>
+  <desc id="desc">Scene configuration creates sites, three sectors per site, antenna ports, and dropped users. Optional wrap-around selects the nearest periodic site copy before geometry tensors cross the channel interface.</desc>
+  <style>
+    :root { --fg:#24323a; --muted:#5b6870; --line:#73818a; --blue:#e5edff; --blue-stroke:#728bcc; --green:#def4ec; --green-stroke:#4f9a85; --orange:#fff0d8; --orange-stroke:#c98635; --gray:#eef1f3; }
+    @media (prefers-color-scheme: dark) { :root { --fg:#f2f5f6; --muted:#c0c9ce; --line:#9dabb3; --blue:#263650; --blue-stroke:#9eb6ff; --green:#173f37; --green-stroke:#80d1ba; --orange:#49351e; --orange-stroke:#efb76d; --gray:#293238; } }
+    text { fill:var(--fg); font-family:system-ui,sans-serif; font-size:15px; }
+    .small { fill:var(--muted); font-size:12px; }
+    .label { font-weight:700; }
+    .box { stroke-width:1.5; rx:9; }
+    .input { fill:var(--blue); stroke:var(--blue-stroke); }
+    .build { fill:var(--green); stroke:var(--green-stroke); }
+    .contract { fill:var(--orange); stroke:var(--orange-stroke); }
+    .neutral { fill:var(--gray); stroke:var(--line); }
+    .arrow { fill:none; marker-end:url(#arrow); stroke:var(--line); stroke-width:1.7; }
+  </style>
+  <defs><marker id="arrow" markerHeight="7" markerWidth="7" orient="auto" refX="6" refY="3.5"><path d="M0 0L7 3.5 0 7Z" fill="var(--line)"/></marker></defs>
+
+  <rect class="box input" x="30" y="58" width="210" height="90"/>
+  <text class="label" x="135" y="87" text-anchor="middle">Scene configuration</text>
+  <text class="small" x="135" y="111" text-anchor="middle">tiers · ISD · UEs/cell</text>
+  <text class="small" x="135" y="130" text-anchor="middle">BS / UE antenna panels</text>
+  <rect class="box build" x="290" y="58" width="210" height="90"/>
+  <text class="label" x="395" y="87" text-anchor="middle">build sites and sectors</text>
+  <text class="small" x="395" y="111" text-anchor="middle">hex grid · three cells/site</text>
+  <text class="small" x="395" y="130" text-anchor="middle">physical elements → TXRUs</text>
+  <rect class="box build" x="550" y="58" width="210" height="90"/>
+  <text class="label" x="655" y="87" text-anchor="middle">drop UEs</text>
+  <text class="small" x="655" y="111" text-anchor="middle">positions · heights · outdoor</text>
+  <text class="small" x="655" y="130" text-anchor="middle">seeded independently of channel</text>
+  <rect class="box neutral" x="550" y="210" width="210" height="82"/>
+  <text class="label" x="655" y="238" text-anchor="middle">wrap-around geometry</text>
+  <text class="small" x="655" y="261" text-anchor="middle">nearest periodic site copy</text>
+  <text class="small" x="655" y="280" text-anchor="middle">or finite Euclidean layout</text>
+  <rect class="box contract" x="820" y="58" width="330" height="234"/>
+  <text class="label" x="985" y="90" text-anchor="middle">geometry contract</text>
+  <text class="small" x="850" y="125">bs_positions</text><text class="small" x="1120" y="125" text-anchor="end">(sites, 3) m</text>
+  <text class="small" x="850" y="157">ue_position</text><text class="small" x="1120" y="157" text-anchor="end">complex x + jy</text>
+  <text class="small" x="850" y="189">dist_bs_ue</text><text class="small" x="1120" y="189" text-anchor="end">(sites, UEs) m</text>
+  <text class="small" x="850" y="221">azimuth · elevation</text><text class="small" x="1120" y="221" text-anchor="end">(cells, UEs) rad</text>
+  <text class="small" x="850" y="253">num_tx · num_rx</text><text class="small" x="1120" y="253" text-anchor="end">antenna ports</text>
+  <text class="small" x="985" y="278" text-anchor="middle">consumed by attachment and channel models</text>
+  <path class="arrow" d="M240 103H288"/><path class="arrow" d="M500 103H548"/>
+  <path class="arrow" d="M760 103H818"/><path class="arrow" d="M655 150V208"/>
+  <path id="wrap-to-contract" class="arrow" d="M760 251H818"/>
+</svg>

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,10 +15,48 @@
  * limitations under the License.
  */
 
+#define TAG (NVLOG_TAG_BASE_CUPHY_DRIVER + 25) // "DRV.FUNC_UL"
+
 #include "context.hpp"
+#include "ulbuffer.hpp"
+#include "cuda_driver_utils/cuda_driver_utils.hpp"
+#include "nvlog.hpp"
 #include "shm_logger.h"
 #include "oran.hpp"
-#define UL_PCAP_MAX_FILENAME_LEN 512
+#include "ul_pcap_capture_thread.hpp"
+#include <array>
+
+namespace {
+constexpr std::size_t UL_PCAP_MAX_FILENAME_LEN{512U};
+}
+
+bool ul_pcap_sync_device_to_host(ULInputBuffer* pcap_buf, ULInputBuffer* pcap_buf_ts)
+{
+    if(pcap_buf == nullptr || pcap_buf_ts == nullptr)
+    {
+        return false;
+    }
+    // Order kernel writes getBufD(); dump readers use getBufH().
+    // Check CUresult explicitly: CUDA_DRIVER_CHECK is fatal; use NON_FATAL so
+    // callers can skip the dump instead of aborting the process.
+    CUresult cu_st = cuMemcpyDtoH(pcap_buf->getBufH(),
+                                  reinterpret_cast<CUdeviceptr>(pcap_buf->getBufD()),
+                                  pcap_buf->getSize());
+    if(cu_st != CUDA_SUCCESS)
+    {
+        CUDA_DRIVER_CHECK_NON_FATAL(cu_st);
+        return false;
+    }
+    cu_st = cuMemcpyDtoH(pcap_buf_ts->getBufH(),
+                         reinterpret_cast<CUdeviceptr>(pcap_buf_ts->getBufD()),
+                         pcap_buf_ts->getSize());
+    if(cu_st != CUDA_SUCCESS)
+    {
+        CUDA_DRIVER_CHECK_NON_FATAL(cu_st);
+        return false;
+    }
+    return true;
+}
 
 void write_pcap_file(uint8_t* pcap_buffer, uint8_t* pcap_buffer_ts, shmlogger_t* logger, uint16_t mtu)
 {
@@ -79,7 +117,7 @@ void* ul_pcap_capture_thread_func(void* arg)
     uint8_t frameId = 0;
     uint8_t subframeId = 0;
     uint8_t slotId = 0;
-    char output_filename[UL_PCAP_MAX_FILENAME_LEN];
+    std::array<char, UL_PCAP_MAX_FILENAME_LEN> output_filename{};
     char timeofday[32];
 
     while(!pdctx->stop_ul_pcap_thread)
@@ -100,14 +138,14 @@ void* ul_pcap_capture_thread_func(void* arg)
             frameId = sfn % ORAN_MAX_FRAME_ID;
             subframeId = slot / ORAN_MAX_SLOT_ID;
             slotId = slot % ORAN_MAX_SLOT_ID;
-            generate_pcap_filename(output_filename, sizeof(output_filename), frameId, subframeId, slotId, cell_id);
+            generate_pcap_filename(output_filename.data(), output_filename.size(), frameId, subframeId, slotId, cell_id);
 
             shmlog_collect_params_t params = {
                 .prefix = "ul_crc",
                 .type = "pcap",
                 .path = ".",
                 .fh_collect = 1,
-                .output_filename = output_filename
+                .output_filename = output_filename.data()
             };
 
             shmlogger_collect_ex(&params);

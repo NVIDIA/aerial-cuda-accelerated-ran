@@ -15,4 +15,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import warnings
+
+# Bokeh 3.x warns when a ColumnDataSource carries int64 columns whose values
+# exceed JavaScript's safe-integer range (2**53). Our nanosecond epoch
+# timestamps (e.g. t0_timestamp, log_timestamp) are ~1.7e18 and trip this on
+# every plot. The plots use datetime / relative-time axes, so this only
+# concerns the raw integer columns retained for tooltips and pandas merges -
+# the rendered output is unaffected. Silence the specific message so it does
+# not flood the post-processing logs. (Bokeh 2.4.3, used before the Ubuntu
+# 24.04 / Python 3.12 migration, did not emit this warning.)
+warnings.filterwarnings(
+    "ignore",
+    message="out of range integer may result in loss of precision",
+)
 

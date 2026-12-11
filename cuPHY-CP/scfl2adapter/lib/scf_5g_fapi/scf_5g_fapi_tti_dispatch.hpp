@@ -18,6 +18,7 @@
 #if !defined(SCF_5G_FAPI_TTI_DISPATCH_HPP_INCLUDED_)
 #define SCF_5G_FAPI_TTI_DISPATCH_HPP_INCLUDED_
 
+#include <algorithm>
 #include <array>
 #include <concepts>
 #include <cstdint>
@@ -88,6 +89,32 @@ public:
     using result_t = DispatchResult<parser_count>;
 
     explicit TtiDispatch(Parsers... ps) noexcept : parsers_{std::move(ps)...} {}
+
+    /**
+     * Compile-time guard verifying every registered parser owns a distinct pdu_type.
+     *
+     * Scans the Parsers::pdu_type pack (parser_count values of type Enum) for a
+     * duplicate. dispatch_one() matches on the first parser whose pdu_type equals
+     * the wire value, so a duplicate would silently shadow the later parser and
+     * leave its PDUs unhandled — this catches that at instantiation instead.
+     *
+     * @return true if all registered pdu_types are unique, false otherwise.
+     * @note Genuinely evaluated at compile time: the static_assert immediately
+     *       below requires a constant expression, and every input
+     *       (@c Parsers::pdu_type...) is a template-parameter-derived constant.
+     */
+    [[nodiscard]] static constexpr bool pdu_types_unique() noexcept
+    {
+        // Sort a copy and check for adjacent duplicates — std::ranges::sort /
+        // adjacent_find are both constexpr (C++20), avoiding a raw O(n^2)
+        // nested loop. range-v3's cartesian_product isn't available in cuBB yet
+        // (aerial-framework only), so this stays within std::ranges.
+        std::array<Enum, parser_count> types{Parsers::pdu_type...};
+        std::ranges::sort(types);
+        return std::ranges::adjacent_find(types) == types.end();
+    }
+    static_assert(pdu_types_unique(),
+                  "TtiDispatch: duplicate pdu_type registered — each parser must have a unique pdu_type");
 
     // ------------------------------------------------------------------
     // Compile-time introspection (used by slot processors for validation)
@@ -228,13 +255,34 @@ private:
         return idx;
     }
 
+    /**
+     * Parses one PDU whose generic header the walk has bounded. A parser that
+     * takes the PDU's readable bytes gets them: the PDU size after the generic
+     * header.
+     *
+     * @param[in,out] parser  The PDU's parser.
+     * @param[in]     sfn     System Frame Number.
+     * @param[in]     slot    Slot number.
+     * @param[in]     hdr     Generic header of the PDU; pdu_size covers at least
+     *                        the header and P::pdu_t, within the payload.
+     * @return The parser's result.
+     */
     template<typename P>
     [[nodiscard]] static bool parse_pdu(P& parser,
                                         uint16_t sfn,
                                         uint16_t slot,
-                                        const typename P::pdu_t& pdu) noexcept
+                                        const scf_fapi_generic_pdu_info_t& hdr) noexcept
     {
-        return parser.parse(sfn, slot, pdu);
+        const auto& pdu = *aerial::casts::assume_cast<typename P::pdu_t>(hdr.pdu_config);
+        const std::size_t pdu_bytes = static_cast<std::size_t>(hdr.pdu_size) - sizeof(scf_fapi_generic_pdu_info_t);
+        if constexpr (requires { parser.parse(sfn, slot, pdu, pdu_bytes); })
+        {
+            return parser.parse(sfn, slot, pdu, pdu_bytes);
+        }
+        else
+        {
+            return parser.parse(sfn, slot, pdu);
+        }
     }
 
     /**
@@ -342,9 +390,7 @@ private:
                            hdr->pdu_size, k_min_size);
                 return false;
             }
-            using P = std::decay_t<decltype(p)>;
-            if (!parse_pdu(p, sfn, slot,
-                           *aerial::casts::assume_cast<typename P::pdu_t>(hdr->pdu_config))) { return false; }
+            if (!parse_pdu(p, sfn, slot, *hdr)) { return false; }
             ++counts[Is];   // incremented only on successful parse
             return true;
         }());
@@ -388,8 +434,7 @@ private:
                            hdr->pdu_size, k_min_size);
                 return false;
             }
-            if (!parse_pdu(p, sfn, slot,
-                           *aerial::casts::assume_cast<typename P::pdu_t>(hdr->pdu_config))) { return false; }
+            if (!parse_pdu(p, sfn, slot, *hdr)) { return false; }
             ++counts[Is];   // incremented only on successful parse
             return true;
         }());

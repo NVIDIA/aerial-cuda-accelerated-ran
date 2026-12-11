@@ -30,17 +30,25 @@ namespace ch_est::factory {
     /**
      * @brief Factory function to instantiate a specific PUSCH-RX kernel builds.
      * @note Currently only instantiating Channel Estimate Kernel Builder.
+     * @param chEstAlgo Channel-estimation algorithm fixed for this builder.
+     * @param pMemoryFootprint Optional PUSCH GPU-memory tracker.
+     * @param preWorkEntriesCpu Optional owner-provided CPU storage for the fused Pre work list.
+     * @param preWorkEntriesGpu Optional owner-provided GPU storage for the fused Pre work list.
      * @return unique_ptr of IKernelBuilder, pointing to a specific, concrete implementation.
      */
     [[nodiscard]]
-    std::unique_ptr<IKernelBuilder> createPuschRxChEstKernelBuilder();
+    std::unique_ptr<IKernelBuilder>
+    createPuschRxChEstKernelBuilder(cuphyPuschChEstAlgoType_t chEstAlgo,
+                                    cuphyMemoryFootprint*     pMemoryFootprint = nullptr,
+                                    gsl_lite::span<uint16_t>  preWorkEntriesCpu = {},
+                                    gsl_lite::span<uint16_t>  preWorkEntriesGpu = {});
 
     /**
      * Create PUSCH-RX specific derived instance.
      * Calls init on the newly created instance.
      * If no puschrxChestFactorySettingsFilename provided as part of the ChannelSettings,
      * a vanilla Channel Estimate implementation is instantiated.
-     * Otherwise, TrtEnginePuschRxChEst class type is instantiated.
+     * Otherwise, chest_factory in the provided YAML selects the concrete implementation.
      * @param kernelBuilder - Kernel builder to pass to the newly created instance.
      * @param chEstSettings - Channel estimate settings to use for creating the instance.
      * @param earlyHarqModeEnabled true/false for early HARQ mode at the time of instantiation.

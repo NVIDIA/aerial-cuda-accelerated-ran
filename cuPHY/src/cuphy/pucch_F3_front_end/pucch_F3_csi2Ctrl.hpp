@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -39,9 +39,6 @@ struct pucchF3Csi2CtrlDynDescr_t{
 
     uint16_t nCsi2Ucis;
 
-    // Per CSI-P2 parameters:
-    pucchF3Csi2ToBuffersMap_t   csi2ToBuffersMap[CUPHY_PUCCH_F3_MAX_UCI];
-
     // UCI payload buffer:
     uint8_t* pUciPayloads;
 
@@ -55,6 +52,9 @@ struct pucchF3Csi2CtrlDynDescr_t{
     cuphyPolarUciSegPrm_t*   pPolSegPrms;
     cuphySimplexCwPrm_t*     pSpxCwPrms;
     cuphyRmCwPrm_t*          pRmCwPrms;
+
+    // Per CSI-P2 parameters (trailing FAM, runtime-sized):
+    pucchF3Csi2ToBuffersMap_t   csi2ToBuffersMap[];
 };
 
 //  pucchF3Csi2Ctrl kernel arguments (supplied via descriptors)
@@ -66,7 +66,7 @@ struct pucchF3Csi2CtrlKernelArgs_t
 class pucchF3Csi2Ctrl : public cuphyPucchF3Csi2Ctrl
 {
 public:
-    pucchF3Csi2Ctrl();
+    pucchF3Csi2Ctrl(uint16_t nMaxUcis);
     ~pucchF3Csi2Ctrl()                           = default;
     pucchF3Csi2Ctrl(pucchF3Csi2Ctrl const&)      = delete;
     pucchF3Csi2Ctrl& operator=(pucchF3Csi2Ctrl const&) = delete;
@@ -93,7 +93,13 @@ public:
                       cuphyPucchF3Csi2CtrlLaunchCfg_t*    pLaunchCfg);
 
 
-    static void getDescrInfo(size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes);
+    // Capacity-aware sizing: descriptor sized for nMaxUcis UCI entries.
+    static void getDescrInfo(uint16_t nMaxUcis, size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes);
 
     pucchF3Csi2CtrlKernelArgs_t m_kernelArgs;
+
+    // Configured aggregate max F3 UCIs per slot (fixed at creation from
+    // cuphyPucchStatPrms_t::nMaxF3Ucis; 0 = F3 disabled). Shared pool across
+    // all cells of the group; NOT derived from cell count. Bounds the H2D copy size.
+    uint16_t m_nMaxUcis{0};
 };

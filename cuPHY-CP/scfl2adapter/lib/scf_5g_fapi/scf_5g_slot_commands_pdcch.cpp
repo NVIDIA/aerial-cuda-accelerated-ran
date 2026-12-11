@@ -40,11 +40,9 @@ namespace scf_5g_fapi {
 
     inline uint16_t getDciToProcess(scf_fapi_pdcch_pdu_t& msg)
     {
-        uint16_t nDcisToProcess = msg.num_dl_dci;
-#if ENABLE_L2_SLT_RSP
-        nDcisToProcess = std::min(+msg.num_dl_dci, CUPHY_PDCCH_MAX_DCIS_PER_CORESET);
-#endif
-        return nDcisToProcess;
+        // One PDU is one CORESET, which carries at most CUPHY_PDCCH_MAX_DCIS_PER_CORESET DCIs.
+        // Capped in every build config, as PdcchPduParser::dci_count_to_process() does.
+        return std::min<uint16_t>(msg.num_dl_dci, CUPHY_PDCCH_MAX_DCIS_PER_CORESET);
     }
 
 #ifdef ENABLE_L2_SLT_RSP

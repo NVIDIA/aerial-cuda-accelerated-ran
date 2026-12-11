@@ -19,6 +19,7 @@ $ hpccm --recipe aerial_build_devel_recipe.py --format docker
 """
 
 import os
+import re
 from typing import Optional
 
 def required_env(name: str) -> str:
@@ -45,73 +46,41 @@ else:
     raise RuntimeError("Unsupported platform")
 
 CONTAINER_UBUNTU_DISTRO = required_env("CONTAINER_UBUNTU_DISTRO")
+YQ_VERSION = required_env("YQ_VERSION")
+YQ_SHA256 = required_env(f"YQ_SHA256_{TARGETARCH.upper()}")
+if not re.fullmatch(r"[0-9a-fA-F]{64}", YQ_SHA256):
+    raise RuntimeError(f"Invalid SHA-256 for yq on {TARGETARCH}")
 
 # Use Aerial base image
 Stage0 += baseimage(image=f'{AERIAL_REPO}aerial_base:{AERIAL_VERSION_TAG}', _arch=cpu_target, _distro=CONTAINER_UBUNTU_DISTRO)
 
 ospackages=[
-        'autoconf',
-        'automake',
-        'autotools-dev',
         'bc',
-        'bison',
-        'debhelper',
-        'check',
-        'chrpath',
         'clang-format',
         'clang-tidy',
         'cmake-format',
         'cppcheck',
-        'ethtool',
-        'flex',
         'gdb',
         'git-lfs',
-        'girepository-2.0',
-        'help2man',
         'htop',
         'iproute2',
         'jq',
-        'libbsd-dev',
-        'libcairo2',
-        'libcairo2-dev',
         'libcurl4-openssl-dev',
-        'libglib2.0-dev',
         'libjson-c-dev',
-        'libltdl-dev',
-        'libmnl-dev',
-        'libnghttp2-dev',
-        'libnl-route-3-dev',
-        'libnl-3-dev',
         'libnuma-dev',
         'libpcap-dev',
-        'libsubunit0',
-        'libsubunit-dev',
-        'liburiparser-dev',
         'lsof',
         'libssl-dev',
-        'm4',
         'net-tools',
         'ninja-build',
         'pciutils',
         'pkg-config',
-        'pybind11-dev',
-        'python3-apt',
-        'python3-cairo',
-        'python3-pyelftools',
-        'python3-testresources',
         'python3.12-venv',
         'psmisc',
-        'quilt',
-        'rt-tests',
         'screen',
-        'software-properties-common',
-        'swig',
         'tcpdump',
         'tmux',
-        'numactl',
         'zip',
-        'binutils-dev',     # Needed for backward-cpp to pretty-print and elaborated stacktrace
-        'libdwarf-dev',     # Needed for backward-cpp to pretty-print and elaborated stacktrace
         ]
 
 Stage0 += user(user='root')
@@ -158,10 +127,10 @@ Stage0 += shell(commands=[
 
 # Install Nsight Systems
 if cpu_target == 'x86_64':
-    cli_package_url = 'https://developer.nvidia.com/downloads/assets/tools/secure/nsight-systems/2026_3/NsightSystems-linux-cli-public-2026.3.1.157-3804839.deb'
+    cli_package_url = 'https://developer.nvidia.com/downloads/assets/tools/secure/nsight-systems/2026_6/nsightsystems-linux-cli-public-2026.6.1.218-39266636.deb'
 
 if cpu_target == 'aarch64':
-    cli_package_url = 'https://developer.nvidia.com/downloads/assets/tools/secure/nsight-systems/2026_3/nsight-systems-cli-2026.3.1_2026.3.1.157-1_arm64.deb'
+    cli_package_url = 'https://developer.nvidia.com/downloads/assets/tools/secure/nsight-systems/2026_6/nsight-systems-cli-2026.6.1_2026.6.1.218-1_arm64.deb'
 
 Stage0 += shell(commands=[
     f'wget {cli_package_url}',
@@ -169,13 +138,11 @@ Stage0 += shell(commands=[
     f'rm {os.path.basename(cli_package_url)}',
 ])
 
-if cpu_target == 'aarch64':
-    yq_binary='wget https://github.com/mikefarah/yq/releases/latest/download/yq_linux_arm64 -O /usr/bin/yq'
-else:
-    yq_binary='wget https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -O /usr/bin/yq'
 Stage0 += shell(commands=[
-    yq_binary,
-    'chmod +x /usr/bin/yq',
+    f'wget https://github.com/mikefarah/yq/releases/download/v{YQ_VERSION}/yq_linux_{TARGETARCH} -O /tmp/yq',
+    f"printf '%s  /tmp/yq\\n' '{YQ_SHA256}' | sha256sum --check -",
+    'install -m 0755 /tmp/yq /usr/bin/yq',
+    'rm -f /tmp/yq',
     ])
 
 # Needed by data_lake

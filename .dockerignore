@@ -2,6 +2,9 @@
 *
 
 # Allow files and directories
+!.clang-format
+!.clang-tidy
+!.cmake-format.yaml
 !.git
 !.gitattributes
 !.gitmodules
@@ -16,9 +19,14 @@
 !cuPHY
 !cuPHY-CP
 !pyaerial
+!simulators
 !testBenches
 !testVectors
+!tools
+!ATTRIBUTION.rst
 !CMakeLists.txt
 !CMakePresets.json
 !README.md
+!run_l1.sh
+!LICENSE
 !LICENSE.txt

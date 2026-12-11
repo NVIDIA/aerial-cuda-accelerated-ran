@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -162,16 +162,6 @@ struct app_loc_address_fp_dp_desc
     typedef BG_adj_desc<BG> bg_desc_t;
     //------------------------------------------------------------------
     // app_loc_address_fp_dp_desc()
-    // Constructor using original LDPC_kernel_params struct
-    __device__
-    app_loc_address_fp_dp_desc(const LDPC_kernel_params& params,
-                               const bg_desc_t&          bgd,
-                               unsigned int              t_idx) : bg_desc(bgd),
-                                                                  Z_Z(h0_h0(params.Z)),
-                                                                  tIdx_tIdx(h0_h0(t_idx)),
-                                                                  tIdx_Z(h0_h0(t_idx + params.Z))
-    {
-    }
     //------------------------------------------------------------------
     // app_loc_address_fp_dp_desc()
     // Constructor using descriptor config struct

@@ -1,0 +1,280 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Example for an 82-SM device. Adjust test-vector paths and resource requests
+# for your GPU; requested SM counts may differ from hardware-applied counts.
+# cuMAC inference: 512 input features -> four 256-unit hidden layers -> 32 outputs.
+# No cuMAC latency deadline is defined by this example.
+
+config:
+  usecase: F08
+  testbench_folder: /opt/nvidia/cuBB/build.aarch64/testBenches
+  testvectors_folder: /opt/nvidia/cuBB/testVectors
+  vector_files:
+    PDSCH:
+    - TVnr_DLMIX_7551_PDSCH_gNB_CUPHY_s0p5.h5
+    PUSCH:
+    - TVnr_ULMIX_8605_PUSCH_gNB_CUPHY_s0p7.h5
+    PRACH:
+    - TVnr_ULMIX_8648_PRACH_gNB_CUPHY_s0p0.h5
+    PDCCH:
+    - TVnr_DLMIX_7578_PDCCH_gNB_CUPHY_s0p2.h5
+    PUCCH:
+    - TVnr_ULMIX_8576_PUCCH_F1_gNB_CUPHY_s0p39.h5
+    CSIRS:
+    - TVnr_DLMIX_7529_CSIRS_gNB_CUPHY_s0p2.h5
+    MAC:
+    - TV_cumac_F08-MC-CC-20PC_DL.h5
+  gpu: 0
+  freq: 1610
+  power: 165
+  target:
+  - '8'
+  green_context_sm_alloc:
+    MAC:
+    - 0
+    - 8
+  tdd_priorities:
+    PUSCH: 3
+    PUSCH2: 3
+    ULBFW: 3
+    PUCCH: 2
+    PUCCH2: 2
+    PRACH: 2
+    UL_ORDER: 0
+    UL_SRS_ORDER: 0
+    SRS: 3
+    PDSCH: 1
+    DLBFW: 2
+    PDCCH: 1
+    CSIRS: 1
+    GPU_CMN: 0
+    MAC: 0
+    MAC2: 0
+  tdd_pattern: dddsuudddd
+  tdd_slot_config:
+    dddsuudddd:
+      PDSCH:
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 0
+      - 0
+      - 0
+      PDCCH:
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 0
+      - 0
+      - 0
+      CSIRS:
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 0
+      - 0
+      - 0
+      PBCH:
+      - 0
+      - 0
+      - 0
+      - 0
+      - 1
+      - 1
+      - 1
+      - 0
+      - 0
+      - 0
+      MAC:
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+      - 1
+  start: 17
+  cap: 17
+  step_size: 1
+  iterations: 1
+  slots: 10
+  delay: 10000
+  graph: false
+  save_buffers: true
+  test: false
+  measure_power: false
+  enable_ref_check: false
+  use_green_contexts: true
+  enable_mps_for_green_contexts: true
+  enable_nvprof: false
+  enable_gpu_metric: true
+  enable_sqlite: false
+  nsys_use_cuda_sw: true
+  debug: false
+  debug_mode: nsys
+  no_pdsch: true
+  no_pusch: true
+  prach: false
+  prach_isolate: true
+  pdcch: false
+  pdcch_isolate: true
+  pucch: false
+  pucch_isolate: true
+  ssb: false
+  ssb_isolate: false
+  csirs: false
+  rec_bf: false
+  srs_isolate: false
+  mac: true
+  mac2: false
+  mac_timer: true
+  uci_timing: false
+  fix_ul_cell_count: -1
+  fix_dl_cell_count: -1
+  groups_dl: true
+  pack_pdsch: true
+  groups_pusch: true
+  ldpc_parallel: true
+  pusch_cascaded: true
+  pusch_subslot_proc: '0'
+  pucch_cascaded: true
+  cumac_options:
+    modules_called:
+    - 1
+    - 1
+    - 1
+    - 1
+    cumac_light_weight_flag:
+    - 1
+    - 2
+    - 2
+    - 2
+    - 2
+    - 2
+    - 2
+    - 2
+    - 2
+    - 2
+    perc_sm_num_thrd_blk:
+    - 6.0
+    - 2.0
+    - 2.0
+    - 2.0
+    - 2.0
+    - 2.0
+    - 2.0
+    - 2.0
+    - 2.0
+    - 2.0
+    half_precision: 1
+    sch_alg: 1
+    hetero_ue_sel_cells: 0
+    airan:
+      infer: 1
+      model_path: /opt/nvidia/cuBB/testVectors/mlp_4x256_relu.onnx
+      input_name: obs
+      output_name: logits
+      obs_dim: 512
+      action_dim: 32
+      batch_size: 20
+      max_batch_size: 24
+      use_cuda_graph: 1
+      builder_opt_level: 5
+  2cb_per_sm: true
+  GH200: false
+  unsafe: false
+  check_traffic: false
+  numa: 0
+override_test_vectors:
+  enable_override: true
+  PUSCH:
+    enable_early_harq: 0
+    enable_cfo_correction: -1
+    enable_weighted_average_cfo: -1
+    enable_to_estimation: -1
+    tdi_mode: -1
+    enable_dft_sofdm: -1
+    enable_rssi_measurement: -1
+    enable_sinr_measurement: -1
+    enable_static_dynamic_beamforming: -1
+    ldpc_early_termination: -1
+    ldpc_algorithm_index: -1
+    ldpc_flags: -1
+    ldpc_use_half: -1
+    ldpc_max_num_iterations: -1
+    ldpc_max_num_iterations_algorithm_index: -1
+    dmrs_channel_estimation_algorithm_index: -1
+    enable_per_prg_channel_estimation: -1
+    eq_coefficient_algorithm_index: -1
+    list_length: -1
+    open_ran_functional_split: 1
+    kernel_sel_option: -1
+    uci_kernel_sel_option: -1
+    delay_us: -1
+  PUCCH:
+    list_length: -1
+    pipeline_processing_mode: -1
+    delay_us: -1
+  SRS:
+    chEst_alg_selector: -1
+  PDSCH:
+    pipeline_processing_mode: -1
+    delay_us: -1
+start_delay:
+  DL_ANCHOR: PDSCH
+  UL_ANCHOR: PUCCH
+  PUSCH1: 1319
+  PUSCH2: 0
+  PUCCH1: 796
+  PUCCH2: 0
+  PRACH: 704
+  PDSCH: 200
+  PDCCH: 0
+  PDCCH_CSIRS: -1
+  PDSCH_DLBFW: 0
+  SSB: 0
+  MAC: 0
+  MAC2: 0
+latency_budget:
+  PUSCH1: 1200
+  PUSCH1_SUBSLOT_PROC: 216
+  PUSCH1_UCI: 650
+  PUSCH2: 1219
+  PUSCH2_SUBSLOT_PROC: 216
+  PUSCH2_UCI: 650
+  PUCCH1: 650
+  PUCCH2: 650
+  PRACH: 1196
+  PDSCH: 300
+  PDCCH: 300
+  PDCCH_CSIRS: 300
+  PDSCH_DLBFW: 300
+  SSB: 300

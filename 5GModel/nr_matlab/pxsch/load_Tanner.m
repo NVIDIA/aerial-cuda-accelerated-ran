@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,6 +14,25 @@
 % limitations under the License.
 
 function TannerPar = load_Tanner(BGN, i_LS, Zc, table)
+
+persistent cachedTannerPar cachedTableInputs
+if isempty(cachedTannerPar)
+    cachedTannerPar = cell(2,8,384);
+    cachedTableInputs = cell(2,8,384);
+end
+if BGN == 1
+    tablePrefix = 'BG1';
+else
+    tablePrefix = 'BG2';
+end
+tableInputs = {table.([tablePrefix '_NeighborIndicies']), ...
+    table.(sprintf('%s_NeighborPermutations_LS%d', tablePrefix, i_LS)), ...
+    table.([tablePrefix '_numNeighbors'])};
+if ~isempty(cachedTannerPar{BGN,i_LS,Zc}) && ...
+        isequal(cachedTableInputs{BGN,i_LS,Zc}, tableInputs)
+    TannerPar = cachedTannerPar{BGN,i_LS,Zc};
+    return
+end
 
 %function loads user's Tanner graph. 
 
@@ -106,5 +125,8 @@ TannerPar.nV_sym = nV_sym;
 TannerPar.numNeighbors = numNeighbors;
 TannerPar.NeighborIdx = NeighborIndicies;
 TannerPar.NeighborShift = NeighborShift;
+
+cachedTannerPar{BGN,i_LS,Zc} = TannerPar;
+cachedTableInputs{BGN,i_LS,Zc} = tableInputs;
        
 return

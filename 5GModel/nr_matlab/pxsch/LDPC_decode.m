@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -53,6 +53,7 @@ end
 
 %tanner graph paramaters:
 TannerPar = load_Tanner(BGN, i_LS, Zc, puschTable);
+TannerPar = add_decoder_shift_indices(TannerPar,Zc,BGN,i_LS);
 nV_sym = TannerPar.nV_sym;              % number of systematic (data) variable nodes
 nV = nV_sym + nV_parity;                % total number of variable nodes (data + parity)
 nC = nV_parity;                         % number of pairty check equations
@@ -92,6 +93,42 @@ else
     TbCbs_est = TbCbs_est(:,1:10,:);
     TbCbs_est = reshape(TbCbs_est,10*Zc,C);
 end
+
+end
+
+
+function TannerPar = add_decoder_shift_indices(TannerPar,Zc,BGN,i_LS)
+
+persistent cachedForwardIndices cachedReverseIndices cachedTannerInputs
+if isempty(cachedForwardIndices)
+    cachedForwardIndices = cell(2,8,384);
+    cachedReverseIndices = cell(2,8,384);
+    cachedTannerInputs = cell(2,8,384);
+end
+
+tannerInputs = {TannerPar.NeighborShift, TannerPar.numNeighbors};
+if ~isempty(cachedForwardIndices{BGN,i_LS,Zc}) && ...
+        isequal(cachedTannerInputs{BGN,i_LS,Zc}, tannerInputs)
+    TannerPar.ForwardLinearIndices = cachedForwardIndices{BGN,i_LS,Zc};
+    TannerPar.ReverseLinearIndices = cachedReverseIndices{BGN,i_LS,Zc};
+    return
+end
+
+nC = TannerPar.nC;
+TannerPar.ForwardLinearIndices = cell(nC,1);
+TannerPar.ReverseLinearIndices = cell(nC,1);
+rows = (0:Zc-1).';
+for c = 1:nC
+    nNeighbors = TannerPar.numNeighbors(c);
+    shifts = reshape(TannerPar.NeighborShift{c},1,[]);
+    offsets = Zc * (0:nNeighbors-1);
+    TannerPar.ForwardLinearIndices{c} = mod(rows + shifts,Zc) + 1 + offsets;
+    TannerPar.ReverseLinearIndices{c} = mod(rows - shifts,Zc) + 1 + offsets;
+end
+
+cachedForwardIndices{BGN,i_LS,Zc} = TannerPar.ForwardLinearIndices;
+cachedReverseIndices{BGN,i_LS,Zc} = TannerPar.ReverseLinearIndices;
+cachedTannerInputs{BGN,i_LS,Zc} = tannerInputs;
 
 end
 
@@ -206,4 +243,3 @@ g_min_sum_norm_BG2_Z384 = ...
             error("unsupported BGN. Most be 1 or 2");
     end
 end
-

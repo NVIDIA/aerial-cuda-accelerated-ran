@@ -116,9 +116,10 @@ function(
         list(APPEND clang_warnings -Werror)
         list(APPEND gcc_warnings -Werror)
         list(APPEND msvc_warnings /WX)
-        # Treat CUDA warnings as errors for both device and host code Use explicit --Werror
-        # all-warnings to avoid ambiguity with -Xcompiler
-        list(APPEND cuda_warnings --Werror all-warnings "SHELL:-Xcompiler -Werror")
+        # Keep each NVCC option atomic. CMake may de-duplicate a separate
+        # "all-warnings" token, leaving a bare --Werror that consumes the
+        # following -Xcompiler option as its value.
+        list(APPEND cuda_warnings --Werror=all-warnings -Xcompiler=-Werror)
     endif()
 
     if(MSVC)

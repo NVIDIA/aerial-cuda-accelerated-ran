@@ -80,6 +80,15 @@ public:
     }
 
     /**
+     * Sets the L1-limit admission of the next message's PUCCH PDUs. While the
+     * admission is disabled, parse() applies the configured per-format
+     * capacity check.
+     *
+     * @param[in] admission  Admission for the message's PUCCH PDUs.
+     */
+    void set_l1_admission(const L1Admission<PucchL1Limit>& admission) noexcept { l1_admission_ = admission; }
+
+    /**
      * Process one PUCCH PDU for the given sfn/slot.
      *
      * @param[in] sfn   System Frame Number.
@@ -94,6 +103,7 @@ private:
     gsl_lite::not_null<V*> view_; //!< Non-owning; must outlive this parser.
     uint32_t local_cell_id_{0};    //!< Local slot-command cell index, not carrier id.
     bool cell_context_ready_{false};
+    L1Admission<PucchL1Limit> l1_admission_; //!< Disabled until set for a message.
 };
 
 template<UlModuleView V>
@@ -112,7 +122,8 @@ bool PucchPduParser<V>::parse(uint16_t sfn, uint16_t slot,
         return false;
     }
 
-    return detail::parse_pucch_pdu_common(*view_, local_cell_id_, sfn, slot, pdu, "PucchPduParser");
+    return detail::parse_pucch_pdu_common(*view_, local_cell_id_, sfn, slot, pdu, l1_admission_,
+                                          "PucchPduParser");
 }
 
 } // namespace scf_5g_fapi

@@ -22,6 +22,7 @@
 #include "tensor_desc.hpp"
 #include "type_convert.hpp"
 
+#include <algorithm>
 #include <cufftdx.hpp>
 
 #define NUM_THREAD 256
@@ -47,308 +48,568 @@ __device__ __half2 complex_mult2(__half2 num1, __half2 num2) {
 };
 /*VCAST_DONT_INSTRUMENT_END*/
 
-/** @brief: Do coherent combining for repetitive preambles samples and calculate the correlation between 
- *          the received (averaged) preamble and local reference preamble.
+
+// Threads per CTA for RSSI stage 1 (prach_rssi_per_antenna), which gives one CTA to each
+// (antenna, occasion) and reduces that antenna's whole span in-block. Stage 1 runs concurrently
+// with the fused front-end and is several times shorter, so its latency is off the critical path.
+// If RSSI ever does land on the critical path, split the span across several CTAs per
+// (antenna, occasion) and reduce the partials in stage 2 (inside prach_search_pdp).
+constexpr static unsigned int WARP_SIZE = 32u;
+
+constexpr static uint32_t PRACH_RSSI_BLOCK = 256u;
+static_assert(PRACH_RSSI_BLOCK % WARP_SIZE == 0u && PRACH_RSSI_BLOCK <= 1024u,
+              "PRACH_RSSI_BLOCK must be a whole number of warps within the CUDA block-size limit");
+
+// EPT/FPB for the FUSED kernel, per transform size. EPT sets lanes-per-FFT (FftSize/EPT) and
+// therefore the width of the correlation and magnitude stages; FPB sets FFTs per block and
+// therefore the block count (grid.x = ceil(max_ant_u / FPB)). Block count vs SM count dominates, so
+// FPB is the more sensitive of the two. Overridable from the build, e.g. -DPRACH_FUSED_FPB_256=2u.
+//
+// Nfft=256: EPT=8/FPB=1 is not the optimum for all test vectors. It results in small CTAs, but
+// many can fit per SM. Setting FPB=1 avoids the pathological case of very few CTAs and thus
+// low occupancy even with very limited SM allocations.
+#ifndef PRACH_FUSED_EPT_256
+#define PRACH_FUSED_EPT_256 8u
+#endif
+#ifndef PRACH_FUSED_FPB_256
+#define PRACH_FUSED_FPB_256 1u
+#endif
+// Nfft=1024: tuned on GB10 (8-SM green context, 16 cells, long-format TC5009). EPT dominates here
+// -- it sets lanes/FFT, and the previous value of 16 left the transform with only 64 lanes.
+// Measured medians: (2,1) 87.9us, (4,1) 90.4us, (8,1) 101.4us, (16,2) 143.2us, (32,2) 207.4us.
+#ifndef PRACH_FUSED_EPT_1024
+#define PRACH_FUSED_EPT_1024 2u
+#endif
+#ifndef PRACH_FUSED_FPB_1024
+#define PRACH_FUSED_FPB_1024 1u
+#endif
+
+// The fused kernel body combines N_nc non-coherent siblings in-block, but the launch geometry does
+// NOT yet account for N_nc: max_ant_u is max(N_ant*uCount) and grid.x is ceil(max_ant_u/FPB), while
+// a block covers only FPB/N_nc (antenna, root) pairs. With N_nc > 1 that under-launches by a factor
+// of N_nc and the pairs above the cut would silently keep stale d_pdp entries. Enabling N_nc > 1
+// therefore requires scaling grid.x by N_nc as well as satisfying FPB % N_nc == 0. Assert both here
+// so bumping the constant fails the build instead of quietly dropping antennas.
+static_assert(PRACH_NUM_NON_COHERENT_COMBINING_GROUPS == 1,
+              "fused front-end: N_nc > 1 needs grid.x scaled by N_nc (see launch_fused_frontend_size)");
+static_assert(PRACH_FUSED_FPB_256  % PRACH_NUM_NON_COHERENT_COMBINING_GROUPS == 0 &&
+              PRACH_FUSED_FPB_1024 % PRACH_NUM_NON_COHERENT_COMBINING_GROUPS == 0,
+              "fused front-end: FFTs-per-block must be a multiple of the non-coherent group count");
+
+/** @brief: EPT/FPB/block shape and the cuFFTDx type for one (transform size, arch).
+ *
+ *  Hoisted out of the kernel so __launch_bounds__ can name FFT::max_threads_per_block on the
+ *  declaration: without it ptxas must assume the 1024-thread maximum and caps registers
+ *  accordingly, which risks spilling inside the transform. It also leaves one definition of the
+ *  geometry instead of one in the kernel and one in the node-config helper.
  */
- template<typename Tcomplex, typename Tscalar>
- __global__ void prach_compute_correlation(const PrachInternalDynParamPerOcca* d_dynParam,
-                                            const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
-                                            uint max_ant_u,
-                                            uint16_t nOccaProc) {
-
-    int batchIndex = blockIdx.x / max_ant_u;
-    int ant_u_idx = blockIdx.x - batchIndex * max_ant_u;
-
-    uint16_t occaPrmStaticIdx = d_dynParam[batchIndex].occaPrmStatIdx;
-
-    const PrachDeviceInternalStaticParamPerOcca& staticOccaParam = d_staticParam[occaPrmStaticIdx];
-    const PrachParams* prach_params = &(staticOccaParam.prach_params);
-
-    int N_ant = prach_params->N_ant;
-    if(staticOccaParam.enableUlRxBf)
-    {
-        N_ant = d_dynParam[batchIndex].nUplinkStreams;
-    }
-    const int Nfft = prach_params->Nfft;
-    const int uCount = prach_params->uCount;
-
-    if(threadIdx.x >= Nfft || ant_u_idx >= N_ant*uCount)
-        return;
-
-    const int L_RA = prach_params->L_RA;
-    const int N_rep = prach_params->N_rep;
-    const int N_nc = prach_params->N_nc;
-    const int kBar = prach_params->kBar;
-
-    Tcomplex * d_fft = (Tcomplex *)(staticOccaParam.prach_workspace_buffer);
-
-    // O-RAN FH sends 144 or 864 samples instead of 139 or 839 samples
-    const int L_ORAN = (L_RA == 139) ? 144 : 864;
-
-    if (threadIdx.x < L_RA) {
-        const __half2* d_prach_rx = d_dynParam[batchIndex].dataRx;
-        const __half2* d_y_u_ref = staticOccaParam.d_y_u_ref;
-
-        int uIdx = ant_u_idx % uCount;
-        int antIdx = ant_u_idx / uCount;
-        int idx_y_ref = uIdx * L_RA + threadIdx.x;
-        Tscalar x = d_y_u_ref[idx_y_ref].x;
-        Tscalar y = -d_y_u_ref[idx_y_ref].y;
-        Tcomplex y_ref_val = make_complex<Tcomplex>::create(x, y);
-        int rep_start = 0;
-        int step = 0;
-        // for each non-coherent combining group
-        for (int idxNc = 0; idxNc < N_nc; idxNc ++) {
-            Tcomplex y_rx_val = make_complex<Tcomplex>::create(0.0, 0.0); 
-            if (idxNc < N_nc-1) {
-                step = N_rep/N_nc;
-            }
-            else {
-                step = N_rep - (N_nc-1)*N_rep/N_nc;
-            }
-            // average over repetitive preambles
-            for (int idxRep = rep_start; idxRep < rep_start + step; idxRep ++) {
-                // int idx_y_rx = (antIdx *N_rep + idxRep) * L_RA + threadIdx.x;
-                // Need to skip the first kBar guard subcarriers for O-RAN FH samples
-                int idx_y_rx = (antIdx *N_rep + idxRep) * L_ORAN + threadIdx.x + kBar;
-                y_rx_val.x = ((Tscalar) d_prach_rx[idx_y_rx].x) + y_rx_val.x;
-                y_rx_val.y = ((Tscalar) d_prach_rx[idx_y_rx].y) + y_rx_val.y;
-            }
-            y_rx_val.x = ((Tscalar) y_rx_val.x)/((Tscalar) step);
-            y_rx_val.y = ((Tscalar) y_rx_val.y)/((Tscalar) step);
-            rep_start = rep_start + step;
-            // freq domain multiplication
-            Tcomplex z_u  = complex_mult2<Tcomplex>(y_rx_val, y_ref_val);
-            int idx_fft = (ant_u_idx*N_nc+idxNc)*Nfft + threadIdx.x;
-            d_fft[idx_fft] = z_u;
-        }            
-    }
-    else {
-        for (int idxNc = 0; idxNc < N_nc; idxNc ++) {
-            int idx_fft = (ant_u_idx*N_nc+idxNc)*Nfft + threadIdx.x;
-            // pad zero
-            d_fft[idx_fft] = make_complex<Tcomplex>::create(0.0, 0.0);
-        }
-    }
+template<unsigned int FftSize>
+constexpr unsigned int prach_fused_ept()
+{
+    return (FftSize == 256u) ? PRACH_FUSED_EPT_256 : PRACH_FUSED_EPT_1024;
 }
-
-template<class FFT>
-__launch_bounds__(FFT::max_threads_per_block)
-__global__ void block_fft_kernel(cuFloatComplex** d_fft, uint32_t numFfts) {
-    using namespace cufftdx;
-
-    using complex_type = typename FFT::value_type;
-
-    const unsigned int global_fft_idx = blockIdx.x * FFT::ffts_per_block + threadIdx.y;
-    if (global_fft_idx >= numFfts) {
-        return;
-    }
-    complex_type* data = (complex_type*)d_fft[global_fft_idx];
-
-    // Local array and copy data into it
-    complex_type thread_data[FFT::storage_size];
-
-    const int stride = size_of<FFT>::value / FFT::elements_per_thread;
-    static_assert(size_of<FFT>::value % FFT::elements_per_thread == 0, "FFT size must be divisible by elements per thread");
-
-    int index = threadIdx.x;
-
-    for (int i = 0; i < FFT::storage_size; i++) {
-        thread_data[i].x = data[index + i * stride].x;
-        thread_data[i].y = data[index + i * stride].y;
-    }
-
-    extern __shared__ complex_type shared_mem[];
-
-    // Execute FFT
-    FFT().execute(thread_data, shared_mem);
-
-    for (int i = 0; i < FFT::storage_size; i++) {
-        // Save results
-        data[index + i * stride].x = thread_data[i].x;
-        data[index + i * stride].y = thread_data[i].y;
-    }
+template<unsigned int FftSize>
+constexpr unsigned int prach_fused_fpb()
+{
+    return (FftSize == 256u) ? PRACH_FUSED_FPB_256 : PRACH_FUSED_FPB_1024;
 }
 
 template<typename Tscalar, unsigned int FftSize, unsigned int Arch>
-FftKernelHandle prach_get_fft_param(dim3& block_dim, uint& shared_memory_size, uint32_t& ffts_per_block) {
+using PrachFusedFFT =
+    decltype(cufftdx::Size<FftSize>() + cufftdx::Precision<Tscalar>()
+             + cufftdx::Type<cufftdx::fft_type::c2c>()
+             + cufftdx::Direction<cufftdx::fft_direction::inverse>()
+             + cufftdx::FFTsPerBlock<prach_fused_fpb<FftSize>()>()
+             + cufftdx::ElementsPerThread<prach_fused_ept<FftSize>()>()
+             + cufftdx::SM<Arch>()
+             + cufftdx::BlockDim<FftSize / prach_fused_ept<FftSize>(), prach_fused_fpb<FftSize>()>()
+             + cufftdx::Block());
 
-    using namespace cufftdx;
-
-    // We benchmark to determine the optimal elements per thread for each supported FFT
-    // size, so a case must be added if adding newly supported sizes. We could also
-    // leave out the ElementsPerThread parameter and use cuFFTDx's heuristics, but
-    // as of cufftDx <= 1.6.0, heuristics choose 32 EPT for 1024 FFTs and 16 EPT is ~12% faster.
-    static_assert(FftSize == 256 || FftSize == 512 || FftSize == 1024, "Unsupported FFT size");
-    constexpr unsigned int EPT = (FftSize == 1024) ? 16U :
-                                 (FftSize == 512) ? 8U :
-                                 (FftSize == 256) ? 16U :
-                                 32U;
-    constexpr unsigned int FPB = (FftSize == 256) ? 8U :
-                                 (FftSize == 1024) ? 2U :
-                                 1U;
-    using FFT = decltype(Size<FftSize>() + Precision<Tscalar>() + Type<fft_type::c2c>()
-                        + Direction<fft_direction::inverse>() + FFTsPerBlock<FPB>()
-                        + ElementsPerThread<EPT>() + SM<Arch>() + Block());
-
-    block_dim = FFT::block_dim;
-    shared_memory_size = FFT::shared_memory_size;
-    ffts_per_block = FFT::ffts_per_block;
-    return block_fft_kernel<FFT>;
- }
-
- /*VCAST_DONT_INSTRUMENT_START*/
- template<typename Tscalar, unsigned int FftSize>
-FftKernelHandle prach_get_fft_param_for_arch(unsigned int cudaDeviceArch, dim3& block_dim, uint& shared_memory_size, uint32_t& ffts_per_block) {
-    switch(cudaDeviceArch) {
-        // SM_70 (Volta) removed by cuFFTDx 26.03 (Volta support dropped in the cuda13 mathdx tarball).
-        // SM_75 (Turing) is still supported by cuFFTDx 26.03 but omitted here because it is not
-        // in CMAKE_CUDA_ARCHITECTURES (80;90;100;120;121).
-        case  800: return prach_get_fft_param<Tscalar, FftSize,  800>(block_dim, shared_memory_size, ffts_per_block);
-        case  860: return prach_get_fft_param<Tscalar, FftSize,  860>(block_dim, shared_memory_size, ffts_per_block);
-        case  870: return prach_get_fft_param<Tscalar, FftSize,  870>(block_dim, shared_memory_size, ffts_per_block);
-        case  890: return prach_get_fft_param<Tscalar, FftSize,  890>(block_dim, shared_memory_size, ffts_per_block);
-        case  900: return prach_get_fft_param<Tscalar, FftSize,  900>(block_dim, shared_memory_size, ffts_per_block);
-        case 1000: return prach_get_fft_param<Tscalar, FftSize,  1000>(block_dim, shared_memory_size, ffts_per_block);
-        case 1200: return prach_get_fft_param<Tscalar, FftSize,  1200>(block_dim, shared_memory_size, ffts_per_block);
-        case 1210: return prach_get_fft_param<Tscalar, FftSize,  1210>(block_dim, shared_memory_size, ffts_per_block);
-        default: 
-            NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "Unsupported CUDA device architecture: {} for FFT size: {}", cudaDeviceArch, FftSize);
-            return nullptr;
-    }
-}
-/*VCAST_DONT_INSTRUMENT_END*/
-
- template<typename Tscalar>
-FftKernelHandle prach_get_fft_param(unsigned int Nfft, unsigned int cudaDeviceArch, dim3& block_dim, uint& shared_memory_size, uint32_t& ffts_per_block) {
-
-    if(Nfft == 256) {
-        return prach_get_fft_param_for_arch<Tscalar, 256>(cudaDeviceArch, block_dim, shared_memory_size, ffts_per_block);
-    }
-    else if(Nfft == 1024) {
-        return prach_get_fft_param_for_arch<Tscalar, 1024>(cudaDeviceArch, block_dim, shared_memory_size, ffts_per_block);
-    }
-    else {
-        NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "Unsupported FFT size: {}", Nfft);
-        return nullptr;
-    }
- }
-
- /** @brief: Do non-coherent combining and find the power, peak value and peak location 
- *          for each preamble zone. 
+/** @brief: Fused PRACH front-end: correlation + inverse FFT + |.|^2 + zone reduction.
+ *
+ *  All stages are local to one (antenna, root), so the FFT region never reaches global memory:
+ *  the block builds the correlation directly in registers, transforms in shared, squares
+ *  into a shared magnitude buffer and reduces zones into d_pdp.
+ *
+ *  Supported configurations:
+ *    - FftSize 256 or 1024 (launch_fused_frontend rejects anything else).
+ *    - N_nc == 1. The body carries the non-coherent combining for N_nc > 1, but the grid sizing
+ *      does not yet scale with N_nc; see the static_assert on the FPB knobs above.
+ *    - enableUlRxBf, in which case N_ant is nUplinkStreams rather than prach_params->N_ant.
+ *
+ *  Carries the 1/L_RA normalisation as a single 1/L_RA^2 multiply on the squared magnitude, and
+ *  applies the "- zoneSearchGap" offset to loc.
  */
- template<typename Tcomplex, typename Tscalar>
- __global__ void prach_compute_pdp(const PrachInternalDynParamPerOcca* d_dynParam,
-                                    const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
-                                    int zoneSizeExt) {
+template<typename Tcomplex, typename Tscalar, unsigned int FftSize, unsigned int Arch>
+__global__ __launch_bounds__(PrachFusedFFT<Tscalar, FftSize, Arch>::max_threads_per_block)
+void prach_fused_frontend(const PrachInternalDynParamPerOcca* d_dynParam,
+                                     const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
+                                     uint     max_ant_u,
+                                     uint16_t nOccaProc,
+                                     int      zoneSizeExt)
+{
+    using namespace cufftdx;
+    constexpr unsigned int EPT = prach_fused_ept<FftSize>();
+    constexpr unsigned int FPB = prach_fused_fpb<FftSize>();
+    // The block is the transform's natural shape: FftSize/EPT lanes per FFT in x, the batch index
+    // in y. Widening x to give the zone reduction more threads was measured and hurt monotonically.
+    // Stages tied to the cuFFTDx register fragments are guarded by working_group::is_thread_active().
+    constexpr unsigned int BLK_X = FftSize / EPT;
+    using FFT = PrachFusedFFT<Tscalar, FftSize, Arch>;
+    using complex_type = typename FFT::value_type;
 
-    int batchIndex = blockIdx.y;
+    const int batchIndex = blockIdx.y;
+    if(batchIndex >= nOccaProc) { return; }
 
-    uint16_t occaPrmStaticIdx = d_dynParam[batchIndex].occaPrmStatIdx;
-
+    const uint16_t occaPrmStaticIdx = d_dynParam[batchIndex].occaPrmStatIdx;
     const PrachDeviceInternalStaticParamPerOcca& staticOccaParam = d_staticParam[occaPrmStaticIdx];
     const PrachParams* prach_params = &(staticOccaParam.prach_params);
 
-    int N_ant = prach_params->N_ant;
-    const int uCount = prach_params->uCount;
-    const int Nfft = prach_params->Nfft;
-    const int N_nc = prach_params->N_nc;
-    const int fft_elements = N_ant * Nfft * uCount * N_nc;
-    
+    // This is a safety guard that should not trigger. d_dynParam is sorted by FFT size and this
+    // kernel is launched over the contiguous group where Nfft matches FftSize.
+    if(prach_params->Nfft != FftSize) { return; }
+
+    const int N_ant_unadj = prach_params->N_ant;
+    int       N_ant       = N_ant_unadj;
     if(staticOccaParam.enableUlRxBf)
     {
         N_ant = d_dynParam[batchIndex].nUplinkStreams;
     }
+    const int uCount = prach_params->uCount;
+    const int Nfft   = prach_params->Nfft;
+    const int L_RA   = prach_params->L_RA;
+    const int N_rep  = prach_params->N_rep;
+    const int N_CS   = prach_params->N_CS;
+    const int kBar   = prach_params->kBar;
+    const int N_nc   = prach_params->N_nc;
+    const int L_ORAN = (L_RA == 139) ? 144 : 864;
 
-    int NzonePerBlock = NUM_THREAD/zoneSizeExt;
-    int zoneIdxInBlock = threadIdx.x/zoneSizeExt;
-    int global_idxZone = blockIdx.x * NzonePerBlock + zoneIdxInBlock;
-    int antIdx = global_idxZone / CUPHY_PRACH_RX_NUM_PREAMBLE;
+    // one cuFFTDx batch == one (antenna, root, non-coherent group), matching the legacy layout
+    // idx_fft = ((antIdx*uCount + uIdx)*N_nc + idxNc)*Nfft + bin
+    const unsigned int local_fft  = threadIdx.y;
+    const int          global_fft = blockIdx.x * FPB + local_fft;
+    const int          ant_u_idx  = global_fft / N_nc;
+    const int          idxNc      = global_fft - ant_u_idx * N_nc;
+    const bool         fft_valid  = (ant_u_idx < N_ant * uCount);
 
-    if(antIdx >= N_ant)
-        return;
-       
-    Tcomplex * d_fft = (Tcomplex *)(staticOccaParam.prach_workspace_buffer);
-    prach_pdp_t<Tscalar> * d_pdp = (prach_pdp_t<Tscalar> * )(d_fft + fft_elements);
- 
-    const int L_RA = prach_params->L_RA;
-    const int N_CS = prach_params->N_CS;
+    const int uIdx      = fft_valid ? (ant_u_idx % uCount) : 0;
+    const int antIdx    = fft_valid ? (ant_u_idx / uCount) : 0;
 
-    // When N_CS=0 (zcz=0): 1 preamble per root, zone covers entire PDP (match MATLAB behavior)
-    int zoneSize = (N_CS == 0) ? 1 : (N_CS*Nfft+L_RA-1)/L_RA;
-    
-    __shared__ Tscalar local_power[NUM_THREAD];
-    __shared__ Tscalar local_max[NUM_THREAD];
-    __shared__ int local_loc[NUM_THREAD];
+    extern __shared__ __align__(16) char prach_fused_smem[];
+    complex_type* fft_shared = reinterpret_cast<complex_type*>(prach_fused_smem);
+    Tscalar*      mag        = reinterpret_cast<Tscalar*>(prach_fused_smem + FFT::shared_memory_size);
 
-    int zoneSearchGap = (int) Nfft/L_RA;    
-    int C_v = 0;
-    int zone_start = 0;
-    int prmbCount = global_idxZone & (CUPHY_PRACH_RX_NUM_PREAMBLE-1); // & => mod
-    int NzonePerU = (N_CS == 0) ? 1 : L_RA / N_CS;
-    int uIdx = prmbCount / NzonePerU;
-    int tIdx = threadIdx.x;
-    int idxInZone = tIdx & (zoneSizeExt-1); // & => mod
+    complex_type thread_data[FFT::storage_size];
 
-    // copy abs(dfft)^2 to shared memory for each zone
-    if (idxInZone < zoneSize) {
-        C_v = (prmbCount % NzonePerU) * N_CS;
-        zone_start = (C_v*Nfft+L_RA-1)/L_RA;                       
-        zone_start = (Nfft - zone_start) & (Nfft-1);  // & => mod
-        // compute abs()^2 and do non-coherent combining
-        Tscalar val = 0.0;        
-        for (int idxNc = 0; idxNc < N_nc; idxNc ++) {
-            int idx_fft = ((antIdx * uCount + uIdx) * N_nc + idxNc) * Nfft + ((zone_start + idxInZone - zoneSearchGap + Nfft) & (Nfft-1)); //& => mod
-            Tscalar x = ((Tscalar) d_fft[idx_fft].x)/((Tscalar) L_RA);
-            Tscalar y = ((Tscalar) d_fft[idx_fft].y)/((Tscalar) L_RA);
-            val = x*x + y*y + val;           
+    // ---- stage 1: correlation directly into the cuFFTDx register fragments -------------------------
+    if(FFT::working_group::is_thread_active())
+    {
+        const __half2* d_prach_rx = d_dynParam[batchIndex].dataRx;
+        const __half2* d_y_u_ref  = staticOccaParam.d_y_u_ref;
+        const unsigned int stride = FFT::stride;
+        unsigned int k = threadIdx.x;
+        for(unsigned int i = 0; i < FFT::elements_per_thread; ++i)
+        {
+            Tscalar zx = 0, zy = 0;
+            if(fft_valid && (k < (unsigned int)L_RA))
+            {
+                // conj(reference)
+                const int idx_y_ref = uIdx * L_RA + (int)k;
+                Tcomplex y_ref_val = make_complex<Tcomplex>::create((Tscalar)d_y_u_ref[idx_y_ref].x,
+                                                                   -(Tscalar)d_y_u_ref[idx_y_ref].y);
+                // coherent average over this non-coherent group's repetitions.
+                // Legacy split: groups 0..N_nc-2 take N_rep/N_nc reps, the last takes the remainder.
+                const int repPerGroup = N_rep / N_nc;
+                const int rep_start   = idxNc * repPerGroup;
+                const int step        = (idxNc < N_nc - 1) ? repPerGroup
+                                                               : (N_rep - (N_nc - 1) * repPerGroup);
+                Tcomplex y_rx_val = make_complex<Tcomplex>::create(0.0, 0.0);
+                for(int idxRep = rep_start; idxRep < rep_start + step; ++idxRep)
+                {
+                    const int idx_y_rx = (antIdx * N_rep + idxRep) * L_ORAN + (int)k + kBar;
+                    y_rx_val.x = ((Tscalar)d_prach_rx[idx_y_rx].x) + y_rx_val.x;
+                    y_rx_val.y = ((Tscalar)d_prach_rx[idx_y_rx].y) + y_rx_val.y;
+                }
+                y_rx_val.x = y_rx_val.x / ((Tscalar)step);
+                y_rx_val.y = y_rx_val.y / ((Tscalar)step);
+                Tcomplex z_u = complex_mult2<Tcomplex>(y_rx_val, y_ref_val);
+                zx = z_u.x; zy = z_u.y;
+            }
+            thread_data[i].x = zx;
+            thread_data[i].y = zy;      // zero pad for k >= L_RA
+            k += stride;
         }
-        val = val/Tscalar(N_nc);      
-
-        local_power[tIdx] = val;
-        local_max[tIdx] = val;
-        local_loc[tIdx] = idxInZone;        
     }
-    else {
-        local_power[tIdx] = 0;
-        local_max[tIdx] = 0;
-        local_loc[tIdx] = 0; 
+
+    // ---- stage 2: inverse FFT (shared memory, never touches global) -----------------------------
+    FFT().execute(thread_data, fft_shared);
+
+    // ---- stage 3: |.|^2 with the 1/L_RA^2 normalisation, held in shared -------------------------
+    const Tscalar invLra2 = ((Tscalar)1) / (((Tscalar)L_RA) * ((Tscalar)L_RA));
+    if(FFT::working_group::is_thread_active())
+    {
+        const unsigned int stride = FFT::stride;
+        unsigned int k = threadIdx.x;
+        for(unsigned int i = 0; i < FFT::elements_per_thread; ++i)
+        {
+            mag[local_fft * FftSize + k] =
+                (thread_data[i].x * thread_data[i].x + thread_data[i].y * thread_data[i].y) * invLra2;
+            k += stride;
+        }
     }
     __syncthreads();
 
-    // compute sum and find max/loc for each zone
-    for (unsigned int s=zoneSizeExt/2; s>0; s>>=1) {
-        if (idxInZone < s) {
-            local_power[tIdx] = local_power[tIdx] + local_power[tIdx + s];
-            if (local_max[tIdx] < local_max[tIdx + s]) {
-                local_max[tIdx] = local_max[tIdx + s];
-                local_loc[tIdx] = local_loc[tIdx + s];
+    // ---- stage 4: zone reduction -> d_pdp -------------------------------------------------------
+    // No FFT region is allocated (the transform stays in registers/shared), so d_pdp starts the
+    // workspace. See prachWorkspaceBytes() in prach_receiver.hpp.
+    prach_pdp_t<Tscalar> * d_pdp = (prach_pdp_t<Tscalar> *)staticOccaParam.prach_workspace_buffer;
+
+    const int zoneSize      = (N_CS == 0) ? 1 : (N_CS * Nfft + L_RA - 1) / L_RA;
+    const int zoneSearchGap = (int)Nfft / L_RA;
+    const int NzonePerU     = (N_CS == 0) ? 1 : L_RA / N_CS;
+
+    // one warp per zone; warps stride over the (transform, preamble) pairs owned by this block
+    // BLK_X and FPB are the compile-time block extents, so this whole decomposition folds away.
+    constexpr int warpsPerBlock = (int)((BLK_X * FPB) / WARP_SIZE);
+    const int     flatThread    = threadIdx.y * BLK_X + threadIdx.x;
+    const int     warpId        = flatThread / (int)WARP_SIZE;
+    const int     lane          = flatThread % (int)WARP_SIZE;
+
+    // Transforms are laid out as (ant_u_idx * N_nc + idxNc); iterate the groups of N_nc siblings
+    // this block owns. localFft is the block-local transform index (0..FPB-1), i.e. threadIdx.y's
+    // range -- NOT a 5G slot. The static_assert on the FPB knobs guarantees FPB % N_nc == 0, so a
+    // group is never split across blocks.
+    for(int localFft = 0; localFft < (int)FPB; localFft += N_nc)
+    {
+        const int au = (blockIdx.x * FPB + localFft) / N_nc;
+        if(au >= N_ant * uCount) { break; }
+        const int uIdx   = au % uCount;
+        const int antIdx = au / uCount;
+
+        // preambles whose root is uIdx
+        for(int p = uIdx * NzonePerU + warpId; p < (uIdx + 1) * NzonePerU; p += warpsPerBlock)
+        {
+            if(p >= CUPHY_PRACH_RX_NUM_PREAMBLE) { break; }
+            const int C_v   = (p % NzonePerU) * N_CS;
+            int zone_start  = (C_v * Nfft + L_RA - 1) / L_RA;
+            zone_start      = (Nfft - zone_start) & (Nfft - 1);
+
+            Tscalar sum = 0, mx = 0;
+            int     loc = 0;
+            for(int idxInZone = lane; idxInZone < zoneSizeExt; idxInZone += (int)WARP_SIZE)
+            {
+                Tscalar v = 0;
+                if(idxInZone < zoneSize)
+                {
+                    const int bin = (zone_start + idxInZone - zoneSearchGap + Nfft) & (Nfft - 1);
+                    // non-coherent combining: sum |.|^2 over the N_nc groups, then average
+                    for(int nc = 0; nc < N_nc; ++nc)
+                    {
+                        v += mag[(localFft + nc) * FftSize + bin];
+                    }
+                    v = v / ((Tscalar)N_nc);
+                }
+                sum += v;
+                if(mx < v) { mx = v; loc = idxInZone; }
+            }
+            // Warp reduction: sum, and max with its location. Ties resolve to the lowest
+            // idxInZone. Note that we cannot simply keep the lower lane on a tie since
+            // lanes fold into lower lanes during the shuffle. Thus, we explicitly compare
+            // lanes for ties to find the lowest lane.
+            for(int off = (int)WARP_SIZE / 2; off > 0; off >>= 1)
+            {
+                sum += __shfl_down_sync(0xffffffffu, sum, off);
+                Tscalar omx = __shfl_down_sync(0xffffffffu, mx,  off);
+                int     olc = __shfl_down_sync(0xffffffffu, loc, off);
+                if((omx > mx) || (omx == mx && olc < loc)) { mx = omx; loc = olc; }
+            }
+            if(lane == 0)
+            {
+                const int pdp_index = antIdx * CUPHY_PRACH_RX_NUM_PREAMBLE + p;
+                d_pdp[pdp_index].power = sum / ((Tscalar)zoneSize);
+                d_pdp[pdp_index].max   = mx;
+                d_pdp[pdp_index].loc   = loc - zoneSearchGap;
             }
         }
-        __syncthreads();
+    }
+}
+
+
+/** @brief: one pass over the batch describing, per supported transform size, whether any occasion
+ *  uses it, the contiguous run it occupies, and how wide that size's grid must be. Also reports
+ *  whether every occasion's Nfft is one we have an instantiation for.
+ *
+ *  expandParameters() fills h_dynParam grouped by Nfft, so each size occupies one run
+ *  [offset, offset+count). Launching that run directly means no block starts for an occasion of
+ *  another size. `contiguous` records whether that grouping actually held.
+ *
+ *  max_ant_u mirrors the host computation in prach_rx.cpp (the beamformed stream count when
+ *  enableUlRxBf is set). There is deliberately no activeOccasions filter: h_dynParam[0, nOccaProc)
+ *  is precisely this slot's work, and activeOccasions is indexed by occaPrmStatIdx, a different
+ *  index space.
+ */
+struct FusedBatchScan
+{
+    bool     present[PRACH_NUM_SUPPORTED_FFT_SIZES]   = {};
+    uint     max_ant_u[PRACH_NUM_SUPPORTED_FFT_SIZES] = {};
+    uint16_t offset[PRACH_NUM_SUPPORTED_FFT_SIZES]    = {};
+    uint16_t count[PRACH_NUM_SUPPORTED_FFT_SIZES]     = {};
+    bool     allSizesSupported                        = true;
+    bool     contiguous                               = true;
+    bool     nNcSupported                             = true;
+    bool     antCountValid                            = true;
+    bool     pdpFullyCovered                          = true;
+};
+
+static FusedBatchScan fused_scan_batch(const PrachInternalStaticParamPerOcca* h_staticParam,
+                                       const PrachInternalDynParamPerOcca*    h_dynParam,
+                                       uint16_t nOccaProc)
+{
+    FusedBatchScan r;
+    for(uint16_t b = 0; b < nOccaProc; ++b)
+    {
+        const PrachInternalStaticParamPerOcca& so =
+            h_dynParam ? h_staticParam[h_dynParam[b].occaPrmStatIdx] : h_staticParam[b];
+
+        // Unfilled slots are value-initialised, so Nfft == 0 marks "not configured". Skipping is
+        // right only for the create-time scan over the whole static array, where holes are expected
+        // (occasions sit at occa + occaStartIdx, which the API does not require to be dense). For a
+        // per-slot scan every descriptor is real work, so a batch that references an unconfigured
+        // occasion must be rejected -- otherwise no front-end block is launched for it while the
+        // RSSI and search kernels still run over it and dereference a null workspace pointer.
+        if(so.prach_params.Nfft == 0u)
+        {
+            if(h_dynParam == nullptr) { continue; }
+            NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                       "occasion {} references unconfigured static occasion {}",
+                       b, h_dynParam[b].occaPrmStatIdx);
+            r.allSizesSupported = false;
+            continue;
+        }
+
+        // The beamformed stream count replaces N_ant in every kernel, but the workspace and the
+        // pinned antRssi row were sized from the configured N_ant, so a larger value writes out of
+        // bounds. Zero is invalid too: it leaves max_ant_u at 0, so the front-end grid is empty
+        // while the RSSI and search kernels still run over the occasion.
+        // PrachRx::expandParameters rejects both, but cuphyPrachReceiver and the graph
+        // entry points take caller-supplied params directly, so the check belongs here too.
+        uint n_ant = so.prach_params.N_ant;
+        if(so.enableUlRxBf && h_dynParam)
+        {
+            if(h_dynParam[b].nUplinkStreams == 0 ||
+               h_dynParam[b].nUplinkStreams > so.prach_params.N_ant)
+            {
+                NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                           "occasion {}: nUplinkStreams {} outside [1, configured N_ant {}]",
+                           b, h_dynParam[b].nUplinkStreams, so.prach_params.N_ant);
+                r.antCountValid = false;
+            }
+            n_ant = h_dynParam[b].nUplinkStreams;
+        }
+        const uint au = n_ant * so.prach_params.uCount;
+
+        bool matched = false;
+        for(uint32_t i = 0; i < PRACH_NUM_SUPPORTED_FFT_SIZES; ++i)
+        {
+            if(so.prach_params.Nfft != PRACH_SUPPORTED_FFT_SIZES[i]) { continue; }
+            if(!r.present[i]) { r.present[i] = true; r.offset[i] = b; }
+            else if(b != (uint16_t)(r.offset[i] + r.count[i])) { r.contiguous = false; }
+            ++r.count[i];
+            if(au > r.max_ant_u[i]) { r.max_ant_u[i] = au; }
+
+            // The kernel indexes the shared magnitude buffer with the runtime N_nc
+            // (mag[(localFft + nc)*FftSize + ...]) and steps localFft by it, so this is the value
+            // that matters -- the static_asserts elsewhere only constrain the compile-time
+            // constant. Fitting a sibling group inside one block's FPB transforms is necessary but
+            // NOT sufficient: grid.x is ceil(max_ant_u/FPB) with no N_nc factor, so N_nc > 1 also
+            // under-launches by that factor, leaving most (antenna, root) pairs uncomputed while
+            // validation reports success. Until grid.x is scaled, only 1 is supported.
+            // Stage 2 stages per-antenna power in __shared__ float[MAX_N_ANTENNAS_SUPPORTED] and
+            // publishes into a pinned row of that width; nothing in validateStaticParams bounds
+            // N_ant, and the assert that used to carry this went with prach_compute_rssi.
+            if(so.prach_params.N_ant > MAX_N_ANTENNAS_SUPPORTED)
+            {
+                NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                           "occasion {}: N_ant {} exceeds MAX_N_ANTENNAS_SUPPORTED {}",
+                           b, so.prach_params.N_ant, (uint32_t)MAX_N_ANTENNAS_SUPPORTED);
+                r.antCountValid = false;
+            }
+
+            // The front-end writes d_pdp only for the preambles the configured roots cover
+            // (uCount * NzonePerU), but prach_search_pdp reads all CUPHY_PRACH_RX_NUM_PREAMBLE of
+            // them, and memsetRssi no longer exists to leave the tail zeroed. A short uCount would
+            // therefore threshold uninitialised device memory into phantom detections.
+            {
+                const uint32_t n_cs     = so.prach_params.N_CS;
+                const uint32_t zonePerU = (n_cs == 0u) ? 1u : (so.prach_params.L_RA / n_cs);
+                if(zonePerU == 0u ||
+                   (uint64_t)so.prach_params.uCount * zonePerU < (uint64_t)CUPHY_PRACH_RX_NUM_PREAMBLE)
+                {
+                    NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                               "occasion {}: uCount {} x {} zones per root covers {} of {} preambles; "
+                               "the remainder of d_pdp would be read uninitialised",
+                               b, so.prach_params.uCount, zonePerU,
+                               so.prach_params.uCount * zonePerU,
+                               (uint32_t)CUPHY_PRACH_RX_NUM_PREAMBLE);
+                    r.pdpFullyCovered = false;
+                }
+            }
+
+            const uint32_t n_nc = so.prach_params.N_nc;
+            if(n_nc != 1u)
+            {
+                NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                           "fused frontend: N_nc {} on occasion {} is unsupported; grid.x does not "
+                           "scale with N_nc, so only 1 is handled", n_nc, b);
+                r.nNcSupported = false;
+            }
+            matched = true;
+            break;
+        }
+        if(!matched)
+        {
+            NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                       "fused frontend: unsupported Nfft {} on occasion {}", so.prach_params.Nfft, b);
+            r.allSizesSupported = false;
+        }
+    }
+    return r;
+}
+
+/** @brief: The single definition of the fused kernel's launch geometry for one (FftSize, Arch).
+ *  Both the stream launch and the graph node are built from this, so they cannot drift apart.
+ */
+template<typename Tcomplex, typename Tscalar, unsigned int FftSize, unsigned int Arch>
+static void fused_frontend_node_cfg(void** func, dim3& block, size_t& smem, unsigned int& fpb)
+{
+    constexpr unsigned int EPT = prach_fused_ept<FftSize>();
+    constexpr unsigned int FPB = prach_fused_fpb<FftSize>();
+    using FFT = PrachFusedFFT<Tscalar, FftSize, Arch>;
+    // Dynamic shared = cuFFTDx workspace + the magnitude buffer. Staying inside the 48 KiB default
+    // budget means no launch site needs cudaFuncSetAttribute(MaxDynamicSharedMemorySize).
+    // Current use is 12 KiB for both sizes, so a retune has room -- but one that crosses 48 KiB must
+    // add the opt-in call to launch_fused_frontend_size() and to the graph-node setup.
+    static_assert(FFT::shared_memory_size + FPB * FftSize * sizeof(Tscalar) <= 48u * 1024u,
+                  "fused front-end: EPT/FPB exceeds the 48 KiB default dynamic shared memory "
+                  "budget; see the note above before raising this");
+    // The zone reduction strides warps over preambles with warpsPerBlock = blockDim/32, and the
+    // shuffles assume full warps. A block smaller than one warp makes that stride zero -- the
+    // preamble loop then never advances and the kernel hangs. EPT=16/FPB=1 and EPT=32/FPB=1 at
+    // Nfft=256 both land there, and both hung a tuning sweep before this assert existed.
+    static_assert(((FftSize / EPT) * FPB) % WARP_SIZE == 0u,
+                  "fused front-end: EPT/FPB must give a block that is a whole number of warps");
+
+    *func = (void*)prach_fused_frontend<Tcomplex, Tscalar, FftSize, Arch>;
+    block = FFT::block_dim;
+    smem  = FFT::shared_memory_size + FPB * FftSize * sizeof(Tscalar);
+    fpb   = FPB;
+}
+
+template<typename Tcomplex, typename Tscalar, unsigned int FftSize>
+static bool fused_frontend_node_cfg_arch(uint arch, void** func, dim3& block, size_t& smem, unsigned int& fpb)
+{
+    switch(arch)
+    {
+        case  800: fused_frontend_node_cfg<Tcomplex, Tscalar, FftSize,  800>(func, block, smem, fpb); return true;
+        case  860: fused_frontend_node_cfg<Tcomplex, Tscalar, FftSize,  860>(func, block, smem, fpb); return true;
+        case  870: fused_frontend_node_cfg<Tcomplex, Tscalar, FftSize,  870>(func, block, smem, fpb); return true;
+        case  890: fused_frontend_node_cfg<Tcomplex, Tscalar, FftSize,  890>(func, block, smem, fpb); return true;
+        case  900: fused_frontend_node_cfg<Tcomplex, Tscalar, FftSize,  900>(func, block, smem, fpb); return true;
+        case 1000: fused_frontend_node_cfg<Tcomplex, Tscalar, FftSize, 1000>(func, block, smem, fpb); return true;
+        case 1200: fused_frontend_node_cfg<Tcomplex, Tscalar, FftSize, 1200>(func, block, smem, fpb); return true;
+        case 1210: fused_frontend_node_cfg<Tcomplex, Tscalar, FftSize, 1210>(func, block, smem, fpb); return true;
+        default:   return false;
+    }
+}
+
+/** @brief: runtime transform size -> the matching instantiation. The one place that maps a value
+ *  from PRACH_SUPPORTED_FFT_SIZES onto a template argument; adding a size means adding a line here.
+ */
+template<typename Tcomplex, typename Tscalar>
+static bool fused_frontend_node_cfg_dispatch(uint fftSize, uint arch, void** func, dim3& block,
+                                             size_t& smem, unsigned int& fpb)
+{
+    if(fftSize ==  256u) { return fused_frontend_node_cfg_arch<Tcomplex, Tscalar,  256>(arch, func, block, smem, fpb); }
+    if(fftSize == 1024u) { return fused_frontend_node_cfg_arch<Tcomplex, Tscalar, 1024>(arch, func, block, smem, fpb); }
+    return false;
+}
+
+/** @brief: stream-path launch for one transform size, using the geometry above. */
+template<typename Tcomplex, typename Tscalar>
+static cuphyStatus_t launch_fused_frontend_size(const PrachInternalDynParamPerOcca* d_dynParam,
+                                                const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
+                                                uint fftSize, uint16_t nOccaProc, uint max_ant_u,
+                                                int max_zoneSizeExt, uint cudaDeviceArch, cudaStream_t strm)
+{
+    void*        func  = nullptr;
+    dim3         block;
+    size_t       smem  = 0;
+    unsigned int fpb   = 1;
+    if(!fused_frontend_node_cfg_dispatch<Tcomplex, Tscalar>(fftSize, cudaDeviceArch, &func, block, smem, fpb))
+    {
+        NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                   "fused frontend: no configuration for Nfft {} on arch {}", fftSize, cudaDeviceArch);
+        return CUPHY_STATUS_ARCH_MISMATCH;
+    }
+    dim3  grid((max_ant_u + fpb - 1) / fpb, nOccaProc);
+    void* args[5] = {(void*)&d_dynParam, (void*)&d_staticParam, (void*)&max_ant_u,
+                     (void*)&nOccaProc, (void*)&max_zoneSizeExt};
+    CUfunction cuFunc = nullptr;
+    CUDA_CHECK_EXCEPTION(cudaGetFuncBySymbol(&cuFunc, func));
+    CU_CHECK_EXCEPTION(cuLaunchKernel(cuFunc,
+                                      grid.x, grid.y, grid.z,
+                                      block.x, block.y, block.z,
+                                      static_cast<unsigned int>(smem), strm, args, nullptr));
+    return CUPHY_STATUS_SUCCESS;
+}
+
+template<typename Tcomplex, typename Tscalar>
+static cuphyStatus_t launch_fused_frontend(const PrachInternalDynParamPerOcca* d_dynParam,
+                                           const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
+                                           const PrachInternalStaticParamPerOcca* h_staticParam,
+                                           const PrachInternalDynParamPerOcca*    h_dynParam,
+                                           uint16_t nOccaProc,
+                                           int max_zoneSizeExt, uint cudaDeviceArch, cudaStream_t strm)
+{
+    const FusedBatchScan scan = fused_scan_batch(h_staticParam, h_dynParam, nOccaProc);
+    if(!scan.allSizesSupported || !scan.nNcSupported) { return CUPHY_STATUS_UNSUPPORTED_CONFIG; }
+    if(!scan.antCountValid || !scan.pdpFullyCovered) { return CUPHY_STATUS_INVALID_ARGUMENT; }
+    if(!scan.contiguous)
+    {
+        NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                   "fused frontend: occasions are not grouped by Nfft (see expandParameters)");
+        return CUPHY_STATUS_INTERNAL_ERROR;
     }
 
-    // copy results from shared memory back to d_pdp
-    if (idxInZone == 0) {
-        local_power[tIdx] = local_power[tIdx]/((Tscalar)zoneSize);
-        int pdp_index = antIdx * CUPHY_PRACH_RX_NUM_PREAMBLE + prmbCount;
-        d_pdp[pdp_index].power = local_power[tIdx];
-        d_pdp[pdp_index].max = local_max[tIdx];
-        d_pdp[pdp_index].loc = local_loc[tIdx] - zoneSearchGap;   
+    // One launch per size present, over that size's own run of occasions. grid.y is the run length
+    // and the base pointer is offset to its start, so no block is started for another size.
+    for(uint32_t i = 0; i < PRACH_NUM_SUPPORTED_FFT_SIZES; ++i)
+    {
+        if(!scan.present[i]) { continue; }
+        const cuphyStatus_t st = launch_fused_frontend_size<Tcomplex, Tscalar>(
+            d_dynParam + scan.offset[i], d_staticParam, PRACH_SUPPORTED_FFT_SIZES[i],
+            scan.count[i], scan.max_ant_u[i], max_zoneSizeExt, cudaDeviceArch, strm);
+        if(st != CUPHY_STATUS_SUCCESS) { return st; }
     }
- }
-
+    return CUPHY_STATUS_SUCCESS;
+}
 
  /** @brief: Estimate noise power and detect preambles based on threshold.
  */
- template<typename Tcomplex, typename Tscalar>
+ template<typename Tscalar>
+
+
+
+
  __global__ void prach_search_pdp(const PrachInternalDynParamPerOcca* d_dynParam,
                                 const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
                                 uint32_t * __restrict__  num_detectedPrmb_addr_arr,
                                 uint32_t * __restrict__  prmbIndex_estimates_addr_arr,
                                 float * __restrict__ prmbDelay_estimates_addr_arr,
                                 float * __restrict__ prmbPower_estimates_addr_arr,
-                                float * __restrict__ interference_addr_arr) {
+                                float * __restrict__ interference_addr_arr,
+                                float * __restrict__ ant_rssi_addr_arr,
+                                float * __restrict__ rssi_addr_arr) {
     uint batchIndex = blockIdx.x;
 
     uint16_t occaPrmStaticIdx = d_dynParam[batchIndex].occaPrmStatIdx;
@@ -358,22 +619,22 @@ FftKernelHandle prach_get_fft_param(unsigned int Nfft, unsigned int cudaDeviceAr
     const PrachParams* prach_params = &(staticOccaParam.prach_params);
 
     int N_ant = prach_params->N_ant;
-    const int uCount = prach_params->uCount;
+    const int N_ant_unadj = N_ant;   // fixes the workspace layout and the pinned publish range
     const int Nfft = prach_params->Nfft;
-    const int N_nc = prach_params->N_nc;
     const int pdp_elements = N_ant * CUPHY_PRACH_RX_NUM_PREAMBLE;
-    const int fft_elements = N_ant * Nfft * uCount * N_nc;
     
     if(staticOccaParam.enableUlRxBf)
     {
         N_ant = d_dynParam[batchIndex].nUplinkStreams;
     }
        
-    Tcomplex * d_fft = (Tcomplex *)(staticOccaParam.prach_workspace_buffer);
-    prach_pdp_t<Tscalar> * d_pdp = (prach_pdp_t<Tscalar> * )(d_fft + fft_elements);
+    prach_pdp_t<Tscalar> * d_pdp = (prach_pdp_t<Tscalar> *)staticOccaParam.prach_workspace_buffer;
     prach_det_t<Tscalar> * d_det = (prach_det_t<Tscalar> *)(d_pdp + pdp_elements);
     float* d_ant_rssi = (float*)(d_det + 1); 
-    float* d_rssiLin = d_ant_rssi + N_ant;
+    // Indexed by the configured antenna count, matching prachWorkspaceBytes(): using the
+    // enableUlRxBf-adjusted count would alias d_ant_rssi[nUplinkStreams], a slot RSSI stage 2 also
+    // writes, and leave the reserved d_rssiLin word unused.
+    float* d_rssiLin = d_ant_rssi + N_ant_unadj;
 
     uint32_t* num_detectedPrmb_addr = num_detectedPrmb_addr_arr + occaPrmDynIdx;
     uint32_t* prmbIndex_estimates_addr = prmbIndex_estimates_addr_arr + occaPrmDynIdx * CUPHY_PRACH_RX_NUM_PREAMBLE;
@@ -382,6 +643,52 @@ FftKernelHandle prach_get_fft_param(unsigned int Nfft, unsigned int cudaDeviceAr
 
     float* interference_addr = interference_addr_arr + occaPrmDynIdx;
       
+    // ---- RSSI stage 2: sum the partials, publish per-antenna and aggregate --------------------
+    // Fixed summation order throughout, so antRssi/rssi are bit-reproducible. One thread per
+    // antenna; blockDim.x is CUPHY_PRACH_RX_NUM_PREAMBLE (64) == MAX_N_ANTENNAS_SUPPORTED, so this
+    // covers the full antenna range rather than the single warp the old kernel was limited to.
+    {
+        const int    N_rep_r = prach_params->N_rep;
+        const int    L_RA_r  = prach_params->L_RA;
+        const int    L_ORAN  = ((L_RA_r == 139) ? 144 : 864) * N_rep_r;
+        float*       pinned_ant_rssi = ant_rssi_addr_arr + occaPrmDynIdx * MAX_N_ANTENNAS_SUPPORTED;
+
+        __shared__ float sh_lin[MAX_N_ANTENNAS_SUPPORTED];
+
+        for(int a = threadIdx.x; a < N_ant_unadj; a += blockDim.x)
+        {
+            // stage 1 left the complete per-antenna linear sum here
+            const float lin = (a < N_ant) ? d_ant_rssi[a] : 0.0f;
+            sh_lin[a] = lin;
+            // Antennas beyond the beamformed stream count published 0 before (memset, never
+            // converted); keep that.
+            const float db = (a >= N_ant)   ? 0.0f
+                           : (lin == 0.0f)  ? -100.0f
+                                            : 10.0f * log10(lin / (float)L_ORAN);
+            d_ant_rssi[a]      = db;
+            pinned_ant_rssi[a] = db;
+        }
+        __syncthreads();
+
+        if(threadIdx.x == 0)
+        {
+            float tot = 0.0f;
+            for(int a = 0; a < N_ant; ++a) { tot += sh_lin[a]; }
+            if(tot == 0.0f)
+            {
+                rssi_addr_arr[occaPrmDynIdx] = -100.0f;
+                *d_rssiLin                   = 0.0f;
+            }
+            else
+            {
+                const float m = tot / ((float)L_ORAN * (float)N_ant);
+                rssi_addr_arr[occaPrmDynIdx] = 10.0f * log10(m);
+                *d_rssiLin                   = m;
+            }
+        }
+        __syncthreads();   // *d_rssiLin feeds thr2_min below
+    }
+
     const int delta_f_RA = prach_params->delta_f_RA;
     int detIdx = 0, prmbIdx = threadIdx.x;
 
@@ -501,308 +808,85 @@ FftKernelHandle prach_get_fft_param(unsigned int Nfft, unsigned int cudaDeviceAr
     __syncthreads();
  }
 
-/** @brief: Compute average power for each antenna and average power over all antennas
+/** @brief: Stage 1 of the RSSI reduction: one CTA per (antenna, occasion).
+ *
+ *  The CTA strides over that antenna's entire span and reduces it in-block, so the reduction is
+ *  single stage and reproducible.
+ *
+ *  This runs concurrently with the fused front-end and is several times shorter, so as long as it
+ *  finishes before the fused front-end, it does not increase the end-to-end latency and it has a
+ *  smaller resource footprint.
+ *
+ *  grid = (maxAntenna, nOccaProc)
  */
- template<typename Tcomplex, typename Tscalar>
- __global__ void prach_compute_rssi(const PrachInternalDynParamPerOcca* d_dynParam,
-                                    const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
-                                    float* __restrict__ d_rssiDbArray,
-                                    uint max_l_oran_ant)
+ template<typename Tscalar>
+ __global__ __launch_bounds__(PRACH_RSSI_BLOCK)
+ void prach_rssi_per_antenna(const PrachInternalDynParamPerOcca* d_dynParam,
+                             const PrachDeviceInternalStaticParamPerOcca* d_staticParam)
  {
-    __shared__ bool isLastBlockDone;
+    const uint batchIndex = blockIdx.y;
 
-    int gid = threadIdx.x + blockIdx.x * blockDim.x;
-    uint batchIndex = blockIdx.y;
-
-    uint16_t occaPrmStaticIdx = d_dynParam[batchIndex].occaPrmStatIdx;
-    uint16_t occaPrmDynIdx = d_dynParam[batchIndex].occaPrmDynIdx;
-
+    const uint16_t occaPrmStaticIdx = d_dynParam[batchIndex].occaPrmStatIdx;
     const PrachDeviceInternalStaticParamPerOcca& staticOccaParam = d_staticParam[occaPrmStaticIdx];
     const PrachParams* prach_params = &(staticOccaParam.prach_params);
 
-    const int N_rep = prach_params->N_rep;
-    int N_ant = prach_params->N_ant;
-    const int uCount = prach_params->uCount;
-    const int Nfft = prach_params->Nfft;
-    const int N_nc = prach_params->N_nc;
-    const int pdp_elements = N_ant * CUPHY_PRACH_RX_NUM_PREAMBLE;
-    const int fft_elements = N_ant * Nfft * uCount * N_nc;
-    
+    // N_ant_unadj fixes the workspace layout (matching the host sizing); N_ant is the count that
+    // actually carries data, which is the beamformed stream count when enableUlRxBf is set.
+    const int N_ant_unadj = prach_params->N_ant;
+    int       N_ant       = N_ant_unadj;
     if(staticOccaParam.enableUlRxBf)
     {
         N_ant = d_dynParam[batchIndex].nUplinkStreams;
     }
-    const int L_RA = prach_params->L_RA;
 
-    // O-RAN FH sends 144 or 864 samples instead of 139 or 839 samples
+    const int antIdx = (int)blockIdx.x;
+    if(antIdx >= N_ant) { return; }   // grid is sized for the widest occasion in the batch
+
+    const int N_rep  = prach_params->N_rep;
+    const int L_RA   = prach_params->L_RA;
     const int L_ORAN = ((L_RA == 139) ? 144 : 864) * N_rep;
 
-    // align L_ORAN so that same warp doesn't have samples for two different antennas
-    // this allows us to use shuffle reduction
-    unsigned int align_l_oran = ((L_ORAN + 31) >> 5) << 5;
-    
-    Tcomplex * d_fft = (Tcomplex *)(staticOccaParam.prach_workspace_buffer);
-    prach_pdp_t<Tscalar> * d_pdp = (prach_pdp_t<Tscalar> * )(d_fft + fft_elements);
+    const int pdp_elements = N_ant_unadj * CUPHY_PRACH_RX_NUM_PREAMBLE;
+    prach_pdp_t<Tscalar> * d_pdp = (prach_pdp_t<Tscalar> *)staticOccaParam.prach_workspace_buffer;
     prach_det_t<Tscalar> * d_det = (prach_det_t<Tscalar> *)(d_pdp + pdp_elements);
-    float* d_ant_rssi = (float*)(d_det + 1); 
-    float* d_rssiLin = d_ant_rssi + N_ant;
-    unsigned int* d_count = (unsigned int*)(d_rssiLin + 1);
+    float* d_ant_rssi = (float*)(d_det + 1);
 
-    const __half2* d_prach_rx = d_dynParam[batchIndex].dataRx;
-    float* d_rssiDb = d_rssiDbArray + occaPrmDynIdx;
-    
-    // Handle to thread block group
+    const __half2* d_prach_rx = d_dynParam[batchIndex].dataRx + (size_t)antIdx * L_ORAN;
+
+    float v = 0.0f;
+    for(int i = (int)threadIdx.x; i < L_ORAN; i += (int)PRACH_RSSI_BLOCK)
+    {
+        __half2 rx = d_prach_rx[i];
+        v += (float)rx.x * (float)rx.x + (float)rx.y * (float)rx.y;
+    }
+
+    // Fixed-order reduction: shuffle tree within each warp, then a serial sum of the warp results.
+    constexpr unsigned int WARPS_PER_BLOCK = PRACH_RSSI_BLOCK / WARP_SIZE;
+
     cg::thread_block cta = cg::this_thread_block();
-    int threadId = cta.thread_rank();
+    cg::thread_block_tile<WARP_SIZE> tile = cg::tiled_partition<WARP_SIZE>(cta);
+    v = cg::reduce(tile, v, cg::plus<float>());
 
-    if (threadId == 0) 
-    {
-        isLastBlockDone = false;
-    }
-
+    __shared__ float sh_warp[WARPS_PER_BLOCK];
+    if(tile.thread_rank() == 0) { sh_warp[threadIdx.x / WARP_SIZE] = v; }
     cta.sync();
 
-    // Handle to tile in thread block
-    cg::thread_block_tile<32> tile = cg::tiled_partition<32>(cta);
-
-    int antIdx = gid / align_l_oran;
-    int idxOran = gid -  antIdx * align_l_oran;
-
-    float absRx = 0.0f;
-
-    if(idxOran < L_ORAN && antIdx < N_ant)
+    if(threadIdx.x == 0)
     {
-        __half2 rx = d_prach_rx[antIdx * L_ORAN + idxOran];
-        absRx = rx.x * rx.x + rx.y * rx.y;
-    }
-
-    // shuffle redux
-    absRx = cg::reduce(tile, absRx, cg::plus<float>());
-    cg::sync(tile);
-    if (tile.thread_rank() == 0 && antIdx < N_ant) 
-    {
-      atomicAdd(&d_ant_rssi[antIdx], absRx);
-      // make sure d_ant_rssi value is updated before we modify d_count below
-      __threadfence();
-    }
-
-    // Ensure that all warps have completed their contributions to d_ant_rssi
-    cta.sync();
-
-    if (threadId == 0)
-    {
-        // threadId 0 issued a __threadfence() above after updating d_ant_rssi to
-        // ensure global visibility of that write prior to updating d_count
-
-        unsigned int value = atomicInc(d_count, gridDim.x);
-        isLastBlockDone = (value == (gridDim.x - 1));
-    }
-
-    // make sure each thread reads correct value of isLastBlockDone
-    cta.sync();
-
-    // number of antennas expected to be <= 32
-    assert(N_ant <= warpSize);
-
-    if (isLastBlockDone) 
-    {
-        // take average of d_ant_rssi values
-        if(threadId < warpSize)
-        {
-            absRx = 0.0f;
-            if(threadId < N_ant)
-            {
-                absRx = d_ant_rssi[threadId];
-                if(absRx == 0)
-                {
-                    d_ant_rssi[threadId] = -100;
-                }
-                else
-                {
-                    d_ant_rssi[threadId] = 10*log10(absRx/L_ORAN);
-                }
-            }
-
-            // shuffle redux over all antenna power
-            absRx = cg::reduce(tile, absRx, cg::plus<float>());
-            cg::sync(tile);
-
-            if (threadId == 0) 
-            {
-                if(absRx == 0)
-                {
-                    d_rssiDb[0] = -100;
-                }
-                else
-                {
-                    absRx = absRx/(L_ORAN * N_ant);
-                    d_rssiDb[0] = 10*log10(absRx);
-                }
-
-                *d_rssiLin = absRx;
-            }
-        }
+        float s = 0.0f;
+        for(int w = 0; w < (int)WARPS_PER_BLOCK; ++w) { s += sh_warp[w]; }
+        d_ant_rssi[antIdx] = s;   // linear; stage 2 converts to dB and aggregates
     }
  }
 
- template<typename Tcomplex, typename Tscalar>
- __global__ void memsetRssi(const PrachInternalDynParamPerOcca* d_dynParam,
-                            const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
-                            uint16_t maxAntenna,
-                            uint16_t nOccaProc)
- {
-     int index = threadIdx.x + blockIdx.x * blockDim.x;
-     int batchIndex = index / (maxAntenna + 2);
-     if(batchIndex >= nOccaProc)
-        return;
 
-    uint16_t occaPrmStaticIdx = d_dynParam[batchIndex].occaPrmStatIdx;
 
-    const PrachDeviceInternalStaticParamPerOcca& staticOccaParam = d_staticParam[occaPrmStaticIdx];
-    const PrachParams* prach_params = &(staticOccaParam.prach_params);
-
-    const int N_ant = prach_params->N_ant;
-
-    int antIndex = index - batchIndex * (maxAntenna + 2);
-
-    if(antIndex >= N_ant + 2)
-        return;
-
-    const int uCount = prach_params->uCount;
-    const int Nfft = prach_params->Nfft;
-    const int N_nc = prach_params->N_nc;
-    const int pdp_elements = N_ant * CUPHY_PRACH_RX_NUM_PREAMBLE;
-    const int fft_elements = N_ant * Nfft * uCount * N_nc;
-    
-    Tcomplex * d_fft = (Tcomplex *)(staticOccaParam.prach_workspace_buffer);
-    prach_pdp_t<Tscalar> * d_pdp = (prach_pdp_t<Tscalar> * )(d_fft + fft_elements);
-    prach_det_t<Tscalar> * d_det = (prach_det_t<Tscalar> *)(d_pdp + pdp_elements);
-    uint* d_ant_rssi = (uint*)(d_det + 1); 
-
-    d_ant_rssi[antIndex] = 0;
- }
-
-  template<typename Tcomplex, typename Tscalar>
- __global__ void memcpyRssi(float* ant_rssi_addr, 
-                            const PrachInternalDynParamPerOcca* d_dynParam,
-                            const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
-                            uint16_t maxAntenna,
-                            uint16_t nOccaProc)
- {
-     int index = threadIdx.x + blockIdx.x * blockDim.x;
-     int batchIndex = index / maxAntenna;
-     if(batchIndex >= nOccaProc)
-        return;
-
-    uint16_t occaPrmStaticIdx = d_dynParam[batchIndex].occaPrmStatIdx;
-
-    const PrachDeviceInternalStaticParamPerOcca& staticOccaParam = d_staticParam[occaPrmStaticIdx];
-    const PrachParams* prach_params = &(staticOccaParam.prach_params);
-
-    int N_ant = prach_params->N_ant;
-
-    int antIndex = index - batchIndex * maxAntenna;
-
-    if(antIndex >= N_ant)
-        return;
-
-    const int uCount = prach_params->uCount;
-    const int Nfft = prach_params->Nfft;
-    const int N_nc = prach_params->N_nc;
-    const int pdp_elements = N_ant * CUPHY_PRACH_RX_NUM_PREAMBLE;
-    const int fft_elements = N_ant * Nfft * uCount * N_nc;
-    
-    Tcomplex * d_fft = (Tcomplex *)(staticOccaParam.prach_workspace_buffer);
-    prach_pdp_t<Tscalar> * d_pdp = (prach_pdp_t<Tscalar> * )(d_fft + fft_elements);
-    prach_det_t<Tscalar> * d_det = (prach_det_t<Tscalar> *)(d_pdp + pdp_elements);
-    float* d_ant_rssi = (float*)(d_det + 1); 
-
-    uint16_t occaPrmDynIdx = d_dynParam[batchIndex].occaPrmDynIdx;
-    float* pinned_ant_rssi = ant_rssi_addr + occaPrmDynIdx * MAX_N_ANTENNAS_SUPPORTED;
-
-    pinned_ant_rssi[antIndex] = d_ant_rssi[antIndex];
-  }
-
- template<typename Tscalar>
- static cuphyStatus_t init_fftinfo_array(
-     std::array<FftInfo, PRACH_NUM_SUPPORTED_FFT_SIZES> &fftInfo, cuFloatComplex **h_fftPointers, uint16_t nOccaProc, uint cudaDeviceArch)
- {
-     constexpr uint32_t maxFftsPerOccasion = MAX_N_ANTENNAS_SUPPORTED * PRACH_MAX_NUM_PREAMBLES * PRACH_NUM_NON_COHERENT_COMBINING_GROUPS;
-     for (uint32_t i = 0; i < PRACH_NUM_SUPPORTED_FFT_SIZES; ++i) {
-         cuFloatComplex **ptr = h_fftPointers + i * nOccaProc * maxFftsPerOccasion;
-         fftInfo[i].data = ptr;
-         FftKernelHandle kernelPtr = prach_get_fft_param<Tscalar>(
-             PRACH_SUPPORTED_FFT_SIZES[i], cudaDeviceArch, fftInfo[i].block_dim,
-             fftInfo[i].shared_memory_size, fftInfo[i].ffts_per_block);
-         if (kernelPtr == nullptr) {
-             return CUPHY_STATUS_ARCH_MISMATCH;
-         }
-         fftInfo[i].kernelPtr = kernelPtr;
-         fftInfo[i].numFfts = 0;
-     }
-     return CUPHY_STATUS_SUCCESS;
- }
-
- template<typename Tcomplex>
- static cuphyStatus_t refresh_fftinfo_array(
-     std::array<FftInfo, PRACH_NUM_SUPPORTED_FFT_SIZES> &fftInfo,
-     const PrachInternalDynParamPerOcca* h_dynParam,
-     const PrachInternalStaticParamPerOcca* h_staticParam,
-     uint16_t nOccaProc,
-     const std::vector<char>& activeOccasions = std::vector<char>())
- {
-     // Reset FFT counters
-     for (uint32_t j = 0; j < PRACH_NUM_SUPPORTED_FFT_SIZES; ++j) {
-         fftInfo[j].numFfts = 0;
-     }
-
-     const int maxFftsPerOccasion = MAX_N_ANTENNAS_SUPPORTED * PRACH_MAX_NUM_PREAMBLES * PRACH_NUM_NON_COHERENT_COMBINING_GROUPS;
-     const int maxFftsPerFftNode = maxFftsPerOccasion * nOccaProc;
-     for(int i = 0; i < nOccaProc; ++i)
-     {
-         uint16_t occaPrmStaticIdx = h_dynParam[i].occaPrmStatIdx;
-         if (activeOccasions.size() > 0 && !activeOccasions[occaPrmStaticIdx]) {
-             continue;
-         }
-         const PrachInternalStaticParamPerOcca& staticOccaParam = h_staticParam[occaPrmStaticIdx];
-         Tcomplex * d_fft = (Tcomplex *)(staticOccaParam.prach_workspace_buffer.addr());
-         const PrachParams& prach_params = staticOccaParam.prach_params;
-         bool foundValidFftSize = false;
-         for (uint32_t j = 0; j < PRACH_NUM_SUPPORTED_FFT_SIZES; ++j) {
-             if (prach_params.Nfft != PRACH_SUPPORTED_FFT_SIZES[j]) {
-                 continue;
-             }
-             foundValidFftSize = true;
-             const int numFfts = prach_params.N_ant * prach_params.uCount * prach_params.N_nc;
-             FftInfo& info = fftInfo[j];
-             if(info.numFfts + numFfts >= maxFftsPerFftNode) {
-                 NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "CUPHY_ERROR: {} ({}) Max number of FFTs per FFT node exceeded for FFT size: {}", __FILE__,
-                        __LINE__, prach_params.Nfft);
-                 return CUPHY_STATUS_INVALID_ARGUMENT;
-             }
-             for (int k = 0; k < numFfts; ++k) {
-                 info.data[info.numFfts + k] = reinterpret_cast<cuFloatComplex *>(
-                     d_fft + k * prach_params.Nfft);
-             }
-             info.numFfts += numFfts;
-             break;
-         }
-         if (!foundValidFftSize) {
-             NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "CUPHY_ERROR: {} ({}) No valid FFT size found for occasion {}, FFT size: {}", __FILE__,
-                         __LINE__, i, prach_params.Nfft);
-             return CUPHY_STATUS_INVALID_ARGUMENT;
-         }
-     }
-     return CUPHY_STATUS_SUCCESS;
- }
 
 template<typename Tcomplex, typename Tscalar>
 cuphyStatus_t launch_templated_prach_receiver_kernels(const PrachInternalDynParamPerOcca* d_dynParam,
                                             const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
                                             const PrachInternalDynParamPerOcca* h_dynParam,
                                             const PrachInternalStaticParamPerOcca* h_staticParam,
-                                            cuFloatComplex **h_fftPointers,
-                                            std::array<FftInfo, PRACH_NUM_SUPPORTED_FFT_SIZES> &fftInfo,
                                             uint32_t* num_detectedPrmb_addr,
                                             uint32_t* prmbIndex_estimates_addr,
                                             float* prmbDelay_estimates_addr,
@@ -812,78 +896,70 @@ cuphyStatus_t launch_templated_prach_receiver_kernels(const PrachInternalDynPara
                                             float* interference_addr,
                                             uint16_t nOccaProc,
                                             uint16_t maxAntenna,
-                                            uint max_l_oran_ant,
-                                            uint max_ant_u,
-                                            uint max_nfft,
                                             int max_zoneSizeExt,
                                             uint cudaDeviceArch,
                                             cudaStream_t strm) {
 
-    // intialize d_ant_rssi, d_rssiLin, d_count with 0
-    dim3 block_dim(128, 1, 1);
-    dim3 grid_dim((nOccaProc * (maxAntenna + 2) + block_dim.x - 1) / block_dim.x);
-
-    memsetRssi<Tcomplex, Tscalar><<<grid_dim, block_dim, 0, strm>>>(d_dynParam, d_staticParam, maxAntenna, nOccaProc);
-
-    grid_dim = dim3((max_l_oran_ant + block_dim.x - 1) / block_dim.x, nOccaProc);
-    prach_compute_rssi<Tcomplex, Tscalar><<<grid_dim, block_dim, 0, strm>>>(d_dynParam, d_staticParam, rssi_addr, max_l_oran_ant);
-
-    grid_dim = dim3((nOccaProc * maxAntenna + block_dim.x - 1) / block_dim.x);
-    memcpyRssi<Tcomplex, Tscalar><<<grid_dim, block_dim, 0, strm>>>(ant_rssi_addr, d_dynParam, d_staticParam, maxAntenna, nOccaProc);
-
-    block_dim = dim3(max_nfft);
-    grid_dim = dim3(max_ant_u * nOccaProc);
-    prach_compute_correlation<Tcomplex, Tscalar><<<grid_dim, block_dim, 0, strm>>>(d_dynParam, d_staticParam, max_ant_u, nOccaProc);
-
-    // Check for any launch failures in the initial kernels
+    if(nOccaProc == 0)
     {
-        cudaError_t cuda_error = cudaGetLastError();
-        if (cudaSuccess != cuda_error) {
-            NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "CUDA Error: {}", cudaGetErrorString(cuda_error));
+        NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "PRACH receiver requires at least one occasion");
+        return CUPHY_STATUS_INVALID_ARGUMENT;
+    }
+
+    // Validate the batch before launching anything: the RSSI stage would otherwise be in flight by
+    // the time launch_fused_frontend rejects it, and an out-of-range nUplinkStreams writes past the
+    // workspace. Cheap -- one host-side pass over nOccaProc descriptors.
+    {
+        const FusedBatchScan pre = fused_scan_batch(h_staticParam, h_dynParam, nOccaProc);
+        if(!pre.allSizesSupported || !pre.nNcSupported) { return CUPHY_STATUS_UNSUPPORTED_CONFIG; }
+        if(!pre.antCountValid || !pre.pdpFullyCovered) { return CUPHY_STATUS_INVALID_ARGUMENT; }
+        if(!pre.contiguous)
+        {
+            NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                       "fused frontend: occasions are not grouped by Nfft (see expandParameters)");
             return CUPHY_STATUS_INTERNAL_ERROR;
         }
     }
 
-    cuphyStatus_t status = init_fftinfo_array<Tscalar>(fftInfo, h_fftPointers, nOccaProc, cudaDeviceArch);
-    if (status != CUPHY_STATUS_SUCCESS) {
-        NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "init_fftinfo_array failed: {}", (int) status);
-        return status;
-    }
-    status = refresh_fftinfo_array<Tcomplex>(fftInfo, h_dynParam, h_staticParam, nOccaProc);
-    if (status != CUPHY_STATUS_SUCCESS) {
-        NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "refresh_fftinfo_array failed: {}", (int) status);
-        return status;
-    }
-
-    for (const auto &info : fftInfo) {
-        if (info.numFfts == 0) {
-            continue;
-        }
-        void *kernelArgs[2] = {(void *)&info.data, (void *)&info.numFfts};
-        dim3 grid_dim((info.numFfts + info.ffts_per_block - 1) / info.ffts_per_block);
-
-        cudaError_t error = cudaLaunchKernel(reinterpret_cast<void*>(info.kernelPtr), grid_dim, info.block_dim,
-                                                (void**)(kernelArgs), info.shared_memory_size, strm);
-        if (cudaSuccess != error) {
-            NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "CUDA Error: {}", cudaGetErrorString(error));
-            return CUPHY_STATUS_INTERNAL_ERROR;
-        }
+    // RSSI stage 1: one CTA per (antenna, occasion). Stage 2 runs inside prach_search_pdp.
+    {
+        CUfunction cuFunc = nullptr;
+        CUDA_CHECK_EXCEPTION(cudaGetFuncBySymbol(&cuFunc,
+                                                 (const void*)prach_rssi_per_antenna<Tscalar>));
+        void* args[2] = {(void*)&d_dynParam, (void*)&d_staticParam};
+        CU_CHECK_EXCEPTION(cuLaunchKernel(cuFunc,
+                                          maxAntenna, nOccaProc, 1,
+                                          PRACH_RSSI_BLOCK, 1, 1,
+                                          0, strm, args, nullptr));
     }
 
-    assert(max_zoneSizeExt <= 512);
-    block_dim = dim3(max_zoneSizeExt > NUM_THREAD ? max_zoneSizeExt : NUM_THREAD);
-    int Nzone = block_dim.x/max_zoneSizeExt;
-    grid_dim = dim3((maxAntenna * CUPHY_PRACH_RX_NUM_PREAMBLE + Nzone-1) / Nzone, nOccaProc);
-    prach_compute_pdp<Tcomplex, Tscalar><<<grid_dim, block_dim, 0, strm>>>(d_dynParam, d_staticParam, max_zoneSizeExt);
+    // Fused front-end: correlation + inverse FFT + |.|^2 + zone reduction in one kernel. The FFT
+    // region never reaches global memory. This is the only PRACH front-end path.
+    {
+        cuphyStatus_t fstatus = launch_fused_frontend<Tcomplex, Tscalar>(
+            d_dynParam, d_staticParam, h_staticParam, h_dynParam, nOccaProc,
+            max_zoneSizeExt, cudaDeviceArch, strm);
+        if(fstatus != CUPHY_STATUS_SUCCESS) { return fstatus; }
+    }
 
     dim3 search_pdp_block_dim(CUPHY_PRACH_RX_NUM_PREAMBLE);
     dim3 search_pdp_grid_dim(nOccaProc);
-    prach_search_pdp<Tcomplex, Tscalar><<<search_pdp_grid_dim, search_pdp_block_dim, 0, strm>>>(d_dynParam, d_staticParam,
-                                                    num_detectedPrmb_addr,
-                                                    prmbIndex_estimates_addr,
-                                                    prmbDelay_estimates_addr,
-                                                    prmbPower_estimates_addr,
-                                                    interference_addr);
+    {
+        CUfunction cuFunc = nullptr;
+        CUDA_CHECK_EXCEPTION(cudaGetFuncBySymbol(&cuFunc, (const void*)prach_search_pdp<Tscalar>));
+        void* args[9] = {(void*)&d_dynParam, (void*)&d_staticParam,
+                         (void*)&num_detectedPrmb_addr,
+                         (void*)&prmbIndex_estimates_addr,
+                         (void*)&prmbDelay_estimates_addr,
+                         (void*)&prmbPower_estimates_addr,
+                         (void*)&interference_addr,
+                         (void*)&ant_rssi_addr,
+                         (void*)&rssi_addr};
+        CU_CHECK_EXCEPTION(cuLaunchKernel(cuFunc,
+                                          search_pdp_grid_dim.x, search_pdp_grid_dim.y, search_pdp_grid_dim.z,
+                                          search_pdp_block_dim.x, search_pdp_block_dim.y, search_pdp_block_dim.z,
+                                          0, strm, args, nullptr));
+    }
 
     cudaError_t cuda_error = cudaGetLastError();
     if (cudaSuccess != cuda_error) {
@@ -898,8 +974,6 @@ cuphyStatus_t cuphyPrachCreateGraph(cudaGraph_t* graph, cudaGraphExec_t* graphIn
                                     const PrachInternalDynParamPerOcca* d_dynParam,
                                     const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
                                     const PrachInternalStaticParamPerOcca* h_staticParam,
-                                    cuFloatComplex **h_fftPointers,
-                                    std::array<FftInfo, PRACH_NUM_SUPPORTED_FFT_SIZES> &fftInfo,
                                     uint32_t* num_detectedPrmb_addr,
                                     uint32_t* prmbIndex_estimates_addr,
                                     float* prmbDelay_estimates_addr,
@@ -910,15 +984,13 @@ cuphyStatus_t cuphyPrachCreateGraph(cudaGraph_t* graph, cudaGraphExec_t* graphIn
                                     uint16_t nTotCellOcca,
                                     uint16_t nMaxOccasions,
                                     uint16_t maxAntenna,
-                                    uint max_l_oran_ant,
-                                    uint max_ant_u,
-                                    uint max_nfft,
                                     int max_zoneSizeExt,
                                     std::vector<char>& activeOccasions,
                                     uint cudaDeviceArch)
 {
-    using Tcomplex = cuFloatComplex;
+    using Tcomplex  = cuFloatComplex;      // fp32 compute type
     using Tscalar = float;
+    void* fusedKernelArgs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
 
     if (!max_zoneSizeExt) {
         NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "CUPHY_ERROR: {} ({}) max_zoneSizeExt is zero", __FILE__,
@@ -929,173 +1001,87 @@ cuphyStatus_t cuphyPrachCreateGraph(cudaGraph_t* graph, cudaGraphExec_t* graphIn
     CUDA_CHECK_EXCEPTION(cudaGraphCreate(graph, 0));
 
     {
-        dim3 block_dim(128, 1, 1);
         cudaKernelNodeParams kernelNodeParams = {0};
-        // Update: nMaxOccasions -> nOccaProc
-        void *kernelArgs[4] = {(void *)&d_dynParam, (void *)&d_staticParam, &maxAntenna,
-                            &nTotCellOcca};
+        void *kernelArgs[2] = {(void *)&d_dynParam, (void *)&d_staticParam};
 
-        kernelNodeParams.func = (void *)memsetRssi<Tcomplex, Tscalar>;
-        // Update: nMaxOccasions -> nOccaProc
-        kernelNodeParams.gridDim = dim3((nTotCellOcca * (maxAntenna + 2) + block_dim.x - 1) / block_dim.x, 1, 1);
-        kernelNodeParams.blockDim = block_dim;
+        kernelNodeParams.func = (void *)prach_rssi_per_antenna<Tscalar>;
+        kernelNodeParams.gridDim = dim3(maxAntenna, nTotCellOcca, 1);
+        kernelNodeParams.blockDim = dim3(PRACH_RSSI_BLOCK, 1, 1);
         kernelNodeParams.sharedMemBytes = 0;
         kernelNodeParams.kernelParams = (void **)kernelArgs;
         kernelNodeParams.extra = NULL;
 
         CUDA_CHECK_EXCEPTION(
-        cudaGraphAddKernelNode(&nodes[GraphNodeType::MemsetRSSI], *graph, nullptr,
+        cudaGraphAddKernelNode(&nodes[GraphNodeType::RssiPerAntennaNode], *graph, nullptr,
                                 0, &kernelNodeParams));
     }
 
+
+    // One fused front-end node per supported transform size: FusedFrontendNode + i handles
+    // PRACH_SUPPORTED_FFT_SIZES[i]. A cell's preamble format fixes its Nfft, and cells with
+    // different formats can share a slot, so a single node cannot cover the batch. The kernel
+    // filters on Nfft, so a node whose size is absent from the batch simply does nothing; the
+    // update path shrinks it to a 1x1 grid.
+    // Preamble format -- and therefore Nfft -- comes from each cell's static configuration, so the
+    // set of sizes that can ever occur is fixed for the lifetime of this object. Create a node only
+    // for a size that is actually configured: an unused node is not free even when disabled (its
+    // dependency edge into SearchPDP measured ~24% of pipeline time on a single-format batch).
+    // Scan the whole static array, not just [0, nTotCellOcca): occasions sit at
+    // occa + occaStartIdx and need not be dense, and an occasion inactive now can become active
+    // later, so the node set must cover every size that is configured anywhere.
+    const FusedBatchScan cfgScan = fused_scan_batch(h_staticParam, nullptr, nMaxOccasions);
+    if(!cfgScan.allSizesSupported || !cfgScan.nNcSupported) { return CUPHY_STATUS_UNSUPPORTED_CONFIG; }
+    if(!cfgScan.antCountValid || !cfgScan.pdpFullyCovered) { return CUPHY_STATUS_INVALID_ARGUMENT; }
+    uint fusedCfgAntU[PRACH_NUM_SUPPORTED_FFT_SIZES] = {};
+
+    for(uint32_t i = 0; i < PRACH_NUM_SUPPORTED_FFT_SIZES; ++i)
     {
-        dim3 block_dim(128, 1, 1);
-        cudaKernelNodeParams kernelNodeParams = {0};
-        void *kernelArgs[4] = {(void *)&d_dynParam, (void *)&d_staticParam, &rssi_addr, &max_l_oran_ant};
+        // A size that is not configured can never appear later, so leave the node empty; the update
+        // path skips null nodes.
+        if(!cfgScan.present[i]) { nodes[GraphNodeType::FusedFrontendNode + i] = nullptr; continue; }
 
-        kernelNodeParams.func = (void *)prach_compute_rssi<Tcomplex, Tscalar>;
-        // Update: nMaxOccasions -> nOccaProc
-        kernelNodeParams.gridDim = dim3((max_l_oran_ant + block_dim.x - 1) / block_dim.x, nTotCellOcca, 1);
-        kernelNodeParams.blockDim = block_dim;
-        kernelNodeParams.sharedMemBytes = 0;
-        kernelNodeParams.kernelParams = (void **)kernelArgs;
-        kernelNodeParams.extra = NULL;
-
-        CUDA_CHECK_EXCEPTION(
-        cudaGraphAddKernelNode(&nodes[GraphNodeType::ComputeRSSI], *graph, &nodes[GraphNodeType::MemsetRSSI],
-                                1, &kernelNodeParams));
-    }
-
-    {
-        dim3 block_dim(128, 1, 1);
-        cudaKernelNodeParams kernelNodeParams = {0};
-        // Update: nMaxOccasions -> nOccaProc
-        void *kernelArgs[5] = {(void *)&ant_rssi_addr, (void *)&d_dynParam, &d_staticParam, &maxAntenna, &nMaxOccasions};
-
-        kernelNodeParams.func = (void *)memcpyRssi<Tcomplex, Tscalar>;
-        // Update: nMaxOccasions -> nOccaProc
-        kernelNodeParams.gridDim = dim3((nMaxOccasions * maxAntenna + block_dim.x - 1) / block_dim.x, 1, 1);
-        kernelNodeParams.blockDim = block_dim;
-        kernelNodeParams.sharedMemBytes = 0;
-        kernelNodeParams.kernelParams = (void **)kernelArgs;
-        kernelNodeParams.extra = NULL;
-
-        CUDA_CHECK_EXCEPTION(
-        cudaGraphAddKernelNode(&nodes[GraphNodeType::MemcpyRSSI], *graph, &nodes[GraphNodeType::ComputeRSSI],
-                                1, &kernelNodeParams));
-    }
-
-    {
-        cudaKernelNodeParams kernelNodeParams = {0};
-        // Update: nMaxOccasions -> nOccaProc
-        void *kernelArgs[4] = {(void *)&d_dynParam, &d_staticParam, &max_ant_u, &nMaxOccasions};
-
-        kernelNodeParams.func = (void *)prach_compute_correlation<Tcomplex, Tscalar>;
-        // Update: nMaxOccasions -> nOccaProc
-        kernelNodeParams.gridDim = dim3(max_ant_u * nMaxOccasions);
-        kernelNodeParams.blockDim = dim3(max_nfft);
-        kernelNodeParams.sharedMemBytes = 0;
-        kernelNodeParams.kernelParams = (void **)kernelArgs;
-        kernelNodeParams.extra = NULL;
-
-        CUDA_CHECK_EXCEPTION(
-        cudaGraphAddKernelNode(&nodes[GraphNodeType::ComputeCorrelationNode], *graph, nullptr,
-                                0, &kernelNodeParams));
-    }
-
-    cuphyStatus_t status = init_fftinfo_array<Tscalar>(fftInfo, h_fftPointers, nMaxOccasions, cudaDeviceArch);
-    if (status != CUPHY_STATUS_SUCCESS) {
-        NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "init_fftinfo_array failed: {}", (int) status);
-        return status;
-    }
-
-    const int maxFftsPerOccasion = MAX_N_ANTENNAS_SUPPORTED * PRACH_MAX_NUM_PREAMBLES * PRACH_NUM_NON_COHERENT_COMBINING_GROUPS;
-    const int maxFftsPerFftNode = maxFftsPerOccasion * nMaxOccasions;
-    for(int i = 0; i < nMaxOccasions; ++i)
-    {
-        if(activeOccasions[i] != 0) // Only add nodes for configured occasions
+        const uint32_t fftSize = PRACH_SUPPORTED_FFT_SIZES[i];
+        void*  ffunc = nullptr;
+        dim3   fblock;
+        size_t fsmem = 0;
+        unsigned int ffpb = 1;
+        if(!fused_frontend_node_cfg_dispatch<Tcomplex, Tscalar>(fftSize, cudaDeviceArch,
+                                                                &ffunc, fblock, fsmem, ffpb))
         {
-            const PrachInternalStaticParamPerOcca& staticOccaParam = h_staticParam[i];
-            Tcomplex * d_fft = (Tcomplex *)(staticOccaParam.prach_workspace_buffer.addr());
-            const PrachParams& prach_params = staticOccaParam.prach_params;
-            bool foundValidFftSize = false;
-            for (int j = 0; j < PRACH_NUM_SUPPORTED_FFT_SIZES; ++j) {
-                if (prach_params.Nfft != PRACH_SUPPORTED_FFT_SIZES[j]) {
-                    continue;
-                }
-                foundValidFftSize = true;
-                const int numFfts = prach_params.N_ant * prach_params.uCount * prach_params.N_nc;
-                FftInfo& info = fftInfo[j];
-                if(info.numFfts + numFfts >= maxFftsPerFftNode) {
-                    NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "CUPHY_ERROR: {} ({}) Max number of FFTs per FFT node exceeded for FFT size: {}", __FILE__,
-                           __LINE__, prach_params.Nfft);
-                    return CUPHY_STATUS_INVALID_ARGUMENT;
-                }
-                for (int k = 0; k < numFfts; ++k) {
-                    info.data[info.numFfts + k] = reinterpret_cast<cuFloatComplex *>(
-                        d_fft + k * prach_params.Nfft);
-                }
-                info.numFfts += numFfts;
-                break;
-            }
-            if (!foundValidFftSize) {
-                NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT, "CUPHY_ERROR: {} ({}) No valid FFT size found for occasion {}, FFT size: {}", __FILE__,
-                           __LINE__, i, prach_params.Nfft);
-                return CUPHY_STATUS_INVALID_ARGUMENT;
-            }
+            NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                       "fused frontend: no configuration for Nfft {} on arch {}", fftSize, cudaDeviceArch);
+            return CUPHY_STATUS_UNSUPPORTED_CONFIG;
         }
-    }
-
-    for (int i = 0; i < PRACH_NUM_SUPPORTED_FFT_SIZES; ++i) {
-        auto &info = fftInfo[i];
-        cudaKernelNodeParams kernelNodeParams = {0};
-        void *kernelArgs[2] = {(void *)&info.data, (void *)&info.numFfts};
-        kernelNodeParams.func = (void*)info.kernelPtr;
-        dim3 grid((info.numFfts + info.ffts_per_block - 1) / info.ffts_per_block);
-        // If numFfts == 0, we will disable this node, but we still set a valid grid dimension.
-        // If the node were to run with this configuration, the single CTA would early-exit when checking
-        // the numFfts parameter. We add the node so that we always have PRACH_NUM_SUPPORTED_FFT_SIZES
-        // FFT nodes in the graph.
-        if (grid.x == 0) { grid.x = 1; }
-        kernelNodeParams.gridDim = grid;
-        kernelNodeParams.blockDim = info.block_dim;
-        kernelNodeParams.sharedMemBytes = info.shared_memory_size;
-        kernelNodeParams.kernelParams = (void **)kernelArgs;
-        kernelNodeParams.extra = NULL;
-
-        CUDA_CHECK_EXCEPTION(
-        cudaGraphAddKernelNode(&nodes[GraphNodeType::FFTNode + i], *graph, &nodes[GraphNodeType::ComputeCorrelationNode],
-                                1, &kernelNodeParams));
-    }
-
-    {
-        assert(max_zoneSizeExt <= 512);
-        dim3 block_dim(max_zoneSizeExt > NUM_THREAD ? max_zoneSizeExt : NUM_THREAD);
-        int Nzone = block_dim.x/max_zoneSizeExt;
+        // Initial geometry from the static configuration; the update path refreshes it per slot.
+        fusedCfgAntU[i]    = cfgScan.max_ant_u[i];
+        fusedKernelArgs[0] = (void*)&d_dynParam;
+        fusedKernelArgs[1] = (void*)&d_staticParam;
+        fusedKernelArgs[2] = (void*)&fusedCfgAntU[i];
+        fusedKernelArgs[3] = (void*)&nMaxOccasions;
+        fusedKernelArgs[4] = (void*)&max_zoneSizeExt;
 
         cudaKernelNodeParams kernelNodeParams = {0};
-        void *kernelArgs[3] = {(void *)&d_dynParam, &d_staticParam, &max_zoneSizeExt};
-
-        kernelNodeParams.func = (void *)prach_compute_pdp<Tcomplex, Tscalar>;
-        // Update: nMaxOccasions -> nOccaProc
-        kernelNodeParams.gridDim = dim3((maxAntenna * CUPHY_PRACH_RX_NUM_PREAMBLE + Nzone-1) / Nzone, nTotCellOcca);
-        kernelNodeParams.blockDim = block_dim;
-        kernelNodeParams.sharedMemBytes = 0;
-        kernelNodeParams.kernelParams = (void **)kernelArgs;
-        kernelNodeParams.extra = NULL;
+        kernelNodeParams.func           = ffunc;
+        kernelNodeParams.gridDim        = dim3((fusedCfgAntU[i] + ffpb - 1) / ffpb, nMaxOccasions);
+        kernelNodeParams.blockDim       = fblock;
+        kernelNodeParams.sharedMemBytes = (unsigned int)fsmem;
+        kernelNodeParams.kernelParams   = (void**)fusedKernelArgs;
+        kernelNodeParams.extra          = NULL;
 
         CUDA_CHECK_EXCEPTION(
-        cudaGraphAddKernelNode(&nodes[GraphNodeType::ComputePDPNode], *graph, &nodes[GraphNodeType::FFTNode],
-            PRACH_NUM_SUPPORTED_FFT_SIZES, &kernelNodeParams));
+        cudaGraphAddKernelNode(&nodes[GraphNodeType::FusedFrontendNode + i], *graph, nullptr,
+                                0, &kernelNodeParams));
     }
+
 
     {
         cudaKernelNodeParams kernelNodeParams = {0};
-        void *kernelArgs[7] = {(void *)&d_dynParam, &d_staticParam,
+        void *kernelArgs[9] = {(void *)&d_dynParam, &d_staticParam,
                             &num_detectedPrmb_addr, &prmbIndex_estimates_addr, &prmbDelay_estimates_addr,
-                            &prmbPower_estimates_addr, &interference_addr};
+                            &prmbPower_estimates_addr, &interference_addr,
+                            (void *)&ant_rssi_addr, (void *)&rssi_addr};
 
-        kernelNodeParams.func = (void *)prach_search_pdp<Tcomplex, Tscalar>;
+        kernelNodeParams.func = (void *)prach_search_pdp<Tscalar>;
         // Update: nMaxOccasions -> nOccaProc
         kernelNodeParams.gridDim = dim3(nMaxOccasions);
         kernelNodeParams.blockDim =dim3(CUPHY_PRACH_RX_NUM_PREAMBLE);
@@ -1103,22 +1089,24 @@ cuphyStatus_t cuphyPrachCreateGraph(cudaGraph_t* graph, cudaGraphExec_t* graphIn
         kernelNodeParams.kernelParams = (void **)kernelArgs;
         kernelNodeParams.extra = NULL;
 
-        const cudaGraphNode_t searchDependencies[] = {nodes[GraphNodeType::ComputePDPNode],
-                                                      nodes[GraphNodeType::ComputeRSSI]};
+        // The fused front-end nodes produce d_pdp, so SearchPDP waits on all of them plus the
+        // RSSI stage-1 partials it reduces. There is no separate PDP node.
+        cudaGraphNode_t searchDependencies[1 + PRACH_NUM_SUPPORTED_FFT_SIZES];
+        size_t          nSearchDeps = 0;
+        searchDependencies[nSearchDeps++] = nodes[GraphNodeType::RssiPerAntennaNode];
+        for(uint32_t i = 0; i < PRACH_NUM_SUPPORTED_FFT_SIZES; ++i)
+        {
+            if(nodes[GraphNodeType::FusedFrontendNode + i] != nullptr)
+            {
+                searchDependencies[nSearchDeps++] = nodes[GraphNodeType::FusedFrontendNode + i];
+            }
+        }
         CUDA_CHECK_EXCEPTION(
         cudaGraphAddKernelNode(&nodes[GraphNodeType::SearchPDPNode], *graph, searchDependencies,
-                                2, &kernelNodeParams));
+                                nSearchDeps, &kernelNodeParams));
     }
 
     CUDA_CHECK_EXCEPTION(cudaGraphInstantiate(graphInstance, *graph, NULL, NULL, 0));
-
-    // Disable and FFT nodes for which numFFTs is 0. We included the nodes to simplify the
-    // graph update logic by keeping the number of nodes static.
-    for (int i = 0; i < PRACH_NUM_SUPPORTED_FFT_SIZES; ++i) {
-        if (fftInfo[i].numFfts == 0) {
-            CUDA_CHECK_EXCEPTION(cudaGraphNodeSetEnabled(*graphInstance, nodes[GraphNodeType::FFTNode + i], 0));
-        }
-    }
 
     return CUPHY_STATUS_SUCCESS;
 }
@@ -1128,8 +1116,6 @@ cuphyStatus_t cuphyPrachUpdateGraph(cudaGraphExec_t graphInstance, std::vector<c
                                     const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
                                     const PrachInternalDynParamPerOcca* h_dynParam,
                                     const PrachInternalStaticParamPerOcca* h_staticParam,
-                                    cuFloatComplex **h_fftPointers,
-                                    std::array<FftInfo, PRACH_NUM_SUPPORTED_FFT_SIZES> &fftInfo,
                                     uint32_t* num_detectedPrmb_addr,
                                     uint32_t* prmbIndex_estimates_addr,
                                     float* prmbDelay_estimates_addr,
@@ -1148,84 +1134,111 @@ cuphyStatus_t cuphyPrachUpdateGraph(cudaGraphExec_t graphInstance, std::vector<c
                                     uint16_t& nPrevOccaProc,
                                     uint16_t nOccaProc,
                                     uint16_t maxAntenna,
-                                    uint max_l_oran_ant,
-                                    uint max_ant_u,
-                                    uint max_nfft,
                                     int max_zoneSizeExt,
                                     std::vector<char>& activeOccasions,
-                                    std::vector<char>& prevActiveOccasions)
+                                    std::vector<char>& prevActiveOccasions,
+                                    uint cudaDeviceArch)
 {
-    using Tcomplex = cuFloatComplex;
+    using Tcomplex  = cuFloatComplex;      // fp32 compute type
     using Tscalar = float;
+    void* fusedKernelArgs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
 
     // During graph creation, we created one FFT node for each FFT size, even if there are no
     // corresponding occasions. If the active occasion set has changed, then we need to update the
     // kernel parameters for at least one FFT node. We only update kernel parameters rather than
     // disable nodes in the case that we have no FFTs of a given size. The FFT kernel in that
     // case will check its block index against the number of FFTs (0) and early-exit.
-    std::array<bool, PRACH_NUM_SUPPORTED_FFT_SIZES> fftInfoChanged = {false};
-    bool someFftInfoChanged = false;
     for(int i = 0; i < nOccaProc; ++i)
     {
         uint16_t occaPrmStaticIdx = h_dynParam[i].occaPrmStatIdx;
         if(activeOccasions[occaPrmStaticIdx] == prevActiveOccasions[occaPrmStaticIdx]) {
             continue;
         }
-        const PrachInternalStaticParamPerOcca& staticOccaParam = h_staticParam[occaPrmStaticIdx];
-        const PrachParams& prach_params = staticOccaParam.prach_params;
-        for(int j = 0; j < PRACH_NUM_SUPPORTED_FFT_SIZES; ++j) {
-            if(prach_params.Nfft == PRACH_SUPPORTED_FFT_SIZES[j]) {
-                fftInfoChanged[j] = true;
-                someFftInfoChanged = true;
-                break;
-            }
-        }
         prevActiveOccasions[occaPrmStaticIdx] = activeOccasions[occaPrmStaticIdx];
     }
 
-    if (someFftInfoChanged) {
-        std::array<uint32_t, PRACH_NUM_SUPPORTED_FFT_SIZES> numPrevFfts;
-        for (int i = 0; i < PRACH_NUM_SUPPORTED_FFT_SIZES; ++i) {
-            numPrevFfts[i] = fftInfo[i].numFfts;
+    // Refreshed every update, not gated on nOccaProc: grid is (maxAntenna, nOccaProc) and maxAntenna
+    // is recomputed per slot, so a slot that widens the antenna range at constant occasion count
+    // would otherwise keep a grid too narrow to cover every antenna -- leaving d_ant_rssi entries
+    // unwritten for stage 2 to misread as linear power.
+    {
+        cudaKernelNodeParams kernelNodeParams = {0};
+        void *kernelArgs[2] = {(void *)&d_dynParam, (void *)&d_staticParam};
+
+        kernelNodeParams.func = (void *)prach_rssi_per_antenna<Tscalar>;
+        kernelNodeParams.gridDim = dim3(maxAntenna, nOccaProc, 1);
+        kernelNodeParams.blockDim = dim3(PRACH_RSSI_BLOCK, 1, 1);
+        kernelNodeParams.sharedMemBytes = 0;
+        kernelNodeParams.kernelParams = (void **)kernelArgs;
+        kernelNodeParams.extra = NULL;
+
+        CUDA_CHECK_EXCEPTION(
+        cudaGraphExecKernelNodeSetParams(graphInstance, nodes[GraphNodeType::RssiPerAntennaNode],
+                                        &kernelNodeParams));
+    }
+
+    // Refreshed every update. The geometry depends on batch *composition* (which sizes are present,
+    // their runs and widths), which can change while nOccaProc stays the same -- e.g. one 256-point
+    // occasion replaced by one 1024-point occasion. Gating this on the occasion count left the
+    // wrong node enabled and the new size's PDP never computed.
+    const FusedBatchScan scan = fused_scan_batch(h_staticParam, h_dynParam, nOccaProc);
+    if(!scan.allSizesSupported || !scan.nNcSupported) { return CUPHY_STATUS_UNSUPPORTED_CONFIG; }
+    if(!scan.antCountValid || !scan.pdpFullyCovered) { return CUPHY_STATUS_INVALID_ARGUMENT; }
+    if(!scan.contiguous)
+    {
+        NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                   "fused frontend: occasions are not grouped by Nfft (see expandParameters)");
+        return CUPHY_STATUS_INTERNAL_ERROR;
+    }
+
+    // Refresh one front-end node per supported transform size. Each is sized from the occasions
+    // that actually use that size; a size absent from this slot is disabled below.
+    uint     fusedMaxAntU[PRACH_NUM_SUPPORTED_FFT_SIZES] = {};
+    uint16_t fusedCount[PRACH_NUM_SUPPORTED_FFT_SIZES]   = {};
+    const PrachInternalDynParamPerOcca* fusedDynBase[PRACH_NUM_SUPPORTED_FFT_SIZES] = {};
+    for(uint32_t i = 0; i < PRACH_NUM_SUPPORTED_FFT_SIZES; ++i)
+    {
+        if(nodes[GraphNodeType::FusedFrontendNode + i] == nullptr) { continue; }
+
+        const uint32_t fftSize = PRACH_SUPPORTED_FFT_SIZES[i];
+
+        void*  ffunc = nullptr; dim3 fblock; size_t fsmem = 0; unsigned int ffpb = 1;
+        if(!fused_frontend_node_cfg_dispatch<Tcomplex, Tscalar>(fftSize, cudaDeviceArch,
+                                                                &ffunc, fblock, fsmem, ffpb))
+        {
+            NVLOGE_FMT(NVLOG_PRACH, AERIAL_CUDA_API_EVENT,
+                       "fused frontend: no configuration for Nfft {} on arch {}", fftSize, cudaDeviceArch);
+            return CUPHY_STATUS_UNSUPPORTED_CONFIG;
         }
+        fusedMaxAntU[i] = scan.present[i] ? scan.max_ant_u[i] : 1u;
+        fusedCount[i]   = scan.present[i] ? scan.count[i] : (uint16_t)1u;
+        fusedDynBase[i] = d_dynParam + (scan.present[i] ? scan.offset[i] : 0u);
 
-        // We need to refresh fftInfo to update at least one graph node
-        cuphyStatus_t status = refresh_fftinfo_array<Tcomplex>(fftInfo, h_dynParam, h_staticParam, nOccaProc, activeOccasions);
-        if (status != CUPHY_STATUS_SUCCESS) {
-            return status;
-        }
-        for (int i = 0; i < PRACH_NUM_SUPPORTED_FFT_SIZES; ++i) {
-            // Restrict kernel node updates to only the nodes that have actually changed.
-            if (! fftInfoChanged[i]) {
-                continue;
-            }
+        fusedKernelArgs[0] = (void*)&fusedDynBase[i];
+        fusedKernelArgs[1] = (void*)&d_staticParam;
+        fusedKernelArgs[2] = (void*)&fusedMaxAntU[i];
+        fusedKernelArgs[3] = (void*)&fusedCount[i];
+        fusedKernelArgs[4] = (void*)&max_zoneSizeExt;
 
-            const auto &info = fftInfo[i];
-            // If we need to disable the node, we do so without also updating the kernel parameters.
-            if (info.numFfts == 0) {
-                CUDA_CHECK_EXCEPTION(cudaGraphNodeSetEnabled(graphInstance, nodes[GraphNodeType::FFTNode + i], 0));
-                continue;
-            }
+        cudaKernelNodeParams kernelNodeParams = {0};
+        kernelNodeParams.func           = ffunc;
+        kernelNodeParams.gridDim        = scan.present[i]
+                                          ? dim3((fusedMaxAntU[i] + ffpb - 1) / ffpb, fusedCount[i])
+                                          : dim3(1, 1);
+        kernelNodeParams.blockDim       = fblock;
+        kernelNodeParams.sharedMemBytes = (unsigned int)fsmem;
+        kernelNodeParams.kernelParams   = (void**)fusedKernelArgs;
+        kernelNodeParams.extra          = NULL;
 
-            cudaKernelNodeParams kernelNodeParams = {0};
-            void *kernelArgs[2] = {(void *)&info.data, (void *)&info.numFfts};
-            kernelNodeParams.func = (void*)info.kernelPtr;
-            // info.numFfts > 0 due to the above node-disable check.
-            dim3 grid((info.numFfts + info.ffts_per_block - 1) / info.ffts_per_block);
-            kernelNodeParams.gridDim = grid;
-            kernelNodeParams.blockDim = info.block_dim;
-            kernelNodeParams.sharedMemBytes = info.shared_memory_size;
-            kernelNodeParams.kernelParams = (void **)kernelArgs;
-            kernelNodeParams.extra = NULL;
-
-            if (numPrevFfts[i] == 0) {
-                // Enable the node; it previously had 0 FFTs and was thus disabled.
-                CUDA_CHECK_EXCEPTION(cudaGraphNodeSetEnabled(graphInstance, nodes[GraphNodeType::FFTNode + i], 1));
-            }
-
-            CUDA_CHECK_EXCEPTION(
-                cudaGraphExecKernelNodeSetParams(graphInstance, nodes[GraphNodeType::FFTNode + i], &kernelNodeParams));
-        }
+        CUDA_CHECK_EXCEPTION(
+        cudaGraphExecKernelNodeSetParams(graphInstance,
+                                         nodes[GraphNodeType::FusedFrontendNode + i],
+                                         &kernelNodeParams));
+        // Disable rather than launch a do-nothing grid: an absent size otherwise still costs a
+        // node launch (~1us/slot measured). Same approach the legacy per-size FFT nodes used.
+        CUDA_CHECK_EXCEPTION(
+        cudaGraphNodeSetEnabled(graphInstance, nodes[GraphNodeType::FusedFrontendNode + i],
+                                scan.present[i] ? 1u : 0u));
     }
 
     if(nPrevOccaProc != nOccaProc || prev_num_detectedPrmb_addr != num_detectedPrmb_addr ||
@@ -1233,115 +1246,24 @@ cuphyStatus_t cuphyPrachUpdateGraph(cudaGraphExec_t graphInstance, std::vector<c
         prev_prmbPower_estimates_addr != prmbPower_estimates_addr || prev_ant_rssi_addr != ant_rssi_addr ||
         prev_rssi_addr != rssi_addr || prev_interference_addr != interference_addr)
     {
-        if(nPrevOccaProc != nOccaProc)
-        {
-            dim3 block_dim(128, 1, 1);
-            cudaKernelNodeParams kernelNodeParams = {0};
-            // Update: nMaxOccasions -> nOccaProc
-            void *kernelArgs[4] = {(void *)&d_dynParam, (void *)&d_staticParam, &maxAntenna,  &nOccaProc};
 
-            kernelNodeParams.func = (void *)memsetRssi<Tcomplex, Tscalar>;
-            // Update: nMaxOccasions -> nOccaProc
-            kernelNodeParams.gridDim = dim3((nOccaProc * (maxAntenna + 2) + block_dim.x - 1) / block_dim.x, 1, 1);
-            kernelNodeParams.blockDim = block_dim;
-            kernelNodeParams.sharedMemBytes = 0;
-            kernelNodeParams.kernelParams = (void **)kernelArgs;
-            kernelNodeParams.extra = NULL;
 
-            CUDA_CHECK_EXCEPTION(
-            cudaGraphExecKernelNodeSetParams(graphInstance, nodes[GraphNodeType::MemsetRSSI],
-                                            &kernelNodeParams));
-        }
 
-        if(nPrevOccaProc != nOccaProc || rssi_addr != prev_rssi_addr)
-        {
-            dim3 block_dim(128, 1, 1);
-            cudaKernelNodeParams kernelNodeParams = {0};
-            void *kernelArgs[4] = {(void *)&d_dynParam, (void *)&d_staticParam, &rssi_addr, &max_l_oran_ant};
 
-            kernelNodeParams.func = (void *)prach_compute_rssi<Tcomplex, Tscalar>;
-            // Update: nMaxOccasions -> nOccaProc
-            kernelNodeParams.gridDim = dim3((max_l_oran_ant + block_dim.x - 1) / block_dim.x, nOccaProc, 1);
-            kernelNodeParams.blockDim = block_dim;
-            kernelNodeParams.sharedMemBytes = 0;
-            kernelNodeParams.kernelParams = (void **)kernelArgs;
-            kernelNodeParams.extra = NULL;
-
-            CUDA_CHECK_EXCEPTION(
-            cudaGraphExecKernelNodeSetParams(graphInstance, nodes[GraphNodeType::ComputeRSSI],
-                                            &kernelNodeParams));
-        }
-
-        if(nPrevOccaProc != nOccaProc || ant_rssi_addr != prev_ant_rssi_addr)
-        {
-            dim3 block_dim(128, 1, 1);
-            cudaKernelNodeParams kernelNodeParams = {0};
-            // Update: nMaxOccasions -> nOccaProc
-            void *kernelArgs[5] = {(void *)&ant_rssi_addr, (void *)&d_dynParam, &d_staticParam, &maxAntenna, &nOccaProc};
-
-            kernelNodeParams.func = (void *)memcpyRssi<Tcomplex, Tscalar>;
-            // Update: nMaxOccasions -> nOccaProc
-            kernelNodeParams.gridDim = dim3((nOccaProc * maxAntenna + block_dim.x - 1) / block_dim.x, 1, 1);
-            kernelNodeParams.blockDim = block_dim;
-            kernelNodeParams.sharedMemBytes = 0;
-            kernelNodeParams.kernelParams = (void **)kernelArgs;
-            kernelNodeParams.extra = NULL;
-
-            CUDA_CHECK_EXCEPTION(
-            cudaGraphExecKernelNodeSetParams(graphInstance, nodes[GraphNodeType::MemcpyRSSI],
-                                            &kernelNodeParams));
-        }
-
-        if(nPrevOccaProc != nOccaProc || ant_rssi_addr != prev_ant_rssi_addr)
-        {
-            cudaKernelNodeParams kernelNodeParams = {0};
-            // Update: nMaxOccasions -> nOccaProc
-            void *kernelArgs[4] = {(void *)&d_dynParam, &d_staticParam, &max_ant_u, &nOccaProc};
-
-            kernelNodeParams.func = (void *)prach_compute_correlation<Tcomplex, Tscalar>;
-            // Update: nMaxOccasions -> nOccaProc
-            kernelNodeParams.gridDim = dim3(max_ant_u * nOccaProc);
-            kernelNodeParams.blockDim = dim3(max_nfft);
-            kernelNodeParams.sharedMemBytes = 0;
-            kernelNodeParams.kernelParams = (void **)kernelArgs;
-            kernelNodeParams.extra = NULL;
-
-            CUDA_CHECK_EXCEPTION(
-            cudaGraphExecKernelNodeSetParams(graphInstance, nodes[GraphNodeType::ComputeCorrelationNode], &kernelNodeParams));
-        }
-
-        if(nPrevOccaProc != nOccaProc)
-        {
-            assert(max_zoneSizeExt <= 512);
-            dim3 block_dim(max_zoneSizeExt > NUM_THREAD ? max_zoneSizeExt : NUM_THREAD);
-            int Nzone = block_dim.x/max_zoneSizeExt;
-
-            cudaKernelNodeParams kernelNodeParams = {0};
-            void *kernelArgs[3] = {(void *)&d_dynParam, &d_staticParam, &max_zoneSizeExt};
-
-            kernelNodeParams.func = (void *)prach_compute_pdp<Tcomplex, Tscalar>;
-            // Update: nMaxOccasions -> nOccaProc
-            kernelNodeParams.gridDim = dim3((maxAntenna * CUPHY_PRACH_RX_NUM_PREAMBLE + Nzone-1) / Nzone, nOccaProc);
-            kernelNodeParams.blockDim = block_dim;
-            kernelNodeParams.sharedMemBytes = 0;
-            kernelNodeParams.kernelParams = (void **)kernelArgs;
-            kernelNodeParams.extra = NULL;
-
-            CUDA_CHECK_EXCEPTION(
-                cudaGraphExecKernelNodeSetParams(graphInstance, nodes[GraphNodeType::ComputePDPNode],
-                                                &kernelNodeParams));
-        }
-
+        // search_pdp also publishes antRssi/rssi (RSSI stage 2), so changes to those pinned
+        // pointers must refresh this node as well.
         if(nPrevOccaProc != nOccaProc || prev_num_detectedPrmb_addr != num_detectedPrmb_addr ||
         prev_prmbIndex_estimates_addr != prmbIndex_estimates_addr || prev_prmbDelay_estimates_addr != prmbDelay_estimates_addr ||
-        prev_prmbPower_estimates_addr != prmbPower_estimates_addr || prev_interference_addr != interference_addr)
+        prev_prmbPower_estimates_addr != prmbPower_estimates_addr || prev_interference_addr != interference_addr ||
+        prev_ant_rssi_addr != ant_rssi_addr || prev_rssi_addr != rssi_addr)
         {
             cudaKernelNodeParams kernelNodeParams = {0};
-            void *kernelArgs[7] = {(void *)&d_dynParam, &d_staticParam,
+            void *kernelArgs[9] = {(void *)&d_dynParam, &d_staticParam,
                                 &num_detectedPrmb_addr, &prmbIndex_estimates_addr, &prmbDelay_estimates_addr,
-                                &prmbPower_estimates_addr, &interference_addr};
+                                &prmbPower_estimates_addr, &interference_addr,
+                                (void *)&ant_rssi_addr, (void *)&rssi_addr};
 
-            kernelNodeParams.func = (void *)prach_search_pdp<Tcomplex, Tscalar>;
+            kernelNodeParams.func = (void *)prach_search_pdp<Tscalar>;
             // Update: nMaxOccasions -> nOccaProc
             kernelNodeParams.gridDim = dim3(nOccaProc);
             kernelNodeParams.blockDim =dim3(CUPHY_PRACH_RX_NUM_PREAMBLE);
@@ -1377,8 +1299,6 @@ cuphyStatus_t cuphyPrachReceiver(const PrachInternalDynParamPerOcca* d_dynParam,
                         const PrachDeviceInternalStaticParamPerOcca* d_staticParam,
                         const PrachInternalDynParamPerOcca* h_dynParam,
                         const PrachInternalStaticParamPerOcca* h_staticParam,
-                        cuFloatComplex **h_fftPointers,
-                        std::array<FftInfo, PRACH_NUM_SUPPORTED_FFT_SIZES> &fftInfo,
                         uint32_t* num_detectedPrmb_addr,
                         uint32_t* prmbIndex_estimates_addr,
                         float* prmbDelay_estimates_addr,
@@ -1388,9 +1308,6 @@ cuphyStatus_t cuphyPrachReceiver(const PrachInternalDynParamPerOcca* d_dynParam,
                         float* interference_addr,
                         uint16_t nOccaProc,
                         uint16_t maxAntenna,
-                        uint max_l_oran_ant,
-                        uint max_ant_u,
-                        uint max_nfft,
                         int max_zoneSizeExt,
                         uint cudaDeviceArch,
                         cudaStream_t strm) {
@@ -1399,8 +1316,6 @@ cuphyStatus_t cuphyPrachReceiver(const PrachInternalDynParamPerOcca* d_dynParam,
                                                                     d_staticParam,
                                                                     h_dynParam,
                                                                     h_staticParam,
-                                                                    h_fftPointers,
-                                                                    fftInfo,
                                                                     num_detectedPrmb_addr,
                                                                     prmbIndex_estimates_addr,
                                                                     prmbDelay_estimates_addr,
@@ -1410,9 +1325,6 @@ cuphyStatus_t cuphyPrachReceiver(const PrachInternalDynParamPerOcca* d_dynParam,
                                                                     interference_addr,
                                                                     nOccaProc,
                                                                     maxAntenna,
-                                                                    max_l_oran_ant,
-                                                                    max_ant_u,
-                                                                    max_nfft,
                                                                     max_zoneSizeExt,
                                                                     cudaDeviceArch,
                                                                     strm);

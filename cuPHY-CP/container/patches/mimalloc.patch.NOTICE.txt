@@ -1,0 +1,85 @@
+Licenses and attribution for mimalloc.patch
+===========================================
+
+This patch contains third-party mimalloc code in its context and removed
+lines, as well as NVIDIA-authored additions and modifications.
+
+Upstream mimalloc code remains under the MIT license reproduced below.
+NVIDIA-authored modifications to existing files and the NVIDIA-added
+include/mimalloc-memtrace.h, src/memtrace.cpp, and test/test-memtrace.cpp
+are licensed under Apache 2.0. The patch adds its full text as
+LICENSE-NVIDIA; the Aerial repository LICENSE also contains Apache 2.0.
+MIT and Apache 2.0 apply to their respective portions, not as a choice
+of alternative licenses for the entire patched library.
+
+NVIDIA modifications: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES.
+All rights reserved.
+
+Modified upstream files:
+  CMakeLists.txt
+  cmake/mimalloc-config-version.cmake
+  include/mimalloc-internal.h
+  src/alloc.c
+  test/CMakeLists.txt
+
+The mimalloc-internal.h and alloc.c file headers additionally identify:
+  Copyright (c) 2018-2022, Microsoft Research, Daan Leijen
+These original file-level notices are preserved by the patch.
+
+mimalloc
+--------
+Source: https://github.com/microsoft/mimalloc
+Pinned revision: f2712f4a8f038a7fb4df2790f4c3b7e3ed9e219b
+
+MIT License
+
+Copyright (c) 2018-2021 Microsoft Corporation, Daan Leijen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+backward-cpp
+------------
+Source: https://github.com/bombela/backward-cpp
+The patch adds a gitlink at 65a769ffe77cf9d759d801bc792ac56af8e911a3
+and fetches v1.6 (3bb9240cb15459768adb3e7d963a20e1523a6294) through CMake.
+The container recipe also installs that v1.6 revision independently.
+The patch does not modify backward-cpp source code. Its upstream copyright
+and MIT license remain applicable; no NVIDIA ownership is asserted over it.
+
+Copyright 2013 Google Inc. All Rights Reserved.
+
+The MIT License (MIT)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

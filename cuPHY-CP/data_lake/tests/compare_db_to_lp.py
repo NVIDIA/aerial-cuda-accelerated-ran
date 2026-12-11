@@ -156,6 +156,16 @@ def get_clickhouse_stats():
 	# Print footer
 	print(f"└─{'─' * (table_width + 3)}─┴─{'─' * size_width}─┴─{'─' * rows_width}─┘")
 
+def _x_tf_fp16_to_interleaved_f32(dataset: h5py.Dataset) -> np.ndarray:
+	"""Promote HDF5 fp16 compound re/im to float32 interleaved I/Q (last dim = 2*nSc)."""
+	arr = np.array(dataset)
+	re = np.array(arr["re"], dtype=np.float32)
+	im = np.array(arr["im"], dtype=np.float32)
+	stacked = np.empty(re.shape + (2,), dtype=np.float32)
+	stacked[..., 0] = re
+	stacked[..., 1] = im
+	return stacked.reshape(*re.shape[:-1], re.shape[-1] * 2)
+
 def read_yaml_and_h5(CUBB_HOME: str, yaml_file: str) -> Tuple[List[CellConfig], List[SlotConfig]]:
 	tv_dir = os.path.join(CUBB_HOME, 'testVectors')
 	yaml_path = os.path.join(tv_dir, 'multi-cell', yaml_file)
@@ -230,9 +240,9 @@ def read_yaml_and_h5(CUBB_HOME: str, yaml_file: str) -> Tuple[List[CellConfig], 
 						df['harqProcessID'] = harq_process_id
 						dfs.append(df)
 				
-					# Read X_tf for this cell
-					if 'X_tf' in f:
-						x_tfs.append(f['X_tf'][:])
+					# Read slot IQ gold (fp16 compound re/im, promoted to float32 interleaved I/Q)
+					if 'X_tf_fp16' in f:
+						x_tfs.append(_x_tf_fp16_to_interleaved_f32(f['X_tf_fp16']))
 	
 		harq_process_id = (harq_process_id + 1) % 16
 		# Create slot config
@@ -476,8 +486,8 @@ def compare_tv_to_fh(slot_configs: List[SlotConfig]):
 			fh_samp = (np.array(fh_row.iloc[0]['fhData'], dtype=np.int16).view(np.float16)).astype(np.float32)
 			fh_x_tf = fh_samp.reshape(4, 14, 273 * 12*2)*magicScaleFactor
 			
-			# Get TV x_tf
-			tv_x_tf = slot_config.x_tf[cell_idx].view(np.float32)
+			# Get TV x_tf (already float32 interleaved I/Q from X_tf_fp16)
+			tv_x_tf = slot_config.x_tf[cell_idx]
 			
 			# Compare shapes and values
 			if fh_x_tf.shape == tv_x_tf.shape:

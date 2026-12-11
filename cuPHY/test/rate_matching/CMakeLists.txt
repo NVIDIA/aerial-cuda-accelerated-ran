@@ -21,3 +21,4 @@ target_compile_options(test_rate_matching PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:
                        -lineinfo
                        >)
 add_test(NAME test_rate_matching COMMAND test_rate_matching)
+cuphy_label_gpu_tests(test_rate_matching)

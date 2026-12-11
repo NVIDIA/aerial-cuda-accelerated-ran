@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -52,6 +52,7 @@ typedef struct {
     sem_t* task_sem; //!< Semaphore for task synchronization
     nv::lock_free_ring_pool<cumac_task>* task_ring; //!< Lock-free ring pool for task queuing
     int cpu_core; //!< CPU core affinity for this thread
+    int gpu_id; //!< CUDA device used by this worker thread
     char thread_name[16]; //!< Thread name for debugging (max 15 chars + null terminator)
 } work_thread_arg_t;
 

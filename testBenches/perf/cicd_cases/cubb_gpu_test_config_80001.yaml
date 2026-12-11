@@ -42,21 +42,21 @@ config:
   testvectors_folder: /opt/nvidia/cuBB/testVectors  # testVectors directory (--vector_folder)
   vector_files:                               # Per-channel test-vector (TV) lists; round-robin per cell index (tv_idx = cell_idx % len)
     PDSCH:
-    - TVnr_DLMIX_7551_PDSCH_gNB_CUPHY_s0p5.h5
+    - TVnr_DLMIX_7567_PDSCH_gNB_CUPHY_s0p5.h5
     PUSCH:
-    - TVnr_ULMIX_8605_PUSCH_gNB_CUPHY_s0p7.h5
+    - TVnr_ULMIX_8793_PUSCH_gNB_CUPHY_s0p7.h5
     PRACH:
-    - TVnr_ULMIX_8648_PRACH_gNB_CUPHY_s0p0.h5
+    - TVnr_ULMIX_8852_PRACH_gNB_CUPHY_s0p0.h5
     PDCCH:
-    - TVnr_DLMIX_7578_PDCCH_gNB_CUPHY_s0p2.h5
+    - TVnr_DLMIX_7610_PDCCH_gNB_CUPHY_s0p2.h5
     PUCCH:
-    - TVnr_ULMIX_8576_PUCCH_F1_gNB_CUPHY_s0p39.h5
+    - TVnr_ULMIX_8732_PUCCH_F1_gNB_CUPHY_s0p39.h5
     CSIRS:
     - TVnr_DLMIX_7529_CSIRS_gNB_CUPHY_s0p2.h5
   gpu: 0                                      # GPU index for the run (--gpu)
-  freq: 1610                                  # Target GPU graphics clock MHz (--freq)
+  freq: 2415                                  # Target GPU graphics clock MHz (--freq)
   power: 165                                  # GPU power limit W (--power)
-  target: ["8", "8", "8", "28", "50"]         # SM allocation per isolated sub-context (--target); order: PRACH, PDCCH, PUCCH, PDSCH, PUSCH[, SSB, SRS, MAC]
+  target: ["8", "8", "8", "42", "82"]         # SM allocation per isolated sub-context (--target); order: PRACH, PDCCH, PUCCH, PDSCH, PUSCH[, SSB, SRS, MAC]
   tdd_priorities:                             # Traffic-generator priorities (lower scheduled first); overrides JSON when present
     PUSCH: 3
     PUSCH2: 3
@@ -88,6 +88,7 @@ config:
   slots: 40                                   # Iterations per pattern after one setup (--slots); multiple of pattern length
   delay: 10000                                # Delay-kernel us between setup and run (--delay); 10000 for latency, 0 for power
   graph: true                                 # CUDA graphs instead of streams (--graph); true = lower latency
+  setup_level: 1                              # Preparation: 0=reuse, 1=reset buffers, 2=full setup
   save_buffers: true                          # Save intermediate buffers (--save_buffers)
   test: false                                 # Test mode: emit yaml+CLI only, do not run (--test)
   measure_power: false                        # Power-measurement mode (--measure_power)
@@ -153,7 +154,7 @@ override_test_vectors:
     enable_per_prg_channel_estimation: -1     # Per-PRG channel estimation enable (0/1)
     eq_coefficient_algorithm_index: -1        # Equalizer coefficient algorithm selector
     list_length: -1                           # Polar decoder list size
-    open_ran_functional_split: 0              # O-RAN functional split: 0 = 7.2a, 1 = 7.2e
+    open_ran_functional_split: 0              # O-RAN functional split: 0 = 7.2a, 1 = ULPIA
     kernel_sel_option: -1                     # PUSCH kernel selection option
     uci_kernel_sel_option: -1                 # UCI-on-PUSCH kernel selection option
     delay_us: -1                              # PUSCH-pipeline GPU busy-wait us latency proxy (-1 = no override)

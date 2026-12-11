@@ -25,6 +25,7 @@ target_compile_options(test_pucch_F3_segLLRs PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:
                        -lineinfo
                        >)
 add_test(NAME test_pucch_F3_segLLRs COMMAND test_pucch_F3_segLLRs)
+cuphy_label_gpu_tests(test_pucch_F3_segLLRs)
 
 #                        --keep
 

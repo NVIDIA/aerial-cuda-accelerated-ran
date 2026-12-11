@@ -1,0 +1,449 @@
+{
+ "cfg": {
+  "pn": "hard",
+  "guard": "hard",
+  "gmc": "smooth",
+  "site": {
+   "dec_stages.1.up.skip_norm": "smooth",
+   "dec_stages.2.up.skip_norm": "smooth",
+   "enc_stages.0.swin.block#attn": "smooth",
+   "enc_stages.0.swin.block#ffn": "smooth",
+   "dec_stages.2.swin.block#attn": "smooth",
+   "dec_stages.2.swin.block#ffn": "smooth",
+   "dec_stages.2.swin.block.feed_forward": "smooth"
+  }
+ },
+ "fold": false,
+ "fp16_ops": [
+  "enc_stages.0.swin.block.window_attention.to_qkv",
+  "enc_stages.0.swin.block.window_attention.to_out",
+  "enc_stages.0.swin.block.feed_forward.net.0",
+  "enc_stages.0.swin.block.feed_forward.net.2",
+  "dec_stages.2.up.cg_reduce",
+  "dec_stages.2.up.cg_pw",
+  "dec_stages.2.up.cg_expand",
+  "dec_stages.2.swin.block.feed_forward.value_proj",
+  "dec_stages.2.swin.block.feed_forward.gate_proj",
+  "dec_stages.2.up.linear",
+  "dec_stages.1.up.cg_reduce",
+  "dec_stages.1.up.cg_geglu_pw",
+  "dec_stages.1.up.cg_expand",
+  "dec_stages.2.swin.block.feed_forward.fc2"
+ ],
+ "sites": {
+  "embed.proj.v4_dn": {
+   "kernel": "K0",
+   "family": "pn",
+   "mode": "hard",
+   "folded": false,
+   "consumer": "embed.proj.v4_dconv1",
+   "tensors": [
+    "embed.proj.v4_dn._pn_init",
+    "embed.proj.v4_dn.bias",
+    "embed.proj.v4_dn.clamp_a",
+    "embed.proj.v4_dn.clamp_b",
+    "embed.proj.v4_dn.clamp_ta",
+    "embed.proj.v4_dn.clamp_tb",
+    "embed.proj.v4_dn.hc_hi",
+    "embed.proj.v4_dn.hc_lo",
+    "embed.proj.v4_dn.running_sqmean",
+    "embed.proj.v4_dn.weight"
+   ],
+   "formula": "max(min(alpha*v+beta, hi), lo)  (alpha/beta only where hc_*alpha/beta exist)"
+  },
+  "enc_stages.1.swin.blocks.0.norm": {
+   "kernel": "K2",
+   "family": "pn",
+   "mode": "hard",
+   "folded": false,
+   "consumer": "enc_stages.1.swin.blocks.0.dense",
+   "tensors": [
+    "enc_stages.1.swin.blocks.0.norm._pn_init",
+    "enc_stages.1.swin.blocks.0.norm.bias",
+    "enc_stages.1.swin.blocks.0.norm.clamp_a",
+    "enc_stages.1.swin.blocks.0.norm.clamp_b",
+    "enc_stages.1.swin.blocks.0.norm.clamp_ta",
+    "enc_stages.1.swin.blocks.0.norm.clamp_tb",
+    "enc_stages.1.swin.blocks.0.norm.hc_hi",
+    "enc_stages.1.swin.blocks.0.norm.hc_lo",
+    "enc_stages.1.swin.blocks.0.norm.running_sqmean",
+    "enc_stages.1.swin.blocks.0.norm.weight"
+   ],
+   "formula": "max(min(alpha*v+beta, hi), lo)  (alpha/beta only where hc_*alpha/beta exist)"
+  },
+  "bottleneck.swin.blocks.0.norm": {
+   "kernel": "K4",
+   "family": "pn",
+   "mode": "hard",
+   "folded": false,
+   "consumer": "bottleneck.swin.blocks.0.dense",
+   "tensors": [
+    "bottleneck.swin.blocks.0.norm._pn_init",
+    "bottleneck.swin.blocks.0.norm.bias",
+    "bottleneck.swin.blocks.0.norm.clamp_a",
+    "bottleneck.swin.blocks.0.norm.clamp_b",
+    "bottleneck.swin.blocks.0.norm.clamp_ta",
+    "bottleneck.swin.blocks.0.norm.clamp_tb",
+    "bottleneck.swin.blocks.0.norm.hc_hi",
+    "bottleneck.swin.blocks.0.norm.hc_lo",
+    "bottleneck.swin.blocks.0.norm.running_sqmean",
+    "bottleneck.swin.blocks.0.norm.weight"
+   ],
+   "formula": "max(min(alpha*v+beta, hi), lo)  (alpha/beta only where hc_*alpha/beta exist)"
+  },
+  "dec_stages.0.up.skip_norm": {
+   "kernel": "K5",
+   "family": "pn",
+   "mode": "hard",
+   "folded": false,
+   "consumer": "dec_stages.0.up.skip_geglu_dw.0",
+   "tensors": [
+    "dec_stages.0.up.skip_norm._pn_init",
+    "dec_stages.0.up.skip_norm.bias",
+    "dec_stages.0.up.skip_norm.clamp_a",
+    "dec_stages.0.up.skip_norm.clamp_b",
+    "dec_stages.0.up.skip_norm.clamp_ta",
+    "dec_stages.0.up.skip_norm.clamp_tb",
+    "dec_stages.0.up.skip_norm.hc_hi",
+    "dec_stages.0.up.skip_norm.hc_lo",
+    "dec_stages.0.up.skip_norm.running_sqmean",
+    "dec_stages.0.up.skip_norm.weight"
+   ],
+   "formula": "max(min(alpha*v+beta, hi), lo)  (alpha/beta only where hc_*alpha/beta exist)"
+  },
+  "dec_stages.1.up.skip_norm": {
+   "kernel": "K7",
+   "family": "pn",
+   "mode": "smooth",
+   "folded": false,
+   "consumer": "dec_stages.1.up.cg_reduce",
+   "tensors": [
+    "dec_stages.1.up.skip_norm._pn_init",
+    "dec_stages.1.up.skip_norm.bias",
+    "dec_stages.1.up.skip_norm.clamp_a",
+    "dec_stages.1.up.skip_norm.clamp_b",
+    "dec_stages.1.up.skip_norm.clamp_ta",
+    "dec_stages.1.up.skip_norm.clamp_tb",
+    "dec_stages.1.up.skip_norm.running_sqmean",
+    "dec_stages.1.up.skip_norm.sm_hi",
+    "dec_stages.1.up.skip_norm.sm_lo",
+    "dec_stages.1.up.skip_norm.sm_thi",
+    "dec_stages.1.up.skip_norm.sm_tlo",
+    "dec_stages.1.up.skip_norm.weight"
+   ],
+   "formula": "original sqrt smooth clamp (V0): smax(smin(v, sm_hi; sm_thi), sm_lo; sm_tlo), see smooth_formula"
+  },
+  "dec_stages.1.swin.blocks.0.norm": {
+   "kernel": "K8",
+   "family": "pn",
+   "mode": "hard",
+   "folded": false,
+   "consumer": "dec_stages.1.swin.blocks.0.dense",
+   "tensors": [
+    "dec_stages.1.swin.blocks.0.norm._pn_init",
+    "dec_stages.1.swin.blocks.0.norm.bias",
+    "dec_stages.1.swin.blocks.0.norm.clamp_a",
+    "dec_stages.1.swin.blocks.0.norm.clamp_b",
+    "dec_stages.1.swin.blocks.0.norm.clamp_ta",
+    "dec_stages.1.swin.blocks.0.norm.clamp_tb",
+    "dec_stages.1.swin.blocks.0.norm.hc_hi",
+    "dec_stages.1.swin.blocks.0.norm.hc_lo",
+    "dec_stages.1.swin.blocks.0.norm.running_sqmean",
+    "dec_stages.1.swin.blocks.0.norm.weight"
+   ],
+   "formula": "max(min(alpha*v+beta, hi), lo)  (alpha/beta only where hc_*alpha/beta exist)"
+  },
+  "dec_stages.2.up.skip_norm": {
+   "kernel": "K9",
+   "family": "pn",
+   "mode": "smooth",
+   "folded": false,
+   "consumer": "dec_stages.2.up.cg_reduce",
+   "tensors": [
+    "dec_stages.2.up.skip_norm._pn_init",
+    "dec_stages.2.up.skip_norm.bias",
+    "dec_stages.2.up.skip_norm.clamp_a",
+    "dec_stages.2.up.skip_norm.clamp_b",
+    "dec_stages.2.up.skip_norm.clamp_ta",
+    "dec_stages.2.up.skip_norm.clamp_tb",
+    "dec_stages.2.up.skip_norm.running_sqmean",
+    "dec_stages.2.up.skip_norm.sm_hi",
+    "dec_stages.2.up.skip_norm.sm_lo",
+    "dec_stages.2.up.skip_norm.sm_thi",
+    "dec_stages.2.up.skip_norm.sm_tlo",
+    "dec_stages.2.up.skip_norm.weight"
+   ],
+   "formula": "original sqrt smooth clamp (V0): smax(smin(v, sm_hi; sm_thi), sm_lo; sm_tlo), see smooth_formula"
+  },
+  "embed_skip_feat.direct_norm._pw": {
+   "kernel": "K11",
+   "family": "pn",
+   "mode": "hard",
+   "folded": false,
+   "consumer": null,
+   "tensors": [
+    "embed_skip_feat.direct_norm._pw._pn_init",
+    "embed_skip_feat.direct_norm._pw.bias",
+    "embed_skip_feat.direct_norm._pw.clamp_a",
+    "embed_skip_feat.direct_norm._pw.clamp_b",
+    "embed_skip_feat.direct_norm._pw.clamp_ta",
+    "embed_skip_feat.direct_norm._pw.clamp_tb",
+    "embed_skip_feat.direct_norm._pw.hc_hi",
+    "embed_skip_feat.direct_norm._pw.hc_lo",
+    "embed_skip_feat.direct_norm._pw.running_sqmean",
+    "embed_skip_feat.direct_norm._pw.weight"
+   ],
+   "formula": "max(min(alpha*v+beta, hi), lo)  (alpha/beta only where hc_*alpha/beta exist)"
+  },
+  "enc_stages.0.swin.block#attn": {
+   "kernel": "K1",
+   "family": "guard",
+   "mode": "smooth",
+   "folded": false,
+   "consumer": null,
+   "tensors": [
+    "enc_stages.0.swin.block.clamp_a",
+    "enc_stages.0.swin.block.clamp_gap",
+    "enc_stages.0.swin.block.clamp_ta",
+    "enc_stages.0.swin.block.clamp_tb",
+    "enc_stages.0.swin.block.sm_attn_hi",
+    "enc_stages.0.swin.block.sm_attn_lo",
+    "enc_stages.0.swin.block.sm_attn_thi",
+    "enc_stages.0.swin.block.sm_attn_tlo"
+   ],
+   "formula": "original sqrt smooth clamp (V0): smax(smin(v, sm_hi; sm_thi), sm_lo; sm_tlo), see smooth_formula"
+  },
+  "enc_stages.0.swin.block#ffn": {
+   "kernel": "K1",
+   "family": "guard",
+   "mode": "smooth",
+   "folded": false,
+   "consumer": null,
+   "tensors": [
+    "enc_stages.0.swin.block.clamp_a",
+    "enc_stages.0.swin.block.clamp_gap",
+    "enc_stages.0.swin.block.clamp_ta",
+    "enc_stages.0.swin.block.clamp_tb",
+    "enc_stages.0.swin.block.sm_ffn_hi",
+    "enc_stages.0.swin.block.sm_ffn_lo",
+    "enc_stages.0.swin.block.sm_ffn_thi",
+    "enc_stages.0.swin.block.sm_ffn_tlo"
+   ],
+   "formula": "original sqrt smooth clamp (V0): smax(smin(v, sm_hi; sm_thi), sm_lo; sm_tlo), see smooth_formula"
+  },
+  "enc_stages.2.swin.block#attn": {
+   "kernel": "K3",
+   "family": "guard",
+   "mode": "hard",
+   "folded": false,
+   "consumer": null,
+   "tensors": [
+    "enc_stages.2.swin.block.hc_attn_alpha",
+    "enc_stages.2.swin.block.hc_attn_beta",
+    "enc_stages.2.swin.block.hc_attn_hi",
+    "enc_stages.2.swin.block.hc_attn_lo"
+   ],
+   "formula": "max(min(alpha*v+beta, hi), lo)  (alpha/beta only where hc_*alpha/beta exist)"
+  },
+  "enc_stages.2.swin.block#ffn": {
+   "kernel": "K3",
+   "family": "guard",
+   "mode": "hard",
+   "folded": false,
+   "consumer": null,
+   "tensors": [
+    "enc_stages.2.swin.block.hc_ffn_alpha",
+    "enc_stages.2.swin.block.hc_ffn_beta",
+    "enc_stages.2.swin.block.hc_ffn_hi",
+    "enc_stages.2.swin.block.hc_ffn_lo"
+   ],
+   "formula": "max(min(alpha*v+beta, hi), lo)  (alpha/beta only where hc_*alpha/beta exist)"
+  },
+  "dec_stages.0.swin.block#attn": {
+   "kernel": "K6",
+   "family": "guard",
+   "mode": "hard",
+   "folded": false,
+   "consumer": null,
+   "tensors": [
+    "dec_stages.0.swin.block.hc_attn_alpha",
+    "dec_stages.0.swin.block.hc_attn_beta",
+    "dec_stages.0.swin.block.hc_attn_hi",
+    "dec_stages.0.swin.block.hc_attn_lo"
+   ],
+   "formula": "max(min(alpha*v+beta, hi), lo)  (alpha/beta only where hc_*alpha/beta exist)"
+  },
+  "dec_stages.0.swin.block#ffn": {
+   "kernel": "K6",
+   "family": "guard",
+   "mode": "hard",
+   "folded": false,
+   "consumer": null,
+   "tensors": [
+    "dec_stages.0.swin.block.hc_ffn_alpha",
+    "dec_stages.0.swin.block.hc_ffn_beta",
+    "dec_stages.0.swin.block.hc_ffn_hi",
+    "dec_stages.0.swin.block.hc_ffn_lo"
+   ],
+   "formula": "max(min(alpha*v+beta, hi), lo)  (alpha/beta only where hc_*alpha/beta exist)"
+  },
+  "dec_stages.2.swin.block#attn": {
+   "kernel": "K10",
+   "family": "guard",
+   "mode": "smooth",
+   "folded": false,
+   "consumer": null,
+   "tensors": [
+    "dec_stages.2.swin.block.clamp_a",
+    "dec_stages.2.swin.block.clamp_gap",
+    "dec_stages.2.swin.block.clamp_ta",
+    "dec_stages.2.swin.block.clamp_tb",
+    "dec_stages.2.swin.block.sm_attn_hi",
+    "dec_stages.2.swin.block.sm_attn_lo",
+    "dec_stages.2.swin.block.sm_attn_thi",
+    "dec_stages.2.swin.block.sm_attn_tlo"
+   ],
+   "formula": "original sqrt smooth clamp (V0): smax(smin(v, sm_hi; sm_thi), sm_lo; sm_tlo), see smooth_formula"
+  },
+  "dec_stages.2.swin.block#ffn": {
+   "kernel": "K10",
+   "family": "guard",
+   "mode": "smooth",
+   "folded": false,
+   "consumer": null,
+   "tensors": [
+    "dec_stages.2.swin.block.clamp_a",
+    "dec_stages.2.swin.block.clamp_gap",
+    "dec_stages.2.swin.block.clamp_ta",
+    "dec_stages.2.swin.block.clamp_tb",
+    "dec_stages.2.swin.block.sm_ffn_hi",
+    "dec_stages.2.swin.block.sm_ffn_lo",
+    "dec_stages.2.swin.block.sm_ffn_thi",
+    "dec_stages.2.swin.block.sm_ffn_tlo"
+   ],
+   "formula": "original sqrt smooth clamp (V0): smax(smin(v, sm_hi; sm_thi), sm_lo; sm_tlo), see smooth_formula"
+  },
+  "dec_stages.2.swin.block.feed_forward": {
+   "kernel": "K10",
+   "family": "gmc",
+   "mode": "smooth",
+   "folded": false,
+   "consumer": null,
+   "tensors": [
+    "dec_stages.2.swin.block.feed_forward.gmc_b",
+    "dec_stages.2.swin.block.feed_forward.gmc_log_tau",
+    "dec_stages.2.swin.block.feed_forward.sm_hi",
+    "dec_stages.2.swin.block.feed_forward.sm_thi"
+   ],
+   "formula": "original sqrt (V0): smin(h, sm_hi; sm_thi) (upper only), see smooth_formula"
+  },
+  "enc_stages.1.swin.blocks.0.beta": {
+   "kernel": "K2",
+   "family": "tanh",
+   "mode": "tanh",
+   "folded": false,
+   "consumer": null,
+   "formula": "bf*tanh(x/bf)",
+   "tensors": [
+    "enc_stages.1.swin.blocks.0.beta"
+   ]
+  },
+  "bottleneck.swin.blocks.0.beta": {
+   "kernel": "K4",
+   "family": "tanh",
+   "mode": "tanh",
+   "folded": false,
+   "consumer": null,
+   "formula": "bf*tanh(x/bf)",
+   "tensors": [
+    "bottleneck.swin.blocks.0.beta"
+   ]
+  },
+  "dec_stages.0.up.soft_clamp_beta": {
+   "kernel": "K5",
+   "family": "tanh",
+   "mode": "tanh",
+   "folded": false,
+   "consumer": null,
+   "formula": "bf*tanh(x/bf)",
+   "tensors": [
+    "dec_stages.0.up.soft_clamp_beta"
+   ]
+  },
+  "dec_stages.1.up.cg_geglu_beta": {
+   "kernel": "K7",
+   "family": "tanh",
+   "mode": "tanh",
+   "folded": false,
+   "consumer": null,
+   "formula": "bf*tanh(x/bf)",
+   "tensors": [
+    "dec_stages.1.up.cg_geglu_beta"
+   ]
+  },
+  "dec_stages.1.swin.blocks.0.beta": {
+   "kernel": "K8",
+   "family": "tanh",
+   "mode": "tanh",
+   "folded": false,
+   "consumer": null,
+   "formula": "bf*tanh(x/bf)",
+   "tensors": [
+    "dec_stages.1.swin.blocks.0.beta"
+   ]
+  },
+  "enc_stages.0.swin.block.window_norm": {
+   "kernel": "K1",
+   "family": "pn_plain",
+   "mode": "affine",
+   "folded": false
+  },
+  "enc_stages.0.swin.block.ff_norm": {
+   "kernel": "K1",
+   "family": "pn_plain",
+   "mode": "affine",
+   "folded": false
+  },
+  "enc_stages.2.swin.block.window_norm": {
+   "kernel": "K3",
+   "family": "pn_plain",
+   "mode": "affine",
+   "folded": false
+  },
+  "enc_stages.2.swin.block.ff_norm": {
+   "kernel": "K3",
+   "family": "pn_plain",
+   "mode": "affine",
+   "folded": false
+  },
+  "dec_stages.0.swin.block.window_norm": {
+   "kernel": "K6",
+   "family": "pn_plain",
+   "mode": "affine",
+   "folded": false
+  },
+  "dec_stages.0.swin.block.ff_norm": {
+   "kernel": "K6",
+   "family": "pn_plain",
+   "mode": "affine",
+   "folded": false
+  },
+  "dec_stages.2.swin.block.window_norm": {
+   "kernel": "K10",
+   "family": "pn_plain",
+   "mode": "affine",
+   "folded": false
+  },
+  "dec_stages.2.swin.block.ff_norm": {
+   "kernel": "K10",
+   "family": "pn_plain",
+   "mode": "affine",
+   "folded": false
+  }
+ },
+ "poly_formula": "fp32 RN: d=v-b; t=k-|d|; t=max(t,0); m=min(v,b) [smax: max(v,a)]; u=t*t; y=fma(-u,c,m) [smax: fma(u,c,m)], single-rounding fma; c=fp32_RN(0.25/k) from float64; clamp=smax(smin(v,hi,khi),lo,klo)",
+ "smooth_formula": "fp32 RN, ops in this order (= ref12_hc.smin_sqrt/smax_sqrt, torch): smin(v,b,t): d=v-b; q=d*d; t2=t*t; q=q+t2; r=sqrt(q) [correctly rounded]; s=v+b; y=s-r; y=0.5*y.  smax(v,a,t): d=v-a; q=d*d; t2=t*t; q=q+t2; r=sqrt(q); s=v+a; y=s+r; y=0.5*y.  clamp = smax(smin(v, hi, thi), lo, tlo).  pn_sat: v = x*s + b with s = rsqrt(sq+1e-3)*w (two roundings: mul then add, no fma).  hi/lo/thi/tlo exported as <site>.sm_hi/sm_lo/sm_thi/sm_tlo (thi = softplus(clamp_tb)+1e-4 etc. in fp32 torch); guard: hi = clamp_a + softplus(clamp_gap); gmc: smin(h, gmc_b, softplus(gmc_log_tau)+1e-4).  Power-of-two scalings of (v, a, b, t) commute exactly.",
+ "numerics": null,
+ "P_file": "hc_params_qat_clip425.pt",
+ "state": "fp8_state_qat.pt"
+}

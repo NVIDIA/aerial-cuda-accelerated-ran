@@ -29,6 +29,7 @@
 
 class Worker;
 class SlotMapDl;
+class TaskInstrumentation;
 
 namespace nv
 {
@@ -37,7 +38,8 @@ namespace nv
 struct DlAggrTaskArg;
 
 /// Signature for per-channel processing functions (e.g. process_aggr_pdsch_channel).
-using dl_channel_fn_t  = void(*)(PHY_module*, const DlAggrTaskArg&);
+/// Every channel receives the worker TI; only PDSCH records H2D launch duration on it.
+using dl_channel_fn_t = void(*)(PHY_module*, const DlAggrTaskArg&, TaskInstrumentation&);
 
 /// Backward-compatible alias — prefer task_complete_fn_t from nv_cplane_batch_tasks.hpp.
 using dl_complete_fn_t = task_complete_fn_t;
@@ -91,26 +93,22 @@ struct DlAggrTaskArg final
     TaskArgBase              base{TaskArgType::DL_AGGR};            ///< Type sentinel — verified by checked_cast_dl_aggr
     PHY_module*              phy_module     = nullptr;           ///< Back-pointer to access phy_refs_, slot_command_array
     const DlChannelDispatch* dispatch       = nullptr;           ///< Points to PHY_module::DL_DISPATCH_TABLE; set at EOM enqueue
-    uint32_t                 slot_u32       = 0;                 ///< Packed SFN/slot for slot_message_storage() lookup
-    uint32_t                 ring_idx       = 0;                 ///< slot_index % SLOT_STORAGE_DEPTH
-    uint32_t                 active_ch_mask = 0;                 ///< Bitmask of active channel types (DL_TTI_PDU_TYPE_* bits)
-    uint32_t                 slot_cmd_idx   = 0;                 ///< slot_command_array index captured at EOM before
+    PackedSlot               packed_slot{0U};                   ///< Packed SFN/slot for slot_message_storage() lookup
+    RingIdx                  ring_idx{0U};                      ///< slot_index % SLOT_STORAGE_DEPTH
+    uint32_t                 active_ch_mask = 0;                ///< Bitmask of active channel types (DL_TTI_PDU_TYPE_* bits)
+    SlotCommandIdx           slot_cmd_idx{0U};                  ///< slot_command_array index captured at EOM before
                                                                  ///< update_slot_cmds_indexes() is called.
                                                                  ///< IMPORTANT: access slot_command_array[slot_cmd_idx] directly —
                                                                  ///< do NOT use group_command() / cell_sub_command() (already advanced).
     SlotTypeMask             slot_type_mask = SlotTypeMask::NONE; ///< OR of SlotTypeMask::{DL,UL,CSIRS} bits, snapshotted at EOM
     bool                     fapi_to_cplane_direct = false;       ///< Cached is_fapi_to_cplane_direct_enabled() — avoids repeated driver lookups from worker threads
 
-    /// Frozen snapshot of staged TB GPU pointers set at EOM after Phase 2 launch.
-    /// Points into PHY_module::txdata_staged_gpu_ptr_[ring_idx] — valid and immutable
-    /// until all channel tasks for this slot complete.  nullptr when split-phase is inactive.
-    uint8_t* const*          staged_tb_ptrs   = nullptr;
-    uint32_t                 n_staged_tb_ptrs = 0;               ///< Array size (MAX_CELLS_PER_SLOT), for bounds checking
-
-    /// Frozen snapshot of TX_DATA.req FAPI msg_buf pointers, indexed by cell_id.
-    /// Used to extract per-UE tbStartOffset from TLV metadata in process_aggr_pdsch_channel.
-    /// nullptr when split-phase is inactive or no TX_DATA was staged.
-    const void* const*       staged_tx_msg_bufs = nullptr;
+    std::span<uint8_t* const>    staged_tb_ptrs{};     ///< Frozen snapshot of staged TB GPU pointers set at EOM after arm.
+                                                       ///< Views TxDataRingBuffer gpu_ptrs — valid until channel tasks complete.
+                                                       ///< Empty when split-phase is inactive.
+    std::span<const void* const> staged_tx_msg_bufs{}; ///< Frozen snapshot of TX_DATA.req FAPI msg_buf pointers, indexed by cell_id.
+                                                       ///< Used to extract per-UE tbStartOffset from TLV metadata in process_aggr_pdsch_channel.
+                                                       ///< Empty when split-phase is inactive or no TX_DATA was staged.
 };
 
 /// Type-safe cast from void* to DlAggrTaskArg*.

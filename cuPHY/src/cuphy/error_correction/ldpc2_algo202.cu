@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-// LDPC decode kernel for BG1 / Z in {256..384} / p=12..21 (2 codewords per CTA).
+// LDPC decode kernel for BG1 / Z in {32..384} / p=12..21 (2 codewords per CTA).
 //
 // Deep-p half of the mid-p range: algo201 covers p=4..11 at every Z, this
 // kernel covers p=12..21, and together they are contiguous.
@@ -31,16 +31,12 @@
 // parity carry re-stores every carried column through its pair consumer, so
 // rows 15+ reading V25 -- and rows 16/20 reading V22 -- always see a fresh
 // shared copy. What changes for p>14:
-//   * rows 14..20 hold their C2V COMPRESSED (min-sum: min0/min1/signs+
-//     argmin, 3 words -- cC2V_storage_x2_low_degree) in a shared-memory
-//     TAIL region (c2v_cache_split_band TStorageTail band): the register
-//     plan cannot absorb the ~46 extra box-plus words and a box-plus
-//     shmem tail (URD words/row) exceeds the 99 KB budget past p=18,
-//     while the 3-word compressed tail fits through p=21 (p=22..23 would
-//     need a sub-12-byte pack: a separate numerics decision).
-//     Tail rows therefore share the E5M5/min-sum numerics class of the
-//     core rows (the same compressed machinery the algo26..52 family
-//     uses for every non-core row).
+//   * rows 14..20 hold their C2V in a shared-memory tail, because the
+//     register plan cannot absorb the ~46 extra box-plus words. Mixed
+//     form: rows 14..18 one word per updated edge, rows 19..20 a
+//     compressed min-sum record. 33 words per thread; the split and the
+//     reason for it are at bg1_a202_tail_words_row.
+//     Tail rows are min-sum, so they share the core rows' E5M5 numerics.
 //   * the entry stager grows to 11 rounds (MIN_COLS=32 -> 8 unconditional,
 //     3 runtime-p tail rounds flushed after rows 11/12/13 -- every staging
 //     live range ends inside the compile-time-unconditional row region;
@@ -56,9 +52,9 @@
 //     (TU-local toggles below). GB203-only build: core rows
 //     use compressed min-sum C2V storage in registers (E5M5 packed-argmin
 //     scan, which fits GB203's ~100 KB shmem). The exact-fp16
-//     box_plus-in-shared-memory core (which needed ~228 KB, e.g. GH200) and
-//     the legacy tensor interface have been dropped -- only the
-//     transport-block kernel ldpc2_BG1_z256up_cms_shtail_x2_tb_msc remains.
+//     box_plus-in-shared-memory core (which needed ~228 KB, e.g. GH200)
+//     has been dropped -- only the
+//     transport-block kernel ldpc2_BG1_z32up_cms_shtail_x2_tb_msc remains.
 //     Non-core rows 4..13 use box-plus storage in registers; rows 14..20 use
 //     the compressed shared tail.
 //   * a bounded schedule: only rows 0..20 are instantiated (no dead rows
@@ -256,7 +252,7 @@
 // with all 3 tail rounds active, where the 6 extra pre-barrier LDGs delay
 // the head drain -- and loses at p5 only within noise. KEEP 0.
 #define LDPC2_A202_TAIL_PRE_BARRIER 0
-// Extension-column relocation (see EXT_GLOBAL in ldpc2_c2v_cache_split_band.cuh):
+// Extension-column relocation (see EXT_IN_TAIL in ldpc2_c2v_cache_split_band.cuh):
 // the degree-1 extension columns' APP is loop-invariant -- staged once and
 // never written back -- yet in the baseline layout those (p-4) columns
 // occupy up to 26112 B (p21) of the ~99 KiB shared budget that deep p
@@ -265,18 +261,19 @@
 // holds only the 26 read/write columns, the entry stager's tail rounds
 // stage the extension values into a TRANSIENT strip inside the tail C2V
 // region (planes dead until their owning row's first C2V store -- see
-// bg1_a202_ext_stage_plane), rows below EXT_CACHE_BOUND keep the register
-// capture, and the runtime-conditional rows above it re-materialize the
-// value from the (L2-resident) channel-LLR streams each later iteration
-// as clamp(interleave(ldg,ldg)) -- BIT-IDENTICAL to the staged value.
-#define LDPC2_A202_EXT_GLOBAL     1
+// bg1_a202_ext_stage_plane). Rows 4..14 then capture it into a register;
+// rows 15..20 read it from six permanent survival planes behind the last
+// C2V slot, one shared load per row per iteration. The warm loop re-reads
+// no channel LLR.
+#define LDPC2_A202_EXT_IN_TAIL     1
 // Tail-row C2V storage form in the freed capacity (see TAIL_EXP in
 // ldpc2_c2v_cache_split_band.cuh): with the extension columns out of the
-// persistent shared image, the URD-word EXPANDED per-edge form fits at
-// EVERY p in the zone (26 cols * 1536 + 37 words * 1536 = 96768 B <=
-// 101376 B), so the per-(row,p) prefix rationing a dual-form scheme
-// would need collapses to a single always-expanded layout with
-// compile-time offsets. The expanded subtract is a bare __hsub2 per edge
+// persistent shared image, one word per updated edge fits at EVERY p in
+// the zone, so the per-(row,p) prefix rationing a dual-form scheme would
+// need collapses to a single layout with compile-time offsets. Rows 19..20
+// stay compressed even so: expanding them too needs 43 word planes where
+// 40 are free once the survival strip is counted.
+// The expanded subtract is a bare __hsub2 per edge
 // (no per-edge HSET2+HFMA2+sign-reposition decompress, no stored-signs
 // scan accumulation); the APP trajectory is bit-identical.
 #define LDPC2_A202_TAIL_EXP       1
@@ -457,6 +454,7 @@
 #include "ldpc2_c2v_cache_split_band.cuh"
 #include "ldpc2_dec_output.cuh"
 #include "ldpc2_algo202.hpp"
+#include "ldpc2_mixed_band.hpp"
 
 #define LDPC_DECODE_USE_TB_SCAN 1
 
@@ -470,23 +468,23 @@ namespace algo202
     //------------------------------------------------------------------
     // Z zone and bounded-p configuration.
     //
-    // CFG_Z_MAX is both the compile-time lifting the Z-pinned variant is
+    // A202_Z_MAX is both the compile-time lifting the Z-pinned variant is
     // specialized for and the worst case every shared-memory budget here is
-    // sized against; CFG_Z_MIN is the bottom of the zone the runtime-Z
+    // sized against; A202_Z_MIN is the bottom of the zone the runtime-Z
     // variant serves. Registers are Z-invariant (pinned by
     // __launch_bounds__) and shared memory is monotone in Z, so a kernel
-    // that fits at CFG_Z_MAX fits at every lifting below it.
+    // that fits at A202_Z_MAX fits at every lifting below it.
     static constexpr int CFG_BG    = 1;   // BG1 only
-    static constexpr int CFG_Z_MIN = 256; // bottom of the zone (runtime-Z variant)
-    static constexpr int CFG_Z_MAX = 384; // top of the zone; the Z-pinned variant's lifting
+    static constexpr int A202_Z_MIN = 32;  // bottom of the zone (runtime-Z variant)
+    static constexpr int A202_Z_MAX = 384; // top of the zone; the Z-pinned variant's lifting
     static constexpr int CFG_MIN_P = 12;  // no IS_LAST_ROW check below this
     static constexpr int CFG_MAX_P = 21;  // rows 0..20 only are instantiated
 
     //------------------------------------------------------------------
     // TWO COMPILED VARIANTS, selected by RT_Z (the same recipe proved on
-    // bg1_z256up_bp_shwin_x2).
+    // bg1_z32up_bp_shwin_x2).
     //
-    //   RT_Z=false -> Z = CFG_Z_MAX COMPILE-TIME IMMEDIATES. Correct ONLY at
+    //   RT_Z=false -> Z = A202_Z_MAX COMPILE-TIME IMMEDIATES. Correct ONLY at
     //                 that lifting, and what it buys is not arithmetic but an
     //                 IMMEDIATE that ptxas folds into the consuming LDS/STS
     //                 [R+UR+imm] operand for zero instructions.
@@ -502,7 +500,7 @@ namespace algo202
     int a202_zstride()
     {
         if constexpr(RT_Z) { return static_cast<int>(blockDim.x); }
-        else               { return CFG_Z_MAX; }
+        else               { return A202_Z_MAX; }
     }
 
     // Register/shared split point inside the non-core rows (see
@@ -542,25 +540,23 @@ namespace algo202
     // Hard-decision output layout for the all-warps single-pass writer.
     //
     // Its precondition is out_words_per_cw == WORDS_PER_WARP *
-    // (blockDim.x/32), and that holds at EVERY lifting with Z % 32 == 0,
-    // not only at 384: Kb=22 gives (22*Z+31)/32 = 22*(Z/32) output words,
-    // spread as 22 words/warp x (Z/32) warps when blockDim.x == Z. So the
-    // per-warp word count -- the only one of these that reaches the writer
-    // as a template argument -- is Z-INVARIANT and stays compile-time:
+    // (blockDim.x/32), which holds at every lifting with Z % 32 == 0: Kb=22
+    // gives (22*Z+31)/32 = 22*(Z/32) output words, spread as 22 words/warp x
+    // (Z/32) warps when blockDim.x == Z. So the per-warp word count -- the
+    // only one of these that reaches the writer as a template argument -- is
+    // Z-INVARIANT and stays compile-time:
     //
     //   CFG_OUT_WORDS_PER_WARP = (Kb*Z/32) / (Z/32) = Kb = 22, for all Z.
     //
-    // The Z % 32 term of a202_z_supported() is therefore a CORRECTNESS gate
-    // for this writer, not a tidiness rule, and must not be dropped if the
-    // zone is ever widened downward.
+    // The rest of the zone (Z % 32 != 0, where blockDim == Z also leaves a
+    // short final warp) goes to ldpc_dec_output_x2_remainder() instead; the
+    // selection is in the kernel body and is CTA-uniform.
     static constexpr int CFG_KB                 = ldpc2::max_info_nodes<CFG_BG>::value; // 22
     static constexpr int CFG_OUT_WORDS_PER_WARP = CFG_KB;                               // 22, every Z
-    static_assert(CFG_Z_MAX % 32 == 0 && CFG_Z_MIN % 32 == 0,
-                  "zone bounds must be multiples of 32 (all-warps output writer)");
-    static_assert((CFG_KB * CFG_Z_MAX) % 32 == 0, "info bits must be word-aligned");
-    static_assert(((CFG_KB * CFG_Z_MIN) / 32) == CFG_OUT_WORDS_PER_WARP * (CFG_Z_MIN / 32) &&
-                  ((CFG_KB * CFG_Z_MAX) / 32) == CFG_OUT_WORDS_PER_WARP * (CFG_Z_MAX / 32),
-                  "output words must spread evenly over warps at both ends of the zone");
+    static_assert(A202_Z_MAX % 32 == 0, "the Z-pinned variant's lifting takes the all-warps writer");
+    static_assert((CFG_KB * A202_Z_MAX) % 32 == 0, "info bits must be word-aligned");
+    static_assert(((CFG_KB * A202_Z_MAX) / 32) == CFG_OUT_WORDS_PER_WARP * (A202_Z_MAX / 32),
+                  "output words must spread evenly over the warps of the Z-pinned variant");
 
     //------------------------------------------------------------------
     // Non-core C2V storage: box_plus full-width register storage (max
@@ -603,7 +599,7 @@ namespace algo202
     template <bool RT_Z>
     using app_loc_t = std::conditional_t<RT_Z,
                                          app_loc_address_fp_dp_desc<__half2, CFG_BG>,
-                                         app_loc_address_dp_z_imm<__half2, CFG_BG, CFG_Z_MAX>>;
+                                         app_loc_address_dp_z_imm<__half2, CFG_BG, A202_Z_MAX>>;
 
     //------------------------------------------------------------------
     // The base-graph descriptor type and its lookup are variant-INDEPENDENT
@@ -618,17 +614,19 @@ namespace algo202
 
     //------------------------------------------------------------------
     // a202_z_supported()
-    // The Z zone: the 38.212 liftings in [CFG_Z_MIN, CFG_Z_MAX] for which
-    // the 1-CTA/SM, blockDim==Z design is sensible, all multiples of 32 as
-    // the all-warps hard-output writer requires. Both compiled variants are
-    // covered: dispatch routes Z == CFG_Z_MAX to the Z-pinned kernel and
-    // everything else to the runtime-Z one, so this gate is the union, not
-    // a per-variant test. A multiple of 32 in range that is not a legal
-    // lifting has no descriptor table and is refused by the launch paths
-    // when a202_get_bg_desc() returns nullptr.
+    // The Z zone: every 38.212 lifting in [A202_Z_MIN, A202_Z_MAX]. Both
+    // compiled variants are covered: dispatch routes Z == A202_Z_MAX to the
+    // Z-pinned kernel and everything else to the runtime-Z one, so this gate
+    // is the union, not a per-variant test.
+    //
+    // Legality is DERIVED from nr_is_lifting() rather than hand-listed -- see
+    // the note at its definition for why no arithmetic shorthand substitutes.
+    // Deriving it is also what keeps the gate from drifting away from
+    // bg1_bidiag_carry_ok_zone<>, which proves the core carry contract over
+    // the same interval.
     bool a202_z_supported(int Z)
     {
-        return (Z >= CFG_Z_MIN) && (Z <= CFG_Z_MAX) && (0 == (Z % 32));
+        return ldpc2::nr_lifting_in_range(Z, A202_Z_MIN, A202_Z_MAX);
     }
 
     //------------------------------------------------------------------
@@ -819,7 +817,7 @@ namespace algo202
         //     the packed uint2 slots both fold threadIdx only -- thread
         //     t owns words {2t, 2t+1} of each band -- so no cross-thread
         //     access exists regardless of barriers).
-        //   * Extension columns (EXT_GLOBAL layout): rows 15..20 re-read
+        //   * Extension columns (EXT_IN_TAIL layout): rows 15..20 re-read
         //     their loop-invariant extension value from the PERMANENT
         //     survival planes 33..38 every iteration. Those planes are
         //     written only by the entry stager's tail rounds, flushed in
@@ -1308,7 +1306,7 @@ namespace algo202
     // Kernel configuration (GB203-only: compressed-min-sum core in registers;
     // the box_plus-in-shmem core has been dropped). Non-core rows always use
     // register box_plus.
-    template <class TKernelParams, bool RT_Z>
+    template <class TKernelParams, bool RT_Z, bool MIXED_Z = false>
     struct algo202_kernel_config
     {
         typedef TKernelParams kernel_params_t;
@@ -1353,7 +1351,7 @@ namespace algo202
         // the cost of starting the band at p=12 is confined to the
         // schedule's conditional rows.
         typedef ldpc2::c2v_cache_split_band<CFG_BG,
-                                            CFG_Z_MAX,
+                                            A202_Z_MAX,
                                             CFG_NUM_REG_PARITY,
                                             CFG_MAX_P,
                                             C2V_t,
@@ -1362,10 +1360,10 @@ namespace algo202
                                             kernel_params_t,
                                             ldpc2::cC2V_storage_x2_low_degree,
                                             15, // EXT_CACHE_BOUND (see above; NOT CFG_MIN_P)
-                                            (LDPC2_A202_EXT_GLOBAL != 0),
+                                            (LDPC2_A202_EXT_IN_TAIL != 0),
                                             (LDPC2_A202_TAIL_EXP != 0),
                                             RT_Z,
-                                            CFG_Z_MIN> c2v_cache_t;
+                                            A202_Z_MIN, MIXED_Z> c2v_cache_t;
 
         typedef ldpc2::llr_loader_variable_batch<__half2, 4, llr_op_clamp> llr_loader_t;
         typedef llr_loader_t::app_buf_t                                    app_buf_t;
@@ -1375,8 +1373,9 @@ namespace algo202
 
     //------------------------------------------------------------------
     // get_app_c2v_shmem()
-    // APP buffer (26 SHARED-resident columns only -- the extension
-    // columns live in global memory, see LDPC2_A202_EXT_GLOBAL) + the
+    // APP buffer (26 shared-resident columns: 22 information + 4 core
+    // parity; the extension columns live in the tail region below
+    // instead, see LDPC2_A202_EXT_IN_TAIL) + the
     // expanded shared TAIL region, ALWAYS allocated at its p21 size (37
     // words per thread): the region doubles as the iteration-0
     // extension staging strip (bg1_a202_ext_stage_plane needs planes
@@ -1401,7 +1400,7 @@ namespace algo202
     // plus the survival strip fits only BECAUSE the extension columns
     // were relocated out of the persistent APP image
     // (26*1536 + 39*1536 = 99840 B).
-    // Stated at CFG_Z_MAX, which is the worst case: this layout is
+    // Stated at A202_Z_MAX, which is the worst case: this layout is
     // (26 + tail_words) * Z * 4, monotone increasing in Z, so
     // fitting at the top of the zone means fitting at every lifting below.
     // The budget has only 1,536 B of slack at Z=384 -- four kernels in this
@@ -1409,8 +1408,8 @@ namespace algo202
     // pushed over is invisible (no warning, just a decoder that quietly
     // stops being selectable), so this guard is what makes the next byte
     // added fail at compile time instead.
-    static_assert((ldpc2::max_info_nodes<CFG_BG>::value + 4) * CFG_Z_MAX * 4 +
-                  ldpc2::bg1_a202_tail_total_words() * CFG_Z_MAX * 4 <= 99 * 1024,
+    static_assert((ldpc2::max_info_nodes<CFG_BG>::value + 4) * A202_Z_MAX * 4 +
+                  ldpc2::bg1_a202_tail_total_words() * A202_Z_MAX * 4 <= 99 * 1024,
                   "fixed mixed-tail layout exceeds GB203 opt-in shmem -- this band "
                   "will silently stop being selectable at every p");
 
@@ -1478,9 +1477,31 @@ namespace algo202
     }
 
     //------------------------------------------------------------------
+    // a202_find_tb_token()
+    // Token search for the zone. The warp scan is kept wherever it is
+    // valid; only the liftings that leave a short warp take the serial
+    // form. The test is on blockDim.x, so the branch is CTA-uniform and
+    // resolves to one path per lifting, and the Z-pinned variant does not
+    // compile it at all.
+    template <int CW_PER_CTA, bool RT_Z>
+    __device__ __forceinline__
+    tb_token a202_find_tb_token(const cuphyLDPCDecodeDesc_t& decode_desc,
+                                unsigned int                 decode_index)
+    {
+        if constexpr(RT_Z)
+        {
+            if((decode_desc.num_tbs > 1) && (0 != (blockDim.x & 31)))
+            {
+                return find_block_tb_token_serial<CW_PER_CTA>(decode_desc, decode_index);
+            }
+        }
+        return find_block_tb_token_allwarp<CW_PER_CTA>(decode_desc, decode_index);
+    }
+
+    //------------------------------------------------------------------
     // llr_stager
     // Entry staging for this specialization zone
-    // (BG1 / Z == blockDim.x in [CFG_Z_MIN, CFG_Z_MAX] / p in
+    // (BG1 / Z == blockDim.x in [A202_Z_MIN, A202_Z_MAX] / p in
     // [CFG_MIN_P, CFG_MAX_P]),
     // replacing the generic runtime-bound batched copy in
     // llr_loader_variable_batch<__half2>::load_sync_token. Numerically it
@@ -1518,9 +1539,11 @@ namespace algo202
     //     lanes of a partial CTA are never emitted by the output/dump
     //     writers, so their staged content is as immaterial as the
     //     uninitialized registers the generic loader interleaved.
-    template <bool RT_Z>
+    template <bool RT_Z, bool MIXED_Z = false, bool MIXED_P = false>
     struct llr_stager
     {
+        int logical_z;
+        int logical_p;
         typedef uint2 ldg_t; // 4 fp16 per codeword per LDG (LDG.64)
         typedef uint4 sts_t; // 4 fp16x2 per STS (STS.128)
 
@@ -1546,14 +1569,14 @@ namespace algo202
 
         // Byte geometry. Compile-time immediates when RT_Z is false (the
         // values in the trailing comments), shifts of blockDim.x otherwise.
-        static __device__ __forceinline__ int Z_()          { return a202_zstride<RT_Z>(); }
-        static __device__ __forceinline__ int LD_COL_B()    { return Z_() * (int)sizeof(__half); }   // 768:  one column, one codeword
-        static __device__ __forceinline__ int ST_COL_B()    { return Z_() * (int)sizeof(__half2); }  // 1536: one column, interleaved pair
-        static __device__ __forceinline__ int LD_PUNCT_B()  { return PUNCT_COLS * LD_COL_B(); }      // 1536 (skip punctured input)
-        static __device__ __forceinline__ int ST_PUNCT_B()  { return PUNCT_COLS * ST_COL_B(); }      // 3072 (store base = col 2)
+        __device__ __forceinline__ int Z_() const          { if constexpr(MIXED_Z) { return logical_z; } else { return a202_zstride<RT_Z>(); } }
+        __device__ __forceinline__ int LD_COL_B() const    { return Z_() * (int)sizeof(__half); }   // 768:  one column, one codeword
+        __device__ __forceinline__ int ST_COL_B() const    { return Z_() * (int)sizeof(__half2); }  // 1536: one column, interleaved pair
+        __device__ __forceinline__ int LD_PUNCT_B() const  { return PUNCT_COLS * LD_COL_B(); }      // 1536 (skip punctured input)
+        __device__ __forceinline__ int ST_PUNCT_B() const  { return PUNCT_COLS * ST_COL_B(); }      // 3072 (store base = col 2)
         // This thread's quarter/lane-group divisor (96 = Z/4 at Z=384).
         // Runtime under RT_Z, but evaluated ONCE per kernel in issue().
-        static __device__ __forceinline__ int QUARTER_LANES() { return Z_() / 4; }
+        __device__ __forceinline__ int QUARTER_LANES() const { return Z_() / 4; }
 
         // Thread index at which staging round II crosses from the transient
         // extension planes to the survival planes: NQ whole quarters, i.e.
@@ -1564,10 +1587,10 @@ namespace algo202
         // ISETP.GE.U32.AND), which broke the SASS-identity proof that is
         // the whole point of keeping a Z-pinned variant.
         template <int NQ>
-        static __device__ __forceinline__ int straddle_thread()
+        __device__ __forceinline__ int straddle_thread() const
         {
             if constexpr(RT_Z) { return NQ * QUARTER_LANES(); }
-            else               { return NQ * (CFG_Z_MAX / 4); }
+            else               { return NQ * (A202_Z_MAX / 4); }
         }
         static constexpr int MIN_COLS    = CFG_KB + CFG_MIN_P - PUNCT_COLS;              // 32 transmitted cols at p12
         static constexpr int MAX_COLS    = CFG_KB + CFG_MAX_P - PUNCT_COLS;              // 41 transmitted cols at p21
@@ -1575,7 +1598,7 @@ namespace algo202
         static constexpr int N_LDG_FULL  = MIN_COLS / 4;                                 // 8 rounds always complete
         static constexpr int N_PREBAR    = 5;                                            // rounds stored before the head barrier (row-0 columns; independent of N_LDG_FULL)
         // Lanes needed to zero the punctured columns, one uint4 each: 192 at Z=384.
-        static __device__ __forceinline__ int ZERO_LANES()  { return ST_PUNCT_B() / (int)sizeof(sts_t); }
+        __device__ __forceinline__ int ZERO_LANES() const  { return ST_PUNCT_B() / (int)sizeof(sts_t); }
 
         //--------------------------------------------------------------
         // Column -> staging-round permutation (q = transmitted column
@@ -1620,9 +1643,9 @@ namespace algo202
 
         // Transmitted bytes per codeword for the runtime p: (20+p)*2Z.
         __device__ __forceinline__
-        static int load_bytes(const cuphyLDPCDecodeDesc_t& decodeDesc)
+        int load_bytes(const cuphyLDPCDecodeDesc_t& decodeDesc) const
         {
-            return (CFG_KB - PUNCT_COLS + decodeDesc.config.num_parity_nodes) * LD_COL_B();
+            return (CFG_KB - PUNCT_COLS + (MIXED_P ? logical_p : decodeDesc.config.num_parity_nodes)) * LD_COL_B();
         }
 
         // This thread's load byte offset for staging round II. For an
@@ -1650,7 +1673,7 @@ namespace algo202
         // II, including the punctured-column base. The HEAD rounds
         // (q <= 23, cols 2..25) store into the shared APP image as
         // before; the TAIL rounds (q >= 24: the extension columns, which
-        // have NO persistent APP slot under LDPC2_A202_EXT_GLOBAL) store
+        // have NO persistent APP slot under LDPC2_A202_EXT_IN_TAIL) store
         // into the extension staging planes in the tail region: column
         // 22+r lands in word plane bg1_a202_ext_stage_plane(r) off the
         // tail base at (CFG_KB+4)*Z*4 -- which folds to the same affine
@@ -1663,15 +1686,15 @@ namespace algo202
         static constexpr int EXT_STAGE_SHIFT_HI = 24; // q >= 35 (rows 15..20)
         // Both sides of these are homogeneous of degree 1 in Z (every term
         // is a column or plane count times Z), so the Z factor cancels and
-        // proving them at CFG_Z_MAX proves them at every lifting. They are
+        // proving them at A202_Z_MAX proves them at every lifting. They are
         // assertions about the column->plane MAPPING, not about the lifting.
-        static_assert((24 + EXT_STAGE_SHIFT_LO) * (CFG_Z_MAX * (int)sizeof(__half2)) ==
-                      (CFG_KB + 4) * CFG_Z_MAX * (int)sizeof(__half2) +
-                      ldpc2::bg1_a202_ext_stage_plane(4) * CFG_Z_MAX * (int)sizeof(ldpc2::word_t),
+        static_assert((24 + EXT_STAGE_SHIFT_LO) * (A202_Z_MAX * (int)sizeof(__half2)) ==
+                      (CFG_KB + 4) * A202_Z_MAX * (int)sizeof(__half2) +
+                      ldpc2::bg1_a202_ext_stage_plane(4) * A202_Z_MAX * (int)sizeof(ldpc2::word_t),
                       "staging shift must map col 26 (row 4) to its transient plane");
-        static_assert((35 + EXT_STAGE_SHIFT_HI) * (CFG_Z_MAX * (int)sizeof(__half2)) ==
-                      (CFG_KB + 4) * CFG_Z_MAX * (int)sizeof(__half2) +
-                      ldpc2::bg1_a202_ext_stage_plane(15) * CFG_Z_MAX * (int)sizeof(ldpc2::word_t),
+        static_assert((35 + EXT_STAGE_SHIFT_HI) * (A202_Z_MAX * (int)sizeof(__half2)) ==
+                      (CFG_KB + 4) * A202_Z_MAX * (int)sizeof(__half2) +
+                      ldpc2::bg1_a202_ext_stage_plane(15) * A202_Z_MAX * (int)sizeof(ldpc2::word_t),
                       "staging shift must map col 37 (row 15) to its survival plane");
         template <int II>
         __device__ __forceinline__
@@ -1742,7 +1765,7 @@ namespace algo202
         __device__ __forceinline__
         tb_token issue(char*                        smem,
                        const cuphyLDPCDecodeDesc_t& decodeDesc,
-                       unsigned int                 decodeIndex)
+                       unsigned int                 decodeIndex, tb_token prepared_token = 0)
         {
             const int          num_cw0  = decodeDesc.llr_input[0].num_codewords;
             const int          stride0  = decodeDesc.llr_input[0].stride_elements;
@@ -1753,7 +1776,16 @@ namespace algo202
             tb_token    tok;
             const char* in0;
             int         stride1;
-            if(decodeDesc.num_tbs == 1)
+            if constexpr(MIXED_P)
+            {
+                tok = prepared_token;
+                const int tb = tb_from_token(tok);
+                const int stride = decodeDesc.llr_input[tb].stride_elements;
+                in0 = static_cast<const char*>(decodeDesc.llr_input[tb].addr) +
+                      offset_from_token(tok) * static_cast<int>(sizeof(__half)) * stride;
+                stride1 = is_partial_from_token(tok) ? 0 : stride;
+            }
+            else if(decodeDesc.num_tbs == 1)
             {
                 tok     = to_token<2>(0, offset0, partial0);
                 in0     = taddr0 + (offset0 * static_cast<int>(sizeof(__half)) * stride0);
@@ -1761,7 +1793,7 @@ namespace algo202
             }
             else
             {
-                tok = find_block_tb_token_allwarp<2>(decodeDesc, decodeIndex);
+                tok = a202_find_tb_token<2, RT_Z>(decodeDesc, decodeIndex);
                 const int tb       = tb_from_token(tok);
                 const int cwOffset = offset_from_token(tok);
                 const int stride   = decodeDesc.llr_input[tb].stride_elements;
@@ -1917,10 +1949,10 @@ namespace algo202
     // stager_tail_flush
     // Adapter binding the stager and its arguments for the schedule's
     // iteration-0 after-row hook.
-    template <bool RT_Z>
+    template <bool RT_Z, bool MIXED_Z = false, bool MIXED_P = false>
     struct stager_tail_flush
     {
-        llr_stager<RT_Z>&            stager;
+        llr_stager<RT_Z, MIXED_Z, MIXED_P>&            stager;
         char*                        smem;
         const cuphyLDPCDecodeDesc_t& decodeDesc;
 
@@ -1934,7 +1966,7 @@ namespace algo202
 #endif // LDPC_DECODE_USE_TB_SCAN
 
     //------------------------------------------------------------------
-    // ldpc2_BG1_z256up_cms_shtail_x2_tb_body()
+    // ldpc2_BG1_z32up_cms_shtail_x2_tb_body()
     // Shared kernel body (transport block interface, GB203-only
     // compressed-min-sum core). Only iteration 0 is peeled: it elides the
     // still-zero previous-C2V subtract (bit-identical) and hosts the
@@ -1945,17 +1977,17 @@ namespace algo202
     // i-fetch of its own body (measured ~3.8% of p5 kernel time on GB203;
     // see the schedule comment). Every codeword still runs the full
     // max_iterations -- no early stop.
-    template <bool RT_Z>
+    template <bool RT_Z, bool MIXED_Z = false, bool MIXED_P = false>
     __device__ __forceinline__
-    void ldpc2_BG1_z256up_cms_shtail_x2_tb_body(const cuphyLDPCDecodeDesc_t& decodeDesc,
-                                   const a202_bg_desc_t&        bgdesc)
+    void ldpc2_BG1_z32up_cms_shtail_x2_tb_body(const cuphyLDPCDecodeDesc_t& decodeDesc,
+                                   const a202_bg_desc_t&        bgdesc, unsigned decode_index = blockIdx.x)
     {
         extern __shared__ char smem[];
 
-        typedef algo202_kernel_config<cuphyLDPCDecodeConfigDesc_t, RT_Z> kernel_config_t;
+        typedef algo202_kernel_config<cuphyLDPCDecodeConfigDesc_t, RT_Z, MIXED_Z> kernel_config_t;
 
 #if !LDPC_DECODE_USE_TB_SCAN
-#error "LDPC2_A202_EXT_GLOBAL requires the TB_SCAN entry stager (the generic loader assumes the baseline APP layout)"
+#error "LDPC2_A202_EXT_IN_TAIL requires the TB_SCAN entry stager (the generic loader assumes the baseline APP layout)"
         kernel_config_t::llr_loader_t::load_sync(smem, decodeDesc, blockIdx.x);
         ldpc_dec_output_params<__half2>      hard_out_params(decodeDesc);
         ldpc_dec_soft_output_params<__half2> soft_out_params(decodeDesc);
@@ -1967,13 +1999,38 @@ namespace algo202
         // address setup) has no dependency on the staged APP bytes, so it
         // executes inside the global-load-latency shadow instead of
         // serialized behind the staging barrier.
-        llr_stager<RT_Z> stager;
-        tb_token tok = stager.issue(smem, decodeDesc, blockIdx.x);
+        llr_stager<RT_Z, MIXED_Z, MIXED_P> stager;
+        tb_token prepared_token = 0;
+        if constexpr(MIXED_P)
+        {
+            const int tb = ldpc2::mixed_tb(decodeDesc);
+            const int cw = 2 * (static_cast<int>(decode_index) - decodeDesc.llr_output[tb].stride_elements);
+            prepared_token = to_token_partial(tb, cw, cw + 1 >= decodeDesc.llr_input[tb].num_codewords);
+            stager.logical_p = decodeDesc.tb_config[tb].num_parity_nodes;
+            stager.logical_z = decodeDesc.tb_config[tb].Z;
+            if constexpr(MIXED_Z)
+            {
+                if(threadIdx.x >= static_cast<unsigned>(stager.logical_z)) return;
+            }
+        }
+        else if constexpr(MIXED_Z)
+        {
+            stager.logical_z = decodeDesc.config.Z;
+            if(threadIdx.x >= static_cast<unsigned>(stager.logical_z)) return;
+        }
+        tb_token tok = stager.issue(smem, decodeDesc, decode_index, prepared_token);
         ldpc_dec_output_params<__half2>      hard_out_params(decodeDesc, output_token(tok));
         ldpc_dec_soft_output_params<__half2> soft_out_params(decodeDesc, output_token(tok));
 #endif
         const bool write_soft = (0 != (decodeDesc.config.flags & CUPHY_LDPC_DECODE_WRITE_SOFT_OUTPUTS));
         cuphyLDPCDecodeConfigDesc_t config = decodeDesc.config;
+        if constexpr(MIXED_P) config.num_parity_nodes = static_cast<int16_t>(stager.logical_p);
+        if constexpr(MIXED_Z) config.Z = static_cast<int16_t>(stager.logical_z);
+        if constexpr(MIXED_Z)
+        {
+            hard_out_params.num_cw_bits = config.Kb * config.Z;
+            hard_out_params.out_words_per_cw = (hard_out_params.num_cw_bits + 31) / 32;
+        }
 
 #if LDPC_MICRO_PACK_ARGMIN
         // E5M5 truncation compensation for the compressed-min-sum core: the
@@ -2028,7 +2085,7 @@ namespace algo202
         // iteration 0's core-row processing before their after_row flushes.
         stager.issue_tail(decodeDesc);
 #endif
-        stager_tail_flush<RT_Z> tail_flush{stager, smem, decodeDesc};
+        stager_tail_flush<RT_Z, MIXED_Z, MIXED_P> tail_flush{stager, smem, decodeDesc};
         if(config.max_iterations < 1)
         {
             // Degenerate 0-iteration decode: no row ever consumes (or
@@ -2069,8 +2126,24 @@ namespace algo202
                                LDPC2_A202_TAIL_LAST_ELIDE && (iter == (config.max_iterations - 1)));
         }
 
-        ldpc_dec_output_x2_all_warps<CFG_OUT_WORDS_PER_WARP>(hard_out_params,
-            reinterpret_cast<const typename kernel_config_t::app_buf_t*>(smem));
+        // Z % 32 == 0 keeps the guard-free all-warps writer (the whole
+        // original 256..384 zone, and the liftings below it that are still
+        // multiples of 32); the rest take the remainder-aware twin, which
+        // also excludes the short final warp blockDim == Z leaves there. The
+        // branch is CTA-uniform and runs once, after the last iteration.
+        const auto* app_out = reinterpret_cast<const typename kernel_config_t::app_buf_t*>(smem);
+        if constexpr(!RT_Z)
+        {
+            ldpc_dec_output_x2_all_warps<CFG_OUT_WORDS_PER_WARP>(hard_out_params, app_out);
+        }
+        else if(0 == ((MIXED_Z ? config.Z : static_cast<int>(blockDim.x)) & 31))
+        {
+            ldpc_dec_output_x2_all_warps<CFG_OUT_WORDS_PER_WARP>(hard_out_params, app_out);
+        }
+        else
+        {
+            ldpc_dec_output_x2_remainder(hard_out_params, app_out, MIXED_Z ? config.Z / 32 : static_cast<int>(blockDim.x) / 32);
+        }
         if(write_soft)
         {
             ldpc_dec_soft_output(soft_out_params, reinterpret_cast<const typename kernel_config_t::app_buf_t*>(smem));
@@ -2080,28 +2153,48 @@ namespace algo202
 } // namespace algo202
 
 ////////////////////////////////////////////////////////////////////////
-// ldpc2_BG1_z256up_cms_shtail_x2_tb_msc()
-// BG1 / Z in {256..384} / p=15..21 kernel, compressed-min-sum core +
+// ldpc2_BG1_z32up_cms_shtail_x2_tb_msc()
+// BG1 / Z in {32..384} / p=12..21 kernel, compressed-min-sum core +
 // compressed shared tail rows (transport block interface), RUNTIME Z:
-// correct at every lifting in the zone. Selected for Z < CFG_Z_MAX.
+// correct at every lifting in the zone. Selected for Z < A202_Z_MAX.
 // GB203-only build: this is the only production kernel family; the
-// box_plus-core and legacy tensor-interface kernels have been dropped.
 extern "C"
 __global__ __launch_bounds__(algo202::MAX_THREADS_PER_CTA, algo202::MIN_CTA_PER_SM)
-void ldpc2_BG1_z256up_cms_shtail_x2_tb_msc(cuphyLDPCDecodeDesc_t decodeDesc, algo202::a202_bg_desc_t bgdesc)
+void ldpc2_BG1_z32up_cms_shtail_x2_tb_msc(cuphyLDPCDecodeDesc_t decodeDesc, algo202::a202_bg_desc_t bgdesc)
 {
-    algo202::ldpc2_BG1_z256up_cms_shtail_x2_tb_body<true>(decodeDesc, bgdesc);
+    algo202::ldpc2_BG1_z32up_cms_shtail_x2_tb_body<true>(decodeDesc, bgdesc);
 }
 
 ////////////////////////////////////////////////////////////////////////
-// ldpc2_BG1_z256up_cms_shtail_x2_tb_msc_z384()
-// Same kernel with Z pinned to CFG_Z_MAX at compile time. Selected for
-// Z == CFG_Z_MAX, where the folded LDS/STS immediates are worth keeping.
+// ldpc2_BG1_z32up_cms_shtail_x2_tb_msc_z384()
+// Same kernel with Z pinned to A202_Z_MAX at compile time. Selected for
+// Z == A202_Z_MAX, where the folded LDS/STS immediates are worth keeping.
 extern "C"
 __global__ __launch_bounds__(algo202::MAX_THREADS_PER_CTA, algo202::MIN_CTA_PER_SM)
-void ldpc2_BG1_z256up_cms_shtail_x2_tb_msc_z384(cuphyLDPCDecodeDesc_t decodeDesc, algo202::a202_bg_desc_t bgdesc)
+void ldpc2_BG1_z32up_cms_shtail_x2_tb_msc_z384(cuphyLDPCDecodeDesc_t decodeDesc, algo202::a202_bg_desc_t bgdesc)
 {
-    algo202::ldpc2_BG1_z256up_cms_shtail_x2_tb_body<false>(decodeDesc, bgdesc);
+    algo202::ldpc2_BG1_z32up_cms_shtail_x2_tb_body<false>(decodeDesc, bgdesc);
+}
+
+
+extern "C" __global__ __launch_bounds__(algo202::MAX_THREADS_PER_CTA, algo202::MIN_CTA_PER_SM)
+void ldpc2_BG1_a202_mixed_p(const __grid_constant__ cuphyLDPCDecodeDesc_t desc, algo202::a202_bg_desc_t bg)
+{
+    algo202::ldpc2_BG1_z32up_cms_shtail_x2_tb_body<true, false, true>(desc, bg);
+}
+extern "C" __global__ __launch_bounds__(algo202::MAX_THREADS_PER_CTA, algo202::MIN_CTA_PER_SM)
+void ldpc2_BG1_a202_mixed_p_z384(const __grid_constant__ cuphyLDPCDecodeDesc_t desc, algo202::a202_bg_desc_t bg)
+{
+    algo202::ldpc2_BG1_z32up_cms_shtail_x2_tb_body<false, false, true>(desc, bg);
+}
+extern "C" __global__ __launch_bounds__(algo202::MAX_THREADS_PER_CTA, algo202::MIN_CTA_PER_SM)
+void ldpc2_BG1_a202_mixed_pz(const __grid_constant__ cuphyLDPCDecodeDesc_t desc,
+                           const __grid_constant__ ldpc2::mixed_pz_parameters geometry)
+{
+    const int tb = ldpc2::mixed_tb(desc);
+    const int cw = ldpc2::mixed_codewords_per_pair * (static_cast<int>(blockIdx.x) - desc.llr_output[tb].stride_elements);
+    auto local = ldpc2::mixed_cta_desc(desc, tb, cw, ldpc2::mixed_codewords_per_pair);
+    algo202::ldpc2_BG1_z32up_cms_shtail_x2_tb_body<true, true>(local, geometry.bg[geometry.bg_index[tb]], 0);
 }
 
 
@@ -2109,59 +2202,47 @@ namespace ldpc2
 {
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_cms_shtail_x2::bg1_z256up_cms_shtail_x2()
-bg1_z256up_cms_shtail_x2::bg1_z256up_cms_shtail_x2(ldpc::decoder& dec)
+// bg1_z32up_cms_shtail_x2::bg1_z32up_cms_shtail_x2()
+bg1_z32up_cms_shtail_x2::bg1_z32up_cms_shtail_x2(ldpc::decoder& dec)
 {
     // Sized at the top of the zone: shared memory is monotone in Z
-    // so the CFG_Z_MAX requirement covers every lifting below.
-    const int MAX_SHMEM_MSC = algo202::get_shmem_required(algo202::CFG_MAX_P, algo202::CFG_Z_MAX);
+    // so the A202_Z_MAX requirement covers every lifting below.
+    const int MAX_SHMEM_MSC = algo202::get_shmem_required(algo202::CFG_MAX_P, algo202::A202_Z_MAX);
     const int MAX_SHMEM     = dec.max_shmem_per_block_optin();
 
     // Both variants need the opt-in attribute: a kernel that never gets it
     // fails to launch the moment dispatch picks it, and the Z that selects
     // it may not be the Z anything was tested at.
     typedef std::pair<const void*, int> func_attr_t;
-    std::array<func_attr_t, 2> func_attrs =
+    std::array<func_attr_t, 5> func_attrs =
     {
-        func_attr_t((const void*)ldpc2_BG1_z256up_cms_shtail_x2_tb_msc,      std::min(MAX_SHMEM_MSC, MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG1_z256up_cms_shtail_x2_tb_msc_z384, std::min(MAX_SHMEM_MSC, MAX_SHMEM))
+        func_attr_t((const void*)ldpc2_BG1_z32up_cms_shtail_x2_tb_msc,      std::min(MAX_SHMEM_MSC, MAX_SHMEM)),
+        func_attr_t((const void*)ldpc2_BG1_z32up_cms_shtail_x2_tb_msc_z384, std::min(MAX_SHMEM_MSC, MAX_SHMEM)),
+        func_attr_t((const void*)ldpc2_BG1_a202_mixed_p, std::min(MAX_SHMEM_MSC, MAX_SHMEM)),
+        func_attr_t((const void*)ldpc2_BG1_a202_mixed_p_z384, std::min(MAX_SHMEM_MSC, MAX_SHMEM)),
+        func_attr_t((const void*)ldpc2_BG1_a202_mixed_pz, std::min(MAX_SHMEM_MSC, MAX_SHMEM))
     };
     for(func_attr_t f_a : func_attrs)
     {
-        cudaError_t e = cudaFuncSetAttribute(f_a.first,
-                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                             f_a.second);
-        if(cudaSuccess != e)
-        {
-            throw cuphy_i::cuda_exception(e);
-        }
+        cudaFunction_t function{};
+        const auto resolved = cudaGetFuncBySymbol(&function, f_a.first);
+        if(resolved != cudaSuccess) throw cuphy_i::cuda_exception(resolved);
+        const auto result = cuFuncSetAttribute(static_cast<CUfunction>(function),
+                                               CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, f_a.second);
+        if(result != CUDA_SUCCESS) throw cuphy_i::cu_exception(result);
     }
-    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_z256up_cms_shtail_x2_tb_msc);
-    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_z256up_cms_shtail_x2_tb_msc_z384);
+    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_z32up_cms_shtail_x2_tb_msc);
+    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_z32up_cms_shtail_x2_tb_msc_z384);
 }
 
-////////////////////////////////////////////////////////////////////////
-// bg1_z256up_cms_shtail_x2::decode()
-// Legacy tensor interface dropped in the GB203-only build; only the
-// transport-block interface (decode_tb) is supported.
-cuphyStatus_t bg1_z256up_cms_shtail_x2::decode(ldpc::decoder&                     dec,
-                                           LDPC_output_t&                     tDst,
-                                           const_tensor_pair&                 tLLR,
-                                           const cuphy_optional<tensor_pair>& optSoftOutputs,
-                                           const cuphyLDPCDecodeConfigDesc_t& config,
-                                           cudaStream_t                       strm)
-{
-    DEBUG_PRINTF("ldpc2::bg1_z256up_cms_shtail_x2::decode() -- tensor interface not supported\n");
-    return CUPHY_STATUS_NOT_SUPPORTED;
-}
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_cms_shtail_x2::decode_tb()
-cuphyStatus_t bg1_z256up_cms_shtail_x2::decode_tb(ldpc::decoder&               dec,
+// bg1_z32up_cms_shtail_x2::decode_tb()
+cuphyStatus_t bg1_z32up_cms_shtail_x2::decode_tb(ldpc::decoder&               dec,
                                               const cuphyLDPCDecodeDesc_t& decodeDesc,
                                               cudaStream_t                 strm)
 {
-    DEBUG_PRINTF("ldpc2::bg1_z256up_cms_shtail_x2::decode_tb()\n");
+    DEBUG_PRINTF("ldpc2::bg1_z32up_cms_shtail_x2::decode_tb()\n");
 
     if(!can_decode_config(dec, decodeDesc.config))
     {
@@ -2186,37 +2267,26 @@ cuphyStatus_t bg1_z256up_cms_shtail_x2::decode_tb(ldpc::decoder&               d
                                                                     decodeDesc.config.Z);
         // The Z-pinned variant at the top of the zone, the runtime-Z variant
         // below it.
-        const bool     z_pinned       = (algo202::CFG_Z_MAX == decodeDesc.config.Z);
+        const bool     z_pinned       = (algo202::A202_Z_MAX == decodeDesc.config.Z);
 
         if(z_pinned)
         {
-            DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_z256up_cms_shtail_x2_tb_msc_z384, blkDim, SHMEM_SIZE_MSC);
-            ldpc2_BG1_z256up_cms_shtail_x2_tb_msc_z384<<<grdDim, blkDim, SHMEM_SIZE_MSC, strm>>>(decodeDesc, *bgdesc);
+            DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_z32up_cms_shtail_x2_tb_msc_z384, blkDim, SHMEM_SIZE_MSC);
+            s = launch_kernel_driver(ldpc2_BG1_z32up_cms_shtail_x2_tb_msc_z384, grdDim, blkDim, SHMEM_SIZE_MSC, strm, decodeDesc, *bgdesc);
         }
         else
         {
-            DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_z256up_cms_shtail_x2_tb_msc, blkDim, SHMEM_SIZE_MSC);
-            ldpc2_BG1_z256up_cms_shtail_x2_tb_msc<<<grdDim, blkDim, SHMEM_SIZE_MSC, strm>>>(decodeDesc, *bgdesc);
+            DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_z32up_cms_shtail_x2_tb_msc, blkDim, SHMEM_SIZE_MSC);
+            s = launch_kernel_driver(ldpc2_BG1_z32up_cms_shtail_x2_tb_msc, grdDim, blkDim, SHMEM_SIZE_MSC, strm, decodeDesc, *bgdesc);
         }
-        s = CUPHY_STATUS_SUCCESS;
     }
 
-    if(CUPHY_STATUS_SUCCESS != s)
-    {
-        return s;
-    }
-
-#if CUPHY_DEBUG
-    cudaDeviceSynchronize();
-#endif
-    cudaError_t e = cudaGetLastError();
-    DEBUG_PRINTF("CUDA STATUS (%s:%i): %s\n", __FILE__, __LINE__, cudaGetErrorString(e));
-    return (e == cudaSuccess) ? CUPHY_STATUS_SUCCESS : CUPHY_STATUS_INTERNAL_ERROR;
+    return LDPC_DEBUG_SYNC(s);
 }
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_cms_shtail_x2::get_workspace_size()
-std::pair<bool, size_t> bg1_z256up_cms_shtail_x2::get_workspace_size(const ldpc::decoder&               dec,
+// bg1_z32up_cms_shtail_x2::get_workspace_size()
+std::pair<bool, size_t> bg1_z32up_cms_shtail_x2::get_workspace_size(const ldpc::decoder&               dec,
                                                                  const cuphyLDPCDecodeConfigDesc_t& config,
                                                                  int                                num_cw)
 {
@@ -2224,20 +2294,20 @@ std::pair<bool, size_t> bg1_z256up_cms_shtail_x2::get_workspace_size(const ldpc:
 }
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_cms_shtail_x2::can_decode_config()
+// bg1_z32up_cms_shtail_x2::can_decode_config()
 // Notes on three of the checks below:
 //
 //   * Kb == 22 is a precondition, not a restatement of BG1. The hard-decision
 //     writer is instantiated as <CFG_OUT_WORDS_PER_WARP = Kb> and writes
 //     22 * Z bits whatever the descriptor says, so a smaller Kb overruns a
 //     buffer the caller sized from it. Do not drop this term.
-//   * The Z test is Z % 32 == 0 within [CFG_Z_MIN, CFG_Z_MAX]. In that range
-//     it selects exactly the five legal 38.212 liftings, which is what lets
-//     the %32 test stand in for a table lookup. The coincidence does NOT
-//     survive widening the zone downward -- see the same note in algo201.
+//   * The Z test is legality (nr_is_lifting) within [A202_Z_MIN, A202_Z_MAX],
+//     not arithmetic: see a202_z_supported(). Liftings with Z % 32 != 0 are
+//     served by the remainder-aware output writer and the serial token
+//     search, both selected on blockDim.x inside the runtime-Z kernel.
 //   * The shared-memory test is per-device, so acceptance is not a property
 //     of the configuration alone.
-bool bg1_z256up_cms_shtail_x2::can_decode_config(const ldpc::decoder&               dec,
+bool bg1_z32up_cms_shtail_x2::can_decode_config(const ldpc::decoder&               dec,
                                              const cuphyLDPCDecodeConfigDesc_t& cfg)
 {
     if((cfg.llr_type != CUPHY_R_16F)                     ||
@@ -2255,8 +2325,8 @@ bool bg1_z256up_cms_shtail_x2::can_decode_config(const ldpc::decoder&           
 }
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_cms_shtail_x2::get_launch_config()
-cuphyStatus_t bg1_z256up_cms_shtail_x2::get_launch_config(const ldpc::decoder&           dec,
+// bg1_z32up_cms_shtail_x2::get_launch_config()
+cuphyStatus_t bg1_z32up_cms_shtail_x2::get_launch_config(const ldpc::decoder&           dec,
                                                       cuphyLDPCDecodeLaunchConfig_t& launchConfig)
 {
     if(!can_decode_config(dec, launchConfig.decode_desc.config))
@@ -2285,9 +2355,9 @@ cuphyStatus_t bg1_z256up_cms_shtail_x2::get_launch_config(const ldpc::decoder&  
 
     cudaFunction_t deviceFunction;
     MemtraceDisableScope md;
-    const bool z_pinned = (algo202::CFG_Z_MAX == Z);
-    const void* kernel_func = z_pinned ? (const void*)ldpc2_BG1_z256up_cms_shtail_x2_tb_msc_z384
-                                       : (const void*)ldpc2_BG1_z256up_cms_shtail_x2_tb_msc;
+    const bool z_pinned = (algo202::A202_Z_MAX == Z);
+    const void* kernel_func = z_pinned ? (const void*)ldpc2_BG1_z32up_cms_shtail_x2_tb_msc_z384
+                                       : (const void*)ldpc2_BG1_z32up_cms_shtail_x2_tb_msc;
     cudaError_t e = cudaGetFuncBySymbol(&deviceFunction, kernel_func);
     if(e != cudaSuccess)
     {
@@ -2300,6 +2370,25 @@ cuphyStatus_t bg1_z256up_cms_shtail_x2::get_launch_config(const ldpc::decoder&  
     const algo202::a202_bg_desc_t* bgdesc = algo202::a202_get_bg_desc(Z);
     launchConfig.kernel_args[1] = const_cast<void*>(reinterpret_cast<const void*>(bgdesc));
 
+    return CUPHY_STATUS_SUCCESS;
+}
+
+cuphyStatus_t prepare_bg1_algo202_mixed_launch(cuphyLDPCDecoder_t decoder,
+                                              mixed_pz_launch_config& mixed, bool mixed_z)
+{
+    const auto status = prepare_mixed_band(decoder, mixed, 202, algo202::CFG_MIN_P, algo202::CFG_MAX_P,
+                                           mixed_z, algo202::get_shmem_required);
+    if(status != CUPHY_STATUS_SUCCESS) return status;
+    const void* symbol = mixed_z ? reinterpret_cast<const void*>(ldpc2_BG1_a202_mixed_pz) :
+        mixed.launch.decode_desc.config.Z == 384 ? reinterpret_cast<const void*>(ldpc2_BG1_a202_mixed_p_z384) :
+                                                  reinterpret_cast<const void*>(ldpc2_BG1_a202_mixed_p);
+    cudaFunction_t function{};
+    if(cudaGetFuncBySymbol(&function, symbol) != cudaSuccess)
+    {
+        mixed.launch.kernel_node_params_driver = {};
+        return CUPHY_STATUS_INTERNAL_ERROR;
+    }
+    mixed.launch.kernel_node_params_driver.func = static_cast<CUfunction>(function);
     return CUPHY_STATUS_SUCCESS;
 }
 

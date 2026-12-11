@@ -16,6 +16,7 @@
  */
 
 #include "polar_decoder.hpp"
+#include "polar_op_list.hpp"
 #include "../cuphy_internal.h"
 #include "polar_cw_tree_layout.hpp"
 
@@ -34,8 +35,26 @@ using namespace cuphy_i;
 //#define ENABLE_DEBUG
 //#define DEBUG_PRINT
 
+
+// MEASUREMENT ONLY - never enable in a shipped build.
+// The list kernel is CRC-gated: it always runs the SC (list-size-1) pass first
+// and only runs the list search when the SC CRC fails. That makes "-L 8"
+// latency = SC + (SCL only on CRC failure), so a corpus whose CRCs mostly pass
+// cannot be used to compare SC against SCL. Setting POLAR_FORCE_LIST removes
+// the gate:
+//   1 = SC pass + unconditional list search (honest "every codeword falls
+//       back" worst-case slot).
+//   2 = list search only, SC pass skipped (pure SCL). Safe because the list
+//       decoder is self-contained from the channel LLRs (it re-propagates from
+//       cwTreeLLR[N_cw .. 2*N_cw), which the SC pass never writes) and writes
+//       cbEst / pPolCrcErrorFlags itself.
+#define POLAR_FORCE_LIST 0
+
 namespace polar_decoder
 {
+using cuphy::polar::PolarNodeClass;
+using cuphy::polar::opEntryClass;
+using cuphy::polar::opEntryStage;
 
 static constexpr int N_MAX_CODED_BITS  = CUPHY_POLAR_DECODER_MAX_BITS;   // biggest polar code word length (1 << 10)
 static constexpr int WORD_LENGTH       = sizeof(uint32_t) * 8;           // word length used for storing coded bits
@@ -653,31 +672,6 @@ __device__ __forceinline__ void H_func(bool* __restrict__ estOut, const uint32_t
 
 // bit-manipulation functions ====================================================================
 
-// `xorBit()` is a legacy/utility device helper that is not called by any shipped kernel path in
-// the polar decoder. No test can cover it through the public API. Exclude from coverage.
-/*VCAST_DONT_INSTRUMENT_START*/
-__device__ __forceinline__ void xorBit(uint32_t* __restrict__ Z, int32_t n1, uint32_t g, int32_t n2)
-{
-    int32_t  wIdx = n1 / WORD_LENGTH;
-    int32_t  bIdx = n1 % WORD_LENGTH;
-    uint32_t w32  = Z[wIdx];
-    // move the corresponding bits to LSB
-    w32 = 1 & (w32 >> bIdx);
-    g   = 1 & (g >> n2);
-    // xor and update Z[wIdx]
-    if(g == w32)
-    {
-        // reset bit
-        Z[wIdx] = Z[wIdx] & ~(1 << bIdx);
-    }
-    else
-    {
-        // set bit
-        Z[wIdx] = Z[wIdx] | (1 << bIdx);
-    }
-}
-/*VCAST_DONT_INSTRUMENT_END*/
-
 __device__ __forceinline__ uint8_t isBitSet(const uint32_t* __restrict__ Z, int32_t idx)
 {
     int32_t  wIdx  = idx / WORD_LENGTH;
@@ -709,24 +703,6 @@ __device__ __forceinline__ uint64_t isBitSet8(const uint32_t w32, uint32_t idx)
 
     return res.u64;
 }
-
-// This is a `__device__` template overload. The polar decoder uses the pointer overload
-// `setResetSingleBit(uint32_t* wrdArray, ...)` in all executed paths; this template overload is
-// not instantiated/executed in the instrumented kernels, so statement/branch coverage will show
-// it uncovered. Exclude from coverage unless a real call site is added.
-/*VCAST_DONT_INSTRUMENT_START*/
-template<typename T>
-__device__ __forceinline__ void setResetSingleBit(T& wrd, uint32_t idx, uint8_t val) {
-#ifdef _DEBUG
-    assert(sizeof(T) > (idx >> 3));
-#endif
-    if (val == 0) {
-        wrd &= ~(1 << idx);
-    } else {
-        wrd |= (1 << idx);
-    }
-}
-/*VCAST_DONT_INSTRUMENT_END*/
 
 // return a single 32-bit word starting from bitIdx in wrdArray
 __device__ __forceinline__ uint32_t getWord(const uint32_t* __restrict__ wrdArray, const uint32_t arrSize, const uint32_t bitIdx) {
@@ -1311,8 +1287,8 @@ singlePolarDecoder(polarDecoderDynDescr_t* pDynDescr, const uint32_t cwIdx, cons
     uint8_t&  crcErrFlag = pDynDescr->pPolCrcErrorFlags[BLOCK_IDX];
     uint8_t*  treeTypes  = pDynDescr->pCwPrmsGpu[BLOCK_IDX].pCwTreeTypes;
     // Precomputed fast-SSC operation list (see polar_cw_tree_layout.hpp): one
-    // byte per visited node in bit order; bits[3:0] = node stage,
-    // bits[6:4] = node type (0 frozen, 1 info, 2 parity leaf, 4 REP, 5 SPC).
+    // byte per visited node in bit order, packed by makeOpEntry
+    // (polar_op_list.hpp).
     const uint8_t* opList = &treeTypes[cuphy::polar::PolarCwTreeLayout::fssOpListOffset(1u << n_cw)];
     // crcEst is to store CRC part of the decoded message
     uint32_t crcEst = 0;
@@ -1357,7 +1333,6 @@ singlePolarDecoder(polarDecoderDynDescr_t* pDynDescr, const uint32_t cwIdx, cons
     // the node's start index below.
     int32_t sz;
     int32_t stage     = n_cw; // stage variable
-    uint8_t type      = 10;   // decoding type used to simplify in pruned tree
     int32_t bitIdx    = -1;   // keeps track of the decoded bit index in the successive algorithm
     int32_t msgBitIdx = 0;    // keeps track of index of non-frozen decoded bits
     int32_t crcBitIdx = 0;    // keeps track of index of CRC decoded bits
@@ -1370,7 +1345,7 @@ singlePolarDecoder(polarDecoderDynDescr_t* pDynDescr, const uint32_t cwIdx, cons
     // Dispatch by sub-tree size: sz > 32 stays on the memory array (F_func);
     // sz == 32 crosses into the register tree; sz < 32 is pure register/shuffle
     // (see the "register-resident low sub-tree" note above the F_lowTree family).
-    while(stage > (opEntry & 0xF))
+    while(stage > opEntryStage(opEntry))
     {
         stage--;
         sz = 1 << stage;
@@ -1423,15 +1398,16 @@ singlePolarDecoder(polarDecoderDynDescr_t* pDynDescr, const uint32_t cwIdx, cons
 
     while(bitIdx < (N_cw - 1))
     {
-        bool* cs = cs_buffer_a;
-        type     = opEntry >> 4;
-        sz = 1 << stage;
+        bool*                cs   = cs_buffer_a;
+        const PolarNodeClass type = opEntryClass(opEntry);
+        sz                        = 1 << stage;
 
-        // type: 0 frozen, 1 info, 2 parity leaf, 4 REP, 5 SPC
 #ifdef _DEBUG
-        assert(type < 6 && type != 3);
+        assert(type == PolarNodeClass::rate0 || type == PolarNodeClass::rate1 ||
+               type == PolarNodeClass::parityLeaf || type == PolarNodeClass::rep ||
+               type == PolarNodeClass::spc);
 #endif
-        if(type == 0)
+        if(type == PolarNodeClass::rate0)
         {
             // set cs array for this stage to 0
             for(int32_t i = lane; i < sz; i += warpSize)
@@ -1439,7 +1415,7 @@ singlePolarDecoder(polarDecoderDynDescr_t* pDynDescr, const uint32_t cwIdx, cons
                 cs[i] = 0;
             }
         }
-        else if(type == 4)
+        else if(type == PolarNodeClass::rep)
         {
             // REP node: decide the single information bit, codeword = repeat
             const bool b = rep_decide(cwTreeLLR, lowTreeLLR, sz, lane);
@@ -1448,7 +1424,7 @@ singlePolarDecoder(polarDecoderDynDescr_t* pDynDescr, const uint32_t cwIdx, cons
                 cs[i] = b;
             }
         }
-        else //if type == 1/5 for any stage or type==2 for leaf nodes
+        else // info or SPC at any stage, or a parity leaf
         {
             // make hard decisions based on the LLR values
             if(sz <= 32)
@@ -1466,7 +1442,7 @@ singlePolarDecoder(polarDecoderDynDescr_t* pDynDescr, const uint32_t cwIdx, cons
         }
         sync_barrier<POLAR_DECODER_BLOCK_SIZE>();
 
-        if(type == 5)
+        if(type == PolarNodeClass::spc)
         {
             // SPC node: enforce even parity on the hard decisions
             spc_fix(cs, cwTreeLLR, lowTreeLLR, sz, lane);
@@ -1476,7 +1452,7 @@ singlePolarDecoder(polarDecoderDynDescr_t* pDynDescr, const uint32_t cwIdx, cons
         if(lane == 0)
         {
             printf("\n====================================================\n");
-            printf("Bit index %d, type %d, sz %d\n", bitIdx, type, sz);
+            printf("Bit index %d, type %d, sz %d\n", bitIdx, static_cast<int>(type), sz);
             printf("LLRs -------------------------------------------------\n");
             for(int i = 0; i < 2 * N_cw - 1; i++)
             {
@@ -1492,12 +1468,12 @@ singlePolarDecoder(polarDecoderDynDescr_t* pDynDescr, const uint32_t cwIdx, cons
 
         // store message bits: an info node contributes sz of them, a REP node
         // one, an SPC node sz-1 (its u[0] is the frozen parity bit)
-        if(type == 1 || type == 4 || type == 5)
+        if(type == PolarNodeClass::rate1 || type == PolarNodeClass::rep || type == PolarNodeClass::spc)
         {
             uint32_t myWord;
             int32_t  bitOff;
             int32_t  mlen;
-            if(type == 4)
+            if(type == PolarNodeClass::rep)
             {
                 myWord = cs[0] ? 1u : 0u; // the single information bit
                 bitOff = 0;
@@ -1508,7 +1484,7 @@ singlePolarDecoder(polarDecoderDynDescr_t* pDynDescr, const uint32_t cwIdx, cons
                 // Recover the decoded bits with a register-resident butterfly
                 // (word k of the result in lane k)
                 myWord = xor_butterfly_regs(cs, stage, sz, lane);
-                bitOff = (type == 5) ? 1 : 0;
+                bitOff = (type == PolarNodeClass::spc) ? 1 : 0;
                 mlen   = sz - bitOff;
             }
             const int32_t  nWrds = div_round_up(sz, static_cast<int32_t>(WORD_LENGTH));
@@ -1614,7 +1590,7 @@ singlePolarDecoder(polarDecoderDynDescr_t* pDynDescr, const uint32_t cwIdx, cons
         }
 
         // use F function to propagate updated LLRs down to the next visited node's stage
-        while(stage > (opEntry & 0xF))
+        while(stage > opEntryStage(opEntry))
         {
             stage--;
             sz = 1 << stage;
@@ -1716,104 +1692,70 @@ polarDecoderKernel(polarDecoderDynDescr_t* pDynDescr)
 // merge sort functions ==========================================================================
 
 //ToDo add epsilon for float comparison?
-template<uint SORT_DIR>
-__forceinline__ __device__ uint binarySearchInclusive(__half val, const __half* __restrict__ data, uint L, uint stride) {
-    // loop starts with stride = 1
-    /*VCAST_DONT_INSTRUMENT_START*/
-    if (L == 0) {
-        return 0;
-    }
-    /*VCAST_DONT_INSTRUMENT_END*/
+// Candidate selection network ======================================================================================
+//
+// Every list node has to keep the LIST_SZ best of up to 4*LIST_SZ candidate
+// path metrics, in descending metric order with ties broken by candidate index.
+// mergeSortShared() does that with a shared-memory merge sort: log2(nCand)
+// strides, each one a dependent binary search over shared memory plus two
+// group barriers. In a kernel that is serialization bound (sm__throughput
+// 0.76% of peak), that depth is the cost, not the work.
+//
+// The candidates always fit one warp (4*LIST_SZ <= 32), so the same selection
+// is a shuffle-only bitonic network: 15 shuffle+select steps in registers, no
+// shared memory and no barriers. Ordering is made identical to the stable merge
+// sort by sorting a single packed key -- metric in the high half (order
+// reversed, so ascending key means descending metric) and candidate index in
+// the low half -- which is also what makes the comparison a plain unsigned
+// compare instead of an __hge.
 
-    uint pos = 0;
-
-    for (; stride > 0; stride >>= 1) {
-        uint newPos = umin(pos + stride, L);
-
-        if ((SORT_DIR && __hle(data[newPos - 1], val)) || (!SORT_DIR && __hge(data[newPos - 1], val))) {
-            pos = newPos;
-        }
-    }
-
-    return pos;
+// Map a __half to the uint16 whose unsigned order matches the float order.
+// -0.0 is folded onto +0.0 so that the key compares exactly like __hge/__hgt.
+__device__ __forceinline__ uint16_t halfToOrderedU16(__half h)
+{
+    const uint16_t u  = __half_as_ushort(h);
+    const uint16_t uc = ((u & 0x7FFFu) == 0) ? 0u : u;
+    return (uc & 0x8000u) ? static_cast<uint16_t>(~uc) : static_cast<uint16_t>(uc | 0x8000u);
 }
 
-template<uint SORT_DIR>
-__forceinline__ __device__ uint binarySearchExclusive(__half val, const __half* __restrict__ data, uint L, uint stride) {
-    // loop starts with stride = 1
-    /*VCAST_DONT_INSTRUMENT_START*/
-    if (L == 0) {
-        return 0;
-    }
-    /*VCAST_DONT_INSTRUMENT_END*/
-
-    uint pos = 0;
-
-    for (; stride > 0; stride >>= 1) {
-        uint newPos = umin(pos + stride, L);
-
-        if ((SORT_DIR && __hlt(data[newPos - 1], val)) || (!SORT_DIR && __hgt(data[newPos - 1], val))) {
-            pos = newPos;
-        }
-    }
-
-    return pos;
+// Packed sort key: metric in the high half (order reversed, so ascending key
+// means descending metric) and candidate id in the low half, which breaks ties
+// by ascending id exactly as the merge sort did. Worked example, two candidates
+// with the same metric 0.5 (ordered u16 0xB800):
+//   cand 2 -> 0x47FF0002,  cand 5 -> 0x47FF0005   => cand 2 sorts first.
+__device__ __forceinline__ uint32_t candSortKey(__half pm, uint32_t cid)
+{
+    return (static_cast<uint32_t>(static_cast<uint16_t>(~halfToOrderedU16(pm))) << 16) | cid;
 }
 
-// block-level merge sort (binary search-based)
-template<uint32_t LIST_SZ, uint32_t ITEM_PER_THRD, uint32_t SORT_DIR>
-__forceinline__ __device__ void mergeSortShared(__half* __restrict__ key, uint32_t* __restrict__ val, const thread_group& grp, __half* __restrict__ s_key) {
-    constexpr uint32_t arrayLength = LIST_SZ * ITEM_PER_THRD;
-    //__shared__ __half s_key[arrayLength];
-    __shared__ uint32_t  s_val[arrayLength];
-
-    // number of threads per group should be equal to LIST_SZ * ITEM_PER_THRD / 2
-#ifdef _DEBUG
-    assert(grp.size() == arrayLength/2);
-#endif
-
-
-    int tid = grp.thread_rank();
-    if (tid < LIST_SZ)
+// Full 32-lane bitonic sort, ascending, on the packed key. Keys are unique (the
+// candidate index is in the low half), so no tie handling is needed. The
+// full-warp shuffle mask is safe because the list kernel's block is one warp
+// and every lane of it reaches this call.
+__device__ __forceinline__ uint32_t warpBitonicSortU32(uint32_t key, uint32_t lane)
+{
+#pragma unroll
+    for(uint32_t k = 2; k <= CUDA_WARP_SIZE; k <<= 1)
     {
-#pragma unroll (ITEM_PER_THRD)
-        for (int i = 0; i < ITEM_PER_THRD; i++) {
-            s_key[ITEM_PER_THRD * tid + i] = key[i];
-            s_val[ITEM_PER_THRD * tid + i] = val[i];
+#pragma unroll
+        for(uint32_t j = k >> 1; j > 0; j >>= 1)
+        {
+            const uint32_t other   = __shfl_xor_sync(0xFFFFFFFFu, key, j);
+            const bool     keepMin = (((lane & j) == 0) == ((lane & k) == 0));
+            key                    = (keepMin == (other > key)) ? key : other;
         }
     }
-    grp.sync();
+    return key;
+}
 
-    for (uint stride = 1; stride < arrayLength; stride <<= 1) {
-        uint    lPos    = grp.thread_rank() & (stride - 1);
-        __half* baseKey = s_key + 2 * (grp.thread_rank() - lPos);
-        uint*   baseVal = s_val + 2 * (grp.thread_rank() - lPos);
-
-        grp.sync();
-        __half keyA = baseKey[lPos + 0];
-        uint   valA = baseVal[lPos + 0];
-        __half keyB = baseKey[lPos + stride];
-        uint   valB = baseVal[lPos + stride];
-        uint   posA = binarySearchExclusive<SORT_DIR>(keyA, baseKey + stride, stride, stride) + lPos;
-        uint   posB = binarySearchInclusive<SORT_DIR>(keyB, baseKey + 0, stride, stride) + lPos;
-
-        grp.sync();
-
-        baseKey[posA] = keyA;
-        baseVal[posA] = valA;
-        baseKey[posB] = keyB;
-        baseVal[posB] = valB;
-    }
-    grp.sync();
-
-    if (tid < LIST_SZ)
-    {
-#pragma unroll (ITEM_PER_THRD)
-        for (int i = 0; i < ITEM_PER_THRD; i++) {
-            key[i] = s_key[ITEM_PER_THRD * grp.thread_rank() + i];
-            val[i] = s_val[ITEM_PER_THRD * grp.thread_rank() + i];
-        }
-    }
+// Lane c takes candidate c's metric from the shared candidate array (the node
+// decoders already lay candidates out as index = flipPattern*numPath + parent),
+// pads the unused lanes and sorts. Returns the id of the candidate this lane
+// ends up holding, so lane j < LIST_SZ owns the j-th best candidate.
+__device__ __forceinline__ uint32_t selectBestCandidate(const __half* __restrict__ candPm, int nCand, uint32_t lane)
+{
+    const __half pm = (static_cast<int>(lane) < nCand) ? candPm[lane] : __float2half(static_cast<float>(-HFLT_MAX));
+    return warpBitonicSortU32(candSortKey(pm, lane), lane) & 0xFFFFu; // low half of the key is the candidate id
 }
 
 // =================================================================================================================================
@@ -1831,12 +1773,12 @@ R0_decoder(int16_t* __restrict__ pathPrime, __half* __restrict__ pathMetric, uin
         int sz = 1 << stage;
         auto LLRs = &cwLLR[2 * N * tile_rank + sz];
         resetBits(csBitWords, tile_rank * (N + BCO * WORD_LENGTH), sz);   // + BCO * WORD_LENGTH offset is to reduce bank conflicts when accessed by different tiles
-            for(int i = tile.thread_rank(); i < sz; i += tile.size())
+        for(int i = tile.thread_rank(); i < sz; i += tile.size())
+        {
+            // penalize path metric if 0 bit "unexpected"
+            if(__hlt(LLRs[i], 0))
             {
-                // penalize path metric if 0 bit "unexpected"
-                if(__hlt(LLRs[i], 0))
-                {
-                    atomicAdd(&pathMetric[tile_rank], LLRs[i]);
+                atomicAdd(&pathMetric[tile_rank], LLRs[i]);
             }
         }
     }
@@ -1847,34 +1789,24 @@ __device__ __forceinline__ void
 R1_S0_decoder(int16_t* __restrict__ pathPrime, __half* __restrict__ pathMetric, uint32_t* __restrict__ csBitWords,
               int &num_path, const __half* __restrict__ cwLLR, const int N, const thread_group& grp) {
     int      tid               = grp.thread_rank();
-    __half   childrenPm[2]    = {-HFLT_MAX, -HFLT_MAX};
-    uint32_t childrenIds[2];
 
+    // Candidate metrics indexed by candidate id = bitValue * num_path + parent,
+    // which is the layout both branches below expect (and the one
+    // selectBestCandidate() sorts).
+    // [t0,0 t0,1]          [t0,0 t1,0]
+    // [t1,0 t1,1]   -->    [t0,1 t1,1]
+    //--------------------------------------------------------------
+    __shared__ __half candPm[2 * LIST_SZ];
     if (tid < num_path) {
         __half LLR               = cwLLR[(2 * N) * tid + 1];
         bool   expected_estimate = __hgt(LLR, 0) ? 0 : 1; // make hard decision based on LLR
         if (expected_estimate == 0) {
-            childrenPm[0] = pathMetric[tid];
-            childrenPm[1] = pathMetric[tid] - __habs(LLR);
+            candPm[tid]            = pathMetric[tid];
+            candPm[tid + num_path] = pathMetric[tid] - __habs(LLR);
         } else {
-            childrenPm[0] = pathMetric[tid] - __habs(LLR);
-            childrenPm[1] = pathMetric[tid];
+            candPm[tid]            = pathMetric[tid] - __habs(LLR);
+            candPm[tid + num_path] = pathMetric[tid];
         }
-    }
-
-    // shared memory used in transpose operation and merge-sort function
-    __shared__ __half temp[2 * LIST_SZ];
-    // first we need to rearrange registers as following
-    // [t0,0 t0,1]          [t0,0 t1,0]
-    // [t1,0 t1,1]   -->    [t0,1 t1,1]
-    //--------------------------------------------------------------
-    if(tid < num_path)
-    {
-        temp[tid]            = childrenPm[0];
-        temp[tid + num_path] = childrenPm[1];
-    } else if (tid < LIST_SZ){
-        temp[2 * tid]     = childrenPm[0];
-        temp[2 * tid + 1] = childrenPm[1];
     }
     grp.sync();
 
@@ -1885,50 +1817,40 @@ R1_S0_decoder(int16_t* __restrict__ pathPrime, __half* __restrict__ pathMetric, 
             setResetSingleBit(csBitWords, (tid + num_path) * (N + BCO * WORD_LENGTH), 1);
             pathPrime[tid] = tid;
             pathPrime[tid + num_path] = tid;
-            pathMetric[2 * tid] = temp[2 * tid];
-            pathMetric[2 * tid + 1] = temp[2 * tid + 1];
+            // each thread moves two consecutive candidates, covering [0, 2*num_path)
+            pathMetric[2 * tid] = candPm[2 * tid];
+            pathMetric[2 * tid + 1] = candPm[2 * tid + 1];
         }
         num_path *= 2;
         grp.sync();
     } else {
         // keep the best LIST_SZ children: sort and select top L
-        // before sorting, we need to rearrange registers as following
-        // [t0,0 t0,1]          [t0,0 t1,0]
-        // [t1,0 t1,1]   -->    [t0,1 t1,1]
-        //--------------------------------------------------------------
-        childrenIds[0] = 2 * tid;
-        childrenIds[1] = 2 * tid + 1;
+        // lane c holds candidate c (= bit value c / num_path, parent c % num_path);
+        // the network leaves the j-th best in lane j
+        const uint32_t cid = selectBestCandidate(candPm, 2 * num_path, tid);
+        grp.sync(); // every lane has read pathMetric[] before any lane rewrites it
 
         if (tid < LIST_SZ) {
-            childrenPm[0] = temp[2 * tid];
-            childrenPm[1] = temp[2 * tid + 1];
+            pathPrime[tid]     = cid % LIST_SZ;
+            setResetSingleBit(csBitWords, tid * (N + BCO * WORD_LENGTH), cid / LIST_SZ);
+            pathMetric[tid]    = candPm[cid];
         }
-        grp.sync();
+    }
+}
 
-        auto tile = tiled_partition<LIST_SZ>(this_thread_block());
-        if (tile.meta_group_rank() == 0) {
-            mergeSortShared<LIST_SZ, 2, 0>(childrenPm, childrenIds, tile, temp);
-        }
+// Copy one candidate codeword (packed base bits of the parent path XOR the
+// flip pattern: bit0 -> least-reliable position 0, bit1 -> position 1) into
+// the bit-word region of the given child.
 
-        if (LIST_SZ >= 2) {
-            if (tid < LIST_SZ / 2) {
-                pathPrime[2 * tid] = childrenIds[0] % LIST_SZ;
-                pathPrime[2 * tid + 1] = childrenIds[1] % LIST_SZ;
-                setResetSingleBit(csBitWords, (2 * tid) * (N + BCO * WORD_LENGTH), childrenIds[0] / LIST_SZ);
-                setResetSingleBit(csBitWords, (2 * tid + 1) * (N + BCO * WORD_LENGTH), childrenIds[1] / LIST_SZ);
-                pathMetric[2 * tid] = childrenPm[0];
-                pathMetric[2 * tid + 1] = childrenPm[1];
-            }
-        } else {
-            // When nPolLists == 1, cuPHY selects the non-list kernel (polarDecoderKernel)
-            /*VCAST_DONT_INSTRUMENT_START*/
-            if (tid == 0) {
-                pathPrime[0] = childrenIds[0] % LIST_SZ;
-                setResetSingleBit(csBitWords, 0, childrenIds[0] / LIST_SZ);
-                pathMetric[0] = childrenPm[0];
-            }
-            /*VCAST_DONT_INSTRUMENT_END*/
-        }
+__device__ __forceinline__ void copyCandidateWords(uint32_t* __restrict__ csBitWords, int32_t child, const uint32_t* __restrict__ baseW, int32_t flipPattern, int32_t lrbIdx0, int32_t lrbIdx1, int32_t sz, int32_t N)
+{
+    const int32_t nWrds     = div_round_up(sz, static_cast<int32_t>(WORD_LENGTH));
+    uint32_t*     childWrds = &csBitWords[child * (N / static_cast<int32_t>(WORD_LENGTH) + BCO)];
+    for (int32_t w = 0; w < nWrds; w++) {
+        uint32_t word = baseW[w];
+        if ((flipPattern & 1) && ((lrbIdx0 >> 5) == w)) { word ^= 1u << (lrbIdx0 & 31); }
+        if ((flipPattern & 2) && ((lrbIdx1 >> 5) == w)) { word ^= 1u << (lrbIdx1 & 31); }
+        childWrds[w] = word;
     }
 }
 
@@ -1937,6 +1859,10 @@ R1_S0_decoder(int16_t* __restrict__ pathPrime, __half* __restrict__ pathMetric, 
 // 2) Compute four "near ML" children by flipping the two least reliable
 // 3) compute path metric for each child
 // 4) If nChildren > L, the L best are kept
+// One thread tile per path scans the LLRs (tile-parallel with a reduction
+// that preserves the serial first-occurrence tie-breaking) and packs the ML
+// hard decisions into bit words in the scratch buffer; candidates are never
+// materialized and children are produced by word copies plus <= 2 bit flips.
 template<int32_t LIST_SZ = 8>
 __device__ __forceinline__ void
 R1_decoder(int16_t* __restrict__ pathPrime, __half* __restrict__ pathMetric, uint32_t* __restrict__ csBitWords, bool* __restrict__ c0_tmp,
@@ -1944,86 +1870,148 @@ R1_decoder(int16_t* __restrict__ pathPrime, __half* __restrict__ pathMetric, uin
 {
     int      tid           = grp.thread_rank();
     int      sz            = 1 << stage;
-    __half   childrenPm[4] = {-HFLT_MAX, -HFLT_MAX, -HFLT_MAX, -HFLT_MAX};
-    uint32_t childrenIds[4];
 
-    const auto& p = tid;
-    if (p < numPath) {
-        auto LLRs = &cwLLR[(2 * N) * tid + sz];
-        // total assumed length of c0_tmp array = 4 * N/2 * L
-        bool *c0_0 = &c0_tmp[sz * p];
-        bool *c0_1 = &c0_0[LIST_SZ * sz];
-        bool *c0_2 = &c0_1[LIST_SZ * sz];
-        bool *c0_3 = &c0_2[LIST_SZ * sz];
-        // find the two least reliable bits
-        __half lrb_LLR0 = HFLT_MAX;
-        __half lrb_LLR1 = HFLT_MAX;
-        int    lrb_idx0 = 0;
-        int    lrb_idx1 = 0;
+    constexpr uint32_t TSZ = CUDA_WARP_SIZE / LIST_SZ;
 
-        for(int i = 0; i < sz; i++)
-        {
-            auto LLR_abs = __habs(LLRs[i]);
-            if(__hlt(LLR_abs, lrb_LLR0))
-            {
-                lrb_LLR1 = lrb_LLR0;
-                lrb_idx1 = lrb_idx0;
-                lrb_LLR0 = LLR_abs;
-                lrb_idx0 = i;
+    __shared__ __half   shLrbVal0[LIST_SZ];
+    __shared__ __half   shLrbVal1[LIST_SZ];
+    __shared__ int16_t  shLrbIdx0[LIST_SZ];
+    __shared__ int16_t  shLrbIdx1[LIST_SZ];
+
+    // packed ML hard decisions per path, stored in the scratch buffer
+    uint32_t*     baseWords = reinterpret_cast<uint32_t*>(c0_tmp);
+    const int32_t baseWrds  = div_round_up(N / 2, static_cast<int32_t>(WORD_LENGTH));
+
+    const auto tile  = tiled_partition<TSZ>(this_thread_block());
+    const int  tp    = tile.meta_group_rank(); // path handled by this tile
+    const int  tlane = tile.thread_rank();
+
+    if (tp < numPath) {
+        const __half* LLRs  = &cwLLR[(2 * N) * tp + sz];
+        uint32_t*     baseW = &baseWords[tp * baseWrds];
+
+        // Scan: each lane tracks its two smallest |LLR| values (first occurrence
+        // wins ties) while hard decisions are packed into words.
+        //
+        // Four LLRs per lane per round rather than one. This loop is the single
+        // biggest slice of the list kernel -- ~41-59% of R1_decoder, itself
+        // 45-80% of the node loop, and 91% of R1_decoder at near-rate-1, where
+        // one node spans the whole codeword -- and at one element per lane a
+        // 1024-element node costs 256 rounds on a 4-lane tile. Reading a lane's
+        // four elements as two __half2 also turns the round's loads into one
+        // 8-byte access per lane, the same trick F_func4/G_func4 use.
+        //
+        // Each lane now owns a contiguous run, so it contributes a nibble at a
+        // fixed bit offset instead of one ballot bit; the nibbles are OR-reduced
+        // across the tile. Elements are still visited in increasing index order
+        // within a lane and the reduction below is lexicographic on
+        // (value, index), so the selected pair is identical to the scalar scan.
+        //
+        // A round packs VEC decisions per lane into ONE word at `iBase & 31`, so
+        // it must not span more than a word: VEC * TSZ <= WORD_LENGTH. TSZ is
+        // WORD_LENGTH / LIST_SZ, which caps VEC at LIST_SZ -- four for LIST_SZ
+        // >= 4, two for LIST_SZ == 2, whose tiles are 16 lanes wide. Uncapped,
+        // lanes 8..15 there would alias lanes 0..7 in that shift and the upper
+        // half of every 64-bit round would be lost (nodes of 64+ bits only, the
+        // shorter ones leave the high lanes with nothing valid to contribute).
+        constexpr int32_t VEC      = (4 * static_cast<int32_t>(TSZ) <= static_cast<int32_t>(WORD_LENGTH))
+                                         ? 4
+                                         : (static_cast<int32_t>(WORD_LENGTH) / static_cast<int32_t>(TSZ));
+        static_assert(VEC * static_cast<int32_t>(TSZ) <= static_cast<int32_t>(WORD_LENGTH),
+                      "a packing round must fit inside one 32-bit word");
+        static_assert((VEC % 2) == 0, "the __half2 load path below reads VEC/2 pairs");
+        const int32_t     perRound = VEC * static_cast<int32_t>(TSZ);
+        float    m0 = HFLT_MAX, m1 = HFLT_MAX;
+        int32_t  i0 = 0, i1 = 0;
+        uint32_t word = 0;
+        for (int32_t base = 0; base < sz; base += perRound) {
+            const int32_t iBase  = base + VEC * static_cast<int32_t>(tlane);
+            const int32_t nValid = min(VEC, max(0, sz - iBase));
+
+            __half vv[VEC];
+            if (nValid == VEC) {
+                const __half2* p2 = reinterpret_cast<const __half2*>(&LLRs[iBase]);
+                #pragma unroll
+                for (int32_t k = 0; k < VEC / 2; k++) {
+                    const __half2 a = p2[k];
+                    vv[2 * k]     = __low2half(a);
+                    vv[2 * k + 1] = __high2half(a);
+                }
+            } else {
+                #pragma unroll
+                for (int32_t k = 0; k < VEC; k++) {
+                    vv[k] = (k < nValid) ? LLRs[iBase + k] : __float2half(0.f);
+                }
             }
-            else if(__hlt(LLR_abs, lrb_LLR1))
-            {
-                lrb_LLR1 = LLR_abs;
-                lrb_idx1 = i;
+
+            uint32_t nib = 0;
+            #pragma unroll
+            for (int32_t k = 0; k < VEC; k++) {
+                if (k < nValid) {
+                    const int32_t i = iBase + k;
+                    const float   a = fabsf(__half2float(vv[k]));
+                    if (a < m0)      { m1 = m0; i1 = i0; m0 = a; i0 = i; }
+                    else if (a < m1) { m1 = a; i1 = i; }
+                    if (!__hgt(vv[k], __float2half(0.f))) { nib |= 1u << k; }
+                }
             }
-            bool est = __hgt(LLRs[i], 0) ? 0 : 1;
-            c0_0[i]  = est;
-            c0_1[i]  = est;
-            c0_2[i]  = est;
-            c0_3[i]  = est;
+
+            uint32_t contrib = nib << (iBase & 31);
+            for (uint32_t off = TSZ / 2; off > 0; off >>= 1) {
+                contrib |= tile.shfl_xor(contrib, off);
+            }
+            word |= contrib;
+            if ((((base + perRound) & 31) == 0) || ((base + perRound) >= sz)) {
+                if (tlane == 0) { baseW[base >> 5] = word; }
+                word = 0;
+            }
         }
 
-        // compute the bit flips of the two least reliable bits
-        bool f0 = __hgt(LLRs[lrb_idx0], 0) ? 1 : 0;
-        bool f1 = __hgt(LLRs[lrb_idx1], 0) ? 1 : 0;
-
-        // first candidate is ML solution
-        childrenPm[0] = pathMetric[p];
-        /*c0_0 has been already updated in the for loop above*/
-
-        // second candidate flips 1st lrb of ML solution
-        childrenPm[1] = pathMetric[p] - lrb_LLR0;
-        c0_1[lrb_idx0] = f0;
-
-        // third candidate flips 2nd lrb of ML solution
-        childrenPm[2] = pathMetric[p] - lrb_LLR1;
-        c0_2[lrb_idx1] = f1;
-
-        // fourth candidate flips 1st and 2nd lrbs of ML solution
-        childrenPm[3] = pathMetric[p] - lrb_LLR0 - lrb_LLR1;
-        c0_3[lrb_idx0] = f0;
-        c0_3[lrb_idx1] = f1;
+        // tile reduction keeping the two lexicographically smallest (|LLR|, index)
+        // pairs, matching the serial scan's first-occurrence tie-breaking
+        for (uint32_t off = TSZ / 2; off > 0; off >>= 1) {
+            const float   om0 = tile.shfl_down(m0, off);
+            const int32_t oi0 = tile.shfl_down(i0, off);
+            const float   om1 = tile.shfl_down(m1, off);
+            const int32_t oi1 = tile.shfl_down(i1, off);
+            const bool otherFirst = (om0 < m0) || ((om0 == m0) && (oi0 < i0));
+            const float   lv = otherFirst ? m0 : om0;  // loser of the first compare
+            const int32_t li = otherFirst ? i0 : oi0;
+            const float   wv = otherFirst ? om1 : m1;  // winner's runner-up
+            const int32_t wi = otherFirst ? oi1 : i1;
+            if (otherFirst) { m0 = om0; i0 = oi0; }
+            const bool loserFirst = (lv < wv) || ((lv == wv) && (li < wi));
+            m1 = loserFirst ? lv : wv;
+            i1 = loserFirst ? li : wi;
+        }
+        if (tlane == 0) {
+            shLrbVal0[tp] = __float2half(m0);
+            shLrbVal1[tp] = __float2half(m1);
+            shLrbIdx0[tp] = static_cast<int16_t>(i0);
+            shLrbIdx1[tp] = static_cast<int16_t>(i1);
+        }
     }
+    grp.sync();
 
-    // shared memory used in transpose operation and merge-sort function
-    __shared__ __half temp[4 * LIST_SZ];
-    // first we need to rearrange registers as following
+    // Candidate metrics indexed by candidate id = flipPattern * numPath + parent,
+    // which is the layout both branches below expect (and the one
+    // selectBestCandidate() sorts).
     // [t0,0 t0,1 t0,2 t0,3]          [t0,0 t1,0 t2,0 t3,0]
     // [t1,0 t1,1 t1,2 t1,3]   -->    [t0,1 t1,1 t2,1 t3,1]
     // [t2,0 t2,1 t2,2 t2,3]          [t0,2 t1,2 t2,2 t3,2]
     // [t3,0 t3,1 t3,2 t3,3]          [t0,3 t1,3 t2,3 t3,3]
     //--------------------------------------------------------------
-    if(tid < numPath)
-    {
-        temp[tid]               = childrenPm[0];
-        temp[tid + numPath]     = childrenPm[1];
-        temp[tid + 2 * numPath] = childrenPm[2];
-        temp[tid + 3 * numPath] = childrenPm[3];
-    } else if (tid < LIST_SZ){
-        temp[4 * tid]     = childrenPm[0];
-        temp[4 * tid + 1] = childrenPm[1];
-        temp[4 * tid + 2] = childrenPm[2];
-        temp[4 * tid + 3] = childrenPm[3];
+    __shared__ __half candPm[4 * LIST_SZ];
+    const auto& p = tid;
+    if (p < numPath) {
+        const __half lrb_LLR0 = shLrbVal0[p];
+        const __half lrb_LLR1 = shLrbVal1[p];
+
+        // candidate path metrics: ML, flip lrb0, flip lrb1, flip both
+        candPm[p]               = pathMetric[p];
+        candPm[p + numPath]     = pathMetric[p] - lrb_LLR0;
+        candPm[p + 2 * numPath] = pathMetric[p] - lrb_LLR1;
+        candPm[p + 3 * numPath] = pathMetric[p] - lrb_LLR0 - lrb_LLR1;
     }
     grp.sync();
 
@@ -2034,116 +2022,38 @@ R1_decoder(int16_t* __restrict__ pathPrime, __half* __restrict__ pathMetric, uin
             pathPrime[p + numPath] = p;
             pathPrime[p + 2 * numPath] = p;
             pathPrime[p + 3 * numPath] = p;
-            // store the transposed data
-            pathMetric[4 * p]     = temp[4 * tid];     //children_pm[0];
-            pathMetric[4 * p + 1] = temp[4 * tid + 1]; //children_pm[1];
-            pathMetric[4 * p + 2] = temp[4 * tid + 2]; //children_pm[2];
-            pathMetric[4 * p + 3] = temp[4 * tid + 3]; //children_pm[3];
-
-            for (int i = 0; i < sz; i++) {
-                bool* tmp = &c0_tmp[sz * p];
-                setResetSingleBit(csBitWords, p * (N + BCO * WORD_LENGTH) + i, tmp[i]); // + BCO * WORD_LENGTH offset is to reduce bank conflicts when accessed by different tiles
-                tmp = &tmp[LIST_SZ * sz];
-                setResetSingleBit(csBitWords, (2 + p) * (N + BCO * WORD_LENGTH) + i, tmp[i]);
-                tmp = &tmp[LIST_SZ * sz];
-                setResetSingleBit(csBitWords, (4 + p) * (N + BCO * WORD_LENGTH) + i, tmp[i]);
-                tmp = &tmp[LIST_SZ * sz];
-                setResetSingleBit(csBitWords, (6 + p) * (N + BCO * WORD_LENGTH) + i, tmp[i]);
-            }
+            // each thread moves four consecutive candidates, covering [0, 4*numPath)
+            pathMetric[4 * p]     = candPm[4 * p];
+            pathMetric[4 * p + 1] = candPm[4 * p + 1];
+            pathMetric[4 * p + 2] = candPm[4 * p + 2];
+            pathMetric[4 * p + 3] = candPm[4 * p + 3];
+        }
+        // tile lane j copies candidate j of path p into child (j*numPath + p),
+        // matching the pathPrime logical layout above (candidate k of parent p at p + k*numPath).
+        if ((tp < numPath) && (tlane < 4)) {
+            copyCandidateWords(csBitWords, tlane * numPath + tp, &baseWords[tp * baseWrds], tlane, shLrbIdx0[tp], shLrbIdx1[tp], sz, N);
         }
         numPath *= 4;
         grp.sync();
     } else {
-        // keep the best LIST_SZ children: sort and select top LIST_SZ
-        // before sorting, we need to rearrange registers as following
-        // [t0,0 t0,1 t0,2 t0,3]          [t0,0 t1,0 t2,0 t3,0]
-        // [t1,0 t1,1 t1,2 t1,3]   -->    [t0,1 t1,1 t2,1 t3,1]
-        // [t2,0 t2,1 t2,2 t2,3]          [t0,2 t1,2 t2,2 t3,2]
-        // [t3,0 t3,1 t3,2 t3,3]          [t0,3 t1,3 t2,3 t3,3]
-        //--------------------------------------------------------------
-        childrenIds[0] = 4 * tid;
-        childrenIds[1] = 4 * tid + 1;
-        childrenIds[2] = 4 * tid + 2;
-        childrenIds[3] = 4 * tid + 3;
+        // keep the best LIST_SZ children: sort and select top LIST_SZ.
+        // Lane c holds candidate c and the network leaves the j-th best in lane
+        // j, so each surviving child is written by the one lane that owns it --
+        // no shared candidate-id array and no barrier between the selection and
+        // the word copy.
+        const uint32_t cid = selectBestCandidate(candPm, 4 * numPath, tid);
+        grp.sync(); // every lane has read pathMetric[] before any lane rewrites it
 
         if (tid < LIST_SZ) {
-            childrenPm[0] = temp[4 * tid];
-            childrenPm[1] = temp[4 * tid + 1];
-            childrenPm[2] = temp[4 * tid + 2];
-            childrenPm[3] = temp[4 * tid + 3];
+            const int32_t  cx  = cid / numPath;
+            const int32_t  cy  = cid & (numPath - 1);
+            // the sorted candidate id encodes flip pattern (id / numPath) and
+            // parent path (id % numPath); the parent index must be reduced mod
+            // numPath, not mod LIST_SZ -- they only agree once the list is full
+            pathPrime[tid]  = cy;
+            pathMetric[tid] = candPm[cid];
+            copyCandidateWords(csBitWords, tid, &baseWords[cy * baseWrds], cx, shLrbIdx0[cy], shLrbIdx1[cy], sz, N);
         }
-        grp.sync();
-
-        auto tile = tiled_partition<LIST_SZ * 2>(this_thread_block());
-        if (tile.meta_group_rank() == 0) {
-            mergeSortShared<LIST_SZ, 4, 0>(childrenPm, childrenIds, tile, temp);
-        }
-
-        if (LIST_SZ >= 4) {
-            if (tid < LIST_SZ / 4) {
-                pathPrime[4 * tid]     = childrenIds[0] % LIST_SZ;
-                pathPrime[4 * tid + 1] = childrenIds[1] % LIST_SZ;
-                pathPrime[4 * tid + 2] = childrenIds[2] % LIST_SZ;
-                pathPrime[4 * tid + 3] = childrenIds[3] % LIST_SZ;
-
-                pathMetric[4 * tid]     = childrenPm[0];
-                pathMetric[4 * tid + 1] = childrenPm[1];
-                pathMetric[4 * tid + 2] = childrenPm[2];
-                pathMetric[4 * tid + 3] = childrenPm[3];
-
-                int cxa = childrenIds[0] / numPath;
-                int cxb = childrenIds[1] / numPath;
-                int cxc = childrenIds[2] / numPath;
-                int cxd = childrenIds[3] / numPath;
-                int cya = childrenIds[0] & (numPath - 1); //% numPath;
-                int cyb = childrenIds[1] & (numPath - 1); //% numPath;
-                int cyc = childrenIds[2] & (numPath - 1); //% numPath;
-                int cyd = childrenIds[3] & (numPath - 1); //% numPath;
-
-                for (int i = 0; i < sz; i++)
-                    {
-                        bool* tmp = &c0_tmp[(cxa * LIST_SZ + cya) * sz];
-                        setResetSingleBit(csBitWords, 4 * p * (N + BCO * WORD_LENGTH) + i, tmp[i]);
-                        tmp = &c0_tmp[(cxb * LIST_SZ + cyb) * sz];
-                        setResetSingleBit(csBitWords, (4 * p + 1) * (N + BCO * WORD_LENGTH) + i, tmp[i]);
-                        tmp = &c0_tmp[(cxc * LIST_SZ + cyc) * sz];
-                        setResetSingleBit(csBitWords, (4 * p + 2) * (N + BCO * WORD_LENGTH) + i, tmp[i]);
-                        tmp = &c0_tmp[(cxd * LIST_SZ + cyd) * sz];
-                        setResetSingleBit(csBitWords, (4 * p + 3) * (N + BCO * WORD_LENGTH) + i, tmp[i]);
-                }
-            }
-        } else if (LIST_SZ == 2) {
-            if(tid == 0)
-            {
-                pathPrime[0] = childrenIds[0] % LIST_SZ;
-                pathPrime[1] = childrenIds[1] % LIST_SZ;
-
-                pathMetric[0] = childrenPm[0];
-                pathMetric[1] = childrenPm[1];
-
-                for(int i = 0; i < sz; i++)
-                {
-                    bool* tmp = &c0_tmp[sz * childrenIds[0]];
-                    setResetSingleBit(csBitWords, i, tmp[i]);
-                    tmp = &c0_tmp[sz * childrenIds[1]];
-                    setResetSingleBit(csBitWords, (N + BCO * WORD_LENGTH) + i, tmp[i]);
-                }
-            }
-        // When nPolLists == 1, cuPHY selects the non-list kernel (polarDecoderKernel)
-        /*VCAST_DONT_INSTRUMENT_START*/
-        } else if (LIST_SZ == 1) {
-            if(tid == 0)
-            {
-                pathPrime[0]  = childrenIds[0] % LIST_SZ;
-                pathMetric[0] = childrenPm[0];
-                for(int i = 0; i < sz; i++)
-                {
-                    bool* tmp = &c0_tmp[sz * childrenIds[0]];
-                    setResetSingleBit(csBitWords, i, tmp[i]);
-                }
-            }
-        }
-        /*VCAST_DONT_INSTRUMENT_END*/
 
         numPath = LIST_SZ;
     }
@@ -2181,7 +2091,7 @@ __device__ __forceinline__ void xor32_butterfly(bool8* __restrict__ outBits, int
 }
 
 // This is a special case of xor butterfly where sz < 32
-__device__ __forceinline__ void xor2to16_butterfly(bool* __restrict__ outBits, int outBitsIdx0, uint32_t& sh_wrd, const int sz, const thread_group& grp)
+__device__ __forceinline__ void xor2to16_butterfly(bool* __restrict__ outBits, int outBitsIdx0, uint32_t& sh_wrd, const int sz)
 {
     uint32_t upperHalfShifted;
 
@@ -2231,7 +2141,7 @@ __device__ __forceinline__ void xor_butterfly3(bool* __restrict__ outBits, const
 
     if (stage < 5) {
         for (int i = grp.thread_rank(); i < nWrds; i += grp.size()) {
-            xor2to16_butterfly(outBits, i * WORD_LENGTH, shTempWordBuf[i], sz, grp);
+            xor2to16_butterfly(outBits, i * WORD_LENGTH, shTempWordBuf[i], sz);
         }
     } else {
         // run the following update of shTempWordBuf single threaded to avoid RAW hazard
@@ -2454,6 +2364,141 @@ __device__ __forceinline__ void H_func(uint32_t* __restrict__      bitsOut,
 }
 
 
+// Set `sz` consecutive bits starting at bitIdx to `val`. Companion to
+// resetBits(), used by the list REP node whose codeword is one bit repeated.
+__device__ __forceinline__ void setBitsTo(uint32_t* __restrict__ wrdArray, uint32_t bitIdx, uint32_t sz, uint8_t val)
+{
+    if(val == 0)
+    {
+        resetBits(wrdArray, bitIdx, sz);
+        return;
+    }
+
+    // Mirror of resetBits() for val == 1, ORing in the complement of the masks
+    // it ANDs out: partial head (and tail) word masked, fully covered mid-words
+    // stored outright. A REP node spans up to N/2 bits and only the thread that
+    // owns the path runs this, so setting the bits one at a time would serialize
+    // that many shared-memory atomics on a single thread.
+    uint32_t wIdx = bitIdx / WORD_LENGTH;
+    uint32_t bIdx = bitIdx % WORD_LENGTH;
+
+    if(sz == 1)
+    {
+        atomicOr(wrdArray + wIdx, (1 << bIdx));
+        return;
+    }
+
+    constexpr uint32_t ones  = 0xffffffff;
+    constexpr uint32_t zeros = 0x00000000;
+    int mask;
+
+    // update the head-word
+    uint32_t num_head_bits = WORD_LENGTH - bIdx;
+    if (num_head_bits <= sz) {
+        mask = __funnelshift_rc(ones, zeros, num_head_bits);
+    } else {
+        mask = __funnelshift_rc(ones, zeros, sz);
+        mask = __funnelshift_rc(mask, ones, (num_head_bits - sz));
+    }
+    atomicOr(wrdArray + wIdx, ~mask);
+
+    // if num_head_bits >= sz, we only need to update the head-word
+    // otherwise, we need to update mid-words or tail-word
+    if (num_head_bits < sz) {
+        uint32_t remaining_bits = sz - num_head_bits;
+        uint32_t num_mid_words = remaining_bits / WORD_LENGTH;
+        for (uint32_t i = 0; i < num_mid_words; i++) {
+            wrdArray[wIdx + 1 + i] = ones;
+        }
+        // check if partially setting tail-word is needed
+        uint32_t num_tail_bits = remaining_bits % WORD_LENGTH;
+        if (num_tail_bits > 0) {
+            mask = __funnelshift_lc(zeros, ones, num_tail_bits);
+            wrdArray[wIdx + num_mid_words + 1] |= ~mask;
+        }
+    }
+}
+
+// REP node (fast-SSC) for the list decoder. Every leaf of the node is frozen
+// except the last, so the node carries exactly ONE information bit and its
+// codeword is that bit repeated sz times. For a list decoder that makes it a
+// single-bit path split -- the same operation R1_S0_decoder performs for a
+// stage-0 information leaf -- with the two candidate metrics accumulated over
+// the whole node instead of a single LLR: choosing b penalises every leaf whose
+// LLR disagrees with b, by |LLR|. That is the same min-sum penalty R0_decoder
+// applies for the all-zero case, generalised to both candidates.
+//
+// Fusing the node replaces its whole sub-tree traversal (2*sz-1 node visits and
+// their F/G propagation) with one split, which is where the speed-up comes from.
+template<int32_t LIST_SZ = 8>
+__device__ __forceinline__ void
+REP_decoder(int16_t* __restrict__ pathPrime, __half* __restrict__ pathMetric, uint32_t* __restrict__ csBitWords,
+            int& num_path, const int stage, const __half* __restrict__ cwLLR, const int N, const thread_group& grp)
+{
+    const int tid = grp.thread_rank();
+    const int sz  = 1 << stage;
+
+    // Same candidate bookkeeping as R1_S0_decoder: the two children metrics per
+    // path, indexed by candidate id = bitValue * num_path + parent, then either
+    // keep both children (when the list is not yet full) or sort and keep the
+    // best LIST_SZ.
+    __shared__ __half candPm[2 * LIST_SZ];
+    if(tid < num_path)
+    {
+        // penalty of deciding 0 (every leaf whose hard decision is 1) and of
+        // deciding 1 (every leaf whose hard decision is 0). Accumulated in fp32
+        // and rounded once, so the only fp16 range that matters is the path
+        // metric's, which fusion does not change: the unfused traversal charges
+        // the same penalties leaf by leaf (R0_decoder) into the same __half.
+        // Neither can overflow it: de-rate-matching clamps every codeword LLR
+        // to CW_LLR_HIGH/LOW_LIM = +/-100 (polar_seg_deRm_deItl.cu), and a REP
+        // node spans at most N/2 leaves, so a node penalty is at most 51200
+        // against fp16's 65504.
+        const __half* LLRs = &cwLLR[2 * N * tid + sz];
+        float pen0 = 0.f, pen1 = 0.f;
+        for(int i = 0; i < sz; i++)
+        {
+            const float v = __half2float(LLRs[i]);
+            if(v < 0.f) { pen0 += -v; } else { pen1 += v; }
+        }
+        candPm[tid]            = __hsub(pathMetric[tid], __float2half(pen0));
+        candPm[tid + num_path] = __hsub(pathMetric[tid], __float2half(pen1));
+    }
+    grp.sync();
+
+    if(num_path < static_cast<int>(LIST_SZ))
+    {
+        if(tid < num_path)
+        {
+            setBitsTo(csBitWords, tid * (N + BCO * WORD_LENGTH), sz, 0);
+            setBitsTo(csBitWords, (tid + num_path) * (N + BCO * WORD_LENGTH), sz, 1);
+            pathPrime[tid]            = tid;
+            pathPrime[tid + num_path] = tid;
+            // each thread moves two consecutive candidates, covering [0, 2*num_path)
+            pathMetric[2 * tid]       = candPm[2 * tid];
+            pathMetric[2 * tid + 1]   = candPm[2 * tid + 1];
+        }
+        num_path *= 2;
+        grp.sync();
+    }
+    else
+    {
+        // lane c holds candidate c (= bit value c / num_path, parent c % num_path);
+        // the network leaves the j-th best in lane j
+        const uint32_t cid = selectBestCandidate(candPm, 2 * num_path, tid);
+        grp.sync(); // every lane has read pathMetric[] before any lane rewrites it
+
+        if(tid < static_cast<int>(LIST_SZ))
+        {
+            pathPrime[tid]  = cid % LIST_SZ;
+            setBitsTo(csBitWords, tid * (N + BCO * WORD_LENGTH), sz, cid / LIST_SZ);
+            pathMetric[tid] = candPm[cid];
+        }
+    }
+}
+
+
+
 // Polar Decoder SCCL-PT: Successive Cancellation with Compressed storage and List Decoder, with Pruned Tree
 template<uint32_t TILE_SZ, uint32_t LIST_SZ = 8>
 __device__ __forceinline__ void
@@ -2471,9 +2516,12 @@ listPolarDecoder(polarDecoderDynDescr_t* pDynDescr)
     uint32_t* cbEst       = pDynDescr->pCwPrmsGpu[BLOCK_IDX].pCbEst;
     bool*     scratchBuf  = pDynDescr->listPolScratchAddrs[BLOCK_IDX];
     uint8_t*  treeTypes   = pDynDescr->pCwPrmsGpu[BLOCK_IDX].pCwTreeTypes;
-    // Precomputed SC operation list stored behind the tree types (see
-    // polar_cw_tree_layout.hpp): one byte per visited pruned node in bit order;
-    // bits[3:0] = node stage, bits[5:4] = node type (0 frozen, 1 info, 2 parity).
+    // Precomputed operation list for the list decoder, stored behind the tree
+    // types (see polar_cw_tree_layout.hpp): one byte per visited node in bit
+    // order, packed by makeOpEntry (polar_op_list.hpp).
+    // Fusing sub-trees shortens this node loop, which is ~87% of the kernel.
+    // Rate-0, rate-1 and REP sub-trees are fused; SPC sub-trees are not, so no
+    // SPC entry ever reaches the dispatch below (see polar_op_list_host.hpp).
     const uint8_t* opList = &treeTypes[cuphy::polar::PolarCwTreeLayout::scOpListOffset(1u << n_cw)];
 
     thread_block const& thisThrdBlk = this_thread_block();
@@ -2510,7 +2558,6 @@ listPolarDecoder(polarDecoderDynDescr_t* pDynDescr)
     // Initialize ==========================================================================
     int     sz;              // length of sub-array in cwLLR
     int     stage    = n_cw; // stage variable
-    uint8_t type     = 10;   // type used to prune decoder tree
     int     bitIdx   = -1;   // keeps track of the decoded bit index in the successive algorithm
     int     numPaths = 1;    // for list decoder
 #ifdef _DEBUG
@@ -2530,7 +2577,7 @@ listPolarDecoder(polarDecoderDynDescr_t* pDynDescr)
     uint8_t opEntry = __ldg(&opList[opIdx++]);
 
     // propagate input LLRs to the first visited node's stage
-    while (stage > (opEntry & 0xF)) {
+    while (stage > opEntryStage(opEntry)) {
         stage--;
         sz = 1 << stage;
         auto* out = &cwTreeLLR[sz];
@@ -2566,21 +2613,29 @@ listPolarDecoder(polarDecoderDynDescr_t* pDynDescr)
     // Main loop  ==========================================================================
     while (bitIdx < (N_cw - 1)) {
         uint32_t * csBits = csBitWordsA;
-        type = opEntry >> 4;
+        const PolarNodeClass type = opEntryClass(opEntry);
 
-        // at this point, type is either 0 or 1
-#ifdef _DEBUG
-        assert(type < 10);
-#endif
-        if (type == 0) {
+        if (type == PolarNodeClass::rate0) {
             // set cs array for this stage to 0
             R0_decoder<TILE_SZ>(pathPrime, pathMetric, csBits, stage, numPaths, cwTreeLLR, N_cw, tile);
-        } else if ((type == 1 || type == 2) && stage == 0) {
+        } else if ((type == PolarNodeClass::rate1 || type == PolarNodeClass::parityLeaf) && stage == 0) {
             // decode leaf node
             R1_S0_decoder<LIST_SZ>(pathPrime, pathMetric, csBits, numPaths, cwTreeLLR, N_cw, thisThrdBlk);
-        } else if (type == 1 && stage > 0) {
+        } else if (type == PolarNodeClass::rate1 && stage > 0) {
             // decode rate one condeword
             R1_decoder<LIST_SZ>(pathPrime, pathMetric, csBits, scratchBuf, numPaths, stage, cwTreeLLR, N_cw, thisThrdBlk);
+        } else if (type == PolarNodeClass::rep) {
+            // REP node: one information bit repeated over the node
+            REP_decoder<LIST_SZ>(pathPrime, pathMetric, csBits, numPaths, stage, cwTreeLLR, N_cw, thisThrdBlk);
+        } else {
+            // No handler: the node would decode nothing while bitIdx still
+            // advances. Unreachable -- the producer never fuses an SPC sub-tree
+            // into this list, and the only other class it emits is a parity
+            // leaf, which cannot rise above stage 0 because its class blocks
+            // the ascent -- but silent if that ever changes.
+#ifdef _DEBUG
+            assert(false);
+#endif
         }
         thisThrdBlk.sync();
 
@@ -2631,7 +2686,7 @@ listPolarDecoder(polarDecoderDynDescr_t* pDynDescr)
         }
 
         // use F function to propagate updated LLRs down to the next visited node's stage
-        while (stage > (opEntry & 0xF)) {
+        while (stage > opEntryStage(opEntry)) {
             stage--;
             sz   = 1 << stage;
             if (tile.meta_group_rank() < numPaths) {
@@ -2663,7 +2718,7 @@ listPolarDecoder(polarDecoderDynDescr_t* pDynDescr)
 
     // Finalize
 
-    for (int i = tid; i <= N_cw * LIST_SZ; i += blockDim.x) {
+    for (int i = tid; i < N_cw * LIST_SZ; i += blockDim.x) {
         scratchBuf[i] = 0;
     }
 
@@ -2695,39 +2750,88 @@ listPolarDecoder(polarDecoderDynDescr_t* pDynDescr)
     {
         int msgBitIdx = 0;    // to keep track of index of info bits
         auto* estBits   = &csBitWordsA[i * (N_words + BCO)];
-        auto* sharedBuf = &csBitWordsB[i * (N_words + BCO) + i];        // + i is to avoid bank conflict
+        // validate_crc() writes ceil((A_cw + nCrcBits)/32) words here. Skew the
+        // start by the path index to spread the banks, but only as far as the
+        // path's own (N_words + BCO)-word slice allows: at high rates the CRC
+        // input is nearly N_words long and an unconditional skew ran off the
+        // end of csBitWordsB (harmlessly, into cwEstBitWords, but only by
+        // accident of the shared-memory layout).
+        const int crcWords = div_round_up(static_cast<int>(A_cw) + nCrcBits, static_cast<int>(WORD_LENGTH));
+        const int crcSkew  = min(i, static_cast<int>(N_words + BCO) - crcWords);
+        auto* sharedBuf = &csBitWordsB[i * (N_words + BCO) + max(crcSkew, 0)];
 
         for (int j = tile.thread_rank(); j < N_words; j += tile.size()) {
             estBits[j] = 0;
         }
         tile.sync();
 
-        if (tile.thread_rank() == 0)
         {
             uint8x8* treeType8 = reinterpret_cast<uint8x8*>(treeTypes);
             bool8*   outBits8  = reinterpret_cast<bool8*>(scratchBuf);
 
-            for(int j = 0; j < N_cw; j += 8)
+            // Gather this path's information bits, one 8-position chunk per
+            // lane. The message-bit index of a chunk is the number of info bits
+            // before it, so instead of one lane carrying that count serially
+            // across the whole codeword, each round scans the lanes' chunk
+            // counts and adds the running base -- the same indices, computed by
+            // the whole tile. Costs one scan per round; saves a factor of
+            // tile.size() on a loop that is 8-11% of this kernel (27% at
+            // near-rate-1, where the node loop is tiny and this dominates).
+            for(int j0 = 0; j0 < N_cw; j0 += 8 * static_cast<int>(tile.size()))
             {
-                uint8x8 type8 = get_type8(0, n_cw, j, treeType8);
-                if (__popcll(type8.u64) > 0)
+                const int j    = j0 + 8 * static_cast<int>(tile.thread_rank());
+                int       cnt  = 0;
+                uint32_t  bits = 0;
+                if(j < N_cw)
                 {
-                    bool8 out8 = outBits8[(j + N_cw * i) / 8];
+                    // The chunk's info bits are compacted here rather than in a
+                    // second pass: only their message-bit *position* depends on
+                    // the scan below, not their values.
+                    const uint8x8 type8 = get_type8(0, n_cw, j, treeType8);
+                    const bool8   out8  = outBits8[(j + N_cw * i) / 8];
 #pragma unroll
                     for(int k = 0; k < 8; k++)
                     {
                         if(type8.u8[k] == 1)
                         {
-                            int wIdx      = msgBitIdx / WORD_LENGTH;
-                            int bIdx      = msgBitIdx % WORD_LENGTH;
-                            int tmpW      = out8.b8[k] << bIdx;
-                            atomicOr(estBits + wIdx, tmpW); //estBits[wIdx] = estBits[wIdx] | tmpW;
-                            msgBitIdx++;
+                            bits |= static_cast<uint32_t>(out8.b8[k] != 0) << cnt;
+                            cnt++;
                         }
                     }
                 }
+                // inclusive scan of cnt across the tile
+                int scan = cnt;
+                for(uint32_t off = 1; off < tile.size(); off <<= 1)
+                {
+                    const int o = tile.shfl_up(scan, off);
+                    if(tile.thread_rank() >= off) { scan += o; }
+                }
+                const int total = tile.shfl(scan, tile.size() - 1);
 
+                if(bits != 0)
+                {
+                    // A lane's info bits land at consecutive message-bit
+                    // positions, so the whole chunk is at most two atomics
+                    // instead of one per bit. msgBitIdx counts the info bits of
+                    // all previous rounds, the exclusive prefix (scan - cnt)
+                    // those of the lanes below this one in this round.
+                    const int      firstMsgBit = msgBitIdx + (scan - cnt);
+                    const int      wordIdx     = firstMsgBit / WORD_LENGTH;
+                    const int      bitInWord   = firstMsgBit % WORD_LENGTH;
+                    const uint64_t placed      = static_cast<uint64_t>(bits) << bitInWord;
+                    atomicOr(estBits + wordIdx, static_cast<uint32_t>(placed));
+                    if((bitInWord + cnt) > static_cast<int>(WORD_LENGTH))
+                    {
+                        // the chunk straddles a word boundary
+                        atomicOr(estBits + wordIdx + 1, static_cast<uint32_t>(placed >> WORD_LENGTH));
+                    }
+                }
+                msgBitIdx += total;
             }
+            tile.sync();
+        }
+        if (tile.thread_rank() == 0)
+        {
             // now compute CRC from info bits and compare with the last nCrcBits
             crcFlags[i] = validate_crc(nCrcBits, estBits, A_cw, sharedBuf);
         }
@@ -2786,15 +2890,24 @@ listPolarDecoderKernel(polarDecoderDynDescr_t* pDynDescr)
     // first run simple polar decoder (list size 1); the list kernel runs one
     // 32-thread block per codeword, so the SC pass uses the whole shared buffer
     __shared__ extern bool sh_buff[];
+#if POLAR_FORCE_LIST != 2
     singlePolarDecoder(pDynDescr, blockIdx.x, threadIdx.x, sh_buff);
     sync_barrier<POLAR_DECODER_BLOCK_SIZE>();
     // then check if decoding was successful
     uint8_t crcErrFlag = pDynDescr->pPolCrcErrorFlags[blockIdx.x];
+#else
+    uint8_t crcErrFlag = 1; // SC pass skipped (POLAR_FORCE_LIST=2): pure SCL
+#endif
     //  if there is CRC error, then run list polar decoder
+#if POLAR_FORCE_LIST
+    (void)crcErrFlag;
+    listPolarDecoder<TILE_SZ, LIST_SZ>(pDynDescr);
+#else
     if(crcErrFlag)
     {
         listPolarDecoder<TILE_SZ, LIST_SZ>(pDynDescr);
     }
+#endif
     // Update Detection (CRC) Status
     // ToDo currently only look at CRC of first CB. Need to use uint32_t CRC along with atomic operations. Requires API and cuPHY controller changes
     if((threadIdx.x == 0) && (pDynDescr->pCwPrmsGpu[blockIdx.x].cbIdxWithinUciSeg == 0))
@@ -2850,7 +2963,10 @@ void polarDecoder::kernelSelect(uint16_t                      nPolCws,
 
     // kernel
     void* kernelFunc;
-    if (LIST_SZ > 1) {
+    // `if constexpr`: list size 1 runs the SC kernel, so the list kernel must
+    // not be instantiated for it. Its tiles would be a full warp wide, which the
+    // node decoders' packing assumes never happens.
+    if constexpr (LIST_SZ > 1) {
         kernelFunc = reinterpret_cast<void*>(polar_decoder::listPolarDecoderKernel<tileSize, LIST_SZ>);
     } else {
         kernelFunc = reinterpret_cast<void*>(polar_decoder::polarDecoderKernel);

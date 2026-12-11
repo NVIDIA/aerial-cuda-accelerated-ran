@@ -16,6 +16,7 @@
  */
 
 #include "cuphy.h"
+#include "alignment_check.hpp"
 #include "cuphy.hpp"
 #include "cuphy_api.h" // to be removed
 #include <algorithm>
@@ -25,7 +26,6 @@
 #include "pusch_noise_intf_est.hpp"
 #include "cfo_ta_est.hpp"
 #include "channel_eq.hpp"
-#include "channel_est.hpp"
 #include "pusch_rssi.hpp"
 #include "modulation_mapper.hpp"
 #include "pdsch_dmrs.hpp"
@@ -204,59 +204,6 @@ cuphyStatus_t CUPHYWINAPI cuphySetupBfwCoefComp(cuphyBfwCoefCompHndl_t        bf
 }
 
 ////////////////////////////////////////////////////////////////////////
-// cuphyChannelEst1DTimeFrequency()
-cuphyStatus_t CUPHYWINAPI cuphyChannelEst1DTimeFrequency(cuphyTensorDescriptor_t tensorDescDst,
-                                                         void*                   dstAddr,
-                                                         cuphyTensorDescriptor_t tensorDescSymbols,
-                                                         const void*             symbolsAddr,
-                                                         cuphyTensorDescriptor_t tensorDescFreqFilters,
-                                                         const void*             freqFiltersAddr,
-                                                         cuphyTensorDescriptor_t tensorDescTimeFilters,
-                                                         const void*             timeFiltersAddr,
-                                                         cuphyTensorDescriptor_t tensorDescFreqIndices,
-                                                         const void*             freqIndicesAddr,
-                                                         cuphyTensorDescriptor_t tensorDescTimeIndices,
-                                                         const void*             timeIndicesAddr,
-                                                         cudaStream_t            strm)
-{
-    //------------------------------------------------------------------
-    // Validate inputs
-    if(!tensorDescDst ||
-       !dstAddr ||
-       !tensorDescSymbols ||
-       !symbolsAddr ||
-       !tensorDescFreqFilters ||
-       !freqFiltersAddr ||
-       !tensorDescTimeFilters ||
-       !timeFiltersAddr ||
-       !tensorDescFreqIndices ||
-       !freqIndicesAddr ||
-       !tensorDescTimeIndices ||
-       !timeIndicesAddr)
-    {
-        return CUPHY_STATUS_INVALID_ARGUMENT;
-    }
-    //------------------------------------------------------------------
-    // clang-format off
-    tensor_pair       tDst        (static_cast<const tensor_desc&>(*tensorDescDst),         dstAddr);
-    const_tensor_pair tSymbols    (static_cast<const tensor_desc&>(*tensorDescSymbols),     symbolsAddr);
-    const_tensor_pair tFreqFilters(static_cast<const tensor_desc&>(*tensorDescFreqFilters), freqFiltersAddr);
-    const_tensor_pair tTimeFilters(static_cast<const tensor_desc&>(*tensorDescTimeFilters), timeFiltersAddr);
-    const_tensor_pair tFreqIndices(static_cast<const tensor_desc&>(*tensorDescFreqIndices), freqIndicesAddr);
-    const_tensor_pair tTimeIndices(static_cast<const tensor_desc&>(*tensorDescTimeIndices), timeIndicesAddr);
-    // clang-format on
-    channel_est::mmse_1D_time_frequency(tDst,
-                                        tSymbols,
-                                        tFreqFilters,
-                                        tTimeFilters,
-                                        tFreqIndices,
-                                        tTimeIndices,
-                                        strm);
-
-    return CUPHY_STATUS_SUCCESS;
-}
-
-////////////////////////////////////////////////////////////////////////
 // cuphyPuschRxChEstGetDescrSizes()
 cuphyStatus_t CUPHYWINAPI cuphyPuschRxChEstGetDescrInfo(size_t* pStatDescrSizeBytes, size_t* pStatDescrAlignBytes, size_t* pDynDescrSizeBytes, size_t* pDynDescrAlignBytes)
 {
@@ -288,21 +235,23 @@ cuphyStatus_t CUPHYWINAPI cuphyCreateTrtEngine(cuphyTrtEngineHndl_t*     pTrtEng
     std::vector<cuphyTrtTensorPrms_t> outputTensorPrmVec = std::vector<cuphyTrtTensorPrms_t>(outputTensorPrms, outputTensorPrms + numOutputs);
 
     constexpr auto prePostEnqueuePolicy = nullptr;
-    auto *pTrtEngine = new trt_engine::trtEngine(maxBatchSize,
+    auto pTrtEngine = std::make_unique<trt_engine::trtEngine>(maxBatchSize,
                                                  inputTensorPrmVec,
                                                  outputTensorPrmVec,
                                                  prePostEnqueuePolicy,
                                                  std::make_unique<trt_engine::PrePostEnqueueTensorConversion>());
-    *pTrtEngineHndl = pTrtEngine;
 
-    cuphyStatus_t initStatus = pTrtEngine->init(modelFile);
+    const auto initStatus = pTrtEngine->init(modelFile);
     if(initStatus != CUPHY_STATUS_SUCCESS) {
         return initStatus;
     }
 
     // Run a warmup pass to get rid of the startup latency for the first pass.
-    cuphyStatus_t warmupStatus = pTrtEngine->warmup(cuStream);
+    const auto warmupStatus = pTrtEngine->warmup(cuStream);
 
+    if (warmupStatus == CUPHY_STATUS_SUCCESS) {
+        *pTrtEngineHndl = pTrtEngine.release();
+    }
     return warmupStatus;
 }
 
@@ -421,6 +370,11 @@ cuphyStatus_t CUPHYWINAPI cuphySetupPuschRxNoiseIntfEst(cuphyPuschRxNoiseIntfEst
                                                         cudaStream_t                   strm,
                                                         uint8_t                        subSlotStageIdx)
 {
+    if(!puschRxNoiseIntfEstHndl || !pDrvdUeGrpPrmsCpu || !pDrvdUeGrpPrmsGpu || !pDynDescrsCpu || !pDynDescrsGpu || !pLaunchCfgs ||
+       !cuphy::is_aligned_for<cuphyPuschRxUeGrpPrms_t>(pDrvdUeGrpPrmsCpu, pDrvdUeGrpPrmsGpu))
+    {
+        return CUPHY_STATUS_INVALID_ARGUMENT;
+    }
     pusch_noise_intf_est::puschRxNoiseIntfEst* pNoiseIntfEst = static_cast<pusch_noise_intf_est::puschRxNoiseIntfEst*>(puschRxNoiseIntfEstHndl);
     return pNoiseIntfEst->setup(pDrvdUeGrpPrmsCpu,
                                 pDrvdUeGrpPrmsGpu,
@@ -512,7 +466,8 @@ cuphyStatus_t CUPHYWINAPI cuphySetupPuschRxCfoTaEst(cuphyPuschRxCfoTaEstHndl_t  
                                                     cuphyPuschRxCfoTaEstLaunchCfgs_t* pLaunchCfgs,
                                                     cudaStream_t                      strm)
 {
-    if(!puschRxCfoTaEstHndl || !pDynDescrsCpu || !pDynDescrsGpu || !pFoCompensationBuffers || !pLaunchCfgs || (pLaunchCfgs->nCfgs > CUPHY_PUSCH_RX_CFO_EST_N_MAX_HET_CFGS))
+    if(!puschRxCfoTaEstHndl || !pDrvdUeGrpPrmsCpu || !pDrvdUeGrpPrmsGpu || !pDynDescrsCpu || !pDynDescrsGpu || !pFoCompensationBuffers || !pLaunchCfgs || (pLaunchCfgs->nCfgs > CUPHY_PUSCH_RX_CFO_EST_N_MAX_HET_CFGS) ||
+       !cuphy::is_aligned_for<cuphyPuschRxUeGrpPrms_t>(pDrvdUeGrpPrmsCpu, pDrvdUeGrpPrmsGpu))
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
@@ -639,7 +594,8 @@ cuphyStatus_t CUPHYWINAPI cuphySetupPuschRxChEqCoefCompute(cuphyPuschRxChEqHndl_
 
                                                            cudaStream_t strm)
 {
-    if(!puschRxChEqHndl || !ppDynDescrsCpu || !ppDynDescrsGpu || !pLaunchCfgs)
+    if(!puschRxChEqHndl || !pDrvdUeGrpPrmsCpu || !pDrvdUeGrpPrmsGpu || !ppDynDescrsCpu || !ppDynDescrsGpu || !pLaunchCfgs ||
+       !cuphy::is_aligned_for<cuphyPuschRxUeGrpPrms_t>(pDrvdUeGrpPrmsCpu, pDrvdUeGrpPrmsGpu))
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
@@ -676,7 +632,8 @@ cuphyStatus_t CUPHYWINAPI cuphySetupPuschRxChEqSoftDemap(cuphyPuschRxChEqHndl_t 
                                                          cuphyPuschRxChEqLaunchCfgs_t* pLaunchCfgs,
                                                          cudaStream_t                  strm)
 {
-    if(!puschRxChEqHndl || !pDynDescrsCpu || !pDynDescrsGpu || !pLaunchCfgs)
+    if(!puschRxChEqHndl || !pDrvdUeGrpPrmsCpu || !pDrvdUeGrpPrmsGpu || !pDynDescrsCpu || !pDynDescrsGpu || !pLaunchCfgs ||
+       !cuphy::is_aligned_for<cuphyPuschRxUeGrpPrms_t>(pDrvdUeGrpPrmsCpu, pDrvdUeGrpPrmsGpu))
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
@@ -716,7 +673,8 @@ cuphyStatus_t CUPHYWINAPI cuphySetupPuschRxChEqSoftDemapIdft(cuphyPuschRxChEqHnd
                                                              cuphyPuschRxChEqLaunchCfgs_t* pLaunchCfgs,
                                                              cudaStream_t                  strm)
 {
-    if(!puschRxChEqHndl || !pDynDescrsCpu || !pDynDescrsGpu || !pLaunchCfgs)
+    if(!puschRxChEqHndl || !pDrvdUeGrpPrmsCpu || !pDrvdUeGrpPrmsGpu || !pDynDescrsCpu || !pDynDescrsGpu || !pLaunchCfgs ||
+       !cuphy::is_aligned_for<cuphyPuschRxUeGrpPrms_t>(pDrvdUeGrpPrmsCpu, pDrvdUeGrpPrmsGpu))
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
@@ -754,7 +712,8 @@ cuphyStatus_t CUPHYWINAPI cuphySetupPuschRxChEqSoftDemapAfterDft(cuphyPuschRxChE
                                                                  cuphyPuschRxChEqLaunchCfgs_t* pLaunchCfgs,
                                                                  cudaStream_t                  strm)
 {
-    if(!puschRxChEqHndl || !pDynDescrsCpu || !pDynDescrsGpu || !pLaunchCfgs)
+    if(!puschRxChEqHndl || !pDrvdUeGrpPrmsCpu || !pDrvdUeGrpPrmsGpu || !pDynDescrsCpu || !pDynDescrsGpu || !pLaunchCfgs ||
+       !cuphy::is_aligned_for<cuphyPuschRxUeGrpPrms_t>(pDrvdUeGrpPrmsCpu, pDrvdUeGrpPrmsGpu))
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
@@ -827,7 +786,8 @@ cuphyStatus_t cuphySetupPuschRxRssi(cuphyPuschRxRssiHndl_t        puschRxRssiHnd
                                     cuphyPuschRxRssiLaunchCfgs_t* pLaunchCfgs,
                                     cudaStream_t                  strm)
 {
-    if(!puschRxRssiHndl || !pDynDescrsCpu || !pDynDescrsGpu || !pLaunchCfgs)
+    if(!puschRxRssiHndl || !pDrvdUeGrpPrmsCpu || !pDrvdUeGrpPrmsGpu || !pDynDescrsCpu || !pDynDescrsGpu || !pLaunchCfgs ||
+       !cuphy::is_aligned_for<cuphyPuschRxUeGrpPrms_t>(pDrvdUeGrpPrmsCpu, pDrvdUeGrpPrmsGpu))
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
@@ -861,7 +821,8 @@ cuphyStatus_t cuphySetupPuschRxRsrp(cuphyPuschRxRssiHndl_t        puschRxRssiHnd
                                     cuphyPuschRxRsrpLaunchCfgs_t* pLaunchCfgs,
                                     cudaStream_t                  strm)
 {
-    if(!puschRxRssiHndl || !pDynDescrsCpu || !pDynDescrsGpu || !pLaunchCfgs)
+    if(!puschRxRssiHndl || !pDrvdUeGrpPrmsCpu || !pDrvdUeGrpPrmsGpu || !pDynDescrsCpu || !pDynDescrsGpu || !pLaunchCfgs ||
+       !cuphy::is_aligned_for<cuphyPuschRxUeGrpPrms_t>(pDrvdUeGrpPrmsCpu, pDrvdUeGrpPrmsGpu))
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
@@ -1172,21 +1133,21 @@ cuphyStatus_t CUPHYWINAPI cuphyDestroySimplexDecoder(cuphySimplexDecoderHndl_t s
 ////////////////////////////////////////////////////////////////////////
 // cuphyPucchF0RxGetDescrInfo()
 
-cuphyStatus_t CUPHYWINAPI cuphyPucchF0RxGetDescrInfo(size_t* pDynDescrSizeBytes, size_t* pDynDescrAlignBytes)
+cuphyStatus_t CUPHYWINAPI cuphyPucchF0RxGetDescrInfo(const uint16_t nMaxGrps, size_t* const pDynDescrSizeBytes, size_t* const pDynDescrAlignBytes)
 {
     if(!pDynDescrSizeBytes || !pDynDescrAlignBytes)
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
 
-    pucchF0Rx::getDescrInfo(*pDynDescrSizeBytes, *pDynDescrAlignBytes);
+    pucchF0Rx::getDescrInfo(nMaxGrps, *pDynDescrSizeBytes, *pDynDescrAlignBytes);
     return CUPHY_STATUS_SUCCESS;
 }
 
 ////////////////////////////////////////////////////////////////////////
 // cuphyCreatePucchF0Rx()
 
-cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF0Rx(cuphyPucchF0RxHndl_t* pPucchF0RxHndl, cudaStream_t strm)
+cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF0Rx(cuphyPucchF0RxHndl_t* pPucchF0RxHndl, uint16_t nMaxGrps, cudaStream_t strm)
 {
     if(!pPucchF0RxHndl)
     {
@@ -1195,7 +1156,7 @@ cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF0Rx(cuphyPucchF0RxHndl_t* pPucchF0RxH
     *pPucchF0RxHndl = nullptr;
     try
     {
-        pucchF0Rx* pPucchF0Rx = new pucchF0Rx(strm);
+        pucchF0Rx* pPucchF0Rx = new pucchF0Rx(nMaxGrps, strm);
         *pPucchF0RxHndl       = static_cast<cuphyPucchF0RxHndl_t>(pPucchF0Rx);
     }
     catch(std::bad_alloc& eba)
@@ -1266,21 +1227,21 @@ cuphyStatus_t CUPHYWINAPI cuphyDestroyPucchF0Rx(cuphyPucchF0RxHndl_t pucchF0RxHn
 ////////////////////////////////////////////////////////////////////////
 // cuphyPucchF1RxGetDescrInfo()
 
-cuphyStatus_t CUPHYWINAPI cuphyPucchF1RxGetDescrInfo(size_t* pDynDescrSizeBytes, size_t* pDynDescrAlignBytes)
+cuphyStatus_t CUPHYWINAPI cuphyPucchF1RxGetDescrInfo(uint16_t nMaxGrps, size_t* pDynDescrSizeBytes, size_t* pDynDescrAlignBytes)
 {
     if(!pDynDescrSizeBytes || !pDynDescrAlignBytes)
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
 
-    pucchF1Rx::getDescrInfo(*pDynDescrSizeBytes, *pDynDescrAlignBytes);
+    pucchF1RxGetDescrInfo(nMaxGrps, *pDynDescrSizeBytes, *pDynDescrAlignBytes);
     return CUPHY_STATUS_SUCCESS;
 }
 
 ////////////////////////////////////////////////////////////////////////
 // cuphyCreatePucchF1Rx()
 
-cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF1Rx(cuphyPucchF1RxHndl_t* pPucchF1RxHndl, cudaStream_t strm)
+cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF1Rx(cuphyPucchF1RxHndl_t* pPucchF1RxHndl, uint16_t nMaxGrps, cudaStream_t strm)
 {
     if(!pPucchF1RxHndl)
     {
@@ -1289,7 +1250,7 @@ cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF1Rx(cuphyPucchF1RxHndl_t* pPucchF1RxH
     *pPucchF1RxHndl = nullptr;
     try
     {
-        pucchF1Rx* pPucchF1Rx = new pucchF1Rx(strm);
+        pucchF1Rx* pPucchF1Rx = new pucchF1Rx(nMaxGrps, strm);
         *pPucchF1RxHndl       = static_cast<cuphyPucchF1RxHndl_t>(pPucchF1Rx);
     }
     catch(std::bad_alloc& eba)
@@ -1325,20 +1286,18 @@ cuphyStatus_t CUPHYWINAPI cuphySetupPucchF1Rx(cuphyPucchF1RxHndl_t       pucchF1
     }
     pucchF1Rx* pPucchF1Rx = static_cast<pucchF1Rx*>(pucchF1RxHndl);
 
-    pPucchF1Rx->setup(pDataRx,
-                      pF1UcisOut,
-                      nCells,
-                      nF1Ucis,
-                      enableUlRxBf,
-                      pF1UciPrms,
-                      pCmnCellPrms,
-                      static_cast<bool>(enableCpuToGpuDescrAsyncCpy),
-                      static_cast<pucchF1RxDynDescr*>(pCpuDynDesc),
-                      pGpuDynDesc,
-                      pLaunchCfg,
-                      strm);
-
-    return CUPHY_STATUS_SUCCESS;
+    return pPucchF1Rx->setup(pDataRx,
+                             pF1UcisOut,
+                             nCells,
+                             nF1Ucis,
+                             enableUlRxBf,
+                             pF1UciPrms,
+                             pCmnCellPrms,
+                             static_cast<bool>(enableCpuToGpuDescrAsyncCpy),
+                             static_cast<pucchF1RxDynDescr*>(pCpuDynDesc),
+                             pGpuDynDesc,
+                             pLaunchCfg,
+                             strm);
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -1355,23 +1314,22 @@ cuphyStatus_t CUPHYWINAPI cuphyDestroyPucchF1Rx(cuphyPucchF1RxHndl_t pucchF1RxHn
 }
 
 ////////////////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////
 // cuphyPucchF2RxGetDescrInfo()
 
-cuphyStatus_t CUPHYWINAPI cuphyPucchF2RxGetDescrInfo(size_t* pDynDescrSizeBytes, size_t* pDynDescrAlignBytes)
+cuphyStatus_t CUPHYWINAPI cuphyPucchF2RxGetDescrInfo(uint16_t nMaxUcis, size_t* pDynDescrSizeBytes, size_t* pDynDescrAlignBytes)
 {
     if(!pDynDescrSizeBytes || !pDynDescrAlignBytes)
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
 
-    pucchF2Rx::getDescrInfo(*pDynDescrSizeBytes, *pDynDescrAlignBytes);
+    pucchF2Rx::getDescrInfo(nMaxUcis, *pDynDescrSizeBytes, *pDynDescrAlignBytes);
     return CUPHY_STATUS_SUCCESS;
 }
 ////////////////////////////////////////////////////////////////////////
 // cuphyCreatePucchF2Rx()
 
-cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF2Rx(cuphyPucchF2RxHndl_t* pPucchF2RxHndl, cudaStream_t strm)
+cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF2Rx(cuphyPucchF2RxHndl_t* pPucchF2RxHndl, uint16_t nMaxUcis, cudaStream_t strm)
 {
     if(!pPucchF2RxHndl)
     {
@@ -1380,7 +1338,7 @@ cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF2Rx(cuphyPucchF2RxHndl_t* pPucchF2RxH
     *pPucchF2RxHndl = nullptr;
     try
     {
-        pucchF2Rx* pPucchF2Rx = new pucchF2Rx(strm);
+        pucchF2Rx* pPucchF2Rx = new pucchF2Rx(nMaxUcis, strm);
         *pPucchF2RxHndl       = static_cast<cuphyPucchF2RxHndl_t>(pPucchF2Rx);
     }
     catch(std::bad_alloc& eba)
@@ -1459,24 +1417,23 @@ cuphyStatus_t CUPHYWINAPI cuphyDestroyPucchF2Rx(cuphyPucchF2RxHndl_t pucchF2RxHn
 }
 
 ////////////////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////
 // cuphyPucchF3RxGetDescrInfo()
 
-cuphyStatus_t CUPHYWINAPI cuphyPucchF3RxGetDescrInfo(size_t* pDynDescrSizeBytes, size_t* pDynDescrAlignBytes)
+cuphyStatus_t CUPHYWINAPI cuphyPucchF3RxGetDescrInfo(uint16_t nMaxUcis, size_t* pDynDescrSizeBytes, size_t* pDynDescrAlignBytes)
 {
     if(!pDynDescrSizeBytes || !pDynDescrAlignBytes)
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
 
-    pucchF3Rx::getDescrInfo(*pDynDescrSizeBytes, *pDynDescrAlignBytes);
+    pucchF3Rx::getDescrInfo(nMaxUcis, *pDynDescrSizeBytes, *pDynDescrAlignBytes);
     return CUPHY_STATUS_SUCCESS;
 }
 
 ////////////////////////////////////////////////////////////////////////
 // cuphyCreatePucchF3Rx()
 
-cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3Rx(cuphyPucchF3RxHndl_t* pPucchF3RxHndl, cudaStream_t strm)
+cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3Rx(cuphyPucchF3RxHndl_t* pPucchF3RxHndl, uint16_t nMaxUcis, cudaStream_t strm)
 {
     if(!pPucchF3RxHndl)
     {
@@ -1485,7 +1442,7 @@ cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3Rx(cuphyPucchF3RxHndl_t* pPucchF3RxH
     *pPucchF3RxHndl = nullptr;
     try
     {
-        pucchF3Rx* pPucchF3Rx = new pucchF3Rx(strm);
+        pucchF3Rx* pPucchF3Rx = new pucchF3Rx(nMaxUcis, strm);
         *pPucchF3RxHndl       = static_cast<cuphyPucchF3RxHndl_t>(pPucchF3Rx);
     }
     catch(std::bad_alloc& eba)
@@ -1526,10 +1483,34 @@ cuphyStatus_t CUPHYWINAPI cuphySetupPucchF3Rx(cuphyPucchF3RxHndl_t       pucchF3
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
+    pucchF3Rx* pPucchF3Rx = static_cast<pucchF3Rx*>(pucchF3RxHndl);
 
-    const uint16_t nF3UcisToValidate = std::min<uint16_t>(nF3Ucis, CUPHY_PUCCH_F3_MAX_UCI);
+    const uint16_t nF3UcisToValidate = std::min<uint16_t>(nF3Ucis, pPucchF3Rx->maxUcis());
     for(uint16_t uciIdx = 0; uciIdx < nF3UcisToValidate; ++uciIdx)
     {
+        const uint8_t prbSize = pF3UciPrms[uciIdx].prbSize;
+        if(prbSize == 0 || prbSize > F3_MAX_PRBS)
+        {
+            NVLOGE_FMT(NVLOG_PUCCH,
+                       AERIAL_CUPHY_EVENT,
+                       "Invalid PUCCH F3 prbSize {} for UCI {}: valid range is 1 to {}",
+                       prbSize,
+                       uciIdx,
+                       F3_MAX_PRBS);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
+
+        if(pF3UciPrms[uciIdx].cellPrmDynIdx >= nCells)
+        {
+            NVLOGE_FMT(NVLOG_PUCCH,
+                       AERIAL_CUPHY_EVENT,
+                       "Invalid PUCCH F3 cellPrmDynIdx {} for UCI {} with {} cells",
+                       pF3UciPrms[uciIdx].cellPrmDynIdx,
+                       uciIdx,
+                       nCells);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
+
         if(pF3UciPrms[uciIdx].groupHopFlag && pF3UciPrms[uciIdx].sequenceHopFlag)
         {
             NVLOGE_FMT(NVLOG_PUCCH,
@@ -1539,8 +1520,6 @@ cuphyStatus_t CUPHYWINAPI cuphySetupPucchF3Rx(cuphyPucchF3RxHndl_t       pucchF3
             return CUPHY_STATUS_INVALID_ARGUMENT;
         }
     }
-
-    pucchF3Rx* pPucchF3Rx = static_cast<pucchF3Rx*>(pucchF3RxHndl);
 
     pPucchF3Rx->setup(pDataRx,
                       pDescramLLRaddrs,
@@ -1581,21 +1560,20 @@ cuphyStatus_t CUPHYWINAPI cuphyDestroyPucchF3Rx(cuphyPucchF3RxHndl_t pucchF3RxHn
 ////////////////////////////////////////////////////////////////////////
 // cuphyPucchF3Csi2CtrlGetDescrInfo()
 
-cuphyStatus_t CUPHYWINAPI cuphyPucchF3Csi2CtrlGetDescrInfo(size_t* pDynDescrSizeBytes, size_t* pDynDescrAlignBytes)
+cuphyStatus_t CUPHYWINAPI cuphyPucchF3Csi2CtrlGetDescrInfo(uint16_t nMaxUcis, size_t* pDynDescrSizeBytes, size_t* pDynDescrAlignBytes)
 {
     if(!pDynDescrSizeBytes || !pDynDescrAlignBytes)
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
 
-    pucchF3Csi2Ctrl::getDescrInfo(*pDynDescrSizeBytes, *pDynDescrAlignBytes);
+    pucchF3Csi2Ctrl::getDescrInfo(nMaxUcis, *pDynDescrSizeBytes, *pDynDescrAlignBytes);
     return CUPHY_STATUS_SUCCESS;
 }
-
 ////////////////////////////////////////////////////////////////////////
 // cuphyCreatePucchF3Csi2Ctrl()
 
-cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3Csi2Ctrl(cuphyPucchF3Csi2CtrlHndl_t* pPucchF3Csi2CtrlHndl)
+cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3Csi2Ctrl(cuphyPucchF3Csi2CtrlHndl_t* pPucchF3Csi2CtrlHndl, uint16_t nMaxUcis)
 {
     if(!pPucchF3Csi2CtrlHndl)
     {
@@ -1604,7 +1582,7 @@ cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3Csi2Ctrl(cuphyPucchF3Csi2CtrlHndl_t*
     *pPucchF3Csi2CtrlHndl = nullptr;
     try
     {
-        pucchF3Csi2Ctrl* pPucchF3Csi2Ctrl = new pucchF3Csi2Ctrl;
+        pucchF3Csi2Ctrl* pPucchF3Csi2Ctrl = new pucchF3Csi2Ctrl(nMaxUcis);
         *pPucchF3Csi2CtrlHndl             = static_cast<cuphyPucchF3Csi2CtrlHndl_t>(pPucchF3Csi2Ctrl);
     }
     catch(std::bad_alloc& eba)
@@ -1683,23 +1661,22 @@ cuphyStatus_t CUPHYWINAPI cuphyDestroyPucchF3Csi2Ctrl(cuphyPucchF3Csi2CtrlHndl_t
     return CUPHY_STATUS_SUCCESS;
 }
 ////////////////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////
 // cuphyPucchF3SegLLRsGetDescrInfo
-cuphyStatus_t CUPHYWINAPI cuphyPucchF3SegLLRsGetDescrInfo(size_t* pDynDescrSizeBytes,
-                                                          size_t* pDynDescrAlignBytes)
+
+cuphyStatus_t CUPHYWINAPI cuphyPucchF3SegLLRsGetDescrInfo(uint16_t nMaxUcis, size_t* pDynDescrSizeBytes, size_t* pDynDescrAlignBytes)
 {
     if(!pDynDescrSizeBytes || !pDynDescrAlignBytes)
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
 
-    pucchF3SegLLRs::getDescrInfo(*pDynDescrSizeBytes, *pDynDescrAlignBytes);
+    pucchF3SegLLRs::getDescrInfo(nMaxUcis, *pDynDescrSizeBytes, *pDynDescrAlignBytes);
     return CUPHY_STATUS_SUCCESS;
 }
 
 ////////////////////////////////////////////////////////////////////////
 // cuphyCreatePucchF3SegLLRs
-cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3SegLLRs(cuphyPucchF3SegLLRsHndl_t* pPucchF3SegLLRsHndl)
+cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3SegLLRs(cuphyPucchF3SegLLRsHndl_t* pPucchF3SegLLRsHndl, uint16_t nMaxUcis)
 {
     if(!pPucchF3SegLLRsHndl)
     {
@@ -1708,7 +1685,7 @@ cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3SegLLRs(cuphyPucchF3SegLLRsHndl_t* p
     *pPucchF3SegLLRsHndl = nullptr;
     try
     {
-        pucchF3SegLLRs* pPucchF3SegLLRs = new pucchF3SegLLRs;
+        pucchF3SegLLRs* pPucchF3SegLLRs = new pucchF3SegLLRs(nMaxUcis);
         *pPucchF3SegLLRsHndl             = static_cast<cuphyPucchF3SegLLRsHndl_t>(pPucchF3SegLLRs);
     }
     catch(std::bad_alloc& eba)
@@ -1768,23 +1745,22 @@ cuphyStatus_t CUPHYWINAPI cuphyDestroyPucchF3SegLLRs(cuphyPucchF3SegLLRsHndl_t p
 }
 
 ////////////////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////
-// cuphyPucchF234UciSegGetDescrInfo
-cuphyStatus_t CUPHYWINAPI cuphyPucchF234UciSegGetDescrInfo(size_t* pDynDescrSizeBytes,
-                                                           size_t* pDynDescrAlignBytes)
+// cuphyPucchF234UciSegGetDescrInfo()
+
+cuphyStatus_t CUPHYWINAPI cuphyPucchF234UciSegGetDescrInfo(uint16_t nF2MaxUcis, uint16_t nF3MaxUcis, size_t* pDynDescrSizeBytes, size_t* pDynDescrAlignBytes)
 {
     if(!pDynDescrSizeBytes || !pDynDescrAlignBytes)
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
 
-    pucchF234UciSeg::getDescrInfo(*pDynDescrSizeBytes, *pDynDescrAlignBytes);
+    pucchF234UciSeg::getDescrInfo(nF2MaxUcis, nF3MaxUcis, *pDynDescrSizeBytes, *pDynDescrAlignBytes);
     return CUPHY_STATUS_SUCCESS;
 }
 
 ////////////////////////////////////////////////////////////////////////
 // cuphyCreatePucchF234UciSeg
-cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF234UciSeg(cuphyPucchF234UciSegHndl_t* pPucchF234UciSegHndl)
+cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF234UciSeg(cuphyPucchF234UciSegHndl_t* pPucchF234UciSegHndl, uint16_t nF2MaxUcis, uint16_t nF3MaxUcis)
 {
     if(!pPucchF234UciSegHndl)
     {
@@ -1793,7 +1769,7 @@ cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF234UciSeg(cuphyPucchF234UciSegHndl_t*
     *pPucchF234UciSegHndl = nullptr;
     try
     {
-        pucchF234UciSeg* pPucchF234UciSeg = new pucchF234UciSeg;
+        pucchF234UciSeg* pPucchF234UciSeg = new pucchF234UciSeg(nF2MaxUcis, nF3MaxUcis);
         *pPucchF234UciSegHndl             = static_cast<cuphyPucchF234UciSegHndl_t>(pPucchF234UciSeg);
     }
     catch(std::bad_alloc& eba)
@@ -1987,6 +1963,11 @@ cuphyStatus_t CUPHYWINAPI cuphySetEmptyKernelNodeParams(CUDA_KERNEL_NODE_PARAMS*
 cuphyStatus_t CUPHYWINAPI cuphySetDelayKernelNodeParams(CUDA_KERNEL_NODE_PARAMS* pNodeParams, void** pKernelParams)
 {
     return internalCuphySetDelayKernelNodeParams(pNodeParams, pKernelParams);
+}
+
+cuphyStatus_t CUPHYWINAPI cuphySetCopyPacingDelayKernelNodeParams(CUDA_KERNEL_NODE_PARAMS* pNodeParams, void** pKernelParams)
+{
+    return internalCuphySetCopyPacingDelayKernelNodeParams(pNodeParams, pKernelParams);
 }
 
 void CUPHYWINAPI cuphySetD2HMemcpyNodeParams(CUDA_MEMCPY3D *memcpyParams, void* src_d, void* dst_h, size_t size_in_bytes) {
@@ -2479,7 +2460,8 @@ cuphyStatus_t CUPHYWINAPI cuphySetupUciOnPuschSegLLRs1(cuphyUciOnPuschSegLLRs1Hn
                                                        cuphyUciOnPuschSegLLRs1LaunchCfg_t* pLaunchCfg,
                                                        cudaStream_t                        strm)
 {
-    if(!uciOnPuschSegLLRs1Hndl || !pUciUserIdxs || !pTbPrmsCpu || !pTbPrmsGpu || !pTensorPrmsEqOutLLRs || !pNumPrbs || !pDataSymIdxs || !pDmrsSymIdxs || !pCpuDynDesc || !pGpuDynDesc || !pLaunchCfg)
+    if(!uciOnPuschSegLLRs1Hndl || !pUciUserIdxs || !pTbPrmsCpu || !pTbPrmsGpu || !pTensorPrmsEqOutLLRs || !pNumPrbs || !pDataSymIdxs || !pDmrsSymIdxs || !pCpuDynDesc || !pGpuDynDesc || !pLaunchCfg ||
+       !cuphy::is_aligned_for<PerTbParams>(pTbPrmsCpu, pTbPrmsGpu))
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
@@ -2685,7 +2667,9 @@ cuphyStatus_t CUPHYWINAPI cuphySetupUciOnPuschSegLLRs2(cuphyUciOnPuschSegLLRs2Hn
                                                        cuphyUciOnPuschSegLLRs2LaunchCfg_t* pLaunchCfg,
                                                        cudaStream_t                        strm)
 {
-    if(!uciOnPuschSegLLRs2Hndl || !pCsi2UeIdxs || !pTbPrmsCpu || !pTbPrmsGpu || !pTensorPrmsEqOutLLRs || !pCpuDynDesc || !pGpuDynDesc || !pLaunchCfg)
+    if(!uciOnPuschSegLLRs2Hndl || !pCsi2UeIdxs || !pTbPrmsCpu || !pTbPrmsGpu || !pUeGrpPrmsCpu || !pUeGrpPrmsGpu || !pTensorPrmsEqOutLLRs || !pCpuDynDesc || !pGpuDynDesc || !pLaunchCfg ||
+       !cuphy::is_aligned_for<cuphyPuschRxUeGrpPrms_t>(pUeGrpPrmsCpu, pUeGrpPrmsGpu) ||
+       !cuphy::is_aligned_for<PerTbParams>(pTbPrmsCpu, pTbPrmsGpu))
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
@@ -2693,7 +2677,7 @@ cuphyStatus_t CUPHYWINAPI cuphySetupUciOnPuschSegLLRs2(cuphyUciOnPuschSegLLRs2Hn
     // call c++ setup function
     uciOnPuschSegLLRs2* pUciOnPuschSegLLRs2 = static_cast<uciOnPuschSegLLRs2*>(uciOnPuschSegLLRs2Hndl);
 
-    pUciOnPuschSegLLRs2->setup(nCsi2Ues,
+    return pUciOnPuschSegLLRs2->setup(nCsi2Ues,
                                pCsi2UeIdxs,
                                pTbPrmsCpu,
                                pTbPrmsGpu,
@@ -2706,8 +2690,6 @@ cuphyStatus_t CUPHYWINAPI cuphySetupUciOnPuschSegLLRs2(cuphyUciOnPuschSegLLRs2Hn
                                enableCpuToGpuDescrAsyncCpy,
                                pLaunchCfg,
                                strm);
-
-    return CUPHY_STATUS_SUCCESS;
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -2783,7 +2765,9 @@ cuphyStatus_t CUPHYWINAPI cuphySetupUciOnPuschSegLLRs0(cuphyUciOnPuschSegLLRs0Hn
                                                        cuphyUciOnPuschSegLLRs0LaunchCfg_t* pLaunchCfg,
                                                        cudaStream_t                        strm)
 {
-    if(!uciOnPuschSegLLRs0Hndl || !pUciUeIdxs || !pTbPrmsCpu || !pTbPrmsGpu || !pTensorPrmsEqOutLLRs || !pUeGrpPrmsCpu || !pUeGrpPrmsGpu || !pCpuDynDesc || !pGpuDynDesc || !pLaunchCfg)
+    if(!uciOnPuschSegLLRs0Hndl || !pUciUeIdxs || !pTbPrmsCpu || !pTbPrmsGpu || !pTensorPrmsEqOutLLRs || !pUeGrpPrmsCpu || !pUeGrpPrmsGpu || !pCpuDynDesc || !pGpuDynDesc || !pLaunchCfg ||
+       !cuphy::is_aligned_for<cuphyPuschRxUeGrpPrms_t>(pUeGrpPrmsCpu, pUeGrpPrmsGpu) ||
+       !cuphy::is_aligned_for<PerTbParams>(pTbPrmsCpu, pTbPrmsGpu))
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
@@ -2791,7 +2775,7 @@ cuphyStatus_t CUPHYWINAPI cuphySetupUciOnPuschSegLLRs0(cuphyUciOnPuschSegLLRs0Hn
     // call c++ setup function
     uciOnPuschSegLLRs0* pUciOnPuschSegLLRs0 = static_cast<uciOnPuschSegLLRs0*>(uciOnPuschSegLLRs0Hndl);
 
-    pUciOnPuschSegLLRs0->setup(nUciUes,
+    return pUciOnPuschSegLLRs0->setup(nUciUes,
                                pUciUeIdxs,
                                pTbPrmsCpu,
                                pTbPrmsGpu,
@@ -2805,8 +2789,6 @@ cuphyStatus_t CUPHYWINAPI cuphySetupUciOnPuschSegLLRs0(cuphyUciOnPuschSegLLRs0Hn
                                enableCpuToGpuDescrAsyncCpy,
                                pLaunchCfg,
                                strm);
-
-    return CUPHY_STATUS_SUCCESS;
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -2888,7 +2870,10 @@ cuphyStatus_t CUPHYWINAPI cuphySetupUciOnPuschCsi2Ctrl(cuphyUciOnPuschCsi2CtrlHn
                                                        cuphyUciOnPuschCsi2CtrlLaunchCfg_t* pLaunchCfg,
                                                        cudaStream_t                        strm)
 {
-    if(!uciOnPuschCsi2CtrlHndl || !pCsi2UeIdxsCpu || !pTbPrmsCpu || !pTbPrmsGpu || !pUeGrpPrmsCpu || !pCellStatPrmsGpu || !pUciOnPuschOutOffsetsCpu || !pUciPayloadsGpu || !pNumCsi2BitsGpu || !pCsi2PolarSegPrmsGpu)
+    if(!uciOnPuschCsi2CtrlHndl || !pCsi2UeIdxsCpu || !pTbPrmsCpu || !pTbPrmsGpu || !pUeGrpPrmsCpu || !pCellStatPrmsGpu || !pUciOnPuschOutOffsetsCpu || !pUciPayloadsGpu || !pNumCsi2BitsGpu || !pCsi2PolarSegPrmsGpu ||
+       !pCsi2PolarCwPrmsGpu || !pCsi2RmCwPrmsGpu || !pCsi2SpxCwPrmsGpu || !pCpuDynDesc || !pGpuDynDesc || !pLaunchCfg ||
+       !cuphy::is_aligned_for<cuphyPuschRxUeGrpPrms_t>(pUeGrpPrmsCpu) ||
+       !cuphy::is_aligned_for<PerTbParams>(pTbPrmsCpu, pTbPrmsGpu))
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
@@ -2896,7 +2881,7 @@ cuphyStatus_t CUPHYWINAPI cuphySetupUciOnPuschCsi2Ctrl(cuphyUciOnPuschCsi2CtrlHn
     // call c++ setup function
     uciOnPuschCsi2Ctrl* pUciOnPuschCsi2Ctrl = static_cast<uciOnPuschCsi2Ctrl*>(uciOnPuschCsi2CtrlHndl);
 
-    pUciOnPuschCsi2Ctrl->setup(nCsi2Ues,
+    return pUciOnPuschCsi2Ctrl->setup(nCsi2Ues,
                                pCsi2UeIdxsCpu,
                                pTbPrmsCpu,
                                pTbPrmsGpu,
@@ -2917,7 +2902,6 @@ cuphyStatus_t CUPHYWINAPI cuphySetupUciOnPuschCsi2Ctrl(cuphyUciOnPuschCsi2CtrlHn
                                pLaunchCfg,
                                strm);
 
-    return CUPHY_STATUS_SUCCESS;
 }
 
 ////////////////////////////////////////////////////////////////////////

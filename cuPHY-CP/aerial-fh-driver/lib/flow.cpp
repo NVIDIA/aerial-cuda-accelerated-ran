@@ -24,6 +24,14 @@
 #include "memreg.hpp"
 #include "ti_generic.hpp"
 
+#include <memory>
+
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+#include "doca_flow_obj.hpp"
+#include "doca_rx_flow_rule.hpp"
+#include <cstring>
+#endif
+
 #define TAG "FH.FLOW"
 #define TAG_STARTUP_TIMES (NVLOG_TAG_BASE_CUPHY_CONTROLLER + 5) // "CTL.STARTUP_TIMES"
 
@@ -361,38 +369,51 @@ void Flow::setup_packet_header_gpu()
     aggr_pkt_hdr_gpu_ = (uint8_t*)(get_nic()->get_flow_comm_buf()->gpu_pkt_addr);
 
     TI_GENERIC_ADD("allocate_memory");
-    uint8_t * pkt_hdr_cpu = (uint8_t *) allocate_memory(kMaxPktsFlow * packet_size_rnd_local, pageSizeAlign);
+    // get_nxt_flow_idx() can throw ENOMEM before the H2D copy, and Flow::update()
+    // re-enters this path on OAM remaps. Own the hugepage buffer so every exit
+    // frees it (including that throw) instead of leaking one allocation per attempt.
+    const auto free_pkt_hdr = [](uint8_t* p) {
+        if(p != nullptr)
+        {
+            free_memory(p);
+        }
+    };
+    std::unique_ptr<uint8_t, decltype(free_pkt_hdr)> pkt_hdr_cpu(
+        static_cast<uint8_t*>(allocate_memory(kMaxPktsFlow * packet_size_rnd_local, pageSizeAlign)),
+        free_pkt_hdr);
+    uint8_t* const pkt_hdr_cpu_ptr = pkt_hdr_cpu.get();
     TI_GENERIC_ADD("get_packet_header_template");
     PacketHeaderTemplate pkt_hdr_template = get_packet_header_template();
     TI_GENERIC_ADD("packet set loop");
     for (int idx = 0; idx < kMaxPktsFlow; idx++) {
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.eth_hdr.src_addr.addr_bytes[0] = pkt_hdr_template.eth.src_addr.addr_bytes[0];
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.eth_hdr.src_addr.addr_bytes[1] = pkt_hdr_template.eth.src_addr.addr_bytes[1];
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.eth_hdr.src_addr.addr_bytes[2] = pkt_hdr_template.eth.src_addr.addr_bytes[2];
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.eth_hdr.src_addr.addr_bytes[3] = pkt_hdr_template.eth.src_addr.addr_bytes[3];
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.eth_hdr.src_addr.addr_bytes[4] = pkt_hdr_template.eth.src_addr.addr_bytes[4];
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.eth_hdr.src_addr.addr_bytes[5] = pkt_hdr_template.eth.src_addr.addr_bytes[5];
+        auto* hdr = reinterpret_cast<oran_umsg_hdrs*>(&pkt_hdr_cpu_ptr[idx * packet_size_rnd_local]);
+        hdr->ethvlan.eth_hdr.src_addr.addr_bytes[0] = pkt_hdr_template.eth.src_addr.addr_bytes[0];
+        hdr->ethvlan.eth_hdr.src_addr.addr_bytes[1] = pkt_hdr_template.eth.src_addr.addr_bytes[1];
+        hdr->ethvlan.eth_hdr.src_addr.addr_bytes[2] = pkt_hdr_template.eth.src_addr.addr_bytes[2];
+        hdr->ethvlan.eth_hdr.src_addr.addr_bytes[3] = pkt_hdr_template.eth.src_addr.addr_bytes[3];
+        hdr->ethvlan.eth_hdr.src_addr.addr_bytes[4] = pkt_hdr_template.eth.src_addr.addr_bytes[4];
+        hdr->ethvlan.eth_hdr.src_addr.addr_bytes[5] = pkt_hdr_template.eth.src_addr.addr_bytes[5];
 
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.eth_hdr.dst_addr.addr_bytes[0] = pkt_hdr_template.eth.dst_addr.addr_bytes[0];
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.eth_hdr.dst_addr.addr_bytes[1] = pkt_hdr_template.eth.dst_addr.addr_bytes[1];
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.eth_hdr.dst_addr.addr_bytes[2] = pkt_hdr_template.eth.dst_addr.addr_bytes[2];
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.eth_hdr.dst_addr.addr_bytes[3] = pkt_hdr_template.eth.dst_addr.addr_bytes[3];
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.eth_hdr.dst_addr.addr_bytes[4] = pkt_hdr_template.eth.dst_addr.addr_bytes[4];
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.eth_hdr.dst_addr.addr_bytes[5] = pkt_hdr_template.eth.dst_addr.addr_bytes[5];
+        hdr->ethvlan.eth_hdr.dst_addr.addr_bytes[0] = pkt_hdr_template.eth.dst_addr.addr_bytes[0];
+        hdr->ethvlan.eth_hdr.dst_addr.addr_bytes[1] = pkt_hdr_template.eth.dst_addr.addr_bytes[1];
+        hdr->ethvlan.eth_hdr.dst_addr.addr_bytes[2] = pkt_hdr_template.eth.dst_addr.addr_bytes[2];
+        hdr->ethvlan.eth_hdr.dst_addr.addr_bytes[3] = pkt_hdr_template.eth.dst_addr.addr_bytes[3];
+        hdr->ethvlan.eth_hdr.dst_addr.addr_bytes[4] = pkt_hdr_template.eth.dst_addr.addr_bytes[4];
+        hdr->ethvlan.eth_hdr.dst_addr.addr_bytes[5] = pkt_hdr_template.eth.dst_addr.addr_bytes[5];
 
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.eth_hdr.ether_type = pkt_hdr_template.eth.ether_type;
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.eth_hdr.ether_type = pkt_hdr_template.eth.ether_type;
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.vlan_hdr.vlan_tci = pkt_hdr_template.vlan.vlan_tci;
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ethvlan.vlan_hdr.eth_proto = pkt_hdr_template.vlan.eth_proto;
+        hdr->ethvlan.eth_hdr.ether_type = pkt_hdr_template.eth.ether_type;
+        hdr->ethvlan.eth_hdr.ether_type = pkt_hdr_template.eth.ether_type;
+        hdr->ethvlan.vlan_hdr.vlan_tci = pkt_hdr_template.vlan.vlan_tci;
+        hdr->ethvlan.vlan_hdr.eth_proto = pkt_hdr_template.vlan.eth_proto;
 
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->ecpri = pkt_hdr_template.ecpri;
+        hdr->ecpri = pkt_hdr_template.ecpri;
 
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->iq_hdr.dataDirection = DIRECTION_DOWNLINK;
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->iq_hdr.payloadVersion = ORAN_DEF_PAYLOAD_VERSION;
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->iq_hdr.filterIndex = 0;
+        hdr->iq_hdr.dataDirection = DIRECTION_DOWNLINK;
+        hdr->iq_hdr.payloadVersion = ORAN_DEF_PAYLOAD_VERSION;
+        hdr->iq_hdr.filterIndex = 0;
 
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->sec_hdr.rb = 0;
-        ((struct oran_umsg_hdrs*)(&pkt_hdr_cpu[idx * packet_size_rnd_local]))->sec_hdr.symInc = 0;
+        hdr->sec_hdr.rb = 0;
+        hdr->sec_hdr.symInc = 0;
     }
 
     if (flow_number == -1) {
@@ -421,17 +442,17 @@ void Flow::setup_packet_header_gpu()
         CUstream setup_stream = peer_->get_setup_stream();
         if(setup_stream != nullptr)
         {
-            CUDA_DRIVER_CHECK_NON_FATAL(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(pkt_hdr_gpu_), pkt_hdr_cpu, kMaxPktsFlow * packet_size_rnd_local, setup_stream));
+            CUDA_DRIVER_CHECK_NON_FATAL(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(pkt_hdr_gpu_), pkt_hdr_cpu.get(), kMaxPktsFlow * packet_size_rnd_local, setup_stream));
             // Host template must stay live until the async copy completes.
             CUDA_DRIVER_CHECK_NON_FATAL(cuStreamSynchronize(setup_stream));
         }
         else
         {
-            CUDA_DRIVER_CHECK_NON_FATAL(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(pkt_hdr_gpu_), pkt_hdr_cpu, kMaxPktsFlow * packet_size_rnd_local));
+            CUDA_DRIVER_CHECK_NON_FATAL(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(pkt_hdr_gpu_), pkt_hdr_cpu.get(), kMaxPktsFlow * packet_size_rnd_local));
         }
     }
     TI_GENERIC_ADD("free_memory");
-    free_memory(pkt_hdr_cpu);
+    pkt_hdr_cpu.reset();
 
     TI_GENERIC_ADD("log print");
     NVLOGI_FMT(TAG, "Registering total packets {} packet_size_rnd {} packet_size_rnd_local {} pkts_per_flow {} page size {} flow num {} aggr_ptr {} flow_ptr {}",
@@ -549,6 +570,61 @@ void Flow::create_rx_rules()
 
 void Flow::create_rx_rule()
 {
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+    auto  nic       = peer_->get_nic();
+    auto  port_id   = nic->get_port_id();
+    auto* ddev      = nic->get_doca_dev();
+    auto  name      = nic->get_name();
+    auto& peer_info = peer_->get_info();
+
+    if(unlikely(rxq_ == nullptr))
+    {
+        THROW_FH(EINVAL, StringBuilder() << "Calling create_rx_rule() but no RXQ assigned to Flow with eAxC=" << info_.eAxC);
+    }
+
+    DocaFlowMatchSpec spec{};
+    spec.match_dst_mac = true;
+    spec.match_src_mac = true;
+    std::memcpy(spec.dst_mac, peer_info.src_mac_addr.bytes, 6);
+    std::memcpy(spec.src_mac, peer_info.dst_mac_addr.bytes, 6);
+    spec.outer_ethertype = RTE_ETHER_TYPE_VLAN;
+    spec.has_vlan        = true;
+    spec.vlan_tci        = info_.vlan_tag.tci;
+    spec.match_ecpri     = true;
+    spec.ecpri_msg_type  = info_.type == FlowType::UPLANE ? RTE_ECPRI_MSG_TYPE_IQ_DATA
+                                                          : RTE_ECPRI_MSG_TYPE_RTC_CTRL;
+    spec.ecpri_pc_id     = info_.eAxC;
+
+    NVLOGI_FMT(TAG, "Setting up DOCA flow rule for {} Flow {} of NIC {}: "\
+                "[Destination MAC: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}] "\
+                "[Source MAC: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}] "\
+                "[Outer Ethertype: 0x{:04x}] [VLAN Tci: 0x{:04x}] "\
+                "[eCPRI Message Type: 0x{:02x}] [eCPRI eAxC ID: 0x{:04x}]",
+                flow_type_.c_str(), info_.eAxC, name,
+                spec.dst_mac[0],spec.dst_mac[1],spec.dst_mac[2],
+                spec.dst_mac[3],spec.dst_mac[4],spec.dst_mac[5],
+                spec.src_mac[0],spec.src_mac[1],spec.src_mac[2],
+                spec.src_mac[3],spec.src_mac[4],spec.src_mac[5],
+                spec.outer_ethertype, spec.vlan_tci,
+                spec.ecpri_msg_type, spec.ecpri_pc_id);
+
+    DocaFlowFwdSpec fwd{};
+    fwd.action    = DocaFlowAction::FORWARD_TO_QUEUE;
+    fwd.queue_idx = rxq_->get_doca_flow_queue_id();
+
+    try
+    {
+        auto rule = doca_flow_obj_create_rule(
+            port_id, ddev, spec, fwd,
+            StringBuilder() << "fh_flow_" << flow_type_ << "_eaxc" << info_.eAxC);
+        rx_flow_rules_.emplace_back(std::make_unique<DocaRxFlowRule>(std::move(rule)));
+    }
+    catch(const std::exception& e)
+    {
+        THROW_FH(EINVAL, StringBuilder() << "Failed to create DOCA flow rule for " << flow_type_
+                                         << " Flow " << info_.eAxC << " on NIC " << name << ": " << e.what());
+    }
+#else  // !AERIAL_FH_USE_DOCA_FLOW
     auto  nic       = peer_->get_nic();
     auto  port_id   = nic->get_port_id();
     auto  name      = nic->get_name();
@@ -643,10 +719,59 @@ void Flow::create_rx_rule()
     {
         THROW_FH(EINVAL, StringBuilder() << "Failed to create flow rule for " << flow_type_ << " Flow " << info_.eAxC << " on NIC " << name << ": " << err.message);
     }
+#endif // AERIAL_FH_USE_DOCA_FLOW
 }
 
 void Flow::create_rx_rule_for_uplane()
 {
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+    auto  nic       = peer_->get_nic();
+    auto  port_id   = nic->get_port_id();
+    auto* ddev      = nic->get_doca_dev();
+    auto  name      = nic->get_name();
+    auto& peer_info = peer_->get_info();
+
+    DocaFlowMatchSpec spec{};
+    spec.match_dst_mac = true;
+    spec.match_src_mac = true;
+    std::memcpy(spec.dst_mac, peer_info.src_mac_addr.bytes, 6);
+    std::memcpy(spec.src_mac, peer_info.dst_mac_addr.bytes, 6);
+    spec.outer_ethertype = RTE_ETHER_TYPE_VLAN;
+    spec.has_vlan        = true;
+    spec.vlan_tci        = info_.vlan_tag.tci;
+    spec.match_ecpri     = true;
+    spec.ecpri_msg_type  = RTE_ECPRI_MSG_TYPE_IQ_DATA;
+    spec.ecpri_pc_id     = info_.eAxC;
+
+    NVLOGI_FMT(TAG, "Setting up U-plane RX DOCA Flow rule for {} Flow {} of NIC {}: "\
+                "[Destination MAC: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}] "\
+                "[Source MAC: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}] "\
+                "[Outer Ethertype: 0x{:04x}] [VLAN Tci: 0x{:04x}] "\
+                "[eCPRI Message Type: 0x{:02x}]",
+                flow_type_.c_str(), info_.eAxC, name,
+                spec.dst_mac[0],spec.dst_mac[1],spec.dst_mac[2],
+                spec.dst_mac[3],spec.dst_mac[4],spec.dst_mac[5],
+                spec.src_mac[0],spec.src_mac[1],spec.src_mac[2],
+                spec.src_mac[3],spec.src_mac[4],spec.src_mac[5],
+                spec.outer_ethertype, spec.vlan_tci, spec.ecpri_msg_type);
+
+    DocaFlowFwdSpec fwd{};
+    fwd.action    = DocaFlowAction::FORWARD_TO_QUEUE;
+    fwd.queue_idx = rxq_->get_doca_flow_queue_id();
+
+    try
+    {
+        auto rule = doca_flow_obj_create_rule(
+            port_id, ddev, spec, fwd,
+            StringBuilder() << "fh_flow_up_" << flow_type_ << "_eaxc" << info_.eAxC);
+        rx_flow_rules_.emplace_back(std::make_unique<DocaRxFlowRule>(std::move(rule)));
+    }
+    catch(const std::exception& e)
+    {
+        THROW_FH(EINVAL, StringBuilder() << "Failed to create U-plane DOCA flow rule for " << flow_type_
+                                         << " Flow " << info_.eAxC << " on NIC " << name << ": " << e.what());
+    }
+#else  // !AERIAL_FH_USE_DOCA_FLOW
     auto  nic       = peer_->get_nic();
     auto  port_id   = nic->get_port_id();
     auto  name      = nic->get_name();
@@ -739,10 +864,61 @@ void Flow::create_rx_rule_for_uplane()
     }
 
     rx_flow_rules_.emplace_back(new RxFlowRule(port_id, flow));
+#endif // AERIAL_FH_USE_DOCA_FLOW
 }
 
 void Flow::create_rx_rule_with_cpu_mirroring()
 {
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+    auto  nic       = peer_->get_nic();
+    auto  rxq_pcap  = nic->get_pcap_rxq();
+    auto  port_id   = nic->get_port_id();
+    auto* ddev      = nic->get_doca_dev();
+    auto  name      = nic->get_name();
+    auto& peer_info = peer_->get_info();
+
+    DocaFlowMatchSpec spec{};
+    spec.match_dst_mac = true;
+    spec.match_src_mac = true;
+    std::memcpy(spec.dst_mac, peer_info.src_mac_addr.bytes, 6);
+    std::memcpy(spec.src_mac, peer_info.dst_mac_addr.bytes, 6);
+    spec.outer_ethertype = RTE_ETHER_TYPE_VLAN;
+    spec.has_vlan        = true;
+    spec.vlan_tci        = info_.vlan_tag.tci;
+    spec.match_ecpri     = true;
+    spec.ecpri_msg_type  = info_.type == FlowType::UPLANE ? RTE_ECPRI_MSG_TYPE_IQ_DATA
+                                                          : RTE_ECPRI_MSG_TYPE_RTC_CTRL;
+    spec.ecpri_pc_id     = info_.eAxC;
+
+    NVLOGD_FMT(TAG, "Setting up RX DOCA Flow rule with pdump support for {} Flow {} of NIC {}: "\
+            "[Destination MAC: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}] "\
+            "[Source MAC: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}] "\
+            "[Outer Ethertype: 0x{:04x}] [VLAN Tci: 0x{:04x}] [eCPRI Message Type: 0x{:02x}]",
+                flow_type_.c_str(), info_.eAxC, name,
+                spec.dst_mac[0], spec.dst_mac[1], spec.dst_mac[2],
+                spec.dst_mac[3], spec.dst_mac[4], spec.dst_mac[5],
+                spec.src_mac[0], spec.src_mac[1], spec.src_mac[2],
+                spec.src_mac[3], spec.src_mac[4], spec.src_mac[5],
+                spec.outer_ethertype, spec.vlan_tci, spec.ecpri_msg_type);
+
+    DocaFlowFwdSpec fwd{};
+    fwd.action           = DocaFlowAction::MIRROR_AND_FORWARD;
+    fwd.queue_idx        = rxq_->get_doca_flow_queue_id();
+    fwd.mirror_queue_idx = rxq_pcap->get_doca_flow_queue_id();
+
+    try
+    {
+        auto rule = doca_flow_obj_create_rule(
+            port_id, ddev, spec, fwd,
+            StringBuilder() << "fh_flow_pdump_" << flow_type_ << "_eaxc" << info_.eAxC);
+        rx_flow_rules_.emplace_back(std::make_unique<DocaRxFlowRule>(std::move(rule)));
+    }
+    catch(const std::exception& e)
+    {
+        THROW_FH(EINVAL, StringBuilder() << "Failed to create mirroring DOCA flow rule for " << flow_type_
+                                         << " Flow " << info_.eAxC << " on NIC " << name << ": " << e.what());
+    }
+#else  // !AERIAL_FH_USE_DOCA_FLOW
     auto  nic       = peer_->get_nic();
     auto  rxq_pcap  = nic->get_pcap_rxq();
     auto  port_id   = nic->get_port_id();
@@ -870,6 +1046,7 @@ void Flow::create_rx_rule_with_cpu_mirroring()
 
         rx_flow_rules_.emplace_back(new RxFlowRule(port_id, flow));
     }
+#endif // AERIAL_FH_USE_DOCA_FLOW
 }
 
 uint8_t SequenceIdGenerator::next()

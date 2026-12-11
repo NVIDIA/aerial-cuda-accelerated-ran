@@ -19,6 +19,7 @@ add_dependencies(testDescrambling CRCLUTGEN)
 target_link_libraries(testDescrambling cuphy)
 target_link_libraries(testDescrambling gtest gtest_main)
 add_test(NAME testDescrambling COMMAND testDescrambling)
+cuphy_label_gpu_tests(testDescrambling)
 
 add_custom_target(testDescramblingFull
     COMMAND testDescrambling --gtest_also_run_disabled_tests
@@ -27,5 +28,6 @@ add_custom_target(testDescramblingFull
 option(CUPHY_ENABLE_FULL_TESTS "Enable exhaustive descrambling ctest tier" OFF)
 if(CUPHY_ENABLE_FULL_TESTS)
     add_test(NAME testDescramblingFull COMMAND testDescrambling --gtest_also_run_disabled_tests)
-    set_tests_properties(testDescramblingFull PROPERTIES LABELS "full")
+    set_tests_properties(testDescramblingFull PROPERTIES LABELS full)
+    cuphy_label_gpu_tests(testDescramblingFull)
 endif()

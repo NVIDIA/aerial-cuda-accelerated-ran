@@ -13,7 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-find_package(gsl-lite REQUIRED)
+set(AERIAL_COMMON_VERSION "0.2.0"
+    CACHE STRING "aerial_common / oran library version")
+
+option(ACAR_BUILD_ORAN_TESTS
+    "Build cuPHY-CP/oran unit tests" OFF)
+
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 add_library(aerial_common INTERFACE)
 add_library(aerial::common ALIAS aerial_common)
@@ -22,6 +28,8 @@ target_include_directories(aerial_common INTERFACE
     $<INSTALL_INTERFACE:include>)
 target_link_system_libraries(aerial_common INTERFACE gsl-lite::gsl-lite)
 target_compile_definitions(aerial_common INTERFACE gsl_CONFIG_CONTRACT_VIOLATION_THROWS)
+
+add_subdirectory(containers)
 
 if(ENABLE_TESTS)
     add_subdirectory(tests)

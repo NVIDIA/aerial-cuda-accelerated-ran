@@ -27,9 +27,27 @@
 #include "nvlog_fmt.hpp"
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <mutex>
 
 #define ENABLE_RX_TS_LOGGING
+
+namespace {
+
+/// True when NVLOGI_FMT(Tag, ...) would emit. Values computed only for a log line (CUDA event
+/// queries in particular) are skipped when it is off.
+template <int Tag>
+bool nvlogInfoEnabled()
+{
+#ifdef NVIPC_FMTLOG_ENABLE
+    constexpr int component_idx = nvlog_get_component_id(Tag);
+    return fmtlog::INF >= g_nvlog_component_levels[component_idx];
+#else
+    return false;
+#endif
+}
+
+} // namespace
 
 SlotMapUl::SlotMapUl(phydriver_handle _pdh, uint64_t _id) :
     pdh(_pdh),
@@ -52,6 +70,8 @@ SlotMapUl::SlotMapUl(phydriver_handle _pdh, uint64_t _id) :
     aggr_ulbuf_st1.reserve(UL_MAX_CELLS_PER_SLOT);
     aggr_ulbuf_st2.reserve(UL_MAX_CELLS_PER_SLOT);
     aggr_ulbuf_st3.reserve(UL_MAX_CELLS_PER_SLOT * PRACH_MAX_OCCASIONS);
+    aggr_ulbuf_tx_ulpia.reserve(UL_MAX_CELLS_PER_SLOT);
+    aggr_ulbuf_reeinv.reserve(UL_MAX_CELLS_PER_SLOT);
     aggr_ulbuf_pcap_capture.reserve(UL_MAX_CELLS_PER_SLOT);
     aggr_ulbuf_pcap_capture_ts.reserve(UL_MAX_CELLS_PER_SLOT);
 
@@ -59,13 +79,14 @@ SlotMapUl::SlotMapUl(phydriver_handle _pdh, uint64_t _id) :
     {
         aggr_slot_info[i]=nullptr;
     }
+    aggr_src_to_ord.fill(-1);
 
     cleanupTimes();
     task_current_number     = 0;
     atom_active             = false;
     run_order_done          = false;
-    early_uci_task_done     = false;
     ulbfw_task_done         = false;
+    ulpia_ul1_channel_end   = false;
     atom_num_cells          = 0;
     atom_ul_channel_end_threads=0;
     atom_ul_end_threads     = 0;
@@ -93,9 +114,65 @@ int SlotMapUl::reserve()
     if(atom_active.load() == true)
         return -1;
 
-    atom_active = true;
+    // An error path (timeout, abort, failed enqueue) can let a late signal land after
+    // release(). Only such a map is tainted; normal flow does one relaxed load here.
+    const t_ns::rep tainted_at_ns = atom_tainted_at_ns.load(std::memory_order_relaxed);
+    if(tainted_at_ns != 0) [[unlikely]]
+    {
+        // Quarantine: a task late from that error may still signal this map. The pool
+        // moves on to the next map.
+        if(Time::nowNs().count() - tainted_at_ns < kTaintQuarantineNs)
+        {
+            return -1;
+        }
+        NVLOGW_FMT(TAG, "reserve: UL Map {} tainted by an error path (ulc={} slot_end={} task={}); counters cleared",
+                   getId(), atom_ulc_tasks_complete.load(), atom_ul_end_threads.load(), task_current_number.load());
+        // Every per-slot completion signal release() clears: a late one would satisfy this slot's wait.
+        atom_ulc_tasks_complete     = 0;
+        atom_ul_end_threads         = 0;
+        atom_ul_channel_end_threads = 0;
+        task_current_number         = 0;
+        run_order_done              = false;
+        ulbfw_task_done             = false;
+        ulpia_ul1_channel_end       = false;
+        atom_ul_cplane_info_for_uplane_rdy_count.store(0);
+        atom_tainted_at_ns.store(0, std::memory_order_relaxed);
+    }
 
+    // Drop a summary published after the previous release(). An idle map can
+    // otherwise keep that SFN/slot until the 1024-frame wrap.
+    ul_order_prb_summary_.fill({});
+    atom_active = true;
     return 0;
+}
+
+void SlotMapUl::releaseAfterCplaneBatches()
+{
+    markTainted();
+    // Failed after aggrSetPhy: the caller returns those aggregators to their pools right
+    // away, so a later release here could hand back aggregators another slot now holds.
+    // Release now, as before; reserve() clears any late batch count (map is tainted).
+    if(ownsPhyAggr())
+    {
+        release(UL_MAX_CELLS_PER_SLOT, false);
+        return;
+    }
+    // Hand the map to its C-plane batches: the bias marks it abandoned on the slot-end
+    // counter, which each batch increments as its last access to the map. Exactly one
+    // operation brings it to fired + bias and releases; no batch touches the map after.
+    const int before = std::atomic_fetch_add(&atom_ul_end_threads, kCplaneAbandonBias);
+    if(before == cplane_batches_fired_)
+    {
+        release(UL_MAX_CELLS_PER_SLOT, false);
+    }
+}
+
+void SlotMapUl::releaseAbandonedAfterLastBatch(const int count_after)
+{
+    if(count_after == kCplaneAbandonBias + cplane_batches_fired_)
+    {
+        release(UL_MAX_CELLS_PER_SLOT, false);
+    }
 }
 
 int SlotMapUl::release(int num_cells, bool enable_task_run_times)
@@ -110,20 +187,45 @@ int SlotMapUl::release(int num_cells, bool enable_task_run_times)
     if((n_active > 0) && (prev_cells + num_cells < n_active))
         return 0;
 
+    // The ORDER timing queries below are skipped when their log line is off. This is the
+    // runtime-error line those queries used to emit, on this same thread, once per release.
+    if(aggr_order_entity != nullptr)
+    {
+        aggr_order_entity->logPendingCudaRuntimeError();
+    }
+
+    // Read once and shared by the timing log and the order entity cleanup: each GDR read is a
+    // PCIe round trip on hosts where GDR is a BAR mapping.
+    OrderEntity::RxCounts rx_counts{};
+
     bool isSrs = false;
     bool isNonSrsUl = false;
+    bool isUlpia = false;
     bool ulBfwPrinted = false;
 
     if(n_active > 0)
     {
+        if(aggr_order_entity != nullptr)
+        {
+            rx_counts = aggr_order_entity->readRxCounts(n_active);
+        }
+
         if(enable_task_run_times)
         {
-            if(aggr_pusch || aggr_pucch || aggr_prach)
+            // ULPI-A PUSCH is ordered by its own kernel, so it must not be counted as
+            // non-SRS UL -- the non-SRS order events are never recorded on an ULPI slot.
+            if((aggr_pusch != nullptr && !aggr_pusch->isUlpiaSplit()) || aggr_pucch != nullptr || aggr_prach != nullptr)
+            {
                 isNonSrsUl = true;
+            }
+            if(aggr_pusch != nullptr && aggr_pusch->isUlpiaSplit())
+            {
+                isUlpia = true;
+            }
             if(aggr_srs)
                 isSrs = true;
 
-            printTimes(isNonSrsUl, isSrs);
+            printTimes(isNonSrsUl, isSrs, isUlpia, rx_counts);
             ulBfwPrinted = true;
             //printTimes();
         }
@@ -157,8 +259,12 @@ int SlotMapUl::release(int num_cells, bool enable_task_run_times)
         }
         aggr_srs = nullptr;
 
-        aggr_order_entity->cleanup();
-        aggr_order_entity->release();
+        if(aggr_order_entity != nullptr)
+        {
+            aggr_order_entity->cleanup(rx_counts);
+            aggr_order_entity->release();
+        }
+        aggr_order_entity = nullptr;
 
         for(int idx = 0; idx < aggr_ulbuf_st1.size(); idx++)
         {
@@ -168,6 +274,24 @@ int SlotMapUl::release(int num_cells, bool enable_task_run_times)
             }
         }
         aggr_ulbuf_st1.clear();
+
+        for(auto* buf : aggr_ulbuf_tx_ulpia)
+        {
+            if(buf != nullptr)
+            {
+                buf->release();
+            }
+        }
+        aggr_ulbuf_tx_ulpia.clear();
+
+        for(auto* buf : aggr_ulbuf_reeinv)
+        {
+            if(buf != nullptr)
+            {
+                buf->release();
+            }
+        }
+        aggr_ulbuf_reeinv.clear();
 
         for(int idx = 0; idx < aggr_ulbuf_st3.size(); idx++)
         {
@@ -224,7 +348,7 @@ int SlotMapUl::release(int num_cells, bool enable_task_run_times)
     if(aggr_ulbfw != nullptr){
         if(!ulBfwPrinted)
         {
-            printTimes(isNonSrsUl, isSrs);
+            printTimes(isNonSrsUl, isSrs, isUlpia, rx_counts);
         }
         aggr_ulbfw->cleanup();
         aggr_ulbfw->release();
@@ -233,15 +357,20 @@ int SlotMapUl::release(int num_cells, bool enable_task_run_times)
 
     task_current_number = 0; //1
     cleanupTimes();
+    aggr_order_cell_count = 0;
+    aggr_order_src_idx.fill(0);
+    aggr_src_to_ord.fill(-1);
     atom_num_cells = 0;
     atom_active    = false;
     run_order_done = false;
-    early_uci_task_done = false;
     ulbfw_task_done = false;
+    ulpia_ul1_channel_end = false;
     atom_ul_channel_end_threads=0;
     atom_ul_end_threads     = 0;
     atom_ulc_tasks_complete = 0;
+    ul_order_prb_summary_.fill({});
     numUlcTasks_            = 0;
+    cplane_batches_fired_   = 0;
     slotRefTs_            = t_ns{};
     isEarlyHarqPresent=0;
     isEarlySchCbDecodePresent=0;
@@ -261,7 +390,8 @@ void SlotMapUl::getCellMplaneIdxList(std::array<uint32_t,UL_MAX_CELLS_PER_SLOT>&
 
 int SlotMapUl::aggrSetCells(Cell* c, slot_command_api::phy_slot_params * _phy_slot_params, ULInputBuffer * ulbuf_st1,
                             ULInputBuffer * ulbuf_st2,std::array<ULInputBuffer*, PRACH_MAX_OCCASIONS> ul_bufst3_v,
-                            const uint32_t rach_occasion, ULInputBuffer * ulbuf_pcap, ULInputBuffer * ulbuf_pcap_ts)
+                            const uint32_t rach_occasion, ULInputBuffer * ulbuf_pcap, ULInputBuffer * ulbuf_pcap_ts,
+                            ULInputBuffer * ulbuf_tx_ulpia, ULInputBuffer * ulbuf_reeinv)
 {
     if(c == nullptr || (ulbuf_st1 == nullptr && ulbuf_st2 == nullptr && rach_occasion == 0))
         return EINVAL;
@@ -271,6 +401,8 @@ int SlotMapUl::aggrSetCells(Cell* c, slot_command_api::phy_slot_params * _phy_sl
 
     aggr_ulbuf_st1.push_back(ulbuf_st1);
     aggr_ulbuf_st2.push_back(ulbuf_st2);
+    aggr_ulbuf_tx_ulpia.push_back(ulbuf_tx_ulpia);
+    aggr_ulbuf_reeinv.push_back(ulbuf_reeinv);
     aggr_ulbuf_pcap_capture.push_back(ulbuf_pcap);
     aggr_ulbuf_pcap_capture_ts.push_back(ulbuf_pcap_ts);
 
@@ -297,6 +429,15 @@ int SlotMapUl::aggrSetOrderEntity(OrderEntity* oentity)
 OrderEntity* SlotMapUl::aggrGetOrderEntity()
 {
     return aggr_order_entity;
+}
+
+int SlotMapUl::getOrderOrdinal(int src) const
+{
+    if(src < 0 || src >= static_cast<int>(UL_MAX_CELLS_PER_SLOT))
+    {
+        return -1;
+    }
+    return aggr_src_to_ord[static_cast<std::size_t>(src)];
 }
 
 int SlotMapUl::aggrSetPhy(PhyPuschAggr* pusch, PhyPucchAggr* pucch, PhyPrachAggr* prach, PhySrsAggr* srs ,PhyUlBfwAggr* ulbfw,slot_params_aggr * _aggr_slot_params)
@@ -411,23 +552,23 @@ int SlotMapUl::addChannelEndTask() {
     return 0;
 }
 
+bool SlotMapUl::ulChannelEndReached(int num_channels) const noexcept {
+    return atom_ul_channel_end_threads.load() == num_channels;
+}
+
+bool SlotMapUl::channelEndWaitExpired(t_ns& start_wait)
+{
+    if(Time::getDifferenceNowToNs(start_wait).count() > (GENERIC_WAIT_THRESHOLD_NS * 2))
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Wait UL channel threads for Map {} is taking more than {} ns", getId(), (GENERIC_WAIT_THRESHOLD_NS * 2));
+        markTainted();
+        return true;
+    }
+    return false;
+}
+
 int SlotMapUl::waitChannelEndTask(int num_channels) {
-    t_ns start_wait;
-
-    start_wait = Time::nowNs();
-    do{
-        if(Time::getDifferenceNowToNs(start_wait).count() > (GENERIC_WAIT_THRESHOLD_NS * 2))
-        {
-            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Wait UL channel threads for Map {} is taking more than {} ns", getId(), (GENERIC_WAIT_THRESHOLD_NS * 2));
-            return -1;
-        }
-
-        // NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Wait end Map {} num_active_cells = {} atomvar = {} ",
-        //                 getId(), num_active_cells, atom_dl_end_threads.load());
-
-    } while(atom_ul_channel_end_threads != num_channels);
-
-    return 0;
+    return waitChannelEndTask(num_channels, []() {});
 }
 
 int SlotMapUl::addULCTasksComplete() {
@@ -445,6 +586,7 @@ int SlotMapUl::waitULCTasksComplete(int num_tasks) {
         {
             NVLOGW_FMT(TAG, "waitULCTasksComplete for Map {} is taking more than {} ns (target={} current={})",
                        getId(), (GENERIC_WAIT_THRESHOLD_NS * 2), num_tasks, atom_ulc_tasks_complete.load());
+            markTainted();
             return -1;
         }
     } while(atom_ulc_tasks_complete != num_tasks);
@@ -453,8 +595,7 @@ int SlotMapUl::waitULCTasksComplete(int num_tasks) {
 }
 
 int SlotMapUl::addSlotEndTask() {
-    std::atomic_fetch_add(&(atom_ul_end_threads),1);
-    return 0;
+    return std::atomic_fetch_add(&(atom_ul_end_threads),1) + 1;
 }
 
 int SlotMapUl::waitSlotEndTask(int num_tasks) {
@@ -467,6 +608,7 @@ int SlotMapUl::waitSlotEndTask(int num_tasks) {
         {
             NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Wait UL threads for Map {} is taking more than {} ns (target={} current={})",
                        getId(), (GENERIC_WAIT_THRESHOLD_NS * 2), num_tasks, atom_ul_end_threads.load());
+            markTainted();
             return -1;
         }
     } while(atom_ul_end_threads != num_tasks);
@@ -474,28 +616,14 @@ int SlotMapUl::waitSlotEndTask(int num_tasks) {
     return 0;
 }
 
-int SlotMapUl::setEarlyUciEndTask() {
-    early_uci_task_done=true;
-    return 0;
+void SlotMapUl::setUlpiaUl1ChannelEnd()
+{
+    ulpia_ul1_channel_end = true;
 }
 
-bool SlotMapUl::waitEarlyUciEndTaskNonBlocking() {
-    return early_uci_task_done;
-}
-
-int SlotMapUl::waitEarlyUciEndTask() {
-    t_ns start_wait;
-
-    start_wait = Time::nowNs();
-    do{
-        if(Time::getDifferenceNowToNs(start_wait).count() > (GENERIC_WAIT_THRESHOLD_NS * 2))
-        {
-            NVLOGI_FMT(TAG, "waitEarlyUciEndTask for Map {} is taking more than {} ns", getId(), (GENERIC_WAIT_THRESHOLD_NS * 2));
-            return -1;
-        }
-    } while(early_uci_task_done != true);
-
-    return 0;
+bool SlotMapUl::ulpiaUl1ChannelEnd() const noexcept
+{
+    return ulpia_ul1_channel_end;
 }
 
 int SlotMapUl::setUlBfwEndTask() {
@@ -520,6 +648,7 @@ int SlotMapUl::waitUlBfwEndTask() {
 
 void SlotMapUl::abortTasks()
 {
+    markTainted();
     task_current_number.store(-1);
 }
 
@@ -529,7 +658,7 @@ bool SlotMapUl::tasksAborted()
 }
 
 //void SlotMapUl::printTimes()
-void SlotMapUl::printTimes(bool isNonSrsUl, bool isSrs)
+void SlotMapUl::printTimes(bool isNonSrsUl, bool isSrs, bool isUlpia, const OrderEntity::RxCounts& rx_counts)
 {
     PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(this->getPhyDriverHandler()).get();
     Cell* cell_ptr = nullptr;
@@ -580,37 +709,57 @@ void SlotMapUl::printTimes(bool isNonSrsUl, bool isSrs)
     
     // Avoid calling the same getGPU*Time* function multiple times for the same object, as this results in many unnecessary CUDA event queries and other API calls under the hood.
     // When a single order kernel is used, call the appropriate getGPU*Time* function once instead of calling it once per cell.
-    float gpu_order_idle = (isNonSrsUl)?oentity->getGPUIdleTime():0;
-    float gpu_order_run = (isNonSrsUl)?oentity->getGPUOrderTime():0;
-    float gpu_order_idle_srs = (isSrs)?oentity->getGPUIdleTimeSrs():0;
-    float gpu_order_run_srs = (isSrs)?oentity->getGPUOrderTimeSrs():0;
+    // Each getGPU*Time call is two CUDA driver calls; the values only feed the ORDER log lines below,
+    // so skip them when neither of those lines is emitted. The cuEventElapsedTime warning is logged
+    // only when these queries run. The pending runtime error is logged from release().
+    const bool log_order = nvlogInfoEnabled<TAG>() || nvlogInfoEnabled<TAG_VERBOSE>();
+    float gpu_order_idle = (oentity != nullptr && log_order && isNonSrsUl) ? oentity->getGPUIdleTime() : 0;
+    float gpu_order_run = (oentity != nullptr && log_order && isNonSrsUl) ? oentity->getGPUOrderTime() : 0;
+    float gpu_order_idle_srs = (oentity != nullptr && log_order && isSrs) ? oentity->getGPUIdleTimeSrs() : 0;
+    float gpu_order_run_srs = (oentity != nullptr && log_order && isSrs) ? oentity->getGPUOrderTimeSrs() : 0;
+    float gpu_order_run_ulpia = (oentity != nullptr && log_order && isUlpia) ? oentity->getGPUOrderTimeUlpia() : 0;
     for(int i = 0; i < getNumCells(); i++)
     {
         cell_ptr = aggr_cell_list[i];
+        const int ord = getOrderOrdinal(i);
         NVLOGI_FMT(TAG_VERBOSE, "[PHYDRV] SFN {}.{} UL Communication Tasks Cell {} Map {} times ===> "
             "[C-plane] {{ START: {} END: {} DURATION: {} us }} \n",
             sfn, slot, cell_ptr->getPhyId(), getId(),
             timings.start_t_ul_cplane[i].count(), timings.end_t_ul_cplane[i].count(), Time::NsToUs(timings.end_t_ul_cplane[i] - timings.start_t_ul_cplane[i]).count()
         );
 
-            if(oentity != nullptr)
+        if(oentity != nullptr && ord >= 0)
         {
+            const nv::PuschCellCounters& counts = rx_counts.pusch[static_cast<std::size_t>(ord)];
+            const nv::SrsCellCounters& counts_srs = rx_counts.srs[static_cast<std::size_t>(ord)];
             auto early=0,ontime=0,late=0;
             if(!(pdctx->cpuCommEnabled())||(pdctx->cpuCommEnabled()&&pdctx->getUlRxPktTracingLevel()>=1))
             {
-                early = oentity->getEarlyRxPackets(i);
-                ontime = oentity->getOnTimeRxPackets(i);
-                late = oentity->getLateRxPackets(i);
+                early = counts.early;
+                ontime = counts.on_time;
+                late = counts.late;
             }
             uint32_t earlySRS=0,ontimeSRS=0,lateSRS=0;
             if(isSrs){
-                earlySRS = oentity->getEarlyRxPacketsSRS(i);
-                ontimeSRS = oentity->getOnTimeRxPacketsSRS(i);
-                lateSRS = oentity->getLateRxPacketsSRS(i);
-                cell_ptr->update_peer_rx_metrics(oentity->getRxPacketCountSRS(i), oentity->getRxByteCountSRS(i));
+                earlySRS = counts_srs.early;
+                ontimeSRS = counts_srs.on_time;
+                lateSRS = counts_srs.late;
+                cell_ptr->update_peer_rx_metrics(counts_srs.rx_packets[0], counts_srs.rx_bytes[0]);
+            }
+            uint32_t earlyUlpia    = 0;
+            uint32_t ontimeUlpia   = 0;
+            uint32_t lateUlpia     = 0;
+            uint32_t totalUlpia    = 0;
+            uint32_t nextSlotUlpia = 0;
+            uint32_t droppedUlpia  = 0;
+            ulpia_cplane_rx_counts cplaneRxUlpia{};
+            if(isUlpia){
+                oentity->getOrderUlpiaRxStats(ord, earlyUlpia, ontimeUlpia, lateUlpia, totalUlpia);
+                oentity->getOrderUlpiaSlotAlign(ord, nextSlotUlpia, droppedUlpia);
+                cplaneRxUlpia = oentity->getOrderUlpiaCplaneRx(ord);
             }
 
-            if(i == 0) {
+            if(ord == 0) {
                 NVLOGI_FMT(TAG, "[PHYDRV] SFN {}.{} ORDER {:x} Cell {} Map {} times ===> "
                 "[CPU CUDA time] {{ START: {} END: {} DURATION: {} us }} "
                 "[CPU RX U-plane] {{ START: {} END: {} DURATION: {} us }} "
@@ -620,26 +769,41 @@ void SlotMapUl::printTimes(bool isNonSrsUl, bool isSrs)
                 "[GPU Order Run] {{ DURATION: {:.2f} us Exit Condition {} }} "
                 "[GPU Order Idle SRS] {{ DURATION: {:.2f} us }} "
                 "[GPU Order Run SRS] {{ DURATION: {:.2f} us Exit Condition {} }} "
+                "[GPU Order Run ULPI] {{ DURATION: {:.2f} us Exit Condition {} }} "
                 "[RX Packet Times] {{ EARLY: {} ONTIME: {} LATE: {} }} "
                 "[SRS RX Packet Times] {{ EARLY: {} ONTIME: {} LATE: {} }}"
+                "[ULPI RX Packet Times] {{ EARLY: {} ONTIME: {} LATE: {} TOTAL: {} }} "
                 "[RX Packet Dropped Count] {{ {} }} "
                 "[SRS RX Packet Dropped Count] {{ {} }} "
+                "[ULPI RX Packet Dropped Count] {{ {} NEXT_SLOT: {} }} "
+                "[ULPI RX C-plane] {{ ST9: {} ST10: {} ST9_PRBS: {} ST10_UES: {} }} "
                 "\n",
                 sfn, slot, oentity->getId(), cell_ptr->getPhyId(), getId(),
                 timings.start_t_ul_order_cuda.count(), timings.end_t_ul_order_cuda.count(), Time::NsToUs(timings.end_t_ul_order_cuda - timings.start_t_ul_order_cuda).count(),
                 timings.start_t_ul_rx_pkts[i].count(), timings.end_t_ul_rx_pkts[i].count(), Time::NsToUs(timings.end_t_ul_rx_pkts[i] - timings.start_t_ul_rx_pkts[i]).count(),
                 timings.start_t_ul_freemsg[i].count(), timings.end_t_ul_freemsg[i].count(), Time::NsToUs(timings.end_t_ul_freemsg[i] - timings.start_t_ul_freemsg[i]).count(),
                 timings.start_t_ul_order.count(), timings.end_t_ul_order.count(), Time::NsToUs(timings.end_t_ul_order - timings.start_t_ul_order).count(),
-                gpu_order_idle, gpu_order_run, (isNonSrsUl)?oentity->getOrderExitCondition(i):0,
-                gpu_order_idle_srs, gpu_order_run_srs, (isSrs)?oentity->getOrderSrsExitCondition(i):0,
+                gpu_order_idle, gpu_order_run, (isNonSrsUl)?oentity->getOrderExitCondition(ord):0,
+                gpu_order_idle_srs, gpu_order_run_srs, (isSrs)?oentity->getOrderSrsExitCondition(ord):0,
+                gpu_order_run_ulpia, (isUlpia)?oentity->getOrderUlpiaExitCondition(ord):0,
                 early,
                 ontime,
                 late,
                 earlySRS,
                 ontimeSRS,
                 lateSRS,
-                oentity->getRxPacketsDroppedCount(i),
-                oentity->getRxPacketsDroppedCountSRS(i));
+                earlyUlpia,
+                ontimeUlpia,
+                lateUlpia,
+                totalUlpia,
+                counts.dropped,
+                (isSrs)?counts_srs.dropped:0,
+                droppedUlpia,
+                nextSlotUlpia,
+                cplaneRxUlpia.st9,
+                cplaneRxUlpia.st10,
+                cplaneRxUlpia.st9_prbs,
+                cplaneRxUlpia.st10_ues);
             }
 
             NVLOGI_FMT(TAG_VERBOSE, "[PHYDRV] SFN {}.{} ORDER {:x} Cell {} Map {} times ===> "
@@ -651,26 +815,41 @@ void SlotMapUl::printTimes(bool isNonSrsUl, bool isSrs)
                 "[GPU Order Run] {{ DURATION: {:.2f} us Exit Condition {} }} "
                 "[GPU Order Idle SRS] {{ DURATION: {:.2f} us }} "
                 "[GPU Order Run SRS] {{ DURATION: {:.2f} us Exit Condition {} }} "
+                "[GPU Order Run ULPI] {{ DURATION: {:.2f} us Exit Condition {} }} "
                 "[RX Packet Times] {{ EARLY: {} ONTIME: {} LATE: {} }} "
                 "[SRS RX Packet Times] {{ EARLY: {} ONTIME: {} LATE: {} }}"
+                "[ULPI RX Packet Times] {{ EARLY: {} ONTIME: {} LATE: {} TOTAL: {} }} "
                 "[RX Packet Dropped Count] {{ {} }} "
                 "[SRS RX Packet Dropped Count] {{ {} }} "
+                "[ULPI RX Packet Dropped Count] {{ {} NEXT_SLOT: {} }} "
+                "[ULPI RX C-plane] {{ ST9: {} ST10: {} ST9_PRBS: {} ST10_UES: {} }} "
                 "\n",
                 sfn, slot, oentity->getId(), cell_ptr->getPhyId(), getId(),
                 timings.start_t_ul_order_cuda.count(), timings.end_t_ul_order_cuda.count(), Time::NsToUs(timings.end_t_ul_order_cuda - timings.start_t_ul_order_cuda).count(),
                 timings.start_t_ul_rx_pkts[i].count(), timings.end_t_ul_rx_pkts[i].count(), Time::NsToUs(timings.end_t_ul_rx_pkts[i] - timings.start_t_ul_rx_pkts[i]).count(),
                 timings.start_t_ul_freemsg[i].count(), timings.end_t_ul_freemsg[i].count(), Time::NsToUs(timings.end_t_ul_freemsg[i] - timings.start_t_ul_freemsg[i]).count(),
                 timings.start_t_ul_order.count(), timings.end_t_ul_order.count(), Time::NsToUs(timings.end_t_ul_order - timings.start_t_ul_order).count(),
-                gpu_order_idle, gpu_order_run, (isNonSrsUl)?oentity->getOrderExitCondition(i):0,
-                gpu_order_idle_srs, gpu_order_run_srs, (isSrs)?oentity->getOrderSrsExitCondition(i):0,
+                gpu_order_idle, gpu_order_run, (isNonSrsUl)?oentity->getOrderExitCondition(ord):0,
+                gpu_order_idle_srs, gpu_order_run_srs, (isSrs)?oentity->getOrderSrsExitCondition(ord):0,
+                gpu_order_run_ulpia, (isUlpia)?oentity->getOrderUlpiaExitCondition(ord):0,
                 early,
                 ontime,
                 late,
                 earlySRS,
                 ontimeSRS,
                 lateSRS,
-                oentity->getRxPacketsDroppedCount(i),
-                oentity->getRxPacketsDroppedCountSRS(i));
+                earlyUlpia,
+                ontimeUlpia,
+                lateUlpia,
+                totalUlpia,
+                counts.dropped,
+                (isSrs)?counts_srs.dropped:0,
+                droppedUlpia,
+                nextSlotUlpia,
+                cplaneRxUlpia.st9,
+                cplaneRxUlpia.st10,
+                cplaneRxUlpia.st9_prbs,
+                cplaneRxUlpia.st10_ues);
 
             // Only gather UL packet statistics after warmup period
             if (!in_warmup_period) {
@@ -690,6 +869,18 @@ void SlotMapUl::printTimes(bool isNonSrsUl, bool isSrs)
                     pdctx->getSRSPacketStatistics()->increment_counter(i, Packet_Statistics::timing_type::LATE, slot_80, lateSRS);
                     pdctx->getSRSPacketStatistics()->set_active_slot(slot_80);
                 }
+
+                // ULPI-A gets its own statistics object, exactly as SRS does. Summing it into
+                // ul_stats would make PUCCH/PRACH and equalized-PUSCH arrivals indistinguishable,
+                // and the two are scored against different Ta4 windows by different kernels, so a
+                // combined late count could not be attributed to either.
+                if(isUlpia)
+                {
+                    pdctx->getULPIAPacketStatistics()->increment_counter(i, Packet_Statistics::timing_type::EARLY, slot_80, static_cast<int>(earlyUlpia));
+                    pdctx->getULPIAPacketStatistics()->increment_counter(i, Packet_Statistics::timing_type::ONTIME, slot_80, static_cast<int>(ontimeUlpia));
+                    pdctx->getULPIAPacketStatistics()->increment_counter(i, Packet_Statistics::timing_type::LATE, slot_80, static_cast<int>(lateUlpia));
+                    pdctx->getULPIAPacketStatistics()->set_active_slot(slot_80);
+                }
             }
             size_t slot_packets_count = 0;
             size_t slot_bytes_count = 0;
@@ -708,11 +899,11 @@ void SlotMapUl::printTimes(bool isNonSrsUl, bool isSrs)
 
                         packet_times_offset += sprintf(&packet_times_str[packet_times_offset], "Sym%i ",sym_idx);
 
-                        packet_counts[sym_idx] = oentity->getRxPacketCount(i, sym_idx);
+                        packet_counts[sym_idx] = oentity->getRxPacketCount(ord, sym_idx);
                         slot_packets_count += packet_counts[sym_idx];
-                        slot_bytes_count += oentity->getRxByteCount(i, sym_idx);
+                        slot_bytes_count += oentity->getRxByteCount(ord, sym_idx);
                         for(int pkt_idx=0;pkt_idx<packet_counts[sym_idx];pkt_idx++) {
-                            uint64_t current_time = oentity->getRxPacketTs(i,sym_idx,pkt_idx);
+                            uint64_t current_time = oentity->getRxPacketTs(ord,sym_idx,pkt_idx);
                             if(pkt_idx == 0) {
                                 max_packet_time = current_time;
                                 min_packet_time = current_time;
@@ -762,9 +953,9 @@ void SlotMapUl::printTimes(bool isNonSrsUl, bool isSrs)
 
                         packet_times_offset += sprintf(&packet_times_str[packet_times_offset], "Sym%i ",sym_idx);
 
-                        packet_counts[sym_idx] = oentity->getRxPacketCountPerSymSRS(i,sym_idx);
+                        packet_counts[sym_idx] = oentity->getRxPacketCountPerSymSRS(ord,sym_idx);
                         for(int pkt_idx=0;pkt_idx<packet_counts[sym_idx];pkt_idx++) {
-                            uint64_t current_time = oentity->getRxPacketTsSRS(i,sym_idx,pkt_idx);
+                            uint64_t current_time = oentity->getRxPacketTsSRS(ord,sym_idx,pkt_idx);
                             if(pkt_idx == 0) {
                                 max_packet_time = current_time;
                                 min_packet_time = current_time;
@@ -806,8 +997,8 @@ void SlotMapUl::printTimes(bool isNonSrsUl, bool isSrs)
                     uint64_t earliest_times[ORAN_PUSCH_SYMBOLS_X_SLOT];
                     uint64_t latest_times[ORAN_PUSCH_SYMBOLS_X_SLOT];
                     for(int sym_idx=0;sym_idx<ORAN_PUSCH_SYMBOLS_X_SLOT;sym_idx++){
-                        earliest_times[sym_idx] = oentity->getRxPacketTsEarliest(i,sym_idx);
-                        latest_times[sym_idx] = oentity->getRxPacketTsLatest(i,sym_idx);
+                        earliest_times[sym_idx] = oentity->getRxPacketTsEarliest(ord,sym_idx);
+                        latest_times[sym_idx] = oentity->getRxPacketTsLatest(ord,sym_idx);
                     }
                     NVLOGI_FMT(TAG_SYMBOL_TIMINGS,"SFN {}.{} Cell {} early/late ts per sym: {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{}",
                     sfn,slot,cell_ptr->getPhyId(),
@@ -836,8 +1027,8 @@ void SlotMapUl::printTimes(bool isNonSrsUl, bool isSrs)
                     uint64_t earliest_times[ORAN_SRS_SYMBOLS_X_SLOT];
                     uint64_t latest_times[ORAN_SRS_SYMBOLS_X_SLOT];
                     for(int sym_idx=0;sym_idx<ORAN_SRS_SYMBOLS_X_SLOT;sym_idx++){
-                        earliest_times[sym_idx] = oentity->getRxPacketTsEarliestSRS(i,sym_idx);
-                        latest_times[sym_idx] = oentity->getRxPacketTsLatestSRS(i,sym_idx);
+                        earliest_times[sym_idx] = oentity->getRxPacketTsEarliestSRS(ord,sym_idx);
+                        latest_times[sym_idx] = oentity->getRxPacketTsLatestSRS(ord,sym_idx);
                     }
                     NVLOGI_FMT(TAG_SYMBOL_TIMINGS_SRS,"[SRS] SFN {}.{} Cell {} early/late ts per sym: {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{}",
                     sfn,slot,cell_ptr->getPhyId(),
@@ -864,9 +1055,11 @@ void SlotMapUl::printTimes(bool isNonSrsUl, bool isSrs)
     if(aggr_pusch != nullptr)
     {
         // Avoid calling the same getGPU*Time function more than once, as this performs multiple CUDA event queries under the hood.
-        float pusch_gpu_setup_ph1 = (aggr_pusch->getSetupStatus()==CH_SETUP_DONE_NO_ERROR)?aggr_pusch->getGPUSetupPh1Time():0;
-        float pusch_gpu_setup_ph2 = (aggr_pusch->getSetupStatus()==CH_SETUP_DONE_NO_ERROR)?aggr_pusch->getGPUSetupPh2Time():0;
-        float pusch_gpu_run_time  = (aggr_pusch->getRunStatus()==CH_RUN_DONE_NO_ERROR)?aggr_pusch->getGPURunTime():0;
+        // Only the two PUSCH log lines below use these; skip the event queries when they are off.
+        const bool log_pusch = nvlogInfoEnabled<TAG>();
+        float pusch_gpu_setup_ph1 = (log_pusch && aggr_pusch->getSetupStatus()==CH_SETUP_DONE_NO_ERROR)?aggr_pusch->getGPUSetupPh1Time():0;
+        float pusch_gpu_setup_ph2 = (log_pusch && aggr_pusch->getSetupStatus()==CH_SETUP_DONE_NO_ERROR)?aggr_pusch->getGPUSetupPh2Time():0;
+        float pusch_gpu_run_time  = (log_pusch && aggr_pusch->getRunStatus()==CH_RUN_DONE_NO_ERROR)?aggr_pusch->getGPURunTime():0;
 
         NVLOGI_FMT(TAG, "[PHYDRV] SFN {}.{} PUSCH Aggr {:x} Map {} times ===> "
             "[CPU CUDA Setup] {{ START: {} END: {} DURATION: {} us Setup STATUS: {} }} "

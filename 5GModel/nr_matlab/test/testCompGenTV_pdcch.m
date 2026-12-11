@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -218,13 +218,15 @@ parfor n = 1:NallTest
     caseNum = CFG{idxSet, 1};
     aggrL_display = '0';
     if ismember(caseNum, TcToTest) && (mod(caseNum, subSetMod(2)) == subSetMod(1))
-        rng(caseNum);
+        rng(caseNum, 'threefry');
         SysPar = initSysPar(testAlloc);
         SysPar.SimCtrl.relNum = relNum;
         SysPar.SimCtrl.N_frame = 1;
         if genTV
             nTV = nTV + 1;
             SysPar.SimCtrl.genTV.enable = 1;
+            SysPar.SimCtrl.genTV.enableUE = 0;
+            SysPar.SimCtrl.genTV.genYamlCfg = 0;
             SysPar.SimCtrl.genTV.TVname = sprintf('TVnr_%04d', caseNum);
             if ismember(caseNum, disabled_TC)
                 SysPar.SimCtrl.genTV.TVname = sprintf('disabled_TVnr_%04d', caseNum);
@@ -521,12 +523,6 @@ parfor n = 1:NallTest
         % update Nre_max which is used to calculate beta value in BFP
         SysPar.SimCtrl.oranComp.Nre_max = SysPar.carrier.N_grid_size_mu*12;
         
-        % save SysPar into Cfg_<TC#>.yaml config file
-        if SysPar.SimCtrl.genTV.genYamlCfg
-            fileName = sprintf('Cfg_%04d.yaml', caseNum);
-            WriteYaml(fileName, SysPar);
-        end        
-        
         if SysPar.SimCtrl.genTV.enable && SysPar.SimCtrl.genTV.launchPattern
             if ~ismember(caseNum, disabled_TC)
                 LPFileName = 'launch_pattern_nrSim';
@@ -542,11 +538,20 @@ parfor n = 1:NallTest
         end
         
         bypassDet = 0;
-        if strcmp(caseSet, 'full') || strcmp(caseSet, 'compact')
+        if SysPar.SimCtrl.genTV.enableUE || strcmp(caseSet, 'full') || strcmp(caseSet, 'compact')
             SysPar.SimCtrl.enableUeRx = 1;
             if ismember(caseNum, [2036])
                 bypassDet = 1;
             end
+        end
+
+        % save final SysPar passed to nrSimulator into Cfg_<TC#>.yaml
+        if SysPar.SimCtrl.genTV.genYamlCfg
+            fileName = sprintf('Cfg_%04d.yaml', caseNum);
+            tvDirName = 'GPU_test_input';
+            [status,msg] = mkdir(tvDirName);
+            fileName = [tvDirName filesep fileName];
+            WriteYaml(fileName, SysPar);
         end
         [SysPar, UE, gNB] = nrSimulator(SysPar);
         

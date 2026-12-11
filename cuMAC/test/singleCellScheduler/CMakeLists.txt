@@ -34,3 +34,4 @@ target_compile_options(test_singleCellScheduler PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
 )
 add_test(NAME test_singleCellScheduler COMMAND test_singleCellScheduler)
+set_tests_properties(test_singleCellScheduler PROPERTIES LABELS requires-gpu)

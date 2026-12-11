@@ -34,7 +34,9 @@ SCRIPT_DIR=$(dirname $SCRIPT)
 cuBB_SDK=${cuBB_SDK:-$(realpath $SCRIPT_DIR/../..)}
 
 MMIMO_FLAG=""
-FRAMEWORK_CPLANE_FLAG=""
+# Default omits tick_to_fhcb_completion (store-replay does not emit DL Task FH Callback).
+# --include-fhcb-completion extracts and validates it (legacy C-plane path).
+FHCB_COMPLETION_FLAG=""
 LABEL=""
 IGNORE_UL_CHANNELS=()
 IGNORE_DL_CHANNELS=()
@@ -90,15 +92,19 @@ WARNING_THRESHOLD=""
 ABSOLUTE_THRESHOLD=""
 LATENCY_SUMMARY_ENABLED=0
 SKIP_LOG_ANALYSIS=0
+REQUIRE_MLCHEST=0
+REQUIRE_MLBFW=0
 PERF_TRACE_DIR=""
 BPFTRACE_DIR=""
 FUTEX_CUDA_THRESHOLD=""
 FUTEX_CUDA_MIN_CALLS=10
 # Maximum acceptable total page-fault count for the page-fault gate (Step 11c).
-# Defaults to 0: a pinned/pre-faulted real-time pipeline should take no page
-# faults during the steady-state trace window, so any fault fails the test.
-# Overridable with --page-fault-threshold.
-PAGE_FAULT_THRESHOLD=0
+# Defaults to 100: the controller locks memory with mlockall(MCL_ONFAULT), so
+# pages are pinned on first touch rather than pre-faulted, and a bounded number
+# of first-touch faults (~50 over 60K slots) lands on the worker threads. The
+# budget still fails on recurring faults (per-slot allocation or re-faulting),
+# which scale with run length. Overridable with --page-fault-threshold.
+PAGE_FAULT_THRESHOLD=100
 PAGE_FAULT_THRESHOLD_SET=0
 
 show_usage() {
@@ -121,10 +127,14 @@ show_usage() {
     echo "  --absolute-threshold <file>  Absolute perf_requirements file"
     echo "  --latency-summary            Also run latency summary (NICD)"
     echo "  --mmimo                      Enable mMIMO mode"
-    echo "  --framework-cplane           Framework C-plane mode (soft-skip metrics arch. absent on framework path)"
+    echo "  --include-fhcb-completion    Include tick_to_fhcb_completion in perf.csv (legacy C-plane path that still emits DL Task FH Callback). Omitted by default."
     echo "  -c, --ignore-ul-channels <names...>  UL channels to ignore (e.g. PUCCH PRACH SRS PUSCH)"
     echo "  -d, --ignore-dl-channels <names...>  DL channels to ignore (e.g. PDCCH CSIRS PBCH)"
     echo "  --label <name>               Label for compare_logs output"
+    echo "                               An MLCHEST token enables the MLChEst log check, including with --skip-log-analysis."
+    echo "                               Writes mlchest_execution_summary.txt."
+    echo "                               An MLBFW token requires routing evidence and RU MI validation, including with --skip-log-analysis."
+    echo "                               Writes mlbfw_execution_summary.txt."
     echo "  --skip-log-analysis          Skip steps 1-4 (log parsing, metrics, visualizations)"
     echo "  --perf-trace-dir <dir>       Directory containing perf record data files. When set, runs"
     echo "                               futex/CUDA analysis steps after the normal pipeline."
@@ -132,7 +142,7 @@ show_usage() {
     echo "                               Requires --perf-trace-dir and a cuda_api_tracer.log in it."
     echo "  --futex-cuda-min-calls <N>   Minimum tracer-log total for an API to be gated (default: 10)."
     echo "  --page-fault-threshold <N>   Max total page faults (user+kernel) allowed before failing."
-    echo "                               Requires --perf-trace-dir; runs whenever it is set (default: 0)."
+    echo "                               Requires --perf-trace-dir; runs whenever it is set (default: 100)."
     echo "  --bpftrace-dir <dir>         Directory containing the bpftrace all-syscall capture. When set,"
     echo "                               runs the bpftrace gate: FAIL if the capture is empty (no syscalls)."
     echo "  -h, --help                   Show this help message"
@@ -204,8 +214,8 @@ while [[ $# -gt 0 ]]; do
             MMIMO_FLAG="--mmimo"
             shift
             ;;
-        --framework-cplane)
-            FRAMEWORK_CPLANE_FLAG="--framework-cplane"
+        --include-fhcb-completion)
+            FHCB_COMPLETION_FLAG="--include-fhcb-completion"
             shift
             ;;
         --label)
@@ -301,8 +311,16 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ "$LABEL" =~ (^|_)MLCHEST(_|$) ]]; then
+    REQUIRE_MLCHEST=1
+fi
+
+if [[ "$LABEL" =~ (^|_)MLBFW(_|$) ]]; then
+    REQUIRE_MLBFW=1
+fi
+
 # If no arguments provided, exit cleanly (supports empty params case)
-if [[ ${#POSITIONAL_ARGS[@]} -eq 0 ]]; then
+if [[ ${#POSITIONAL_ARGS[@]} -eq 0 && $REQUIRE_MLCHEST -eq 0 && $REQUIRE_MLBFW -eq 0 ]]; then
     echo "No arguments provided. Use --help for usage information."
     exit 0
 fi
@@ -324,7 +342,7 @@ OUTPUT_FOLDER="${POSITIONAL_ARGS[3]}"
 # Step 1 (post_processing_parse.sh) is skipped, and it is otherwise the only
 # step that creates this directory. Without it, Step 11 fails to write the
 # futex summary and the tracer-log copy fails with "No such file or directory".
-mkdir -p "$OUTPUT_FOLDER"
+mkdir -p "$OUTPUT_FOLDER" || exit 1
 
 # Validate threshold files exist if provided
 if [[ -n "$GATING_THRESHOLD" && ! -f "$GATING_THRESHOLD" ]]; then
@@ -399,11 +417,44 @@ fi
 if [[ ${#IGNORE_DL_CHANNELS[@]} -gt 0 ]]; then
     echo "Ignore DL channels: ${IGNORE_DL_CHANNELS[*]}"
 fi
+if [[ -n "$FHCB_COMPLETION_FLAG" ]]; then
+    echo "FHCB completion:   included (legacy C-plane)"
+else
+    echo "FHCB completion:   omitted (pass --include-fhcb-completion to extract it)"
+fi
 if [[ $SKIP_LOG_ANALYSIS -eq 1 ]]; then
     echo "Log analysis:      SKIPPED"
 fi
 echo "=============================================================="
 echo
+
+if [[ $REQUIRE_MLCHEST -eq 1 ]]; then
+    echo ">>> Checking existing MLChEst log evidence..."
+    MLCHEST_START=$(get_timestamp)
+    if bash "$SCRIPT_DIR/post_processing_mlchest.sh" "$PHY_LOG" "$RU_LOG" > "$OUTPUT_FOLDER/mlchest_execution_summary.txt"; then
+        echo ">>> MLChEst log evidence: COMPLETE"
+    else
+        echo ">>> MLChEst log evidence: FAILED"
+        OVERALL_RESULT=1
+    fi
+    cat "$OUTPUT_FOLDER/mlchest_execution_summary.txt"
+    record_step_timing "MLChEst log evidence" "$MLCHEST_START" "$(get_timestamp)"
+    echo
+fi
+
+if [[ $REQUIRE_MLBFW -eq 1 ]]; then
+    echo ">>> Checking MLBFW routing evidence and RU MI correctness..."
+    MLBFW_START=$(get_timestamp)
+    if bash "$SCRIPT_DIR/post_processing_mlbfw.sh" "$PHY_LOG" "$RU_LOG" > "$OUTPUT_FOLDER/mlbfw_execution_summary.txt"; then
+        echo ">>> MLBFW log evidence: COMPLETE"
+    else
+        echo ">>> MLBFW log evidence: FAILED"
+        OVERALL_RESULT=1
+    fi
+    cat "$OUTPUT_FOLDER/mlbfw_execution_summary.txt"
+    record_step_timing "MLBFW log evidence" "$MLBFW_START" "$(get_timestamp)"
+    echo
+fi
 
 if [[ ! -f "$POST_PROCESSING" ]]; then
     echo "Error: post_processing_analyze.sh not found at $POST_PROCESSING"
@@ -454,7 +505,7 @@ fi
 "$POST_PROCESSING" "$OUTPUT_FOLDER/binary" "$OUTPUT_FOLDER" \
     --perf-metrics \
     $MMIMO_FLAG \
-    $FRAMEWORK_CPLANE_FLAG \
+    $FHCB_COMPLETION_FLAG \
     "${IGNORE_UL_ARGS[@]}" \
     "${IGNORE_DL_ARGS[@]}"
 
@@ -878,6 +929,12 @@ echo "=============================================================="
 echo "CICD Post-Processing Summary"
 echo "=============================================================="
 echo "Output files:"
+if [[ $REQUIRE_MLCHEST -eq 1 ]]; then
+    echo "  - $OUTPUT_FOLDER/mlchest_execution_summary.txt"
+fi
+if [[ $REQUIRE_MLBFW -eq 1 ]]; then
+    echo "  - $OUTPUT_FOLDER/mlbfw_execution_summary.txt"
+fi
 if [[ $SKIP_LOG_ANALYSIS -eq 0 ]]; then
     echo "  - $OUTPUT_FOLDER/perf.csv"
     echo "  - $OUTPUT_FOLDER/compare_logs.html"

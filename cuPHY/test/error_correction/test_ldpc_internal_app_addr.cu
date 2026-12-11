@@ -42,7 +42,6 @@
 using namespace ldpc2;
 
 namespace {
-constexpr float TEST_LDPC_CLAMP_VALUE = 32.0f;
 }
 
 template <int BG, int CHECK_IDX, class TAddr0, class TAddr1>
@@ -134,9 +133,9 @@ template <typename                           T,
           template<int>                class TBGDesc,
           int                                MAX_NUM_PARITY>
 __global__ __launch_bounds__(Z, 1)
-void address_pairs_compare_desc(unsigned int*            dErrorCount,
-                                const LDPC_kernel_params params,
-                                TBGDesc<BG>              bgdesc)
+void address_pairs_compare_desc(unsigned int*                      dErrorCount,
+                                const cuphyLDPCDecodeConfigDesc_t config,
+                                TBGDesc<BG>                        bgdesc)
 {
     typedef TAddr0<T, BG, Z>   addr0_t;
     typedef TAddr1_Desc<T, BG> addr1_t;
@@ -144,7 +143,7 @@ void address_pairs_compare_desc(unsigned int*            dErrorCount,
     typedef address_pairs_compare_node_unroll<BG, MAX_NUM_PARITY, addr0_t, addr1_t> compare_unroll_t;
 
     addr0_t          addr0;
-    addr1_t          addr1(params, bgdesc, threadIdx.x);
+    addr1_t          addr1(config, bgdesc, threadIdx.x);
     compare_unroll_t comp;
     comp.compare(dErrorCount, addr0, addr1);
 }
@@ -161,34 +160,7 @@ void perform_address_compare(unsigned int* dErrorCount)
     // Reset the error count
     CUDA_CHECK(cudaMemset(dErrorCount, 0, sizeof(unsigned int)));
 
-    const int mb = MAX_NUM_PARITY;
-    const int Kb = max_info_nodes<BG>::value;
 
-    //------------------------------------------------------------------
-    // Initialize data structures describing the LDPC configuration
-    //------------------------------------------------------------------
-    // Initialize the LDPC configuration
-    cuphy::LDPC_decode_config config(CUPHY_R_16F, // LLR type
-                                      mb,          // num parity nodes
-                                      Z,           // lifting size
-                                      10,          // num iterations
-                                      TEST_LDPC_CLAMP_VALUE, // clamp value
-                                      Kb,          // num info nodes
-                                     1.0f,        // normalization
-                                     0,           // flags
-                                     BG,          // base graph
-                                     0,           // algorithm index
-                                     nullptr);    // workspace
-    // We aren't using input/output addresses for address calculations,
-    // so leave them NULL here
-    LDPC_kernel_params params(config,             // LDPC config
-                              (Kb + mb) * Z,      // input_stride_elem
-                              nullptr,            // input_addr
-                              (Kb * Z + 31) / 32, // output_stride_words
-                              nullptr,            // output_addr
-                              0,                  // soft_out_stride_elem
-                              nullptr,            // soft_out_addr
-                              1);                 // number of codewords
     //------------------------------------------------------------------
     // Invoke the kernel
     address_pairs_compare<T, BG, Z, TAddr0, TAddr1, MAX_NUM_PARITY><<<1, Z>>>(dErrorCount);
@@ -213,35 +185,12 @@ void perform_address_compare_desc(unsigned int* dErrorCount, const TBGDesc<BG>& 
     //------------------------------------------------------------------
     // Reset the error count
     CUDA_CHECK(cudaMemset(dErrorCount, 0, sizeof(unsigned int)));
-    const int mb = MAX_NUM_PARITY;
-    const int Kb = max_info_nodes<BG>::value;
 
-    //------------------------------------------------------------------
-    // Initialize data structures describing the LDPC configuration
-    cuphy::LDPC_decode_config config(CUPHY_R_16F, // LLR type
-                                     mb,          // num parity nodes
-                                     Z,           // lifting size
-                                     10,          // num iterations
-                                     TEST_LDPC_CLAMP_VALUE, // clamp value
-                                     Kb,          // num info nodes
-                                     1.0f,        // normalization
-                                     0,           // flags
-                                     BG,          // base graph
-                                     0,           // algorithm index
-                                     nullptr);    // workspace
-    // We aren't using input/output addresses for address calculations,
-    // so leave them NULL here
-    LDPC_kernel_params params(config,             // LDPC config
-                              (Kb + mb) * Z,      // input_stride_elem
-                              nullptr,            // input_addr
-                              (Kb * Z + 31) / 32, // output_stride_words
-                              nullptr,            // output_addr
-                              0,                  // soft_out_stride_elem
-                              nullptr,            // soft_out_addr
-                              1);                 // num codewords
+    cuphyLDPCDecodeConfigDesc_t config{};
+    config.Z = Z;
     //------------------------------------------------------------------
     // Invoke the kernel
-    address_pairs_compare_desc<T, BG, Z, TAddr0, TAddr1_Desc, TBGDesc, MAX_NUM_PARITY><<<1, Z>>>(dErrorCount, params, bgdesc);
+    address_pairs_compare_desc<T, BG, Z, TAddr0, TAddr1_Desc, TBGDesc, MAX_NUM_PARITY><<<1, Z>>>(dErrorCount, config, bgdesc);
     //------------------------------------------------------------------
     // Copy data back to the host to check
     unsigned int hErrorCount = 0;

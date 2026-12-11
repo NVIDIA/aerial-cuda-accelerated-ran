@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -194,7 +194,11 @@ protected:
 #define MAX_LAUNCH_PATTERN_SLOTS    (80)                       ///< Maximum number of slots in launch pattern for packet statistics (supports up to 80-slot cycles)
 #define METRICS_TAG 238                                        ///< Log tag 238 for "DRV.UL_PACKET_SUMMARY" (PUSCH/PRACH/PUCCH packet statistics)
 #define METRICS_SRS_TAG 243                                    ///< Log tag 243 for "DRV.SRS_PACKET_SUMMARY" (SRS packet statistics)
-#define MAX_PRINT_LOG_LENGTH 1024                              ///< Maximum log message length for packet statistics output
+#define METRICS_ULPIA_TAG 250                                  ///< Log tag 250 for "DRV.ULPIA_PACKET_SUMMARY" (ULPI-A equalized-IQ packet statistics)
+// One stats line holds per-cell columns "early,ontime,late" (~63 chars
+// worst-case at uint64_t max; 96 leaves slack) for MAX_CELLS_PER_SLOT cells,
+// plus a 256-byte prefix budget for "slot,"/"Slot N |" leaders.
+#define MAX_PRINT_LOG_LENGTH (MAX_CELLS_PER_SLOT * 96 + 256) ///< Maximum log message length for packet statistics output
 
 /**
  * @brief U-plane packet timing statistics collector
@@ -275,12 +279,15 @@ public:
      * @brief Flush all active slot counters to log
      *
      * Prints packet statistics for all cells and active slots, then clears counters.
-     * Outputs to log with appropriate tag (METRICS_TAG or METRICS_SRS_TAG).
+     * Outputs to log under the given tag. Each order kernel owns a separate statistics
+     * object, so its counters must be reported separately rather than summed: non-SRS
+     * (PUSCH/PRACH/PUCCH) under METRICS_TAG, SRS under METRICS_SRS_TAG and ULPI-A under
+     * METRICS_ULPIA_TAG.
      *
      * @param num_cells - Number of cells to report statistics for
-     * @param isSRS     - True for SRS statistics (uses METRICS_SRS_TAG), false for PUSCH/PRACH/PUCCH (uses METRICS_TAG)
+     * @param log_tag   - METRICS_TAG (default), METRICS_SRS_TAG or METRICS_ULPIA_TAG
      */
-    void flush_counters(int num_cells, bool isSRS = false);
+    void flush_counters(int num_cells, int log_tag = METRICS_TAG);
     
     /**
      * @brief Flush all active slot counters to file

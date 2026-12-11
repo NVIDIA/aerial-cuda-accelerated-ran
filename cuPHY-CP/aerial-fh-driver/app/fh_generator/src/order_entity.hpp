@@ -51,6 +51,36 @@ enum order_kernel_exit_code {
     ORDER_KERNEL_EXIT_ERROR7 = 11,
 };
 
+// Temporary FHGen diagnostics for the UL receive-kernel hang. The kernel
+// publishes this record to GDR memory; the UL RX worker logs it if the
+// entity does not complete. Remove once the hang is root-caused.
+enum RxKernelTraceStage : uint32_t {
+    RX_TRACE_IDLE      = 0,
+    RX_TRACE_ENTERED   = 1,
+    RX_TRACE_PRE_RECV  = 2,
+    RX_TRACE_POST_RECV = 3,
+    RX_TRACE_POST_SEM  = 4,
+    RX_TRACE_PRE_EXIT  = 5,
+};
+
+struct RxKernelTrace {
+    uint32_t stage;
+    uint32_t loop_iter;
+    int32_t  recv_ret;
+    uint32_t rx_pkt_num;
+    uint64_t rx_buf_idx;
+    uint64_t cqe_ci;
+    uint64_t wqe_pi;
+    uint64_t cqe_addr;
+    uint64_t rxq_ptr;
+    uint64_t sem_ptr;
+    uint32_t cqe_num;
+    uint32_t pkt_num;
+    uint32_t frame_id;
+    uint32_t subframe_id;
+    uint32_t slot_id;
+};
+
 typedef struct orderKernelConfigParams{
     struct doca_gpu_eth_rxq *rxq_info_gpu[kMaxCells];
     struct doca_gpu_semaphore_gpu *sem_gpu[kMaxCells];
@@ -90,6 +120,7 @@ typedef struct orderKernelConfigParams{
 
     uint8_t num_cells;
     uint32_t* exit_flag_d;
+    RxKernelTrace* rx_trace;
 } orderKernelConfigParams_t;
 
 
@@ -111,6 +142,7 @@ public:
     uint32_t            getOrderExitCondition(int cell_idx);
     void                setOrderExitCondition(int cell_idx, uint32_t order_status);
     int                 checkOrderCPU();
+    void                logRxTraceIfStuck(uint64_t now);
     uint32_t            getEarlyRxPackets(int cell_idx);
     uint32_t            getOnTimeRxPackets(int cell_idx);
     uint32_t            getLateRxPackets(int cell_idx);
@@ -137,6 +169,10 @@ protected:
     std::unique_ptr<host_buf> order_end;
     cudaEvent_t start_order;
     cudaEvent_t end_order;
+
+    std::unique_ptr<gpinned_buffer> rx_trace_gdr;
+    uint64_t launch_ns_{0};
+    uint32_t trace_logs_{0};
 };
 #ifdef __cplusplus
 extern "C" {

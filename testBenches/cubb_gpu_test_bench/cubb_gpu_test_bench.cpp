@@ -15,9 +15,22 @@
  * limitations under the License.
  */
 
+#include <functional>
+
+#include "bfw_mi.hpp"
 #include "test_config.hpp" // for cuphy::test_config
 #include "cuphy_testWrkr.hpp"
 #include "cumac_testWrkr.hpp"
+#include "timeline_ipc.hpp"
+#include "sm_id_diagnostics.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <chrono>
+#include <cstdlib>
+#include <limits>
+#include <string_view>
 
 #define CURRENT_MAX_GREEN_CTXS 10 // excessive but ok; currently 6 are used
 // #define CUBB_GPU_TESTBENCH_POWER_ITERATION_BATCHING // to control power iteration mode
@@ -94,7 +107,7 @@ static void apply_cumac_options_from_yaml(const yaml::node& root, CumacOptions& 
         try { out.sch_alg = static_cast<uint8_t>(co["sch_alg"].template as<int>()); } catch(...) {}
         try { out.hetero_ue_sel_cells = static_cast<uint8_t>(co["hetero_ue_sel_cells"].template as<int>()); } catch(...) {}
 
-        // AI-RAN trtEngine inference options (cumac_options.airan.*). Selecting
+        // AI-RAN inference options (cumac_options.airan.*). Selecting
         // airan.infer=1 makes the cuMAC worker run model inference instead of the
         // scheduler kernels (requires -DENABLE_CUMAC_AIRAN=ON).
         try {
@@ -142,6 +155,29 @@ static void apply_cumac_options_from_yaml(const yaml::node& root, CumacOptions& 
                 }
                 if(ar.has_key("builder_opt_level")) {
                     out.airan_builder_opt_level = ar["builder_opt_level"].template as<int>();
+                }
+                // Optional: the cumacAiranInference module (direct CUDA or TensorRT engine) instead of trtEngine.
+                if(ar.has_key("model_kind")) {
+                    out.airan_model_kind = ar["model_kind"].template as<std::string>();
+                }
+                if(ar.has_key("inference_backend")) {
+                    out.airan_inference_backend = ar["inference_backend"].template as<std::string>();
+                }
+                if(ar.has_key("io_mode")) {
+                    out.airan_io_mode = ar["io_mode"].template as<std::string>();
+                }
+                const bool inferenceKind = out.airan_model_kind == "airan_inference";
+                const std::string& backend = out.airan_inference_backend;
+                const std::string& ioMode  = out.airan_io_mode;
+                if((!out.airan_model_kind.empty() && !inferenceKind) ||
+                   (!backend.empty() && backend != "tensorrt" && backend != "cuda") ||
+                   (!ioMode.empty() && ioMode != "host" && ioMode != "device" && ioMode != "gdr") ||
+                   (!inferenceKind && (!backend.empty() || !ioMode.empty()))) {
+                    NVLOGE_FMT(NVLOG_TAG_BASE_TESTBENCH, AERIAL_TESTBENCH_EVENT,
+                        "ERROR: cumac_options.airan: model_kind must be absent or airan_inference; "
+                        "inference_backend (tensorrt or cuda) and io_mode (host, device or gdr) need "
+                        "model_kind: airan_inference");
+                    exit(1);
                 }
                 if(out.airan_infer != 0 &&
                    (out.airan_model_path.empty() || out.airan_obs_dim <= 0 ||
@@ -232,6 +268,43 @@ parse_green_context_sm_alloc_from_yaml(const yaml::node& root)
     catch(...)
     {}
     return result;
+}
+
+/** Return whether explicit Green Context allocations may request fewer SMs
+ *  than the device's default minimum partition size. Disabled by default.
+ *  When enabled, those ranges use
+ *  CU_DEV_SM_RESOURCE_SPLIT_IGNORE_SM_COSCHEDULING. */
+static bool parse_allow_sub_granularity_from_yaml(const yaml::node& root)
+{
+    auto parse_flag = [](const yaml::node& gcNode) {
+        if(!gcNode.has_key("allow_sub_granularity"))
+            return false;
+
+        std::string value = gcNode["allow_sub_granularity"].as<std::string>();
+        std::transform(value.begin(), value.end(), value.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if(value == "true" || value == "yes" || value == "on" || value == "1")
+            return true;
+        if(value == "false" || value == "no" || value == "off" || value == "0")
+            return false;
+        throw std::runtime_error(
+            "allow_sub_granularity must be true or false");
+    };
+
+    try
+    {
+        if(root.has_key("green_context_sm_alloc"))
+            return parse_flag(root["green_context_sm_alloc"]);
+        else if(root.has_key("config") && root["config"].has_key("green_context_sm_alloc"))
+            return parse_flag(root["config"]["green_context_sm_alloc"]);
+    }
+    catch(const std::exception& e)
+    {
+        NVLOGE_FMT(NVLOG_TESTBENCH, AERIAL_TESTBENCH_EVENT,
+            "green_context_sm_alloc: failed to parse allow_sub_granularity: {}", e.what());
+        throw;
+    }
+    return false;
 }
 
 static void apply_start_delay_overrides_from_yaml(const yaml::node& root)
@@ -794,7 +867,7 @@ static void apply_tv_overrides_from_yaml(const yaml::node& root)
 }
 
 // finishPschSim for run with uldl = 4
-void finishPschSim(std::vector<cuPHYTestWorker*>& pCuphyTestWorkers, string3Dvec_t& inCtxFileNamesPuschRx, string3Dvec_t& inCtxFileNamesPdschTx, uint32_t nTimingItrs, uint32_t nPowerItrs, uint32_t num_patterns, uint32_t nCtxts, uint32_t nCuphyCtxts, bool printCbErrors, cuphy::stream& mainStream, int32_t gpuId, uint32_t delayUs, uint32_t powerDelayUs, bool ref_check_pdsch, bool identical_ldpc_configs, cuphyPdschProcMode_t pdsch_proc_mode, uint64_t pusch_proc_mode, uint32_t fp16Mode, int descramblingOn, uint32_t nCellsPerCtxt, uint32_t nStrmsPerCtxt, uint32_t nPschItrsPerStrm, cuphy::event_timer& slotPatternTimer, float tot_slotPattern_time, float avg_slotPattern_time_us, std::shared_ptr<cuphy::buffer<uint32_t, cuphy::pinned_alloc>>& shPtrGpuStartSyncFlag, std::map<std::string, int>& cuStrmPrioMap, uint32_t syncUpdateIntervalCnt, bool enableLdpcThroughputMode, bool printCellMetrics, bool pdsch_group_cells, uint32_t pdsch_cells_per_stream, bool pusch_group_cells, maxPDSCHPrms pdschPrms, maxPUSCHPrms puschPrms, uint32_t ldpcLaunchMode, uint32_t pdsch_nItrsPerStrm, uint8_t* pdschSlotRunFlag, uint8_t* puschSubslotProcFlag);
+void finishPschSim(std::vector<cuPHYTestWorker*>& pCuphyTestWorkers, string3Dvec_t& inCtxFileNamesPuschRx, string3Dvec_t& inCtxFileNamesPdschTx, uint32_t nTimingItrs, uint32_t nPowerItrs, uint32_t num_patterns, uint32_t nCtxts, uint32_t nCuphyCtxts, bool printCbErrors, cuphy::stream& mainStream, int32_t gpuId, uint32_t delayUs, uint32_t powerDelayUs, bool ref_check_pdsch, bool identical_ldpc_configs, cuphyPdschProcMode_t pdsch_proc_mode, uint64_t pusch_proc_mode, uint32_t fp16Mode, int descramblingOn, uint32_t nCellsPerCtxt, uint32_t nStrmsPerCtxt, uint32_t nPschItrsPerStrm, cuphy::event_timer& slotPatternTimer, float tot_slotPattern_time, float avg_slotPattern_time_us, std::shared_ptr<cuphy::buffer<uint32_t, cuphy::pinned_alloc>>& shPtrGpuStartSyncFlag, std::map<std::string, int>& cuStrmPrioMap, uint32_t syncUpdateIntervalCnt, bool enableLdpcThroughputMode, bool printCellMetrics, bool pdsch_group_cells, uint32_t pdsch_cells_per_stream, bool pusch_group_cells, maxPDSCHPrms pdschPrms, maxPUSCHPrms puschPrms, uint32_t ldpcLaunchMode, uint32_t pdsch_nItrsPerStrm, const std::vector<std::vector<uint8_t>>& pdschSlotRunFlags, uint8_t* puschSubslotProcFlag);
 
 /**
  * Integration function for power iterations using reference vectors
@@ -828,6 +901,10 @@ void finishPschSim(std::vector<cuPHYTestWorker*>& pCuphyTestWorkers, string3Dvec
  * @param[in] mac2Ctx Enable second MAC context
  * @param[in] macInternalTimer Use internal timer for MAC
  * @param[in] mac2InternalTimer Use internal timer for second MAC
+ * @param[in] restoreReferenceTrial Optional buffer restoration for reference-check launches
+ * @param[in] timelineChannel Peer IPC connection; nullptr disables timeline coordination.
+ * @param[in] timelineRole Whether this process publishes or consumes slot-boundary events.
+ * @param[in] timelineFrameBase First frame sequence number for matching power iterations across peers.
  */
 void runPowerIterations(
     std::vector<cuPHYTestWorker>& cuphyTestWorkerVec,
@@ -845,11 +922,15 @@ void runPowerIterations(
     uint32_t nSlotsPerPattern,
     bool pdschCtx, bool pdcchCtx, bool puschCtx, bool prachCtx,
     bool pucchCtx, bool srsCtx, bool ssbCtx, bool macCtx, bool mac2Ctx,
-    bool macInternalTimer, bool mac2InternalTimer);
+    bool macInternalTimer, bool mac2InternalTimer,
+    const std::function<void()>& restoreReferenceTrial,
+    cubb::timeline::Channel* timelineChannel,
+    cubb::timeline::Role timelineRole,
+    uint64_t timelineFrameBase);
 
 // read SM Ids for cuPHY and cuMAC test workers
 template<typename testWorkerType>
-void readSmIds(std::vector<testWorkerType*>& ptestWorkerVec, cuphy::stream& strm, int gpuId);
+void readSmIds(std::vector<testWorkerType*>& ptestWorkerVec, cuphy::stream& strm);
 //----------------------------------------------------------------------------------------------------------
 // usage
 //----------------------------------------------------------------------------------------------------------
@@ -882,7 +963,7 @@ void usage()
     printf("    -W  <delay (us)>       Inter slot pattern workload delay in microseconds for power measurement mode (default: 30)\n");
     printf("    -L                     Force selection of throughput mode for PUSCH LDPC decoder\n");
     printf("    -K                     LDPC kernel launch mode: -K 0, uses single stream using driver api (default);-K 1, uses multi-stream launch;\n");
-    printf("                           -K 2, uses single-stream launch via tensor interface; -K 3, single stream opt;\n");
+    printf("                           -K 2, uses sequential single-stream launch; -K 3, single stream opt;\n");
     printf("                           Note: option '-K' will be ignored if graph mode selected.\n");
     printf("    --H                    Use half precision (FP16) for back-end\n");
     printf("    --U                    Enable context for PUSCH\n");
@@ -902,8 +983,10 @@ void usage()
     printf("    --k                    Reference check for PDCCH (can also be enabled by --c PDCCH)\n");
     printf("    --c <ch_name_1,...,ch_name_N> enable reference checks for channels whose names are provided as a comma separated list\n");
     printf("    --b                    [Deprecated] Inter-cell batching for PDSCH. No effect as inter-cell batching is always enabled with --G\n");
-    printf("    --O                    Setup once: skip per-pattern re-setup, reuse first pattern's TVs for all iterations\n");
+    printf("    --O                    Alias for --setup-level 0 (reuse matching content)\n");
+    printf("    --setup-level <0|1|2>  0: reuse, 1: restore buffers (default), 2: full pipeline setup\n");
     printf("    --E <yaml path>        Path to a chest_trt yaml enabling the TensorRT PUSCH channel estimator (independent of override_test_vectors; same file phase-2 passes via -t)\n");
+    printf("    --F <yaml path>        DL BFW configuration; omitted means unchanged rZF\n");
     printf("    --C <max. connections> Used to override CUDA_DEVICE_MAX_CONNECTIONS, if set. Recommended values > 12, esp. for GC mode.\n");
     printf("    -n                     Use green contexts\n");
     printf("    -v                     Enable cudaProfilerStart/Stop around each pattern run\n");
@@ -931,6 +1014,8 @@ int main(int argc, char* argv[])
         // Parse command line arguments
         int                iArg          = 1;
         std::string        inputFileName;
+        std::string        dlBfwConfigFilename;
+        cuphy::examples::DlBfwConfig dlBfwConfig{};
 
         int32_t              nMaxConcurrentThrds       = std::thread::hardware_concurrency();
         int32_t              baseCpuId                 = 0;
@@ -1018,7 +1103,10 @@ int main(int argc, char* argv[])
         uint32_t             mode                      = 0; // 0 is mode A (default), 1 is mode B
         bool                 useGreenContexts          = false; // Set if '-n' is used
         bool                 enableNvprof              = false;
-        bool                 setupOnce                 = false; // Set if '--O' is used; skip per-pattern re-setup
+        std::optional<int>   cli_setup_level           = std::nullopt;
+        bool                 legacy_setup_once         = false;
+        std::optional<int>   yaml_setup_level          = std::nullopt;
+        bool                 yaml_setup_once           = false;
         bool                 uciTiming                 = false; // Set if '--W' is used; print UCI-on-PUSCH processing latency
 
         uint32_t             cliDeviceMaxConnections   = 0; // zero is invalid; means not set
@@ -1040,6 +1128,15 @@ int main(int argc, char* argv[])
 
         while(iArg < argc)
         {
+            if (std::string_view(argv[iArg]) == "--setup-level") {
+                if (++iArg >= argc || std::string_view(argv[iArg]).size() != 1 ||
+                    argv[iArg][0] < '0' || argv[iArg][0] > '2') {
+                    fprintf(stderr, "--setup-level must be 0, 1, or 2\n");
+                    return 1;
+                }
+                cli_setup_level = argv[iArg++][0] - '0';
+                continue;
+            }
             if('-' == argv[iArg][0])
             {
                 switch(argv[iArg][1])
@@ -1395,7 +1492,7 @@ int main(int argc, char* argv[])
                         ++iArg;
                         break;
                     case 'O':
-                        setupOnce = true;
+                        legacy_setup_once = true;
                         ++iArg;
                         break;
                     case 'W':
@@ -1409,6 +1506,14 @@ int main(int argc, char* argv[])
                             exit(1);
                         }
                         g_pusch_trt_chest_config.assign(argv[iArg++]);
+                        break;
+                    case 'F':
+                        if(++iArg >= argc)
+                        {
+                            NVLOGE_FMT(NVLOG_TAG_BASE_TESTBENCH, AERIAL_TESTBENCH_EVENT, "ERROR: No DL BFW yaml path provided for option --F");
+                            exit(1);
+                        }
+                        dlBfwConfigFilename.assign(argv[iArg++]);
                         break;
                     case 'C':
                         if((++iArg >= argc) || (1 != sscanf(argv[iArg], "%u", &cliDeviceMaxConnections)) || (cliDeviceMaxConnections == 0) || (cliDeviceMaxConnections > max_device_max_connections))
@@ -1439,6 +1544,19 @@ int main(int argc, char* argv[])
                 exit(1);
             }
         } // while (iArg < argc)
+
+        dlBfwConfig = cuphy::examples::loadDlBfwConfig(dlBfwConfigFilename);
+        if(dlBfwConfig.usesMlbf())
+        {
+            NVLOGC_FMT(NVLOG_BFW, "DL BFW module: MLBF (config={})", dlBfwConfigFilename);
+            const char* enableMlBfwMi = std::getenv("ENABLE_ML_BFW_MI");
+            if(ref_check_dlbfw && enableMlBfwMi != nullptr && std::string_view(enableMlBfwMi) == "1")
+            {
+                bfw_mi::request_checks();
+            }
+        }
+
+        const cubb::timeline::Role timelineRole = cubb::timeline::role_from_environment();
 
         // make sure the total contexts match
         if(nCtxts == 0)
@@ -1539,6 +1657,7 @@ int main(int argc, char* argv[])
         uint32_t slotsPerPatternFromYaml = 0;
         CumacOptions cumacOptions;
         std::unordered_map<std::string, std::pair<int,int>> gcSmAlloc;
+        bool allowSubGranularityGreenContexts = false;
 
         // Optional YAML start-delay overrides (generated by perf Python scripts).
         {
@@ -1548,7 +1667,24 @@ int main(int argc, char* argv[])
             apply_start_delay_overrides_from_yaml(r);
             apply_tv_overrides_from_yaml(r);
             apply_cumac_options_from_yaml(r, cumacOptions);
+            const auto read_setup_policy = [&](const yaml::node& settings) {
+                if (settings.has_key("setup_level"))
+                    yaml_setup_level = settings["setup_level"].as<int>();
+                if (settings.has_key("setup_once")) {
+                    const auto value = settings["setup_once"].as<std::string>();
+                    if (value == "true" || value == "True" || value == "TRUE" || value == "1")
+                        yaml_setup_once = true;
+                    else if (value == "false" || value == "False" || value == "FALSE" || value == "0")
+                        yaml_setup_once = false;
+                    else
+                        throw std::runtime_error("setup_once must be true or false");
+                }
+            };
+            read_setup_policy(r);
+            if (r.has_key("config") && r["config"].type() == YAML_MAPPING_NODE)
+                read_setup_policy(r["config"]);
             gcSmAlloc = parse_green_context_sm_alloc_from_yaml(r);
+            allowSubGranularityGreenContexts = parse_allow_sub_granularity_from_yaml(r);
             if(r.has_key("slots_per_pattern"))
             {
                 slotsPerPatternFromYaml = r["slots_per_pattern"].as<unsigned int>();
@@ -1626,15 +1762,31 @@ int main(int argc, char* argv[])
             }
         }
 
+        // CLI intent overrides YAML; within either source an explicit level wins.
+        const setup_replay::SetupPolicy requested_setup_policy =
+                cli_setup_level || legacy_setup_once
+                        ? setup_replay::normalize_setup_policy(cli_setup_level, legacy_setup_once)
+                        : setup_replay::normalize_setup_policy(yaml_setup_level, yaml_setup_once);
+        // PSCH has no separate buffer-reset path: level 1 requires full setup.
+        const setup_replay::SetupPolicy setup_policy =
+                uldl == 4 && requested_setup_policy == setup_replay::SetupPolicy::Restore
+                        ? setup_replay::SetupPolicy::Full
+                        : requested_setup_policy;
+        const bool setupOnce = setup_policy != setup_replay::SetupPolicy::Full;
         if (setupOnce)
         {
             if (uldl == 4)
             {
-                NVLOGE_FMT(NVLOG_TAG_BASE_TESTBENCH, AERIAL_TESTBENCH_EVENT,
-                           "ERROR: --setup_once (--O) is not supported in PSCH mode (uldl == 4); per-pattern setup is unavoidable in this path.");
+                NVLOGE_FMT(
+                        NVLOG_TAG_BASE_TESTBENCH,
+                        AERIAL_TESTBENCH_EVENT,
+                        "ERROR: optimized setup replay is not supported in PSCH mode (uldl == 4); "
+                        "per-pattern setup is unavoidable in this path.");
                 exit(1);
             }
-            printf("WARNING: --setup_once (--O) enabled. All %d patterns will reuse TVs from pattern 0.\n", num_patterns);
+            printf("Setup replay level %d: each pattern uses its own content; matching content is "
+                   "reused.\n",
+                   static_cast<int>(setup_policy));
         }
 
         bool graphs_mode = (cfg_process_mode >= 1); // input argument from -m option
@@ -1978,12 +2130,15 @@ int main(int argc, char* argv[])
             }
         }
 
-        // dl slot config and iters per strm only configured by the TVs in the first pattern; assuming all patterns has the same number of workloads per channel
-        uint8_t pdschSlotRunFlag[nSlotsPerPattern] = {0};
-        uint8_t pdcchSlotRunFlag[nSlotsPerPattern] = {0};
-        uint8_t csirsSlotRunFlag[nSlotsPerPattern] = {0};
-        uint8_t pbchSlotRunFlag[nSlotsPerPattern] = {0};
-        uint8_t macSlotRunFlag[nSlotsPerPattern] = {0};
+        // Creation counts come from pattern 0; execution slots belong to each pattern.
+        const auto empty_slot_patterns = std::vector<std::vector<uint8_t>>(
+                num_patterns, std::vector<uint8_t>(nSlotsPerPattern, 0));
+        auto pdschSlotRunFlags = empty_slot_patterns;
+        auto pdcchSlotRunFlags = empty_slot_patterns;
+        auto csirsSlotRunFlags = empty_slot_patterns;
+        auto pbchSlotRunFlags = empty_slot_patterns;
+        auto macSlotRunFlags = empty_slot_patterns;
+        auto mac2SlotRunFlags = empty_slot_patterns;
         
         ssb_nItrsPerStrm = 0;
         prach_nItrsPerStrm = 0;
@@ -2057,10 +2212,8 @@ int main(int argc, char* argv[])
                             }
                             runPDSCHVec[patternIdx] = true;
                             if(patternIdx == 0)
-                            {
                                 pdsch_nItrsPerStrm++;
-                                pdschSlotRunFlag[slotIdx] = 1; // only set slot run flag at pattern 0
-                            }
+                            pdschSlotRunFlags[patternIdx][slotIdx % nSlotsPerPattern] = 1;
 
                             // PDSCH TVs
                             for(int cellIdx = 0; cellIdx < nPDSCHCells; ++cellIdx)
@@ -2086,10 +2239,8 @@ int main(int argc, char* argv[])
                             }
                             runPDCCHVec[patternIdx] = true;
                             if(patternIdx == 0)
-                            {
                                 pdcch_nItrsPerStrm++;
-                                pdcchSlotRunFlag[slotIdx] = 1; // only set slot run flag at pattern 0
-                            }
+                            pdcchSlotRunFlags[patternIdx][slotIdx % nSlotsPerPattern] = 1;
 
                             for(int cellIdx = 0; cellIdx < nPDCCHCells; ++cellIdx)
                             {
@@ -2234,10 +2385,8 @@ int main(int argc, char* argv[])
                             }
                             runSSBVec[patternIdx] = true;
                             if(patternIdx == 0)
-                            {
                                 ssb_nItrsPerStrm++;
-                                pbchSlotRunFlag[slotIdx] = 1; // only set slot run flag at pattern 0
-                            }
+                            pbchSlotRunFlags[patternIdx][slotIdx % nSlotsPerPattern] = 1;
 
                             // ssb TVs
                             for(uint32_t cellIdx = 0; cellIdx < nSSBCells; ++cellIdx)
@@ -2263,10 +2412,8 @@ int main(int argc, char* argv[])
                             }
                             runCSIRSVec[patternIdx] = true;
                             if(patternIdx == 0)
-                            {
                                 csirs_nItrsPerStrm++;
-                                csirsSlotRunFlag[slotIdx] = 1; // only set slot run flag at pattern 0
-                            }
+                            csirsSlotRunFlags[patternIdx][slotIdx % nSlotsPerPattern] = 1;
 
                             for(int cellIdx = 0; cellIdx < nCSIRSCells; ++cellIdx)
                             {
@@ -2326,10 +2473,8 @@ int main(int argc, char* argv[])
                             }
                             runMACVec[patternIdx] = true;
                             if(patternIdx == 0)
-                            {
                                 nMacSlots++;
-                                macSlotRunFlag[slotIdx] = 1; // only set slot run flag at pattern 0
-                            }
+                            macSlotRunFlags[patternIdx][slotIdx % nSlotsPerPattern] = 1;
 
                             for(int macWrkrIdx = 0; macWrkrIdx < nMACWorkers; ++macWrkrIdx)
                             {
@@ -2363,10 +2508,8 @@ int main(int argc, char* argv[])
                             }
                             runMAC2Vec[patternIdx] = true;
                             if(patternIdx == 0)
-                            {
                                 nMac2Slots++;
-                                macSlotRunFlag[slotIdx] = 1; // only set slot run flag at pattern 0 (shared with MAC)
-                            }
+                            mac2SlotRunFlags[patternIdx][slotIdx % nSlotsPerPattern] = 1;
 
                             for(int mac2WrkrIdx = 0; mac2WrkrIdx < nMAC2Workers; ++mac2WrkrIdx)
                             {
@@ -2477,17 +2620,61 @@ int main(int argc, char* argv[])
             }
         }
 
+        // Pipeline creation still uses pattern 0. Reject changes to initialization
+        // data instead of silently binding dynamic parameters to a different cell.
+        setup_replay::ContentCache replay_content;
+        const bool psch_mode = (uldl == 4);
+        if (prachCtx || puschCtx)
+            replay_content.validate_initialized_inputs(inFileNamesPRACH, "PRACH");
+        // The owning worker's iteration count still includes both long-pattern
+        // lanes here. PUCCH shares PUSCH's iteration count without a separate context.
+        size_t pucch_cells_per_instance = 1;
+        if (group_pucch_cells && (pucchCtx || puschCtx) && !inFileNamesPucchRx[0].empty()) {
+            const uint32_t owner_iterations = pucchCtx ? pucch_nItrsPerStrm : pusch_nItrsPerStrm;
+            if (owner_iterations == 0 || inFileNamesPucchRx[0].size() % owner_iterations != 0)
+                throw std::runtime_error("Invalid grouped PUCCH creation layout");
+            pucch_cells_per_instance = inFileNamesPucchRx[0].size() / owner_iterations;
+        }
+        const auto validate_initialization = [&](bool enabled, setup_replay::Channel kind,
+                                                 const char *channel, const auto &patterns,
+                                                 size_t cells_per_instance = 1) {
+            if (!enabled || std::all_of(patterns.begin(), patterns.end(),
+                    [](const auto &files) { return files.empty(); }))
+                return;
+            const auto first = replay_content.identify(patterns[0]);
+            if (cells_per_instance == 0 || first.size() % cells_per_instance != 0)
+                throw std::runtime_error(std::string(channel) + " has an invalid pipeline cell-group layout");
+            for (size_t pattern = 1; pattern < patterns.size(); ++pattern) {
+                if (!setup_replay::same_initialization(
+                            first, replay_content.identify(patterns[pattern]), kind, cells_per_instance))
+                    throw std::runtime_error(
+                            std::string(channel) + " initialization data changes across patterns; "
+                                                   "use separate benchmark runs");
+            }
+        };
+        // Context flags select owners; their coupled channels run on that owner too.
+        validate_initialization(puschCtx || psch_mode, setup_replay::Channel::Pusch, "PUSCH", inFileNamesPuschRx);
+        validate_initialization(pdschCtx || psch_mode, setup_replay::Channel::Pdsch, "PDSCH", inFileNamesPdschTx);
+        validate_initialization(pucchCtx || puschCtx, setup_replay::Channel::Pucch, "PUCCH", inFileNamesPucchRx, pucch_cells_per_instance);
+        validate_initialization(pdcchCtx || pdschCtx, setup_replay::Channel::Pdcch, "PDCCH", inFileNamesPdcchTx);
+        validate_initialization(srsCtx || puschCtx, setup_replay::Channel::Srs, "SRS", inFileNamesSRS);
+        validate_initialization(ssbCtx || pdcchCtx || pdschCtx, setup_replay::Channel::Ssb, "SSB", inFileNamesSSB);
+        validate_initialization(pdcchCtx || pdschCtx, setup_replay::Channel::Csirs, "CSI-RS", inFileNamesCSIRS);
+        validate_initialization(pdschCtx, setup_replay::Channel::Dlbfw, "DLBFW", inFileNamesDlbfw, nDlbfwCells);
+        validate_initialization(puschCtx, setup_replay::Channel::Ulbfw, "ULBFW", inFileNamesUlbfw, nUlbfwCells);
+
+        if(dlBfwConfig.usesMlbf() && dlbfw_nItrsPerStrm == 0)
+        {
+            NVLOGE_FMT(NVLOG_TAG_BASE_TESTBENCH, AERIAL_TESTBENCH_EVENT,
+                       "ERROR: --F selected MLBF but the test configuration contains no DLBFW workload");
+            exit(1);
+        }
+
         if(setupOnce && num_patterns > 1)
         {
             auto get_slot_channel_count = [](const auto& slotTVs, const std::string& channelName) -> size_t {
                 auto it = slotTVs.find(channelName);
                 return it == slotTVs.end() ? 0 : it->second.size();
-            };
-
-            auto get_slot_channel_files = [](const auto& slotTVs, const std::string& channelName)
-                -> const std::vector<std::string>* {
-                auto it = slotTVs.find(channelName);
-                return it == slotTVs.end() ? nullptr : &it->second;
             };
 
             auto check_setup_once_channel = [](const char* channelName,
@@ -2498,15 +2685,17 @@ int main(int argc, char* argv[])
                                                uint32_t patternIdx) {
                 if(firstRun != patternRun || firstCount != patternCount)
                 {
-                    NVLOGE_FMT(NVLOG_TAG_BASE_TESTBENCH,
-                                AERIAL_TESTBENCH_EVENT,
-                                "ERROR: --setup_once requires homogeneous pattern layouts. Channel {} pattern 0 enabled/count {}/{} but pattern {} enabled/count {}/{}",
-                                channelName,
-                                firstRun,
-                                firstCount,
-                                patternIdx,
-                                patternRun,
-                                patternCount);
+                    NVLOGE_FMT(
+                            NVLOG_TAG_BASE_TESTBENCH,
+                            AERIAL_TESTBENCH_EVENT,
+                            "ERROR: setup replay requires homogeneous pattern layouts. Channel {} "
+                            "pattern 0 enabled/count {}/{} but pattern {} enabled/count {}/{}",
+                            channelName,
+                            firstRun,
+                            firstCount,
+                            patternIdx,
+                            patternRun,
+                            patternCount);
                     exit(1);
                 }
             };
@@ -2521,43 +2710,34 @@ int main(int argc, char* argv[])
                 const size_t patternCount = get_slot_channel_count(patternSlotTVs, channelName);
                 if(firstCount != patternCount)
                 {
-                    NVLOGE_FMT(NVLOG_TAG_BASE_TESTBENCH,
-                                AERIAL_TESTBENCH_EVENT,
-                                "ERROR: --setup_once requires homogeneous per-slot pattern layouts. Channel {} pattern 0 slot {} count {} but pattern {} slot {} count {}",
-                                channelLabel,
-                                slotOffset,
-                                firstCount,
-                                patternIdx,
-                                slotOffset,
-                                patternCount);
+                    NVLOGE_FMT(
+                            NVLOG_TAG_BASE_TESTBENCH,
+                            AERIAL_TESTBENCH_EVENT,
+                            "ERROR: setup replay requires homogeneous per-slot pattern layouts. "
+                            "Channel {} pattern 0 slot {} count {} but pattern {} slot {} count {}",
+                            channelLabel,
+                            slotOffset,
+                            firstCount,
+                            patternIdx,
+                            slotOffset,
+                            patternCount);
                     exit(1);
                 }
-                // Also verify TV file identities/order: pattern-0 workloads run for all patterns
-                // when --setup_once is used, so different TV files would silently mislabel results.
-                const auto* firstFiles = get_slot_channel_files(firstSlotTVs, channelName);
-                const auto* patternFiles = get_slot_channel_files(patternSlotTVs, channelName);
-                if(firstFiles && patternFiles && *firstFiles != *patternFiles)
-                {
-                    NVLOGE_FMT(NVLOG_TAG_BASE_TESTBENCH,
-                                AERIAL_TESTBENCH_EVENT,
-                                "ERROR: --setup_once requires identical per-slot TV files. Channel {} slot {} differs between pattern 0 and pattern {}",
-                                channelLabel,
-                                slotOffset,
-                                patternIdx);
-                    exit(1);
-                }
+
             };
 
             for(uint32_t patternIdx = 1; patternIdx < num_patterns; ++patternIdx)
             {
                 if(patternMode[patternIdx] != patternMode[0])
                 {
-                    NVLOGE_FMT(NVLOG_TAG_BASE_TESTBENCH,
-                                AERIAL_TESTBENCH_EVENT,
-                                "ERROR: --setup_once requires homogeneous pattern layouts. Pattern 0 mode {} but pattern {} mode {}",
-                                patternMode[0],
-                                patternIdx,
-                                patternMode[patternIdx]);
+                    NVLOGE_FMT(
+                            NVLOG_TAG_BASE_TESTBENCH,
+                            AERIAL_TESTBENCH_EVENT,
+                            "ERROR: setup replay requires homogeneous pattern layouts. Pattern 0 "
+                            "mode {} but pattern {} mode {}",
+                            patternMode[0],
+                            patternIdx,
+                            patternMode[patternIdx]);
                     exit(1);
                 }
                 check_setup_once_channel("PUSCH", runPUSCHVec[0], runPUSCHVec[patternIdx],
@@ -2604,6 +2784,66 @@ int main(int argc, char* argv[])
                 }
             }
         }
+
+        // Beamforming requires one DLBFW test vector per PDSCH cell for every
+        // PDSCH iteration. The DLBFW worker is initialized using the PDSCH
+        // iteration count below, so accepting a partial DLBFW sequence would
+        // index past its filename list during initialization.
+        for(uint32_t patternIdx = 0; patternIdx < num_patterns; ++patternIdx)
+        {
+            if(!inFileNamesDlbfw[patternIdx].empty() &&
+               inFileNamesDlbfw[patternIdx].size() != inFileNamesPdschTx[patternIdx].size())
+            {
+                NVLOGE_FMT(NVLOG_TESTBENCH,
+                            AERIAL_TESTBENCH_EVENT,
+                            "DLBFW/PDSCH test-vector count mismatch for pattern {}: DLBFW has {} entries, PDSCH has {}. Provide one DLBFW entry per PDSCH cell in every PDSCH slot.",
+                            patternIdx,
+                            inFileNamesDlbfw[patternIdx].size(),
+                            inFileNamesPdschTx[patternIdx].size());
+                exit(1);
+            }
+        }
+
+        // Every channel's flattened TV list is later partitioned into its
+        // channel iterations. Validate that partitioning while the YAML layout
+        // is still available, rather than letting a worker index past a list.
+        auto validate_channel_tv_layout = [](const char*                                       channelName,
+                                             const std::vector<std::vector<std::string>>&    fileNamesByPattern,
+                                             uint32_t                                          nIterationsPerStream) {
+            for(uint32_t patternIdx = 0; patternIdx < fileNamesByPattern.size(); ++patternIdx)
+            {
+                const auto& fileNames = fileNamesByPattern[patternIdx];
+                if(fileNames.empty())
+                {
+                    continue;
+                }
+
+                if(nIterationsPerStream == 0 || fileNames.size() % nIterationsPerStream != 0)
+                {
+                    NVLOGE_FMT(NVLOG_TESTBENCH,
+                                AERIAL_TESTBENCH_EVENT,
+                                "Invalid {} TV layout for pattern {}: {} file(s) cannot be divided into {} channel iteration(s)",
+                                channelName,
+                                patternIdx,
+                                fileNames.size(),
+                                nIterationsPerStream);
+                    exit(1);
+                }
+            }
+        };
+
+        validate_channel_tv_layout("PUSCH", inFileNamesPuschRx, pusch_nItrsPerStrm);
+        validate_channel_tv_layout("PDSCH", inFileNamesPdschTx, pdsch_nItrsPerStrm);
+        validate_channel_tv_layout("PDCCH", inFileNamesPdcchTx, pdcch_nItrsPerStrm);
+        validate_channel_tv_layout("PUCCH", inFileNamesPucchRx, pucch_nItrsPerStrm);
+        validate_channel_tv_layout("PRACH", inFileNamesPRACH, prach_nItrsPerStrm);
+        validate_channel_tv_layout("DLBFW", inFileNamesDlbfw, pdsch_nItrsPerStrm);
+        validate_channel_tv_layout("ULBFW", inFileNamesUlbfw, pusch_nItrsPerStrm);
+        validate_channel_tv_layout("SSB", inFileNamesSSB, ssb_nItrsPerStrm);
+        validate_channel_tv_layout("CSIRS", inFileNamesCSIRS, csirs_nItrsPerStrm);
+        validate_channel_tv_layout("SRS", inFileNamesSRS, srs_nItrsPerStrm);
+        validate_channel_tv_layout("MAC", inFileNamesMac, nMacSlots);
+        validate_channel_tv_layout("MAC2", inFileNamesMac2, nMac2Slots);
 
         // Beamforming
         dlbfw_nItrsPerStrm      = pdsch_nItrsPerStrm;
@@ -2665,8 +2905,50 @@ int main(int argc, char* argv[])
         // mac timer configurations
         // if enableMacInternalTimer = true, try to use the timer in first cuMAC subcontext, this reduces the overhead introduced by timers
         // if cuPHY is run, recommend to use the timer from PDSCH worker (without --R)
+        const bool reference_checks_enabled = printCbErrors || ref_check_pdsch || ref_check_pdcch ||
+                ref_check_pucch || ref_check_prach || ref_check_srs || ref_check_ssb ||
+                ref_check_csirs || ref_check_dlbfw || ref_check_ulbfw || ref_check_mac;
         bool macInternalTimer  = enableMacInternalTimer && macCtx;
         bool mac2InternalTimer = enableMacInternalTimer && (!macCtx) && mac2Ctx; // only if macCtx is disabled but mac2Ctx is enabled
+        if(timelineRole != cubb::timeline::Role::disabled)
+        {
+            if(reference_checks_enabled)
+            {
+                throw std::runtime_error(
+                    "timeline IPC launch gates do not support reference checks; "
+                    "validate each workload independently before a dual-process run");
+            }
+#if USE_CUPHY_PHY_SCOPE
+            throw std::runtime_error(
+                "timeline IPC launch gates do not support CUPHY_PHY_CHANNELS profiling scopes");
+#endif
+            if((uldl != 5 && uldl != 6) ||
+               nSlotsPerPattern == 0 ||
+               nSlotsPerPattern > cubb::timeline::kMaxSlotEvents)
+            {
+                throw std::runtime_error("timeline IPC requires a supported long pattern with 1-16 slots");
+            }
+            if(timelineRole == cubb::timeline::Role::publisher &&
+               (!pdschCtx || macCtx || mac2Ctx))
+            {
+                throw std::runtime_error("timeline publisher requires PDSCH and must not contain a cuMAC context");
+            }
+            if(timelineRole == cubb::timeline::Role::subscriber &&
+               (!macCtx || mac2Ctx || nCuphyCtxts != 0))
+            {
+                throw std::runtime_error("timeline subscriber requires exactly one cuMAC workload and no cuPHY contexts");
+            }
+            if(timelineRole == cubb::timeline::Role::subscriber && macInternalTimer)
+            {
+                NVLOGW_FMT(NVLOG_TAG_BASE_TESTBENCH,
+                           "Timeline IPC overrides --R: cuMAC will wait on imported cuPHY slot events");
+                macInternalTimer = false;
+            }
+            NVLOGC_FMT(NVLOG_TAG_BASE_TESTBENCH,
+                       "Timeline IPC enabled as {} for {} slots",
+                       cubb::timeline::role_name(timelineRole),
+                       nSlotsPerPattern);
+        }
         //---------------------------------------------------------------------------
         // Partition GPU and CPU
 
@@ -2792,9 +3074,57 @@ int main(int argc, char* argv[])
             nPowerItrs  = (nPowerItrs >= 100) ? nPowerItrs : 100;
             nTimingItrs = 1; // Force timing iterations to 1 for power measurements
         }
+        const uint64_t timeline_frames_per_pattern = 1 +
+            static_cast<uint64_t>(nTimingItrs) * (static_cast<uint64_t>(nPowerItrs) + 1);
+        if(timelineRole != cubb::timeline::Role::disabled &&
+           (timeline_frames_per_pattern > std::numeric_limits<uint32_t>::max() ||
+            num_patterns > std::numeric_limits<uint32_t>::max() / timeline_frames_per_pattern))
+        {
+            throw std::runtime_error("timeline IPC frame count exceeds the 32-bit launch gate range");
+        }
         // Create and initialize (clear) CPU to GPU start sync flag
         auto shPtrGpuStartSyncFlag  = std::make_shared<cuphy::buffer<uint32_t, cuphy::pinned_alloc>>(1);
         (*shPtrGpuStartSyncFlag)[0] = 0;
+        // Reference checks may wait for GPU results before acknowledging a
+        // worker submission. Gating that work until all acknowledgements arrive
+        // would deadlock the worker and main thread. Keep profiler capture active.
+        const bool gate_profiled_launches = enableNvprof && !reference_checks_enabled;
+        CUdeviceptr gpuStartSyncFlagPtr{};
+        if(gate_profiled_launches)
+        {
+            CU_CHECK(cuMemHostGetDevicePointer(&gpuStartSyncFlagPtr, shPtrGpuStartSyncFlag->addr(), 0));
+        }
+        uint32_t launchGateValue = 0;
+
+        std::unique_ptr<cubb::timeline::Channel> timelineChannel;
+        cubb::timeline::Setup                    timelineSetup;
+        if(timelineRole != cubb::timeline::Role::disabled)
+        {
+            const char* configEnv = std::getenv("CUBB_TIMELINE_NVIPC_CONFIG");
+            const std::string configPath =
+                configEnv != nullptr
+                    ? configEnv
+                    : "testBenches/cubb_gpu_test_bench/timeline_nvipc.yaml";
+            const char* timeoutEnv = std::getenv("CUBB_TIMELINE_TIMEOUT_MS");
+            uint32_t timeoutMs = 30000;
+            if(timeoutEnv != nullptr)
+            {
+                const std::string_view value(timeoutEnv);
+                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), timeoutMs);
+                if(parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || timeoutMs == 0)
+                {
+                    throw std::runtime_error("CUBB_TIMELINE_TIMEOUT_MS must be a positive millisecond count");
+                }
+            }
+            timelineChannel = std::make_unique<cubb::timeline::Channel>(
+                timelineRole,
+                configPath,
+                std::chrono::milliseconds(timeoutMs));
+        }
+
+        // Cover setup and restoration failures outside an individual frame.
+        // Abort messages are accepted by the peer regardless of frame sequence.
+        cubb::timeline::FrameAbortGuard timelineProtocolAbort(timelineChannel.get(), 0);
 
         // Command/Response queues for communication between main (orchestration) thread and worker thread(s)
         std::vector<sharedPtrTestWrkrCmdQ> cmdQVec;
@@ -3119,11 +3449,29 @@ int main(int argc, char* argv[])
                                 chName, smStart, smCount, gpuMaxSmCount);
                             exit(1);
                         }
+                        if (smCount < SM_granularity && !allowSubGranularityGreenContexts)
+                        {
+                            NVLOGE_FMT(NVLOG_TESTBENCH, AERIAL_TESTBENCH_EVENT,
+                                "green_context_sm_alloc: sm_count {} for {} is below the default "
+                                "SM granularity {}; set allow_sub_granularity: true to opt in",
+                                smCount, chName, SM_granularity);
+                            exit(1);
+                        }
                         if (smCount % SM_granularity != 0)
                         {
-                            NVLOGW_FMT(NVLOG_TESTBENCH,
-                                "green_context_sm_alloc: sm_count {} for {} is not aligned to SM_granularity {}; driver will round up",
-                                smCount, chName, SM_granularity);
+                            if(smCount < SM_granularity)
+                            {
+                                NVLOGC_FMT(NVLOG_TESTBENCH,
+                                    "green_context_sm_alloc: {} requests {} SMs below the default "
+                                    "granularity {}; ignoring SM co-scheduling for this range",
+                                    chName, smCount, SM_granularity);
+                            }
+                            else
+                            {
+                                NVLOGW_FMT(NVLOG_TESTBENCH,
+                                    "green_context_sm_alloc: sm_count {} for {} is not aligned to SM_granularity {}; driver may adjust it",
+                                    smCount, chName, SM_granularity);
+                            }
                         }
                         if (smStart % SM_granularity != 0)
                         {
@@ -3165,6 +3513,10 @@ int main(int argc, char* argv[])
                     unsigned int devResIdx = 0;
                     auto createGreenCtxForRange = [&](int workerIdx, int smStart, int smCount, bool printResources=false, bool useWorkqueues=false, unsigned int wqConcurrencyLimit=2) {
                         NVLOGC_FMT(NVLOG_TAG_BASE_TESTBENCH, "Creating GC for {}", contextChannelName(workerIdx));
+                        const unsigned int rangeSplitFlags =
+                            smCount < SM_granularity
+                                ? CU_DEV_SM_RESOURCE_SPLIT_IGNORE_SM_COSCHEDULING
+                                : use_flags;
                         if (smStart == 0)
                         {
                             actual_split_groups[devResIdx] = 1;
@@ -3172,7 +3524,7 @@ int main(int argc, char* argv[])
                             CU_CHECK(cuDevSmResourceSplitByCount(
                                 &devResources[devResIdx], &actual_split_groups[devResIdx],
                                 &initial_device_GPU_resources, &devResources[devResIdx + 1],
-                                use_flags, smCount));
+                                rangeSplitFlags, smCount));
                             greenContexts[workerIdx].create(gpuId, &devResources[devResIdx], printResources, useWorkqueues, wqConcurrencyLimit);
                             devResIdx += 2;
                         }
@@ -3183,7 +3535,7 @@ int main(int argc, char* argv[])
                             CU_CHECK(cuDevSmResourceSplitByCount(
                                 &devResources[devResIdx], &actual_split_groups[devResIdx],
                                 &initial_device_GPU_resources, &devResources[devResIdx + 1],
-                                use_flags, smStart));
+                                rangeSplitFlags, smStart));
                             greenContexts[workerIdx].create(gpuId, &devResources[devResIdx + 1], printResources, useWorkqueues, wqConcurrencyLimit);
                             devResIdx += 2;
                         }
@@ -3194,7 +3546,7 @@ int main(int argc, char* argv[])
                             CU_CHECK(cuDevSmResourceSplitByCount(
                                 &devResources[devResIdx], &actual_split_groups[devResIdx],
                                 &initial_device_GPU_resources, &devResources[devResIdx + 1],
-                                use_flags, smStart));
+                                rangeSplitFlags, smStart));
                             // Keep tmpGC alive until all contexts are created, so the
                             // intermediate resource tree is never prematurely torn down.
                             auto& tmpGC = *tmpGreenCtxs.emplace_back(std::make_unique<cuphy::cudaGreenContext>());
@@ -3206,7 +3558,7 @@ int main(int argc, char* argv[])
                             CU_CHECK(cuDevSmResourceSplitByCount(
                                 &devResources[devResIdx + 2], &actual_split_groups[devResIdx + 2],
                                 &tmpRes, &devResources[devResIdx + 3],
-                                use_flags, smCount));
+                                rangeSplitFlags, smCount));
                             greenContexts[workerIdx].create(gpuId, &devResources[devResIdx + 2], printResources, useWorkqueues, wqConcurrencyLimit);
                             devResIdx += 4;
                         }
@@ -3577,7 +3929,7 @@ int main(int argc, char* argv[])
                     // create cuPHY test worker
                     //printf("will call emplace for %s and ctx %d\n", testWorkerStringVec[ctxtIdx].c_str(), ctxtIdx);
                     //here the cuPHYTestWorker ctor is called, which calls cuPHYTestWorker::run() which in turn calls createCuCtx or createCuGreenCtx.
-                    cuphyTestWorkerVec.emplace_back(phyTestWorkerStringVec[ctxtIdx].c_str(), ctxtIdx, cpuIds[ctxtIdx], gpuIds[ctxtIdx], cpuThrdSchdPolicy, cpuThrdPrios[ctxtIdx], ctxSmCounts[ctxtIdx], cmdQVec[ctxtIdx], rspQVec[ctxtIdx], uldl, dbgMsgLevel, useGreenContexts, std::cref(greenContexts[ctxtIdx]));
+                    cuphyTestWorkerVec.emplace_back(phyTestWorkerStringVec[ctxtIdx].c_str(), ctxtIdx, cpuIds[ctxtIdx], gpuIds[ctxtIdx], cpuThrdSchdPolicy, cpuThrdPrios[ctxtIdx], ctxSmCounts[ctxtIdx], cmdQVec[ctxtIdx], rspQVec[ctxtIdx], uldl, dbgMsgLevel, useGreenContexts, std::cref(greenContexts[ctxtIdx]), dlBfwConfig);
                 }
                 else
                 {
@@ -3612,7 +3964,8 @@ int main(int argc, char* argv[])
                 numPhyCells.nPDCCHCells = nPDCCHCells;
                 numPhyCells.nCSIRSCells = nCSIRSCells;
                 numPhyCells.nSSBCells   = ssbCtx? 0 : nSSBCells;
-                cuphyTestWorkerVec[channelWorkerMap["PDCCH"]].init(nStrmsPerCtxt, nSlotsPerPattern, pdcch_nItrsPerStrm, nTimingItrs, cuStrmPrioMap, shPtrGpuStartSyncFlag, numPhyCells, false, true, patternMode[0], false);
+                const auto owner_nItrsPerStrm = nPDCCHCells ? pdcch_nItrsPerStrm : csirs_nItrsPerStrm;
+                cuphyTestWorkerVec[channelWorkerMap["PDCCH"]].init(nStrmsPerCtxt, nSlotsPerPattern, owner_nItrsPerStrm, nTimingItrs, cuStrmPrioMap, shPtrGpuStartSyncFlag, numPhyCells, false, true, patternMode[0], false);
                 // {.nPDCCHCells = nPDCCHCells, .nCSIRSCells = nCSIRSCells, .nSSBCells = ssbCtx ? 0 : nSSBCells, .longPattern = patternMode[0]}
                 numPhyCells.nPDCCHCells = 0;
                 numPhyCells.nCSIRSCells = 0;
@@ -3731,23 +4084,55 @@ int main(int argc, char* argv[])
                 }
             }
 
+            if(timelineRole == cubb::timeline::Role::publisher)
+            {
+                timelineSetup.slot_duration_us = time_slot_duration;
+                timelineSetup.slot_events =
+                    cuphyTestWorkerVec[channelWorkerMap["PDSCH"]].getSlotBoundaryIpcHandles();
+                if(timelineSetup.slot_events.size() != nSlotsPerPattern)
+                {
+                    throw std::runtime_error("cuPHY did not export the expected slot boundary events");
+                }
+                timelineChannel->send_setup(timelineSetup);
+            }
+            else if(timelineRole == cubb::timeline::Role::subscriber)
+            {
+                timelineSetup = timelineChannel->receive_setup();
+                if(timelineSetup.slot_events.size() != nSlotsPerPattern ||
+                   timelineSetup.slot_duration_us != time_slot_duration)
+                {
+                    throw std::runtime_error("cuPHY/cuMAC timeline configuration mismatch");
+                }
+            }
+
             // cuMAC
-            if(macCtx)
+            if(macCtx || mac2Ctx)
             {
                 if(cumacOptions.config_slot_count != 0 && static_cast<uint32_t>(cumacOptions.config_slot_count) != nSlotsPerPattern)
                 {
                     NVLOGE_FMT(NVLOG_TAG_BASE_TESTBENCH, AERIAL_TESTBENCH_EVENT, "Error! cumac_options per-slot array length ({}) does not match total slot config length ({}). Set cumac_light_weight_flag and perc_sm_num_thrd_blk length to {} or omit cumac_options to use defaults.", cumacOptions.config_slot_count, nSlotsPerPattern, nSlotsPerPattern);
                     exit(1);
                 }
+            }
+            if(macCtx)
+            {
                 cumacTestWorkerVec[macWorkerMap["MAC"]].init(nStrmsMac, nMacItrsPerStrm, nTimingItrs, cuStrmPrioMap, shPtrGpuStartSyncFlag, true /*waitRsp*/, patternMode[0], macInternalTimer, 0 /*lightWeightFlagOffset*/); // init cumac worker
                 cumacTestWorkerVec[macWorkerMap["MAC"]].setCumacOptions(cumacOptions);
 
-                cumacTestWorkerVec[macWorkerMap["MAC"]].macInit(inFileNamesMac[0], nMacSlots, ref_check_mac, true /* waitRsp */); // init cumac worker
+                cumacTestWorkerVec[macWorkerMap["MAC"]].macInit(
+                    inFileNamesMac[0],
+                    nMacSlots,
+                    ref_check_mac,
+                    true /* waitRsp */,
+                    timelineRole == cubb::timeline::Role::subscriber
+                        ? timelineSetup.slot_events
+                        : std::vector<CUipcEventHandle>{}); // init cumac worker
             }
             // cuMAC2
             if(mac2Ctx)
             {
                 cumacTestWorkerVec[macWorkerMap["MAC2"]].init(nStrmsMac2, nMac2ItrsPerStrm, nTimingItrs, cuStrmPrioMap, shPtrGpuStartSyncFlag, true /*waitRsp*/, patternMode[0], mac2InternalTimer, 2 /*lightWeightFlagOffset*/); // init cumac2 worker, hardcoded 2 slot gap
+                cumacTestWorkerVec[macWorkerMap["MAC2"]].setCumacOptions(cumacOptions);
 
                 cumacTestWorkerVec[macWorkerMap["MAC2"]].macInit(inFileNamesMac2[0], nMac2Slots, ref_check_mac, true /* waitRsp */); // init cumac2 worker
             }
@@ -3759,14 +4144,14 @@ int main(int argc, char* argv[])
             {
                 pCuphyTestWorkers.push_back(&cuphyTestWorkerVec[i]);
             }
-            readSmIds<cuPHYTestWorker>(pCuphyTestWorkers, mainStream, gpuId);
+            readSmIds<cuPHYTestWorker>(pCuphyTestWorkers, mainStream);
 
             std::vector<cuMACTestWorker*> pCumacTestWorkers; //{&cumacTestWorkerVec[0], &cumacTestWorkerVec[1], &cumacTestWorkerVec[2]};
             for(int i = 0; i < nCumacCtxts; i++)
             {
                 pCumacTestWorkers.push_back(&cumacTestWorkerVec[i]);
             }
-            readSmIds<cuMACTestWorker>(pCumacTestWorkers, mainStream, gpuId);
+            readSmIds<cuMACTestWorker>(pCumacTestWorkers, mainStream);
 
             // Post-init SM allocation result (shows actual SMs applied by MPS or green context driver)
             {
@@ -3809,88 +4194,173 @@ int main(int argc, char* argv[])
             //
             for(int patternIdx = 0; patternIdx < num_patterns; patternIdx++)
             {
-                // timing iterations
-                // setup pipelines (skip if setupOnce and not the first pattern)
-                if (!setupOnce || patternIdx == 0)
-                {
-                    int setupIdx = setupOnce ? 0 : patternIdx;
-                    if(! cuphyTestWorkerVec.empty())
-                    {
-                        auto hasPhyWorker = [&](const std::string& ch) {
-                            return channelWorkerMap.count(ch) > 0;
-                        };
-                        auto phyWorker = [&](const std::string& ch) -> cuPHYTestWorker& {
-                            return cuphyTestWorkerVec[channelWorkerMap.at(ch)];
-                        };
+                const auto prepare_begin = std::chrono::steady_clock::now();
+                uint64_t dataset_loads = 0;
+                uint64_t pipeline_setups = 0;
+                uint64_t buffer_restores = 0;
+                // Both timeline peers must submit the same warmup/frame sequence.
+                bool needs_warmup = (setup_policy == setup_replay::SetupPolicy::Full) ||
+                                    timelineRole != cubb::timeline::Role::disabled;
+                std::vector<std::pair<size_t, setup_replay::Channel>> prepared_channels;
+                const auto record_preparation = [&](const setup_replay::PreparationResult& result) {
+                    dataset_loads += result.dataset_loads;
+                    pipeline_setups += result.pipeline_setups;
+                    buffer_restores += result.buffer_restores;
+                    needs_warmup = needs_warmup || result.warmup_required();
+                };
+                const auto prepare_channel = [&](const char* owner,
+                                                 setup_replay::Channel channel,
+                                                 const std::vector<std::string>& files,
+                                                 const std::vector<uint8_t>& slot_run_flags = {}) {
+                    const auto worker = channelWorkerMap.find(owner);
+                    if (worker == channelWorkerMap.end())
+                        return;
+                    setup_replay::PreparationRequest request;
+                    request.files = files;
+                    request.policy = setup_policy;
+                    request.slot_run_flags = slot_run_flags;
+                    const size_t worker_idx = static_cast<size_t>(worker->second);
+                    record_preparation(cuphyTestWorkerVec[worker_idx].prepare(channel, request));
+                    if (!files.empty())
+                        prepared_channels.emplace_back(worker_idx, channel);
+                };
+                using setup_replay::Channel;
+                prepare_channel("PDSCH", Channel::Pdsch, inFileNamesPdschTx[patternIdx], pdschSlotRunFlags[patternIdx]);
+                if (nDlbfwCells > 0)
+                    prepare_channel("PDSCH", Channel::Dlbfw, inFileNamesDlbfw[patternIdx]);
+                prepare_channel("PUSCH", Channel::Pusch, inFileNamesPuschRx[patternIdx]);
+                if (nUlbfwCells > 0)
+                    prepare_channel("PUSCH", Channel::Ulbfw, inFileNamesUlbfw[patternIdx]);
+                prepare_channel("PUCCH", Channel::Pucch, inFileNamesPucchRx[patternIdx]);
+                prepare_channel("PRACH", Channel::Prach, inFileNamesPRACH[patternIdx]);
+                prepare_channel("PDCCH", Channel::Pdcch, inFileNamesPdcchTx[patternIdx], pdcchSlotRunFlags[patternIdx]);
+                prepare_channel("PDCCH", Channel::Csirs, inFileNamesCSIRS[patternIdx], csirsSlotRunFlags[patternIdx]);
+                prepare_channel("SRS", Channel::Srs, inFileNamesSRS[patternIdx]);
+                prepare_channel("SSB", Channel::Ssb, inFileNamesSSB[patternIdx], pbchSlotRunFlags[patternIdx]);
 
-                        if(hasPhyWorker("PDSCH"))
-                        {
-                            phyWorker("PDSCH").pdschTxSetup(inFileNamesPdschTx[setupIdx], pdschSlotRunFlag);
-                            if(nDlbfwCells > 0)
-                            {
-                                phyWorker("PDSCH").dlbfwSetup(inFileNamesDlbfw[setupIdx]);
-                            }
-                        }
-
-                        if(hasPhyWorker("PUSCH"))
-                        {
-                            phyWorker("PUSCH").puschRxSetup(inFileNamesPuschRx[setupIdx]);
-                            if(nUlbfwCells > 0)
-                            {
-                                phyWorker("PUSCH").ulbfwSetup(inFileNamesUlbfw[setupIdx]);
-                            }
-                        }
-
-                        if(hasPhyWorker("PUCCH"))
-                        {
-                            phyWorker("PUCCH").pucchRxSetup(inFileNamesPucchRx[setupIdx]);
-                        }
-
-                        if(hasPhyWorker("PRACH"))
-                        {
-                            phyWorker("PRACH").prachSetup(inFileNamesPRACH[setupIdx]);
-                        }
-
-                        if(hasPhyWorker("PDCCH"))
-                        {
-                            phyWorker("PDCCH").pdcchTxSetup(inFileNamesPdcchTx[setupIdx], pdcchSlotRunFlag);
-                            phyWorker("PDCCH").csirsSetup(inFileNamesCSIRS[setupIdx], csirsSlotRunFlag);
-                        }
-
-                        if(hasPhyWorker("SRS"))
-                        {
-                            phyWorker("SRS").srsSetup(inFileNamesSRS[setupIdx]);
-                        }
-
-                        if(hasPhyWorker("SSB"))
-                        {
-                            phyWorker("SSB").ssbSetup(inFileNamesSSB[setupIdx], pbchSlotRunFlag);
-                        }
+                // cuMAC currently prepares/restores through full setup. Its outcome
+                // keeps the warmup decision correct when a reuse path is added later.
+                uint64_t mac_setups = 0;
+                std::vector<size_t> prepared_mac_workers;
+                const auto prepare_mac = [&](const char *owner, const std::vector<std::string> &files,
+                                             const std::vector<uint8_t>& slot_run_flags) {
+                    const auto worker = macWorkerMap.find(owner);
+                    if (worker == macWorkerMap.end())
+                        return;
+                    setup_replay::PreparationRequest request;
+                    request.files = files;
+                    request.policy = setup_policy;
+                    request.slot_run_flags = slot_run_flags;
+                    const size_t worker_idx = static_cast<size_t>(worker->second);
+                    const auto result = cumacTestWorkerVec[worker_idx].prepare(request);
+                    mac_setups += result.pipeline_setups;
+                    needs_warmup = needs_warmup || result.warmup_required();
+                    if (!files.empty())
+                        prepared_mac_workers.push_back(worker_idx);
+                };
+                prepare_mac("MAC", inFileNamesMac[patternIdx], macSlotRunFlags[patternIdx]);
+                prepare_mac("MAC2", inFileNamesMac2[patternIdx], mac2SlotRunFlags[patternIdx]);
+                if (mac_setups > 0)
+                    printf("[SETUP-REPLAY] cuMAC uses full setup to restore scheduler state\n");
+                const auto restore_current_trial = [&](const char* reason) {
+                    const auto restore_begin = std::chrono::steady_clock::now();
+                    uint64_t restore_setups = 0;
+                    uint64_t restores = 0;
+                    for (const auto& [worker_idx, channel] : prepared_channels) {
+                        const auto result = cuphyTestWorkerVec[worker_idx].restoreCurrentTrial(channel);
+                        restore_setups += result.pipeline_setups;
+                        restores += result.buffer_restores;
                     }
-
-                    if(macCtx)
-                    {
-                        std::vector<uint8_t> macSlotConfig(macSlotRunFlag, macSlotRunFlag + nSlotsPerPattern);
-                        cumacTestWorkerVec[macWorkerMap["MAC"]].macSetup(inFileNamesMac[setupIdx], macSlotConfig);
-                    }
-                    if(mac2Ctx)
-                    {
-                        std::vector<uint8_t> macSlotConfig(macSlotRunFlag, macSlotRunFlag + nSlotsPerPattern);
-                        cumacTestWorkerVec[macWorkerMap["MAC2"]].macSetup(inFileNamesMac2[setupIdx], macSlotConfig);
-                    }
-                }
-                // start profiler after setup so capture range excludes setup
-                if(enableNvprof)
-                {
-                    cudaProfilerStart();
-                    NVLOGI_FMT(NVLOG_TAG_BASE_TESTBENCH, "Profiler started");
-                }
+                    uint64_t mac_restore_setups = 0;
+                    for (const size_t worker_idx : prepared_mac_workers)
+                        mac_restore_setups += cumacTestWorkerVec[worker_idx].restoreCurrentTrial().pipeline_setups;
+                    printf("[SETUP-REPLAY] pattern %d restore %s %.3f ms setups %llu buffer_restores %llu mac_setups %llu\n",
+                           patternIdx,
+                           reason,
+                           std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - restore_begin).count(),
+                           static_cast<unsigned long long>(restore_setups),
+                           static_cast<unsigned long long>(restores),
+                           static_cast<unsigned long long>(mac_restore_setups));
+                };
+                std::function<void()> restore_power_reference_trial;
+                if (reference_checks_enabled && nPowerItrs != 0)
+                    restore_power_reference_trial = [&] { restore_current_trial("power-reference"); };
+                printf("[SETUP-REPLAY] pattern %d prepare %.3f ms warmup %s loads %llu setups %llu buffer_restores %llu mac_setups %llu\n",
+                       patternIdx,
+                       std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - prepare_begin).count(),
+                       needs_warmup ? "yes" : "no",
+                       static_cast<unsigned long long>(dataset_loads),
+                       static_cast<unsigned long long>(pipeline_setups),
+                       static_cast<unsigned long long>(buffer_restores),
+                       static_cast<unsigned long long>(mac_setups));
+                // Run every configured pipeline once before collecting timings. In
+                // multi-context graph mode the first submission pays graph/work-queue
+                // startup cost and can leave later contexts (notably PDCCH/CSI-RS)
+                // queued behind PDSCH. Keeping that startup iteration outside the
+                // profiler and evaluation totals makes a one-iteration measurement
+                // represent the steady-state slot timeline.
 #if USE_NVTX
-                nvtxRangePush("PATTERN");
+                bool patternNvtxRangeOpen = false;
+                nvtxRangeId_t patternNvtxRangeId = 0;
 #endif
-                for(uint32_t itrIdx = 0; itrIdx < nTimingItrs; ++itrIdx)
+                const auto startCaptureRange = [&]()
                 {
-                    if(0 != nPowerItrs)
+                    if(enableNvprof)
+                    {
+                        cudaProfilerStart();
+                        NVLOGI_FMT(NVLOG_TAG_BASE_TESTBENCH, "Profiler started after pipeline warmup");
+                    }
+#if USE_NVTX
+                    // A process range represents the complete multi-threaded
+                    // workload. A thread-local push/pop range only projects the
+                    // main-thread CUDA calls (notably the cuda-sw activation
+                    // kernel) in Nsight Systems.
+                    patternNvtxRangeId = nvtxRangeStartA("PATTERN");
+                    patternNvtxRangeOpen = true;
+#endif
+                };
+
+                // Preparation reports actual resource/binding changes. Launch
+                // counts remain a driver decision, independent of setup policy.
+                const uint32_t warmup_iterations = needs_warmup ? 1 : 0;
+                uint32_t completed_warmups = 0;
+                uint32_t completed_trials = 0;
+                for(uint32_t launch_idx = 0; launch_idx < warmup_iterations + nTimingItrs; ++launch_idx)
+                {
+                    const bool is_warmup = launch_idx < warmup_iterations;
+                    const bool is_first_timed_run = !is_warmup && completed_trials == 0;
+                    const uint64_t framesPerTimedRun =
+                        static_cast<uint64_t>(nPowerItrs) + 1;
+                    const uint64_t patternFrameBase =
+                        static_cast<uint64_t>(patternIdx) * timeline_frames_per_pattern;
+                    const uint64_t timelineFrameId =
+                        is_warmup
+                            ? patternFrameBase
+                            : patternFrameBase + 1 +
+                                  static_cast<uint64_t>(completed_trials) * framesPerTimedRun +
+                                  nPowerItrs;
+                    cubb::timeline::FrameSession timelineFrame(
+                        timelineChannel.get(), timelineRole, timelineFrameId,
+                        [flag = shPtrGpuStartSyncFlag](uint32_t value) { (*flag)[0] = value; });
+
+                    // Another channel can require warmup while level 0 leaves
+                    // this channel's mutable state from the preceding trial.
+                    if (is_warmup && (setup_policy == setup_replay::SetupPolicy::Reuse))
+                        restore_current_trial("pre-warmup");
+                    else if (is_first_timed_run && !needs_warmup)
+                        restore_current_trial("pre-trial");
+                    else if (!is_warmup && completed_trials > 0)
+                        restore_current_trial("between-trials");
+
+                    if(is_first_timed_run && 0 != nPowerItrs)
+                    {
+                        // Power iterations are part of the captured workload.
+                        startCaptureRange();
+                    }
+
+                    if(!is_warmup && 0 != nPowerItrs)
                     {
                         // Unified power iteration function - supports both graph and stream modes
                         // Graph mode enabled with -m 1, stream mode with -m 0
@@ -3906,17 +4376,90 @@ int main(int argc, char* argv[])
                             nCuphyCtxts, nCumacCtxts, nCtxts, // Context counts
                             nSlotsPerPattern,               // Slots per pattern
                             pdschCtx, pdcchCtx, puschCtx, prachCtx, pucchCtx, srsCtx, ssbCtx, macCtx, mac2Ctx, // Channel enables
-                            macInternalTimer, mac2InternalTimer // Timer configs
+                            macInternalTimer, mac2InternalTimer, // Timer configs
+                            restore_power_reference_trial,
+                            timelineChannel.get(), timelineRole,
+                            timelineFrameId - nPowerItrs
                         );
                     }
 
-                    // Launch delay kernel on main stream on every iteration to ensure timeline is preserved
-                    gpu_us_delay(delayUs, gpuId, mainStream.handle(), 1);
+                    timelineFrame.begin([&cuphyTestWorkerVec](uint32_t value) {
+                        for(auto& worker : cuphyTestWorkerVec)
+                        {
+                            worker.setWaitVal(value);
+                        }
+                    });
+
+                    const bool useProfilerLaunchGate =
+                        timelineRole == cubb::timeline::Role::disabled &&
+                        !is_warmup && 0 == nPowerItrs && gate_profiled_launches;
+
+                    // The subscriber's timeline comes entirely from the imported
+                    // cuPHY events. Applying its independent launch delay here
+                    // would make it reach already-completed slot events.
+                    if(timelineRole != cubb::timeline::Role::subscriber)
+                    {
+                        if(useProfilerLaunchGate)
+                        {
+                            // Enqueue the profiler-only launch gate before capture and
+                            // before the measured slot. The host releases it after all
+                            // workers have acknowledged their submissions below.
+                            ++launchGateValue;
+                            CU_CHECK(cuStreamWaitValue32(
+                                reinterpret_cast<CUstream>(mainStream.handle()),
+                                gpuStartSyncFlagPtr,
+                                launchGateValue,
+                                CU_STREAM_WAIT_VALUE_GEQ));
+                        }
+                        else
+                        {
+                            // Launch a delay kernel on every iteration to preserve
+                            // the configured timeline.
+                            gpu_us_delay(delayUs, gpuId, mainStream.handle(), 1);
+                        }
+                    }
+
+                    if(is_first_timed_run && 0 == nPowerItrs)
+                    {
+                        startCaptureRange();
+                    }
+
+                    if(is_first_timed_run && enableNvprof)
+                    {
+                        // cuda-sw needs a direct launch from the profiled context.
+                        // This queues behind the active launch gate and activates
+                        // collection without adding another delay to the trace.
+                        gpu_empty_kernel(mainStream.handle());
+                    }
 
                     // Drop event on main stream for kernels to queue behind
                     startEvent.record(mainStream.handle());
-                    // start timer
-                    slotPatternTimer.record_begin(mainStream.handle());
+                    if(!is_warmup)
+                    {
+                        // start timer
+                        slotPatternTimer.record_begin(mainStream.handle());
+                    }
+
+                    // Open the CUPHY_PHY_CHANNELS NVTX range *before* the cuPHY channel launches so
+                    // nsys (--capture-range=nvtx --nvtx-capture=CUPHY_PHY_CHANNELS) records the cuPHY
+                    // kernels. nsys only traces CUDA work whose *launch* occurs inside the capture
+                    // window, so the range must wrap the host-side enqueue calls (not just a later
+                    // wait). We first block on startEvent so the leading delay kernel (launched on
+                    // mainStream above, before the range, hence never traced) has completed and the
+                    // window begins right as the cuPHY kernels are released. The range is closed after
+                    // the cuPHY pipeline and before the MAC/MAC2 launches (see below), so cuMAC kernels
+                    // are excluded. The cudaProfilerStart/Stop scope still wraps the whole pattern.
+                    //
+                    // Gated behind its own build option (ENABLE_CUPHY_PHY_SCOPE -> USE_CUPHY_PHY_SCOPE),
+                    // independent of ENABLE_NVTX. The extra host-side cudaEventSynchronize calls (and
+                    // the deferred MAC/MAC2 launch) perturb latency/MAC timing, so keep it OFF for
+                    // latency and other profiling; enable it only for the high-rate metric capture use
+                    // case (e.g. 200 kHz) where the small cuPHY window avoids dropped samples and
+                    // oversized reports.
+#if USE_CUPHY_PHY_SCOPE
+                    CUDA_CHECK(cudaEventSynchronize(startEvent.handle()));
+                    nvtxRangePush("CUPHY_PHY_CHANNELS");
+#endif
 
                     // run pipeline
                     if(pdschCtx)
@@ -4023,10 +4566,31 @@ int main(int argc, char* argv[])
                         cuphyTestWorkerVec[channelWorkerMap["SSB"]].pdschTxRun(startEvent.handle(), shPtrStopEvents[channelWorkerMap["SSB"]], true /*waitRsp*/, nullptr, ssbEventVec);
                     }
 
+#if USE_CUPHY_PHY_SCOPE
+                    // Close the CUPHY_PHY_CHANNELS range here: all cuPHY channel work is now enqueued,
+                    // so block the host on the cuPHY stop events (indices [0, nCuphyCtxts), excluding
+                    // MAC/MAC2) to keep the capture window open through the cuPHY GPU execution, then
+                    // pop before the MAC/MAC2 launches so cuMAC kernels are excluded. Prefer each
+                    // worker's cuPHY-compute-end event (recorded before the trailing slot-boundary pad
+                    // delay) so the window ends at the last cuPHY kernel rather than at the padding.
+                    for(int i = 0; i < nCuphyCtxts; i++)
+                    {
+                        cudaEvent_t scopeEnd = cuphyTestWorkerVec[i].getCuphyScopeEndEvent();
+                        CUDA_CHECK(cudaEventSynchronize(scopeEnd ? scopeEnd : shPtrStopEvents[i]->handle()));
+                    }
+                    nvtxRangePop();
+#endif
+
                     // cuMAC run scheduler
                     if(macCtx)
                     {
-                        cumacTestWorkerVec[macWorkerMap["MAC"]].macRun(startEvent.handle(), shPtrStopEvents[macWorkerMap["MAC"] + nCuphyCtxts], true /*waitRsp*/, (uldl == 3 || macInternalTimer) ? nullptr : cuphyTestWorkerVec[channelWorkerMap["PDSCH"]].getSlotBoundaryEventVecPtr()); // cumac run scheduler
+                        std::vector<cuphy::event>* macSlotBoundaryEvents =
+                            timelineRole == cubb::timeline::Role::subscriber ||
+                                    uldl == 3 ||
+                                    macInternalTimer
+                                ? nullptr
+                                : cuphyTestWorkerVec[channelWorkerMap["PDSCH"]].getSlotBoundaryEventVecPtr();
+                        cumacTestWorkerVec[macWorkerMap["MAC"]].macRun(startEvent.handle(), shPtrStopEvents[macWorkerMap["MAC"] + nCuphyCtxts], true /*waitRsp*/, macSlotBoundaryEvents); // cumac run scheduler
                         // if uldl == 3 or macInternalTimer = true, use internal timer for sync on 500
                         // else use pdsch interslot for sync on 500 us
                     }
@@ -4048,16 +4612,35 @@ int main(int argc, char* argv[])
                         // else use pdsch interslot for sync on 500 us
                     }
 
+                    timelineFrame.arm();
+
                     for(int i = 0; i < nCtxts; i++) // wait for cuPHY workers and cuMAC workers to finish
                     {
                         CUDA_CHECK(cudaStreamWaitEvent(mainStream.handle(), shPtrStopEvents[i]->handle()));
                     }
 
-                    // end timer
-                    slotPatternTimer.record_end(mainStream.handle());
+                    if(useProfilerLaunchGate)
+                    {
+                        (*shPtrGpuStartSyncFlag)[0] = launchGateValue;
+                    }
+
+                    if(!is_warmup)
+                    {
+                        // end timer
+                        slotPatternTimer.record_end(mainStream.handle());
+                    }
                     mainStream.synchronize();
+                    if(is_warmup)
+                    {
+                        timelineFrame.finish_after_gpu_completion();
+                        ++completed_warmups;
+                        restore_current_trial("post-warmup");
+                        continue;
+                    }
                     float et = slotPatternTimer.elapsed_time_ms();
                     tot_slotPattern_time += et;
+
+                    ++completed_trials;
 
                     // cuPHY evaluation results
                     if(pdschCtx)
@@ -4081,13 +4664,26 @@ int main(int argc, char* argv[])
                     if(ssbCtx)
                         cuphyTestWorkerVec[channelWorkerMap["SSB"]].eval();
 
+                    const auto timelineOrigin = timelineFrame.exchange_origin(
+                        pdschCtx ? std::optional<uint64_t>(
+                            cuphyTestWorkerVec[channelWorkerMap["PDSCH"]].getTimelineOriginNs()) : std::nullopt);
+                    timelineFrame.finish_after_gpu_completion();
+
                     // cuMAC evaluation results
                     if(macCtx)
-                        cumacTestWorkerVec[macWorkerMap["MAC"]].eval();
+                    {
+                        cumacTestWorkerVec[macWorkerMap["MAC"]].eval(false, false, true, timelineOrigin);
+                    }
                     if(mac2Ctx)
                         cumacTestWorkerVec[macWorkerMap["MAC2"]].eval();
 
                 }
+#if USE_NVTX
+                if(patternNvtxRangeOpen)
+                {
+                    nvtxRangeEnd(patternNvtxRangeId);
+                }
+#endif
                 // stop profiler
                 if(enableNvprof)
                 {
@@ -4105,9 +4701,11 @@ int main(int argc, char* argv[])
                 avg_slotPattern_time_us = tot_slotPattern_time * 1000 / static_cast<float>(nTimingItrs);
                 printf("\n-----------------------------------------------------------\n");
                 printf("Slot pattern # %d\n", patternIdx);
+                printf("[SETUP-REPLAY] completed warmups %u evaluated trials %u\n",
+                       completed_warmups, completed_trials);
                 printf("average slot pattern run time: %.2f us (averaged over %d iterations) \n", avg_slotPattern_time_us, nTimingItrs);
 
-                if(runPUSCHVec[patternIdx])
+                if(runPUSCHVec[patternIdx] && channelWorkerMap.contains("PUSCH"))
                 {
                     float startTimePusch = cuphyTestWorkerVec[channelWorkerMap["PUSCH"]].getTotPuschStartTime() * 1000 / static_cast<float>(nTimingItrs);
                     float subslotProcPusch = cuphyTestWorkerVec[channelWorkerMap["PUSCH"]].getTotPuschSubslotProcRunTime() * 1000 / static_cast<float>(nTimingItrs);
@@ -4139,7 +4737,7 @@ int main(int argc, char* argv[])
                         }
                     }
                 }
-                if(runPUCCHVec[patternIdx])
+                if(runPUCCHVec[patternIdx] && channelWorkerMap.contains("PUCCH"))
                 {
                     float startTimePUCCH = cuphyTestWorkerVec[channelWorkerMap["PUCCH"]].getTotPucchStartTime() * 1000 / static_cast<float>(nTimingItrs);
                     float timePUCCH      = cuphyTestWorkerVec[channelWorkerMap["PUCCH"]].getTotPucchRunTime() * 1000 / static_cast<float>(nTimingItrs);
@@ -4151,7 +4749,7 @@ int main(int argc, char* argv[])
                         printf("Average PUCCH2 run time: %.2f us from %.2f (averaged over %d iterations) \n", timePucch2, startTimePucch2, nTimingItrs);
                     }
                 }
-                if(runULBFWVec[patternIdx])
+                if(runULBFWVec[patternIdx] && channelWorkerMap.contains("PUSCH"))
                 {
                     float startTimeUlbfw = cuphyTestWorkerVec[channelWorkerMap["PUSCH"]].getTotUlbfwStartTime() * 1000 / static_cast<float>(nTimingItrs);
                     float timeUlbfw      = cuphyTestWorkerVec[channelWorkerMap["PUSCH"]].getTotUlbfwRunTime() * 1000 / static_cast<float>(nTimingItrs);
@@ -4163,7 +4761,7 @@ int main(int argc, char* argv[])
                         printf("Average ULBFW2 run time: %.2f us from %.2f (averaged over %d iterations) \n", timeUlbfw2, startTimeUlbfw2, nTimingItrs);
                     }
                 }
-                if(runSRSVec[patternIdx])
+                if(runSRSVec[patternIdx] && channelWorkerMap.contains("SRS"))
                 {
                     float startTimeSRS = cuphyTestWorkerVec[channelWorkerMap["SRS"]].getTotSRSStartTime() * 1000 / static_cast<float>(nTimingItrs);
                     float timeSRS      = cuphyTestWorkerVec[channelWorkerMap["SRS"]].getTotSRSRunTime() * 1000 / static_cast<float>(nTimingItrs);
@@ -4176,19 +4774,19 @@ int main(int argc, char* argv[])
                         printf("Average SRS2  run time: %.2f us from %.2f (averaged over %d iterations) \n", timeSRS2, startTimeSRS2, nTimingItrs);
                     }
                 }
-                if(runPRACHVec[patternIdx])
+                if(runPRACHVec[patternIdx] && channelWorkerMap.contains("PRACH"))
                 {
                     float startTimePRACH = cuphyTestWorkerVec[channelWorkerMap["PRACH"]].getTotPrachStartTime() * 1000 / static_cast<float>(nTimingItrs);
                     float timePRACH      = cuphyTestWorkerVec[channelWorkerMap["PRACH"]].getTotPrachRunTime() * 1000 / static_cast<float>(nTimingItrs);
                     printf("Average PRACH run time: %.2f us from %.2f (averaged over %d iterations) \n", timePRACH, startTimePRACH, nTimingItrs);
                 }
 
-                if(runPDCCHVec[patternIdx])
+                if(runPDCCHVec[patternIdx] && channelWorkerMap.contains("PDCCH"))
                 {
                     uint8_t pdcchRunSlotIdx = 0;
                     for(int sl = 0; sl < nSlotsPerPattern; sl++)
                     {
-                        if(pdcchSlotRunFlag[sl])
+                        if(pdcchSlotRunFlags[patternIdx][sl])
                         {
                             float startTimePdcch = cuphyTestWorkerVec[channelWorkerMap["PDCCH"]].getPdcchStartTimes()[pdcchRunSlotIdx] * 1000 / static_cast<float>(nTimingItrs);
                             float timePdcch      = cuphyTestWorkerVec[channelWorkerMap["PDCCH"]].getPdcchIterTimes()[pdcchRunSlotIdx] * 1000 / static_cast<float>(nTimingItrs);
@@ -4198,12 +4796,12 @@ int main(int argc, char* argv[])
                     }
                 }
 
-                if(runCSIRSVec[patternIdx])
+                if(runCSIRSVec[patternIdx] && channelWorkerMap.contains("PDCCH"))
                 {
                     uint8_t csirsRunSlotIdx = 0;
                     for(int sl = 0; sl < nSlotsPerPattern; sl++)
                     {
-                        if(csirsSlotRunFlag[sl])
+                        if(csirsSlotRunFlags[patternIdx][sl])
                         {
                             float startTimeCSIRS = cuphyTestWorkerVec[channelWorkerMap["PDCCH"]].getCSIRSStartTimes()[csirsRunSlotIdx] * 1000 / static_cast<float>(nTimingItrs);
                             float timeCSIRS      = cuphyTestWorkerVec[channelWorkerMap["PDCCH"]].getCSIRSIterTimes()[csirsRunSlotIdx] * 1000 / static_cast<float>(nTimingItrs);
@@ -4213,12 +4811,12 @@ int main(int argc, char* argv[])
                     }
                 }
 
-                if(runPDSCHVec[patternIdx])
+                if(runPDSCHVec[patternIdx] && channelWorkerMap.contains("PDSCH"))
                 {
                     uint8_t pdschRunSlotIdx = 0;
                     for(int sl = 0; sl < nSlotsPerPattern; sl++)
                     {
-                        if(pdschSlotRunFlag[sl])
+                        if(pdschSlotRunFlags[patternIdx][sl])
                         {
                             if(uldl == 5 || uldl == 6)
                             {
@@ -4252,12 +4850,12 @@ int main(int argc, char* argv[])
                     }
                 }
 
-                if(runSSBVec[patternIdx])
+                if(runSSBVec[patternIdx] && channelWorkerMap.contains("SSB"))
                 {
                     uint8_t pbchRunSlotIdx = 0;
                     for(uint32_t sl = 0; sl < nSlotsPerPattern; sl++)
                     {
-                        if(pbchSlotRunFlag[sl])
+                        if(pbchSlotRunFlags[patternIdx][sl])
                         {
                             float startTimeSSB = cuphyTestWorkerVec[channelWorkerMap["SSB"]].getTotSSBStartTime()[pbchRunSlotIdx] * 1000 / static_cast<float>(nTimingItrs);
                             float timeSSB      = cuphyTestWorkerVec[channelWorkerMap["SSB"]].getTotSSBRunTime()[pbchRunSlotIdx] * 1000 / static_cast<float>(nTimingItrs);
@@ -4267,12 +4865,12 @@ int main(int argc, char* argv[])
                     }
                 }
 
-                if(runMACVec[patternIdx]) // print cuMAC timing per slot
+                if(runMACVec[patternIdx] && macWorkerMap.contains("MAC")) // print cuMAC timing per slot
                 {
                     uint8_t macRunSlotIdx = 0;
                     for(int sl = 0; sl < nSlotsPerPattern; sl++)
                     {
-                        if(macSlotRunFlag[sl])
+                        if(macSlotRunFlags[patternIdx][sl])
                         {
                             auto macSlotStartTimeOpt = cumacTestWorkerVec[macWorkerMap["MAC"]].getTotMACSlotStartTime();
                             auto macSlotEndTimeOpt = cumacTestWorkerVec[macWorkerMap["MAC"]].getTotMacSlotEndTime();
@@ -4290,12 +4888,12 @@ int main(int argc, char* argv[])
                     }
                 }
 
-                if (runMAC2Vec[patternIdx]) // print cuMAC2 timing per slot
+                if (runMAC2Vec[patternIdx] && macWorkerMap.contains("MAC2")) // print cuMAC2 timing per slot
                 {
                     uint8_t mac2RunSlotIdx = 0;
                     for(int sl = 0; sl < nSlotsPerPattern; sl++)
                     {
-                        if(macSlotRunFlag[sl])
+                        if(mac2SlotRunFlags[patternIdx][sl])
                         {
                             auto mac2SlotStartTimeOpt = cumacTestWorkerVec[macWorkerMap["MAC2"]].getTotMACSlotStartTime();
                             auto mac2SlotEndTimeOpt = cumacTestWorkerVec[macWorkerMap["MAC2"]].getTotMacSlotEndTime();
@@ -4360,15 +4958,44 @@ int main(int argc, char* argv[])
                 avg_slotPattern_time_us = 0;
             }
 
+            if(timelineRole != cubb::timeline::Role::disabled)
+            {
+                const uint64_t shutdownFrameId =
+                    static_cast<uint64_t>(num_patterns) *
+                    (1 + static_cast<uint64_t>(nTimingItrs) *
+                             (static_cast<uint64_t>(nPowerItrs) + 1));
+                if(timelineRole == cubb::timeline::Role::subscriber)
+                {
+                    timelineChannel->send_state(cubb::timeline::State::shutdown_ready, shutdownFrameId);
+                    timelineChannel->wait_state(cubb::timeline::State::shutdown_ack, shutdownFrameId);
+
+                    // Imported events must be destroyed in their owning context
+                    // before the publisher is allowed to destroy exported events.
+                    for(auto& worker : cumacTestWorkerVec)
+                    {
+                        worker.closeTimeline();
+                    }
+                    cumacTestWorkerVec.clear();
+
+                    timelineChannel->send_state(cubb::timeline::State::shutdown_done, shutdownFrameId);
+                    timelineProtocolAbort.dismiss();
+                    timelineChannel.reset();
+                }
+                else
+                {
+                    timelineChannel->wait_state(cubb::timeline::State::shutdown_ready, shutdownFrameId);
+                    timelineChannel->send_state(cubb::timeline::State::shutdown_ack, shutdownFrameId);
+                    timelineChannel->wait_state(cubb::timeline::State::shutdown_done, shutdownFrameId);
+                    timelineProtocolAbort.dismiss();
+                    timelineChannel.reset();
+                }
+            }
+
             // deinitialize workers
             for(int i = 0; i < nCuphyCtxts; i++)
             {
                 cuphyTestWorkerVec[i].deinit();
             }
-#if USE_NVTX
-            nvtxRangePop();
-#endif
-
             //shPtrStopEvents.clear(); // if the testWorkerVec is not cleared only when green contexts are used, add this to avoid a "context is destroyed" error later
                                        // So only uncomment, if the if condition is removed, i.e., becomes if(true).
             if (useGreenContexts)
@@ -4434,9 +5061,9 @@ int main(int argc, char* argv[])
 
             for(uint32_t ii = 0; ii < nCuphyCtxts; ii++)
             {
-                pCuphyTestWorkers[ii] = new cuPHYTestWorker(std::string("PschTxRxTestWorker"), ii, cpuIds[ii], gpuIds[ii], cpuThrdSchdPolicy, cpuThrdPrios[ii], ctxSmCounts[ii], cmdQVec[ii], rspQVec[ii], uldl, dbgMsgLevel, false /*useGreenContexts is ignored*/,  std::cref(greenContexts[ii]));  //FIXME check that nCtxts <= CURRENT_MAX_GREEN_CTXS. Also ensure not accessed
+                pCuphyTestWorkers[ii] = new cuPHYTestWorker(std::string("PschTxRxTestWorker"), ii, cpuIds[ii], gpuIds[ii], cpuThrdSchdPolicy, cpuThrdPrios[ii], ctxSmCounts[ii], cmdQVec[ii], rspQVec[ii], uldl, dbgMsgLevel, false /*useGreenContexts is ignored*/, std::cref(greenContexts[ii]), dlBfwConfig);  //FIXME check that nCtxts <= CURRENT_MAX_GREEN_CTXS. Also ensure not accessed
             }
-            finishPschSim(pCuphyTestWorkers, inCtxFileNamesPuschRx, inCtxFileNamesPdschTx, nTimingItrs, nPowerItrs, num_patterns, nCtxts, nCuphyCtxts, printCbErrors, mainStream, gpuId, delayUs, powerDelayUs, ref_check_pdsch, identical_ldpc_configs, pdsch_proc_mode, pusch_proc_mode, fp16Mode, descramblingOn, nCellsPerCtxt, nStrmsPerCtxt, nPschItrsPerStrm, slotPatternTimer, tot_slotPattern_time, avg_slotPattern_time_us, shPtrGpuStartSyncFlag, cuStrmPrioMap, syncUpdateIntervalCnt, enableLdpcThroughputMode, printCellMetrics, group_pdsch_cells, nPdschCellsPerStrm, group_pusch_cells, pdschPrms, puschPrms, ldpcLaunchMode, pdsch_nItrsPerStrm, pdschSlotRunFlag, puschSubslotProcFlag);
+            finishPschSim(pCuphyTestWorkers, inCtxFileNamesPuschRx, inCtxFileNamesPdschTx, nTimingItrs, nPowerItrs, num_patterns, nCtxts, nCuphyCtxts, printCbErrors, mainStream, gpuId, delayUs, powerDelayUs, ref_check_pdsch, identical_ldpc_configs, pdsch_proc_mode, pusch_proc_mode, fp16Mode, descramblingOn, nCellsPerCtxt, nStrmsPerCtxt, nPschItrsPerStrm, slotPatternTimer, tot_slotPattern_time, avg_slotPattern_time_us, shPtrGpuStartSyncFlag, cuStrmPrioMap, syncUpdateIntervalCnt, enableLdpcThroughputMode, printCellMetrics, group_pdsch_cells, nPdschCellsPerStrm, group_pusch_cells, pdschPrms, puschPrms, ldpcLaunchMode, pdsch_nItrsPerStrm, pdschSlotRunFlags, puschSubslotProcFlag);
 
             for(uint32_t ii = 0; ii < nCuphyCtxts; ii++)
             {
@@ -4453,6 +5080,24 @@ int main(int argc, char* argv[])
     {
         NVLOGE_FMT(NVLOG_TAG_BASE_TESTBENCH, AERIAL_TESTBENCH_EVENT,  "UNKNOWN EXCEPTION");
         returnValue = 2;
+    }
+    if(returnValue == 0 && bfw_mi::checks_requested() && !bfw_mi::checks_executed())
+    {
+        printf("MLBF_MI ERROR: no measured DLBFW execution was validated\n");
+        returnValue = 1;
+    }
+    if(returnValue == 0 && bfw_mi::checks_executed() && !bfw_mi::checks_scored())
+    {
+        printf("DLBFW MI reference check: NOT_APPLICABLE (rZF fallback)!\n");
+    }
+    if(returnValue == 0 && bfw_mi::checks_scored())
+    {
+        const bool passed = !bfw_mi::checks_failed();
+        printf("DLBFW MI reference check: %s!\n", passed ? "PASSED" : "FAILED");
+        if(!passed)
+        {
+            returnValue = 1;
+        }
     }
     return returnValue;
 }
@@ -4474,7 +5119,7 @@ void pschRunCore(std::vector<cuPHYTestWorker*>& pCuphyTestWorkers, uint32_t nCup
     }
 }
 
-void finishPschSim(std::vector<cuPHYTestWorker*>& pCuphyTestWorkers, string3Dvec_t& inCtxFileNamesPuschRx, string3Dvec_t& inCtxFileNamesPdschTx, uint32_t nTimingItrs, uint32_t nPowerItrs, uint32_t num_patterns, uint32_t nCtxts, uint32_t nCuphyCtxts, bool printCbErrors, cuphy::stream& mainStream, int32_t gpuId, uint32_t delayUs, uint32_t powerDelayUs, bool ref_check_pdsch, bool identical_ldpc_configs, cuphyPdschProcMode_t pdsch_proc_mode, uint64_t pusch_proc_mode, uint32_t fp16Mode, int descramblingOn, uint32_t nCellsPerCtxt, uint32_t nStrmsPerCtxt, uint32_t nPschItrsPerStrm, cuphy::event_timer& slotPatternTimer, float tot_slotPattern_time, float avg_slotPattern_time_us, std::shared_ptr<cuphy::buffer<uint32_t, cuphy::pinned_alloc>>& shPtrGpuStartSyncFlag, std::map<std::string, int>& cuStrmPrioMap, uint32_t syncUpdateIntervalCnt, bool enableLdpcThroughputMode, bool printCellMetrics, bool pdsch_group_cells, uint32_t pdsch_cells_per_stream, bool pusch_group_cells, maxPDSCHPrms pdschPrms, maxPUSCHPrms puschPrms, uint32_t ldpcLaunchMode, uint32_t pdsch_nItrsPerStrm, uint8_t* pdschSlotRunFlag, uint8_t* puschSubslotProcFlag)
+void finishPschSim(std::vector<cuPHYTestWorker*>& pCuphyTestWorkers, string3Dvec_t& inCtxFileNamesPuschRx, string3Dvec_t& inCtxFileNamesPdschTx, uint32_t nTimingItrs, uint32_t nPowerItrs, uint32_t num_patterns, uint32_t nCtxts, uint32_t nCuphyCtxts, bool printCbErrors, cuphy::stream& mainStream, int32_t gpuId, uint32_t delayUs, uint32_t powerDelayUs, bool ref_check_pdsch, bool identical_ldpc_configs, cuphyPdschProcMode_t pdsch_proc_mode, uint64_t pusch_proc_mode, uint32_t fp16Mode, int descramblingOn, uint32_t nCellsPerCtxt, uint32_t nStrmsPerCtxt, uint32_t nPschItrsPerStrm, cuphy::event_timer& slotPatternTimer, float tot_slotPattern_time, float avg_slotPattern_time_us, std::shared_ptr<cuphy::buffer<uint32_t, cuphy::pinned_alloc>>& shPtrGpuStartSyncFlag, std::map<std::string, int>& cuStrmPrioMap, uint32_t syncUpdateIntervalCnt, bool enableLdpcThroughputMode, bool printCellMetrics, bool pdsch_group_cells, uint32_t pdsch_cells_per_stream, bool pusch_group_cells, maxPDSCHPrms pdschPrms, maxPUSCHPrms puschPrms, uint32_t ldpcLaunchMode, uint32_t pdsch_nItrsPerStrm, const std::vector<std::vector<uint8_t>>& pdschSlotRunFlags, uint8_t* puschSubslotProcFlag)
 {
     //------------------------------------------------------------------------------------
     // initialize workers
@@ -4496,13 +5141,15 @@ void finishPschSim(std::vector<cuPHYTestWorker*>& pCuphyTestWorkers, string3Dvec
     bool isPschTxRx = true;
     for(int patternIdx = 0; patternIdx < num_patterns; patternIdx++)
     {
+        // Mode 4 has one slot, with sequential cell groups represented as iterations.
+        std::vector<uint8_t> psch_slot_run_flags(nPschItrsPerStrm, pdschSlotRunFlags[patternIdx][0]);
         // timing iterations
         for(uint32_t itrIdx = 0; itrIdx < nTimingItrs; ++itrIdx)
         {
             // setup workers
             for(uint32_t ctxIdx = 0; ctxIdx < nCuphyCtxts; ++ctxIdx)
             {
-                pCuphyTestWorkers[ctxIdx]->pdschTxSetup(inCtxFileNamesPdschTx[patternIdx][ctxIdx], pdschSlotRunFlag);
+                pCuphyTestWorkers[ctxIdx]->pdschTxSetup(inCtxFileNamesPdschTx[patternIdx][ctxIdx], psch_slot_run_flags.data());
                 pCuphyTestWorkers[ctxIdx]->puschRxSetup(inCtxFileNamesPuschRx[patternIdx][ctxIdx]);
             }
 
@@ -4636,7 +5283,11 @@ void runPowerIterations(
     const uint32_t nSlotsPerPattern,
     bool pdschCtx, bool pdcchCtx, bool puschCtx, bool prachCtx,
     bool pucchCtx, bool srsCtx, bool ssbCtx, bool macCtx, bool mac2Ctx,
-    bool macInternalTimer, bool mac2InternalTimer) {
+    bool macInternalTimer, bool mac2InternalTimer,
+    const std::function<void()>& restoreReferenceTrial,
+    cubb::timeline::Channel* timelineChannel,
+    cubb::timeline::Role timelineRole,
+    uint64_t timelineFrameBase) {
     
     if (nPowerItrs == 0) return;
 
@@ -4649,24 +5300,52 @@ void runPowerIterations(
            (cfg_process_mode == 1) ? "GRAPH" : "STREAM", nPowerItrs, syncUpdateIntervalCnt);
 
 #ifdef CUBB_GPU_TESTBENCH_POWER_ITERATION_BATCHING
+    // A reference check can wait for GPU results before the batch is submitted.
+    const bool batch_launches = !restoreReferenceTrial &&
+                               timelineRole == cubb::timeline::Role::disabled;
     // Initialize CPU-GPU start sync flag
     uint32_t syncFlagVal = 1;
-    (*shPtrGpuStartSyncFlag)[0] = 0;
-
-    // Initialize sync flag with correct sequence to avoid race condition
-    // Set what GPU should wait for FIRST
-    for(int i = 0; i < nCuphyCtxts; i++)
-        cuphyTestWorkerVec[i].setWaitVal(syncFlagVal);
-    for(int i = 0; i < nCumacCtxts; i++)
-        cumacTestWorkerVec[i].setWaitVal(syncFlagVal);
+    if (batch_launches) {
+        (*shPtrGpuStartSyncFlag)[0] = 0;
+        // Set what GPU should wait for before submitting the batch.
+        for(int i = 0; i < nCuphyCtxts; i++)
+            cuphyTestWorkerVec[i].setWaitVal(syncFlagVal);
+        for(int i = 0; i < nCumacCtxts; i++)
+            cumacTestWorkerVec[i].setWaitVal(syncFlagVal);
+    }
 #endif 
 
     // Main power iteration loop
     for(uint32_t powerItrIdx = 1; powerItrIdx <= nPowerItrs; ++powerItrIdx) {
+        const uint64_t timelineFrameId = timelineFrameBase + powerItrIdx - 1;
+        cubb::timeline::FrameSession timelineFrame(
+            timelineChannel, timelineRole, timelineFrameId,
+            [flag = shPtrGpuStartSyncFlag](uint32_t value) { (*flag)[0] = value; });
+        // Continuous power runs retain mutable state. Reference checks instead
+        // require the original TV contents for every independently checked run.
+        if (restoreReferenceTrial && powerItrIdx > 1) {
+            CU_CHECK(cuStreamSynchronize(mainStream.handle()));
+            restoreReferenceTrial();
+        }
         
+        timelineFrame.begin([&cuphyTestWorkerVec](uint32_t value) {
+            for(auto& worker : cuphyTestWorkerVec)
+            {
+                worker.setWaitVal(value);
+            }
+        });
+
         // Always signal startEvent for CPU-GPU sync coordination
-        gpu_us_delay(powerDelayUs, gpuId, mainStream.handle(), 1);
+        if(timelineRole != cubb::timeline::Role::subscriber)
+        {
+            gpu_us_delay(powerDelayUs, gpuId, mainStream.handle(), 1);
+        }
         startEvent.record(mainStream.handle());
+
+#if USE_CUPHY_PHY_SCOPE
+        CUDA_CHECK(cudaEventSynchronize(startEvent.handle()));
+        nvtxRangePush("CUPHY_PHY_CHANNELS");
+#endif
         
         // run pipeline
         if(pdschCtx) {
@@ -4777,13 +5456,28 @@ void runPowerIterations(
                 startEvent.handle(), shPtrStopEvents[channelWorkerMap["SSB"]], 
                 true /*waitRsp*/, nullptr, ssbEventVec);
         }
+
+#if USE_CUPHY_PHY_SCOPE
+        for(int i = 0; i < nCuphyCtxts; i++)
+        {
+            cudaEvent_t scopeEnd = cuphyTestWorkerVec[i].getCuphyScopeEndEvent();
+            CUDA_CHECK(cudaEventSynchronize(scopeEnd ? scopeEnd : shPtrStopEvents[i]->handle()));
+        }
+        nvtxRangePop();
+#endif
         
         // cuMAC run scheduler
         if(macCtx) {
+            std::vector<cuphy::event>* macSlotBoundaryEvents =
+                timelineRole == cubb::timeline::Role::subscriber ||
+                        uldl == 3 ||
+                        macInternalTimer
+                    ? nullptr
+                    : cuphyTestWorkerVec[channelWorkerMap["PDSCH"]].getSlotBoundaryEventVecPtr();
             cumacTestWorkerVec[macWorkerMap["MAC"]].macRun(
                 startEvent.handle(), shPtrStopEvents[macWorkerMap["MAC"] + nCuphyCtxts], 
-                true /*waitRsp*/, 
-                (uldl == 3 || macInternalTimer) ? nullptr : cuphyTestWorkerVec[channelWorkerMap["PDSCH"]].getSlotBoundaryEventVecPtr());
+                true /*waitRsp*/,
+                macSlotBoundaryEvents);
         }
         
         // cuMAC2 run scheduler
@@ -4802,13 +5496,15 @@ void runPowerIterations(
                 true /*waitRsp*/, eventVecPtr);
         }
 
+        timelineFrame.arm();
+
         // Wait for all contexts to complete
         for(int i = 0; i < nCtxts; i++)
             CUDA_CHECK(cudaStreamWaitEvent(mainStream.handle(), shPtrStopEvents[i]->handle()));
 
 #ifdef CUBB_GPU_TESTBENCH_POWER_ITERATION_BATCHING
         // **BATCHING LOGIC** - Periodically synchronize CPU-GPU execution every syncUpdateIntervalCnt iterations to prevent CPU being too far ahead of the GPU
-        if(0 == (powerItrIdx % syncUpdateIntervalCnt)) {
+        if(batch_launches && 0 == (powerItrIdx % syncUpdateIntervalCnt)) {
             // Signal GPU to get started
             (*shPtrGpuStartSyncFlag)[0] = syncFlagVal;
 
@@ -4821,7 +5517,7 @@ void runPowerIterations(
                 cumacTestWorkerVec[i].setWaitVal(syncFlagVal);
         }
         // CPU-GPU synchronization in the middle of the batch
-        if ((syncUpdateIntervalCnt / 2 ) == (powerItrIdx % syncUpdateIntervalCnt))
+        if (batch_launches && (syncUpdateIntervalCnt / 2 ) == (powerItrIdx % syncUpdateIntervalCnt))
         {
             CUDA_CHECK(cudaEventRecord(gpuBatchStartEvents[powerItrIdx / syncUpdateIntervalCnt].handle(), mainStream.handle()));
             if (powerItrIdx > syncUpdateIntervalCnt)
@@ -4833,7 +5529,8 @@ void runPowerIterations(
     }
 
     // Ungate the last wait request
-    (*shPtrGpuStartSyncFlag)[0] = syncFlagVal;
+    if (batch_launches)
+        (*shPtrGpuStartSyncFlag)[0] = syncFlagVal;
 #else
         // set sync event before launching next pattern
         cudaEvent_t syncEvent = nullptr;
@@ -4853,12 +5550,25 @@ void runPowerIterations(
     }
 #endif
     
+    if (restoreReferenceTrial) {
+        // The caller performs one final evaluated launch after the power batch.
+        CU_CHECK(cuStreamSynchronize(mainStream.handle()));
+        restoreReferenceTrial();
+    }
     printf("Power iterations completed successfully\n");
 }
 
-// read SM Ids for cuPHY and cuMAC test workers
+/**
+ * Read and report physical SM IDs observed by the workers.
+ *
+ * Store IDs by their observed values: physical IDs can exceed the SM count
+ * visible to an MPS client, so reporting does not use a GPU-count-sized array
+ * or need a device ID to query that count.
+ * @param[in] ptestWorkerVec Workers whose SM samples are collected.
+ * @param[in] strm Stream used to wait for samples and copy them to the host.
+ */
 template<typename testWorkerType>
-void readSmIds(std::vector<testWorkerType*>& ptestWorkerVec, cuphy::stream& strm, int gpuId)
+void readSmIds(std::vector<testWorkerType*>& ptestWorkerVec, cuphy::stream& strm)
 {
     // check worker type
     std::string workerType;
@@ -4877,9 +5587,6 @@ void readSmIds(std::vector<testWorkerType*>& ptestWorkerVec, cuphy::stream& strm
 
     std::vector<std::shared_ptr<cuphy::event>> shPtrRdSmIdWaitEvents(ptestWorkerVec.size());
     
-    int maxSmCount = 0;
-    CUDA_CHECK(cudaDeviceGetAttribute(&maxSmCount, cudaDevAttrMultiProcessorCount, gpuId));
-
     uint32_t wrkrIdx = 0;
     for(auto& pTestWorker : ptestWorkerVec)
     {
@@ -4894,7 +5601,7 @@ void readSmIds(std::vector<testWorkerType*>& ptestWorkerVec, cuphy::stream& strm
     std::vector<std::vector<uint32_t>> smIds(ptestWorkerVec.size());
     wrkrIdx = 0;
 
-    std::vector<uint32_t> workers_per_SM(maxSmCount, 0);
+    cubb::diagnostics::WorkersPerSm workers_per_SM;
     std::vector<std::string> channel_for_worker(ptestWorkerVec.size());
 
     for(auto& pTestWorker : ptestWorkerVec)
@@ -4911,10 +5618,10 @@ void readSmIds(std::vector<testWorkerType*>& ptestWorkerVec, cuphy::stream& strm
         printf("%s Test Worker[%d]: SM Id counts %lu\n", workerType.c_str(), wrkrIdx, smIds[wrkrIdx].size());
         auto it = std::unique(smIds[wrkrIdx].begin(), smIds[wrkrIdx].end());
         smIds[wrkrIdx].resize(std::distance(smIds[wrkrIdx].begin(), it));
+        cubb::diagnostics::addWorkerSmIds(workers_per_SM, wrkrIdx, smIds[wrkrIdx]);
         for(int i = 0; i < smIds[wrkrIdx].size(); ++i)
         {
             printf("%02u ", smIds[wrkrIdx][i]);
-            workers_per_SM[smIds[wrkrIdx][i]] |= (1 << wrkrIdx);
         }
         printf("\n");
         wrkrIdx++;
@@ -4923,10 +5630,10 @@ void readSmIds(std::vector<testWorkerType*>& ptestWorkerVec, cuphy::stream& strm
     printf("for_grep,sm #");
     for (int j = 0; j < ptestWorkerVec.size(); j++) printf(",worker-%d-%s",j,channel_for_worker[j].c_str());
     printf("\n");
-    for (int i = 0; i < maxSmCount; i++) {
-        printf("for_grep,%d", i);
-        for (int j = 0; j < ptestWorkerVec.size(); j++) {
-            printf(",%d", (workers_per_SM[i] >> j) & 0x1);
+    for (const auto& [smId, workers] : workers_per_SM) {
+        printf("for_grep,%u", smId);
+        for (std::size_t j = 0; j < ptestWorkerVec.size(); j++) {
+            printf(",%d", workers.contains(j) ? 1 : 0);
         }
         printf("\n");
     }

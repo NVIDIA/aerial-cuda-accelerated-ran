@@ -1,0 +1,52 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 380" role="img" aria-labelledby="title desc">
+  <title id="title">Reference server active-slot composition</title>
+  <desc id="desc">A donut chart showing a 0.80-second active slot: scheduler 67.0 percent, channel 6.9 percent, receiver and CSI 18.5 percent, and remaining orchestration 7.6 percent.</desc>
+  <style>
+    :root { --fg:#24323a; --muted:#5b6870; --track:#e7ebed; --scheduler:#4f9a85; --channel:#8bb8aa; --receiver:#c98635; --other:#aeb7bc; }
+    @media (prefers-color-scheme: dark) { :root { --fg:#f2f5f6; --muted:#c0c9ce; --track:#293238; --scheduler:#65b49e; --channel:#94cbbb; --receiver:#d99a4c; --other:#75838b; } }
+    text { fill:var(--fg); font-family:system-ui,sans-serif; font-size:16px; font-weight:400; }
+    .title { font-size:20px; font-weight:500; }
+    .total { font-size:23px; font-weight:500; }
+    .small { fill:var(--muted); font-size:14px; }
+    .track,.segment { fill:none; stroke-width:42; }
+    .track { stroke:var(--track); }
+    .scheduler { stroke:var(--scheduler); fill:var(--scheduler); }
+    .channel { stroke:var(--channel); fill:var(--channel); }
+    .receiver { stroke:var(--receiver); fill:var(--receiver); }
+    .other { stroke:var(--other); fill:var(--other); }
+    .swatch { stroke:none; }
+  </style>
+
+  <text class="title" x="240" y="28" text-anchor="middle">Reference server</text>
+  <circle class="track" cx="240" cy="135" r="72"/>
+  <g data-machine="server" data-total-seconds="0.80" transform="rotate(-90 240 135)">
+    <circle class="segment scheduler" style="fill:none" data-component="scheduler" data-share="67.0" data-seconds="0.53" cx="240" cy="135" r="72" stroke-dasharray="303.2302 149.1592" stroke-dashoffset="0.0000"/>
+    <circle class="segment channel" style="fill:none" data-component="channel" data-share="6.9" data-seconds="0.05" cx="240" cy="135" r="72" stroke-dasharray="31.2167 421.1727" stroke-dashoffset="-303.2302"/>
+    <circle class="segment receiver" style="fill:none" data-component="receiver" data-share="18.5" data-seconds="0.15" cx="240" cy="135" r="72" stroke-dasharray="83.6489 368.7405" stroke-dashoffset="-334.4468"/>
+    <circle class="segment other" style="fill:none" data-component="other" data-share="7.6" data-seconds="0.06" cx="240" cy="135" r="72" stroke-dasharray="34.2936 418.0957" stroke-dashoffset="-418.0957"/>
+  </g>
+  <text class="total" x="240" y="132" text-anchor="middle">0.80 s</text>
+  <text class="small" x="240" y="154" text-anchor="middle">active slot</text>
+
+  <rect class="swatch scheduler" x="52" y="242" width="15" height="15"/><text x="78" y="255">Scheduler</text><text x="428" y="255" text-anchor="end">0.53 s · 67.0%</text>
+  <rect class="swatch channel" x="52" y="275" width="15" height="15"/><text x="78" y="288">Channel</text><text x="428" y="288" text-anchor="end">0.05 s · 6.9%</text>
+  <rect class="swatch receiver" x="52" y="308" width="15" height="15"/><text x="78" y="321">Receiver and CSI</text><text x="428" y="321" text-anchor="end">0.15 s · 18.5%</text>
+  <rect class="swatch other" x="52" y="341" width="15" height="15"/><text x="78" y="354">Remaining orchestration</text><text x="428" y="354" text-anchor="end">0.06 s · 7.6%</text>
+</svg>

@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <array>
 #include <bit>
 #include <cstring>
 
@@ -836,6 +837,85 @@ TEST_F(RUEmulatorTest, CalculateT0ToAEdgeCases) {
                                      0xFFFF, 0, 0, 0, max_slot_id, opt_tti_us);
         EXPECT_LE(result.toa, frame_cycle_time_ns/2);
     }
+}
+
+// ULPI-A TX batch: ST9 and ST10 messages join the U-plane batch of their symbol but are counted apart.
+TEST(UlpiTxBatchTest, CountsSt9AndSt10ApartFromUplane)
+{
+    oran_c_plane_info_t c_plane_info{};
+    c_plane_info.launch_pattern_slot = 4;
+    UlpiTxTarget target{};
+    target.txq_index = 30;
+    target.tx_time   = 1000;
+
+    UlpiTxBatch batch{};
+    EXPECT_FALSE(batch.holds_other(target, c_plane_info));  // an empty batch takes any message
+    batch.add(target, c_plane_info, UlpiTxMsgKind::Uplane);
+    batch.add(target, c_plane_info, UlpiTxMsgKind::Uplane);
+    batch.add(target, c_plane_info, UlpiTxMsgKind::St9);
+    batch.add(target, c_plane_info, UlpiTxMsgKind::St10);
+    EXPECT_EQ(batch.prepared, 4);
+    EXPECT_EQ(batch.uplane_prepared(), 2);
+    EXPECT_FALSE(batch.holds_other(target, c_plane_info));
+
+    UlpiTxTarget later = target;
+    later.tx_time      = 2000;
+    EXPECT_TRUE(batch.holds_other(later, c_plane_info));
+    UlpiTxTarget other_queue = target;
+    other_queue.txq_index    = 31;
+    EXPECT_TRUE(batch.holds_other(other_queue, c_plane_info));
+    oran_c_plane_info_t next_slot{};
+    next_slot.launch_pattern_slot = 5;
+    EXPECT_TRUE(batch.holds_other(target, next_slot));
+
+    const UlpiTxBatch::SentCounts sent = batch.on_sent(4);
+    EXPECT_EQ(sent.uplane, 2U);
+    EXPECT_EQ(sent.st9, 1U);
+    EXPECT_EQ(sent.st10, 1U);
+    EXPECT_EQ(batch.prepared, 0);
+    EXPECT_EQ(batch.st9_prepared, 0);
+    EXPECT_EQ(batch.st10_prepared, 0);
+    EXPECT_FALSE(batch.holds_other(later, c_plane_info));
+}
+
+// ULPI-A: a dequeue that holds two slots' ST5 is sent one slot at a time, earliest slot first,
+// keeping arrival order within a slot.
+TEST(UlpiTxBatchTest, OrdersCpisBySlotEarliestFirst)
+{
+    constexpr int64_t kSlotN  = 1'000'000;
+    constexpr int64_t kSlotN1 = kSlotN + 500'000;
+
+    // Index 0 is a non-ST5 message the caller skips; 1..5 interleave slot N and N+1.
+    std::array<oran_c_plane_info_t, 6> cpis{};
+    cpis[1].slot_t0 = kSlotN;
+    cpis[2].slot_t0 = kSlotN1;
+    cpis[3].slot_t0 = kSlotN;
+    cpis[4].slot_t0 = kSlotN1;
+    cpis[5].slot_t0 = kSlotN;
+
+    std::array<int, 5> idx{4, 1, 2, 3, 5};
+    ulpi_order_cpis_by_slot(idx, cpis);
+    EXPECT_EQ(idx, (std::array<int, 5>{1, 3, 5, 4, 2}));
+
+    const std::span<const int> all(idx);
+    const std::size_t first_run = ulpi_slot_run_length(all, cpis);
+    EXPECT_EQ(first_run, 3U);
+    EXPECT_EQ(ulpi_slot_run_length(all.subspan(first_run), cpis), 2U);
+    EXPECT_EQ(ulpi_slot_run_length(all.subspan(idx.size()), cpis), 0U);
+}
+
+// ULPI-A: a dequeue that holds one slot is a single run.
+TEST(UlpiTxBatchTest, SingleSlotIsOneRun)
+{
+    std::array<oran_c_plane_info_t, 3> cpis{};
+    for(auto& cpi : cpis)
+    {
+        cpi.slot_t0 = 42;
+    }
+    std::array<int, 3> idx{2, 0, 1};
+    ulpi_order_cpis_by_slot(idx, cpis);
+    EXPECT_EQ(idx, (std::array<int, 3>{2, 0, 1}));
+    EXPECT_EQ(ulpi_slot_run_length(idx, cpis), 3U);
 }
 
 int main(int argc, char **argv) {

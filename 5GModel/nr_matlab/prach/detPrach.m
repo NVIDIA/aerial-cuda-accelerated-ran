@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -513,11 +513,8 @@ for idxPdu = 1:nPdu
     PrachCuphyParams = formatU32Struct(PrachCuphyParams, {'force_thr0'});
 
     y_uv_rx = complex(single(Xtf.'));
-    y_u_ref = single(PrachParams.y_u_ref.');
     PrachParams = rmfield(PrachParams, 'y_u_ref');
-    u_ref = uint32(PrachParams.u_ref);
     PrachParams = rmfield(PrachParams, 'u_ref');
-    C_v_ref = uint32(PrachParams.C_v_ref);
     PrachParams = rmfield(PrachParams, 'C_v_ref');
     k1_temp = PrachParams.k1;
     PrachParams = formatU32Struct(PrachParams, {'thr0'});
@@ -527,10 +524,7 @@ for idxPdu = 1:nPdu
 
     hdf5_write_nv(h5File, ['prachCuphyParams', idxStr], PrachCuphyParams);
     hdf5_write_nv(h5File, ['prachParams', idxStr], PrachParams);
-    hdf5_write_nv(h5File, ['y_uv_rx', idxStr], y_uv_rx);
-    hdf5_write_nv(h5File, ['y_u_ref', idxStr], y_u_ref);
-    hdf5_write_nv(h5File, ['u_ref', idxStr], u_ref);
-    hdf5_write_nv(h5File, ['C_v_ref', idxStr], C_v_ref);
+    hdf5_write_nv(h5File, ['y_uv_rx', idxStr], y_uv_rx, 'fp16');
 
     % dump Tx X_tf
     global SimCtrl
@@ -573,16 +567,6 @@ for idxPdu = 1:nPdu
     % ground-truth info 
     prachFalseAlarmTest = SimCtrl.prachFalseAlarmTest;
     hdf5_write_nv(h5File, ['prachFalseAlarmTest', idxStr], uint32(prachFalseAlarmTest));
-
-    global SimCtrl
-    bypassComp = SimCtrl.genTV.bypassComp;
-    if ~bypassComp
-        [cSamples_uint8, X_tf_fp16] = oranCompress(Xtf.', 1); % generate ORAN compressed samples
-        hdf5_write_nv(h5File, ['X_tf', idxStr, '_fp16'], X_tf_fp16, 'fp16');
-        for k=1:length(SimCtrl.oranComp.iqWidth)
-            hdf5_write_nv(h5File, ['X_tf', idxStr, '_cSamples_bfp', num2str(SimCtrl.oranComp.iqWidth(k))], uint8(cSamples_uint8{k}));
-        end
-    end
 end
 
 H5F.close(h5File);

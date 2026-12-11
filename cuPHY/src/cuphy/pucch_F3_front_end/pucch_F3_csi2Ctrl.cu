@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -270,7 +270,7 @@ kernelNodeParamsDriver.extra          = nullptr;
 kernelNodeParamsDriver.sharedMemBytes = 0;
 }
 
-pucchF3Csi2Ctrl::pucchF3Csi2Ctrl()
+pucchF3Csi2Ctrl::pucchF3Csi2Ctrl(uint16_t nMaxUcis) : m_nMaxUcis(nMaxUcis)
 {}
 
 void pucchF3Csi2Ctrl::setup(uint16_t                             nCsi2Ucis,                 
@@ -291,6 +291,10 @@ void pucchF3Csi2Ctrl::setup(uint16_t                             nCsi2Ucis,
                             cuphyPucchF3Csi2CtrlLaunchCfg_t*     pLaunchCfg,
                             cudaStream_t                         strm)
 {
+    if(m_nMaxUcis < nCsi2Ucis)
+    {
+        nCsi2Ucis = m_nMaxUcis;
+    }
     pCpuDynDesc->nCsi2Ucis = nCsi2Ucis;
 
     // set pointers to buffers:
@@ -322,7 +326,9 @@ void pucchF3Csi2Ctrl::setup(uint16_t                             nCsi2Ucis,
    // Optional descriptor copy to GPU memory
    if(enableCpuToGpuDescrAsyncCpy)
    {
-       cudaMemcpyAsync(&pGpuDynDesc, &pCpuDynDesc, sizeof(pucchF3Csi2CtrlDynDescr_t), cudaMemcpyHostToDevice, strm);
+       const size_t descrBytes = offsetof(pucchF3Csi2CtrlDynDescr_t, csi2ToBuffersMap) +
+                                 static_cast<size_t>(nCsi2Ucis) * sizeof(pucchF3Csi2ToBuffersMap_t);
+       CUDA_CHECK(cudaMemcpyAsync(pGpuDynDesc, pCpuDynDesc, descrBytes, cudaMemcpyHostToDevice, strm));
    }
 
     // select kernel (includes launch geometry). Populate launchCfg.
@@ -332,9 +338,10 @@ void pucchF3Csi2Ctrl::setup(uint16_t                             nCsi2Ucis,
    pLaunchCfg->kernelNodeParamsDriver.kernelParams = &(pLaunchCfg->kernelArgs[0]);
 }
 
-void pucchF3Csi2Ctrl::getDescrInfo(size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)
+
+void pucchF3Csi2Ctrl::getDescrInfo(uint16_t nMaxUcis, size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)
 {
-   dynDescrSizeBytes  = sizeof(pucchF3Csi2CtrlDynDescr_t);
+   dynDescrSizeBytes  = offsetof(pucchF3Csi2CtrlDynDescr_t, csi2ToBuffersMap) +
+                       static_cast<size_t>(nMaxUcis) * sizeof(pucchF3Csi2ToBuffersMap_t);
    dynDescrAlignBytes = alignof(pucchF3Csi2CtrlDynDescr_t);
 }
-

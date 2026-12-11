@@ -34,3 +34,4 @@ target_compile_options(test_multiCellMuUeSort PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
 )
 add_test(NAME test_multiCellMuUeSort COMMAND test_multiCellMuUeSort)
+set_tests_properties(test_multiCellMuUeSort PROPERTIES LABELS requires-gpu)

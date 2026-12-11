@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -40,9 +40,9 @@ idxPdu = pdu.pucchPduIdx-1;
 
 if SimCtrl.genTV.enableUE && SimCtrl.genTV.cuPHY && ...
         ismember(idxSlot, SimCtrl.genTV.slotIdx)
-    TVname = [SimCtrl.genTV.TVname, '_UE_CUPHY_s', num2str(idxSlot),...
+    TVname = [SimCtrl.genTV.TVname, '_PUCCH_UE_CUPHY_s', num2str(idxSlot),...
         'p', num2str(idxPdu)];
-    saveTV_pucch(SimCtrl.genTV.tvDirName, TVname, pucch_payload, pdu, carrier, Xtf1);
+    saveTV_pucch(SimCtrl.genTV.tvDirName, TVname, pdu, carrier, Xtf1);
     SimCtrl.genTV.idx = SimCtrl.genTV.idx + 1;
 end
 
@@ -552,7 +552,7 @@ end
 return
 
 
-function saveTV_pucch(tvDirName, TVname, pucch_payload, pdu, carrier, Xtf)
+function saveTV_pucch(tvDirName, TVname, pdu, carrier, Xtf)
 
 [status,msg] = mkdir(tvDirName);
 
@@ -575,12 +575,12 @@ PucchParams.prbStart = uint32(pdu.prbStart);   % index of pucch prb before hoppi
 PucchParams.dataScramblingId = uint32(pdu.dataScramblingId);
 
 PucchParams.secondHopPRB = uint32(pdu.secondHopPRB); % second-hop PRB indexes for frequency hopping
-PucchParams.nBits = uint32(pdu.nBits);
+% PucchParams.nBits = uint32(pdu.nBits);
 PucchParams.cs0 = uint32(pdu.InitialCyclicShift);                % initial cyclic shift (0-11)
 
 h5File  = H5F.create([tvDirName filesep TVname '.h5'], 'H5F_ACC_TRUNC', 'H5P_DEFAULT', 'H5P_DEFAULT');
 hdf5_write_nv(h5File, 'PucchParams', PucchParams);
-hdf5_write_nv(h5File, 'x_uci', uint32(pucch_payload));
+% hdf5_write_nv(h5File, 'x_uci', uint32(pucch_payload));
 hdf5_write_nv(h5File, 'X_tf', single(Xtf));
 H5F.close(h5File);
 

@@ -32,7 +32,7 @@ constexpr size_t   kTxPktBurstCplane       = (1 << 10);   //!< Max C-plane packe
 constexpr size_t   kRxPktBurst             = (1 << 11);   //!< Max packets per RX burst (2048)
 constexpr uint64_t kPdumpWorkerSpinDelayUs = 1;           //!< Pdump worker idle delay (microseconds)
 constexpr size_t   kRxqPcapSize            = (1UL << 14); //!< RXQ PCAP buffer size (16384 packets)
-constexpr size_t   kMaxTxqUplanePerPeer    = (1 << 6);    //!< Max U-plane TX queues per peer (64)
+constexpr size_t   kMaxTxqUplanePerPeer    = (1 << 7);    //!< Max U-plane TX queues per peer (128)
 constexpr uint64_t kFHStatsPollingDelayUs  = 500;         //!< FH stats polling interval (microseconds)
 constexpr uint64_t kNicTputPollingInterval = 1000000000;  //!< NIC throughput polling interval (1 second in ns)
 

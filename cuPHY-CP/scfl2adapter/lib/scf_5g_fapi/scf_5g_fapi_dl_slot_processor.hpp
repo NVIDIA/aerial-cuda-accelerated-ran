@@ -29,10 +29,12 @@
 #include "aerial/casts/casts.hpp"
 #include "scf_5g_fapi_dl_stats.hpp"
 #include "scf_5g_fapi_dl_pdu_parsers.hpp"
+#include "scf_5g_fapi_l1_limits.hpp"
 #include "scf_5g_fapi_parser_helpers.hpp"
 #include "scf_5g_fapi_slot_concepts.hpp"
 #include "scf_5g_fapi_tags.hpp"
 #include "scf_5g_fapi_tti_dispatch.hpp"
+#include "nv_fapi_tti_pdu_counts.hpp" // nv::NvDlTtiPduCounts, DL_TTI_NPDUS_IDX_*
 #include "nv_phy_mac_transport.hpp"
 #include "scf_5g_fapi.h"
 #include "nvlog.h"
@@ -42,7 +44,6 @@ namespace scf_5g_fapi
 
 namespace detail {
 
-#ifdef SCF_FAPI_10_04
     /**
      * Map a DL TTI PDU type enum value to its nPDUsOfEachType[] array index.
      *
@@ -66,7 +67,6 @@ namespace detail {
             default:                      return 0u;
         }
     }
-#endif // SCF_FAPI_10_04
 
     // PDCCH composition of a DL_TTI payload, determined in a single buffer scan.
     //   none        — no (reachable) PDCCH PDU before the buffer ends/malforms
@@ -144,8 +144,12 @@ namespace detail {
  *   4. Verifies that per-active-type dispatch counts match nPDUsOfEachType  (post-check).
  *
  * Without SCF_FAPI_10_04:
- *   1. Dispatches active-type PDUs via TtiDispatch::dispatch_pdus_typed
- *      (type filtering at dispatch_one level; no early-skip or count validation).
+ *   1. When the store-time per-type PDU counts are supplied (@c dl_counts),
+ *      skips messages where none of the active types have any PDUs, and takes
+ *      the PDSCH count from them for the PDSCH setup; otherwise walks the
+ *      payload for the PDSCH setup.
+ *   2. Dispatches active-type PDUs via TtiDispatch::dispatch_pdus_typed
+ *      (type filtering at dispatch_one level; no count validation).
  *
  * Returns success (empty @c SlotParseResult) on success, or @c tl::unexpected with
  * @c SlotParseError on the first failure (null buffer, PDU count mismatch, or per-type mismatch).
@@ -177,30 +181,44 @@ public:
      *                      PDUs of all other types are silently skipped.
      * @param[in] msgs   Contiguous sequence of message descriptors to process
      *                   (@c std::span<const nv::phy_mac_msg_desc>); length is @c msgs.size().
+     * @param[in] dl_counts  Optional store-time PDU-count sidecars parallel to
+     *                   @p msgs; when supplied, messages without active-type PDUs
+     *                   are skipped and the PDSCH setup reuses the cached count
+     *                   instead of walking the payload (10.02). Empty (default)
+     *                   when no sidecar is available.
+     * @param[in,out] l1 Optional L1-limit admission of the slot that @p msgs
+     *                   belong to, planned with @p msgs in the same order. Each
+     *                   active parser that enforces L1 limits gets its admission
+     *                   for every message. Null (default) leaves the parsers'
+     *                   own limit checks.
      * @return           Success (empty @c SlotParseResult), or
      *                   @c tl::unexpected(@c SlotParseError) on the first failure.
      *                   Return value must be checked.
      */
     template<scf_fapi_dl_tti_pdu_type_t... ActiveTypes>
     [[nodiscard]] SlotParseResult
-    process(std::span<const nv::phy_mac_msg_desc> msgs) noexcept
+    process(std::span<const nv::phy_mac_msg_desc>                msgs,
+            [[maybe_unused]] std::span<const nv::NvDlTtiPduCounts> dl_counts = {},
+            SlotL1Admission*                                     l1        = nullptr) noexcept
     {
         if constexpr (((DL_TTI_PDU_TYPE_PDSCH == ActiveTypes) || ...))
         {
             DlPdschStatsBatch stats_batch{};
-            return process_impl<ActiveTypes...>(msgs, &stats_batch);
+            return process_impl<ActiveTypes...>(msgs, dl_counts, l1, &stats_batch);
         }
         else
         {
-            return process_impl<ActiveTypes...>(msgs, nullptr);
+            return process_impl<ActiveTypes...>(msgs, dl_counts, l1, nullptr);
         }
     }
 
 private:
     template<scf_fapi_dl_tti_pdu_type_t... ActiveTypes>
     [[nodiscard]] SlotParseResult
-    process_impl(std::span<const nv::phy_mac_msg_desc> msgs,
-                 DlPdschStatsBatch* stats_batch) noexcept
+    process_impl(std::span<const nv::phy_mac_msg_desc>                msgs,
+                 [[maybe_unused]] std::span<const nv::NvDlTtiPduCounts> dl_counts,
+                 SlotL1Admission*                                     l1,
+                 DlPdschStatsBatch*                                   stats_batch) noexcept
     {
         static constexpr bool k_processes_pdsch =
             ((DL_TTI_PDU_TYPE_PDSCH == ActiveTypes) || ...);
@@ -231,6 +249,7 @@ private:
                 return finish_with_error(
                     SlotParseError{SlotParseError::Code::NullBuffer, 0u, 0u});
             }
+            const std::size_t msg_idx = static_cast<std::size_t>(&msg - msgs.data());
 
 #ifdef SCF_FAPI_10_04
             // Skip message if none of the active types have any PDUs.
@@ -244,22 +263,38 @@ private:
                 return finish_with_error(
                     SlotParseError{SlotParseError::Code::PduCountMismatch, req->sfn, req->slot});
             }
+#else
+            // Reuse the store-time sidecar counts when supplied; without them the
+            // payload is walked instead.
+            const bool has_counts = msg_idx < dl_counts.size();
+            // Skip message if none of the active types have any PDUs.
+            if (has_counts &&
+                ((dl_counts[msg_idx].by_type[detail::dl_npdus_idx(ActiveTypes)] == 0u) && ...))
+            {
+                continue;
+            }
 #endif
+
+            begin_l1_admission<ActiveTypes...>(l1, nv::PhyCellId{msg.cell_id},
+                                               static_cast<std::uint16_t>(msg_idx));
 
             bool has_pdsch_for_stats = false;
             if constexpr (((DL_TTI_PDU_TYPE_PDSCH == ActiveTypes) || ...))
             {
 #ifdef SCF_FAPI_10_04
-                if (req->nPDUsOfEachType[DL_TTI_NPDUS_IDX_PDSCH] != 0u)
+                if (req->nPDUsOfEachType[DL_TTI_NPDUS_IDX_PDSCH] != 0u && may_build_pdsch_cell(l1, msg_idx))
                 {
                     has_pdsch_for_stats = true;
                     dispatch_.template get_parser<PdschPduParser<V>>().setup_cell(
                         *req, static_cast<uint32_t>(msg.cell_id));
                 }
 #else
-                if(detail::has_dl_tti_pdu(*req,
-                                           DL_TTI_PDU_TYPE_PDSCH,
-                                           detail::tti_payload_end(msg)))
+                const bool has_pdsch =
+                    has_counts ? (dl_counts[msg_idx].pdsch() != 0u)
+                               : detail::has_dl_tti_pdu(*req,
+                                                        DL_TTI_PDU_TYPE_PDSCH,
+                                                        detail::tti_payload_end(msg));
+                if (has_pdsch && may_build_pdsch_cell(l1, msg_idx))
                 {
                     has_pdsch_for_stats = true;
                     dispatch_.template get_parser<PdschPduParser<V>>().setup_cell(
@@ -377,6 +412,56 @@ private:
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    /**
+     * Whether a message may build a PDSCH cell. Under L1-limit admission, a
+     * message whose PDSCH quota is 0 builds none; its PDSCH PDUs are still
+     * dispatched, and rejected.
+     *
+     * @param[in] l1       L1-limit admission of the slot, or null.
+     * @param[in] msg_idx  Index of the message among the slot's DL_TTI messages.
+     * @return True when @p l1 is null or disabled. False only when @p l1 is
+     *         enabled and gives the message no PDSCH quota.
+     */
+    [[nodiscard]] static bool may_build_pdsch_cell(const SlotL1Admission* const l1, const std::size_t msg_idx) noexcept
+    {
+        if (l1 == nullptr || !l1->enabled())
+        {
+            return true;
+        }
+        const auto quotas = l1->pdsch_quotas();
+        return (msg_idx < quotas.size()) && (quotas[msg_idx] != 0u);
+    }
+
+    /**
+     * Hands each active parser that enforces L1 limits its admission for the
+     * PDUs of one message; without a slot admission, a disabled one, so the
+     * parsers apply their own checks.
+     *
+     * @tparam ActiveTypes  DL TTI PDU type enum values being dispatched.
+     * @param[in,out] l1       L1-limit admission of the slot, or null.
+     * @param[in]     cell     PHY cell of the message.
+     * @param[in]     msg_idx  Index of the message among the slot's DL_TTI messages.
+     */
+    template<scf_fapi_dl_tti_pdu_type_t... ActiveTypes>
+    void begin_l1_admission(SlotL1Admission* const l1, const nv::PhyCellId cell, const std::uint16_t msg_idx) noexcept
+    {
+        if constexpr (((DL_TTI_PDU_TYPE_SSB == ActiveTypes) || ...))
+        {
+            dispatch_.template get_parser<SsbPduParser<V>>().set_l1_admission(
+                l1 != nullptr ? l1->admission<SsbL1Limit>(cell, msg_idx) : L1Admission<SsbL1Limit>{});
+        }
+        if constexpr (((DL_TTI_PDU_TYPE_PDCCH == ActiveTypes) || ...))
+        {
+            dispatch_.template get_parser<PdcchPduParser<V>>().set_l1_admission(
+                l1 != nullptr ? l1->admission<PdcchL1Limit>(cell, msg_idx) : L1Admission<PdcchL1Limit>{});
+        }
+        if constexpr (((DL_TTI_PDU_TYPE_PDSCH == ActiveTypes) || ...))
+        {
+            dispatch_.template get_parser<PdschPduParser<V>>().set_l1_admission(
+                l1 != nullptr ? l1->admission<PdschL1Limit>(cell, msg_idx) : L1Admission<PdschL1Limit>{});
+        }
+    }
 
 
 #ifdef SCF_FAPI_10_04

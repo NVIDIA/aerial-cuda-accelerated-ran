@@ -92,4 +92,4 @@ class SectionGenerator:
         if section_type not in self.styles:
             raise ValueError(f"Unknown section type '{section_type}'. Available: {list(self.styles.keys())}")
             
-        return Div(text=text, style=self.styles[section_type]) 
+        return Div(text=text, styles=self.styles[section_type])

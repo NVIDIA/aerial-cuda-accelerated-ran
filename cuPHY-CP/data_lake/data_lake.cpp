@@ -327,7 +327,10 @@ static std::set<std::string> dbColumns(ch::Client* client, const std::string& ta
 	std::set<std::string> cols;
 	client->Select("DESCRIBE TABLE " + table, [&cols](const ch::Block& block) {
 		for (size_t i = 0; i < block.GetRowCount(); ++i) {
-			cols.insert(fmt::format("{} {}", block[0]->As<ch::ColumnString>()->At(i), block[1]->As<ch::ColumnString>()->At(i)));
+			std::string type(block[1]->As<ch::ColumnString>()->At(i));
+			// A DateTime64 timezone only changes how timestamps are shown.
+			if (const size_t tz = type.find(','); type.starts_with("DateTime64(") && tz != std::string::npos) type.erase(tz, type.size() - 1 - tz);
+			cols.insert(fmt::format("{} {}", block[0]->As<ch::ColumnString>()->At(i), type));
 		}
 	});
 	return cols;

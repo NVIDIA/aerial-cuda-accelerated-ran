@@ -26,9 +26,43 @@
 
 #include "nvlog_fmt.hpp"
 
+#include <algorithm>
 #include <unistd.h>  // access()
 
 namespace cplane_tb {
+namespace {
+
+void fill_bfw_ue_layers_from_reqs(const std::vector<fapi_req_t*>& fapi_reqs,
+                                  std::vector<BfwUeLayerEntry>& out)
+{
+    for (const fapi_req_t* req : fapi_reqs) {
+        if (req == nullptr || req->tv_data == nullptr) {
+            continue;
+        }
+        if (req->channel != channel_type_t::BFW_DL && req->channel != channel_type_t::BFW_UL) {
+            continue;
+        }
+        for (const auto& data : req->tv_data->bfw_tv.data) {
+            std::uint16_t ue_order = 0;
+            for (const auto& ue : data.ue_grp_data) {
+                BfwUeLayerEntry entry{};
+                entry.rnti = ue.RNTI;
+                entry.pdu_index = ue.pduIndex;
+                entry.ue_order = ue_order++;
+                entry.rb_start = data.rbStart;
+                entry.rb_size = data.rbSize;
+                entry.num_ue_ants = ue.numOfUeAnt;
+                const auto n = std::min(ue.ueAntIndexes.size(), entry.ue_layer_indices.size());
+                for (std::size_t i = 0; i < n; ++i) {
+                    entry.ue_layer_indices[i] = ue.ueAntIndexes[i];
+                }
+                out.push_back(entry);
+            }
+        }
+    }
+}
+
+} // namespace
 
 FapiTestMacSource::FapiTestMacSource(const std::string& pattern_number, bool is_nrsim)
 {
@@ -65,7 +99,10 @@ FapiTestMacSource::FapiTestMacSource(const std::string& pattern_number, bool is_
     }
 
     launch_pattern_ = new launch_pattern(testmac_configs_.get());
-    if (launch_pattern_->launch_pattern_parsing(pattern_file.c_str(), 0xFFFFFFF, 0x1) < 0) {
+    // cell_mask 0 keeps every cell in the launch pattern. Mask 0x1 kept only
+    // cell 0, so a pattern whose cell 0 has no C-plane (ZP CSI-RS only) never
+    // emitted the traffic that lives on the other cells.
+    if (launch_pattern_->launch_pattern_parsing(pattern_file.c_str(), 0xFFFFFFF, 0) < 0) {
         NVLOGE_FMT(TAG_CPTB_COMMON, AERIAL_INVALID_PARAM_EVENT,
                    "Launch pattern parsing failed for pattern {}!", pattern_number);
         throw std::runtime_error("Launch pattern parsing failed");
@@ -118,7 +155,7 @@ size_t FapiTestMacSource::get_total_slots() const
 
 size_t FapiTestMacSource::get_num_cells() const
 {
-    return 1; // TODO: support multi-cell
+    return static_cast<size_t>(launch_pattern_->get_cell_num());
 }
 
 SlotFapiMessages FapiTestMacSource::get_slot(size_t slot_index, size_t cell_index)
@@ -172,6 +209,12 @@ SlotFapiMessages FapiTestMacSource::get_slot(size_t slot_index, size_t cell_inde
             case UL_TTI_REQ:
                 fapi_handler_->build_ul_tti_request_public(cell_id, fapi_reqs, *ul_tti_buf_);
                 result.has_ul = true;
+                break;
+            case DL_BFW_CVI_REQ:
+                fill_bfw_ue_layers_from_reqs(fapi_reqs, result.dl_bfw_ue_layers);
+                break;
+            case UL_BFW_CVI_REQ:
+                fill_bfw_ue_layers_from_reqs(fapi_reqs, result.ul_bfw_ue_layers);
                 break;
             default:
                 break;

@@ -1,0 +1,496 @@
+#!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Normal commits format isolated staged copies; --check retains diagnostic mode.
+# Internal snapshot/container runs bypass the index-publishing wrapper.
+if [ "${1:-}" != "--check" ] && [ "${1:-}" != "--fix-snapshot" ] && [ "${1:-}" != "--in-container" ]; then
+    hook_root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+    hook_dir="$hook_root/tools/git-hooks"
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "pre-commit: Python 3 unavailable; falling back to diagnostic checks." >&2
+        unset SDK_FORMAT_FIX SDK_FORMAT_MOUNT_MODE
+    else
+        exec python3 "$hook_dir/format_staged.py" "$0"
+    fi
+fi
+if [ "${1:-}" = "--check" ]; then unset SDK_FORMAT_FIX SDK_FORMAT_MOUNT_MODE; shift; fi
+if [ "${1:-}" = "--fix-snapshot" ]; then
+    export SDK_FORMAT_FIX=1
+    shift
+fi
+# pre-commit format check for the aerial_sdk (cuBB) repo.
+#
+# Scope mirrors the DIRECTORY-mode opt-in in cmake/ClangFormat.cmake and
+# cmake/CMakeFormat.cmake for the cuPHY-CP/oran/ tree:
+#   - C/C++/CUDA: .c .cc .cpp .cxx .h .hh .hpp .hxx .cu .cuh  -> clang-format
+#   - CMake: CMakeLists.txt, *.cmake, *.cmake.in              -> cmake-format
+#
+# Toolchain parity policy:
+#   - Inside the Aerial devel container the tool versions ARE the CI versions
+#     (same image as CI's format_check job), so no version gate is applied.
+#   - On the host, tools are used only if each matches the pinned version
+#     EXACTLY (CLANG_FORMAT_REQUIRED / CMAKE_FORMAT_REQUIRED below), so a
+#     wrong-versioned local tool can never produce a false block.
+#
+# Execution ladder (first match wins), run on every `git commit`:
+#   1. In-scope staged files? If none, exit 0 silently (every commit runs the
+#      hook; only cuPHY-CP/oran/ changes pay for it).
+#   2. Outside a container and docker can run the devel image: the file list is
+#      computed HERE on the host (worktree/submodule/index safe) and passed to
+#      a re-exec of THIS script with `--in-container`, which runs only the
+#      format tools (no git) inside $AERIAL_DEVEL_IMAGE. Exact CI parity.
+#      Docker's own failures never block: they fall through to step 3.
+#   3. Host fallback: use local tools only if BOTH match the pinned versions.
+#   4. Otherwise FAIL OPEN: warn (red, hard to miss) and allow the commit.
+#      CI's format_check job remains the real gate.
+#
+# Diagnostic engine: fail closed on real violations; wrapper also rejects unsafe staging.
+#
+# Flags (internal):
+#   --in-container -- <manifest>
+#       Re-exec'd instance inside the devel image. <manifest> is a NUL-separated
+#       list of repo-relative file paths, written by the host to a temp file
+#       and bind-mounted read-only at a fixed container path. Runs only
+#       clang-format / cmake-format over those files: no git, no docker probe,
+#       no version gate
+#       (the image's tools are the CI versions by definition). Exit: 0 clean,
+#       42 violations, 3 = a tool failed to run (the host caller falls back to
+#       host tools).
+#
+# Diagnostic-only mode checks working-tree content; the default wrapper instead
+# supplies private staged blobs. See README.md for staging safety and limitations.
+
+set -u
+
+SCOPE_PREFIX="cuPHY-CP/oran/"
+
+# Pinned tool versions for the HOST fallback only. They mirror the Aerial devel
+# image (aerial_build_devel:26-3) and CI's format_check job. Bump all three
+# places (here, the image tag, .gitlab-ci.yml's AERIAL_DEVEL_IMAGE) together
+# when the container's toolchain changes. Inside the container these are not
+# consulted: the image's tools are the CI versions by definition.
+CLANG_FORMAT_REQUIRED="18.1.3"
+CMAKE_FORMAT_REQUIRED="0.6.13"
+
+# Exit code that means "real formatting violations found". Any OTHER nonzero
+# exit from the container run is treated as a docker/runtime problem and falls
+# back to the host tools (never blocks the commit).
+VIOLATIONS_EXIT=42
+
+RED_BOLD=""
+RESET=""
+if [ -t 2 ]; then
+    RED_BOLD="$(printf '\033[1;31m')"
+    RESET="$(printf '\033[0m')"
+fi
+
+warn() {
+    echo "pre-commit format check: WARNING: $*" >&2
+}
+
+# Loud, red, hard-to-miss warning for version/environment mismatch. Deliberately
+# anonymous ("the Aerial team"): no personal names in committed scripts.
+warn_env() {
+    {
+        echo "${RED_BOLD}================================================================${RESET}"
+        echo "${RED_BOLD}pre-commit format check: SKIPPED - environment mismatch${RESET}"
+        echo "${RED_BOLD}  $*${RESET}"
+        echo "${RED_BOLD}Formatting is NOT being checked locally for this commit.${RESET}"
+        echo "${RED_BOLD}Run the format presets inside the Aerial container, or rely${RESET}"
+        echo "${RED_BOLD}on CI's format_check job to gate the MR.${RESET}"
+        echo "${RED_BOLD}If you see this often, report it to the Aerial team so the${RESET}"
+        echo "${RED_BOLD}pinned versions / image can be reviewed.${RESET}"
+        echo "${RED_BOLD}================================================================${RESET}"
+    } >&2
+}
+
+# Run clang-format / cmake-format over the given file lists and report.
+# $1=have_clang_format $2=have_cmake_format $3=in_container; file lists via
+# globals cf_files / cmf_files. Returns 0 (clean), $VIOLATIONS_EXIT (violations),
+# or 3 (a tool failed to run inside the container: fall back to host tools). On
+# the host a tool that fails to run is a fail-open warning and returns 0.
+# Violations always win over a tool error: run both tools, then decide.
+run_checks() {
+    have_cf="$1"
+    have_cmf="$2"
+    in_container="${3:-0}"
+    fail=0
+    tool_err=0
+
+    if [ "${#cf_files[@]}" -gt 0 ] && [ "$have_cf" -eq 1 ]; then
+        cf_out="$( {
+            if [ "${SDK_FORMAT_FIX:-0}" = 1 ]; then
+                clang-format --style=file -i "${cf_files[@]}" || exit $?
+            fi
+            clang-format --dry-run --Werror --style=file "${cf_files[@]}"
+        } 2>&1)"
+        cf_rc=$?
+        if [ "$cf_rc" -ne 0 ]; then
+            # clang-format exits 1 for both violations and tool errors; only the
+            # violation diagnostics carry the -Wclang-format-violations tag.
+            if printf '%s\n' "$cf_out" | grep -q 'clang-format-violations'; then
+                fail=1
+                echo "pre-commit: clang-format violations detected:" >&2
+                printf '%s\n' "$cf_out" >&2
+            else
+                tool_err=1
+                if [ "$in_container" -eq 1 ]; then
+                    # Inside the container the tool is the CI version; a failure
+                    # to run (e.g. cannot read the sources) means nothing was
+                    # checked. Record it and decide at the end, so a violation
+                    # found by the other tool is not lost.
+                    warn "clang-format failed to run inside the container:"
+                    printf '%s\n' "$cf_out" >&2
+                else
+                    warn "clang-format failed to run (not a formatting violation); skipping clang-format check:"
+                    printf '%s\n' "$cf_out" >&2
+                fi
+            fi
+        fi
+    fi
+
+    if [ "${#cmf_files[@]}" -gt 0 ] && [ "$have_cmf" -eq 1 ]; then
+        # NOTE: cmake-format's -c/--config-files has greedy nargs='+', so the
+        # config file must come LAST (same order as cmake/CMakeFormat.cmake),
+        # otherwise the input files are swallowed as extra config files.
+        cmf_out="$( {
+            if [ "${SDK_FORMAT_FIX:-0}" = 1 ]; then
+                cmake-format -i "${cmf_files[@]}" -c .cmake-format.yaml || exit $?
+            fi
+            cmake-format --check "${cmf_files[@]}" -c .cmake-format.yaml
+        } 2>&1)"
+        cmf_rc=$?
+        if [ "$cmf_rc" -ne 0 ]; then
+            # A broken install / parse error crashes with a traceback; treat
+            # that as a tooling problem, not a violation.
+            if printf '%s\n' "$cmf_out" | grep -q 'Traceback (most recent call last)'; then
+                tool_err=1
+                if [ "$in_container" -eq 1 ]; then
+                    warn "cmake-format failed to run inside the container:"
+                    printf '%s\n' "$cmf_out" >&2
+                else
+                    warn "cmake-format crashed while running; skipping cmake-format check:"
+                    printf '%s\n' "$cmf_out" >&2
+                fi
+            else
+                fail=1
+                echo "pre-commit: cmake-format violations detected:" >&2
+                printf '%s\n' "$cmf_out" >&2
+            fi
+        fi
+    fi
+
+    if [ "$fail" -ne 0 ]; then
+        # A real violation from the CI-version tool beats any tool error: block.
+        if [ "$tool_err" -ne 0 ]; then
+            warn "another format tool did not run; fix these, then re-commit."
+        fi
+        return "$VIOLATIONS_EXIT"
+    fi
+    if [ "$tool_err" -ne 0 ] && [ "$in_container" -eq 1 ]; then
+        # Nothing was checked by the failing tool; fall back to host tools.
+        return 3
+    fi
+    if [ "$tool_err" -eq 0 ] &&
+       { [ "${#cf_files[@]}" -eq 0 ] || [ "$have_cf" -eq 1 ]; } &&
+       { [ "${#cmf_files[@]}" -eq 0 ] || [ "$have_cmf" -eq 1 ]; } &&
+       [ "$(( ${#cf_files[@]} + ${#cmf_files[@]} ))" -gt 0 ]; then
+        echo "pre-commit: format check passed."
+    fi
+    return 0
+}
+
+# Print the fail-closed report and exit 1 (used on the host path).
+report_blocked() {
+    {
+        echo ""
+        echo "Commit blocked by the pre-commit format check."
+        echo "Fix everything with the format presets (inside the Aerial container):"
+        echo "  cmake --preset format-check       # once per checkout, if not configured yet"
+        echo "  cmake --build --preset format-fix"
+        if [ "${#cf_files[@]}" -gt 0 ]; then
+            echo "Or fix just the C/C++/CUDA files:"
+            printf '  clang-format -i %q\n' "${cf_files[@]}"
+        fi
+        if [ "${#cmf_files[@]}" -gt 0 ]; then
+            echo "Or fix just the CMake files:"
+            printf '  cmake-format -i %q -c .cmake-format.yaml\n' "${cmf_files[@]}"
+        fi
+        echo "Then re-stage and retry:"
+        echo "  git add <fixed files> && git commit ..."
+        echo "To bypass this hook (CI's format_check job still gates the push):"
+        echo "  git commit --no-verify ..."
+    } >&2
+    exit 1
+}
+
+# ============================================================================
+# Inner mode: run inside the devel container. File list comes in on the command
+# line (computed on the host); no git, no docker probe, no version gate.
+# ============================================================================
+if [ "${1:-}" = "--in-container" ]; then
+    shift  # consume --in-container
+    [ "${1:-}" = "--" ] && shift  # consume the -- separator
+    manifest="${1:-}"
+
+    if [ -z "$manifest" ] || [ ! -f "$manifest" ]; then
+        warn "inner run: manifest '$manifest' not found; cannot check."
+        exit 3  # signal outer to fall back to host tools, never pass silently
+    fi
+    if [ ! -r "$manifest" ]; then
+        warn "inner run: manifest '$manifest' not readable (permissions?)."
+        exit 3  # signal outer to fall back to host tools
+    fi
+
+    cf_files=()
+    cmf_files=()
+    while IFS= read -r -d '' f; do
+        case "$f" in
+            *.c|*.cc|*.cpp|*.cxx|*.h|*.hh|*.hpp|*.hxx|*.cu|*.cuh)
+                cf_files+=("$f") ;;
+        esac
+        case "$f" in
+            */CMakeLists.txt|*.cmake|*.cmake.in)
+                cmf_files+=("$f") ;;
+        esac
+    done < "$manifest"
+
+    # Preflight: bail out (fall back to host tools) if any file to check, or
+    # the format configs, are not readable from here. On an NFS checkout the
+    # container's uid may differ from the file owner, and a silent pass is
+    # worse than a fallback.
+    unreadable=0
+    for f in "${cf_files[@]}" "${cmf_files[@]}"; do
+        [ -r "$f" ] || { warn "inner run: '$f' not readable."; unreadable=1; }
+    done
+    [ -r .clang-format ] || { warn "inner run: .clang-format not readable."; unreadable=1; }
+    [ -r .cmake-format.yaml ] || { warn "inner run: .cmake-format.yaml not readable."; unreadable=1; }
+    if [ "$unreadable" -ne 0 ]; then
+        warn "inner run: cannot read one or more inputs; falling back to host tools."
+        exit 3
+    fi
+
+    # Inside the image the tools are the CI versions by definition: no gate.
+    run_checks 1 1 1
+    rc=$?
+    if [ "$rc" -eq "$VIOLATIONS_EXIT" ]; then
+        echo "" >&2
+        echo "pre-commit: formatting violations (checked inside the devel container)." >&2
+        echo "Fix with: cmake --preset format-check && cmake --build --preset format-fix" >&2
+    fi
+    exit "$rc"
+fi
+
+# ============================================================================
+# Outer mode (host or interactive container).
+# ============================================================================
+
+# --- Collect staged, in-scope files (on the host: worktree/submodule safe) ---
+
+# NUL-separated throughout: filenames may contain spaces, quotes, or
+# backslashes, which newline lists and default xargs would split or mangle.
+cf_files=()
+cmf_files=()
+while IFS= read -r -d '' f; do
+    case "$f" in
+        "$SCOPE_PREFIX"*) ;;
+        *) continue ;;
+    esac
+    case "$f" in
+        *.c|*.cc|*.cpp|*.cxx|*.h|*.hh|*.hpp|*.hxx|*.cu|*.cuh)
+            cf_files+=("$f") ;;
+    esac
+    case "$f" in
+        */CMakeLists.txt|*.cmake|*.cmake.in)
+            cmf_files+=("$f") ;;
+    esac
+done < <(git diff --cached --name-only -z --diff-filter=ACMR)
+
+# Fast path: nothing in scope. Every commit runs the hook; only cuPHY-CP/oran/
+# changes pay anything for it.
+if [ "${#cf_files[@]}" -eq 0 ] && [ "${#cmf_files[@]}" -eq 0 ]; then
+    exit 0
+fi
+
+# --- Docker re-exec (outside the container only) -----------------------------
+
+# Running outside a container: prefer the devel image for exact CI parity. The
+# file list is computed above on the host (correct for worktrees, submodules,
+# and temporary-index commits) and passed in as NUL-separated args; the inner
+# run uses NO git at all. Docker's own failures (exit != VIOLATIONS_EXIT and
+# != 0) never block: they fall through to the host fallback.
+if [ ! -f /.dockerenv ]; then
+    image=""
+    docker_bin=""
+    # Git hooks do not source shell profiles, so PATH may lack docker's
+    # install dir. Check PATH, then the common install locations.
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        docker_bin="docker"
+    else
+        for _d in /usr/bin /usr/local/bin /snap/bin "$HOME/.local/bin"; do
+            if [ -x "$_d/docker" ] && "$_d/docker" info >/dev/null 2>&1; then
+                docker_bin="$_d/docker"
+                break
+            fi
+        done
+    fi
+    # Primary source: .gitlab-ci.yml's AERIAL_DEVEL_IMAGE (present once !6078
+    # merges). Fallback: cuPHY-CP/container/setup.sh's name+tag (always present).
+    if [ -f .gitlab-ci.yml ]; then
+        image="$(sed -n 's/^[[:space:]]*AERIAL_DEVEL_IMAGE:[[:space:]]*//p' .gitlab-ci.yml | head -n 1 | tr -d '\r"'"'"'')"
+    fi
+    if [ -z "$image" ] && [ -f cuPHY-CP/container/setup.sh ]; then
+        _name="$(sed -n 's/^[[:space:]]*AERIAL_IMAGE_NAME=//p' cuPHY-CP/container/setup.sh | head -n 1 | tr -d '\r"'"'"' ')"
+        _tag="$(sed -n 's/^[[:space:]]*AERIAL_VERSION_TAG=//p' cuPHY-CP/container/setup.sh | head -n 1 | tr -d '\r"'"'"' ')"
+        if [ -n "$_name" ] && [ -n "$_tag" ]; then
+            image="gitlab-master.nvidia.com:5005/gputelecom/container/${_name}:${_tag}"
+        fi
+    fi
+    if [ -n "$image" ] && [ -n "$docker_bin" ]; then
+        if "$docker_bin" image inspect "$image" >/dev/null 2>&1; then
+            : # image already local; use it
+        elif [ -t 2 ]; then
+            # Interactive: tell the user before a possibly-large pull.
+            warn "pulling devel image $image for the format check (one-time) ..."
+            "$docker_bin" pull "$image" >/dev/null 2>&1 || image=""
+        else
+            # Non-interactive (rare for a commit): do not silently pull GBs.
+            # State the real reason; host tools still run after this, so the
+            # format check is only skipped if the host versions do not match.
+            {
+                echo "${RED_BOLD}================================================================${RESET}"
+                echo "${RED_BOLD}pre-commit format check: docker image not local${RESET}"
+                echo "${RED_BOLD}  Docker found ($docker_bin) but the devel image is not pulled locally:${RESET}"
+                echo "${RED_BOLD}    $image${RESET}"
+                echo "${RED_BOLD}  Fix:  docker pull $image   (one time, large download)${RESET}"
+                echo "${RED_BOLD}  Falling back to host tools (exact-version check) below...${RESET}"
+                echo "${RED_BOLD}================================================================${RESET}"
+            } >&2
+            image=""
+        fi
+        if [ -n "$image" ]; then
+            repo_root="$(git rev-parse --show-toplevel 2>/dev/null)"
+            manifest="$(mktemp 2>/dev/null)"
+            if [ -z "$manifest" ]; then
+                warn "could not create a temp manifest; skipping docker, using host tools."
+                image=""
+            fi
+            if [ -n "$image" ] && [ -n "$repo_root" ]; then
+                # Write the NUL-separated file list to a host temp file and
+                # bind-mount it at a FIXED container path. In a worktree on NFS
+                # the container may not see a freshly-written file under the
+                # worktree path, so we do not rely on the repo mount for this.
+                # mktemp creates the file 0600. The container runs as the
+                # invoking user, so it can read its own file; do not chmod it
+                # world-readable (a shared /tmp would expose the staged paths).
+                : > "$manifest"
+                # Clean up on any exit (normal, signal, or error).
+                trap 'rm -f "$manifest"' EXIT
+                for f in "${cf_files[@]}" "${cmf_files[@]}"; do
+                    printf '%s\0' "$f" >> "$manifest"
+                done
+                # Run as the invoking user. On an NFS checkout the container's
+                # default 'aerial' uid cannot read files owned by the developer
+                # (uid mismatch, enforced by the NFS server), which makes every
+                # read fail with EACCES. Running as the owner fixes reading the
+                # script, the manifest, and the sources together. HOME=/tmp
+                # because the uid has no passwd entry / home in the image.
+                # Diagnostic mounts are read-only; only private fix snapshots use rw.
+                # Run the script via stdin (bash -s), not by executing it from
+                # the mount; "$0" is the hook git invoked, so the container runs
+                # the same script the host is running. -i keeps stdin open.
+                "$docker_bin" run --rm --network none -i \
+                    --user "$(id -u):$(id -g)" \
+                    -e HOME=/tmp \
+                    -e SDK_FORMAT_FIX="${SDK_FORMAT_FIX:-0}" \
+                    -v "$repo_root":"$repo_root":"${SDK_FORMAT_MOUNT_MODE:-ro}" \
+                    -v "$manifest":/tmp/.pre-commit-manifest:ro \
+                    -w "$repo_root" \
+                    "$image" \
+                    bash -s -- --in-container /tmp/.pre-commit-manifest \
+                    < "$0"
+                rc=$?
+                rm -f "$manifest"
+                if [ "$rc" -eq 0 ]; then
+                    exit 0
+                elif [ "$rc" -eq "$VIOLATIONS_EXIT" ]; then
+                    report_blocked
+                else
+                    if [ "$rc" -eq 3 ]; then
+                        : # inner run already explained; fall through to host tools
+                    elif [ "$rc" -eq 126 ]; then
+                        warn "container could not run the check (exit 126; permission denied reading the script). Falling back to host tools."
+                    else
+                        warn "container run failed (exit $rc); falling back to host tools."
+                    fi
+                fi
+            fi
+        fi
+    fi
+fi
+
+# --- Host fallback: exact-version gate (fail open on any mismatch) -----------
+
+# Parse the first X.Y.Z dotted triple out of a --version line. (clang-format
+# prints 'clang-format version 18.1.3 ...'; cmake-format prints just '0.6.13'.)
+extract_version() {
+    printf '%s\n' "$1" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1
+}
+
+have_clang_format=0
+if [ "${#cf_files[@]}" -gt 0 ]; then
+    if ! command -v clang-format >/dev/null 2>&1; then
+        warn_env "clang-format not found (required: $CLANG_FORMAT_REQUIRED)."
+    else
+        cf_version_out="$(clang-format --version 2>/dev/null)"
+        cf_version="$(extract_version "$cf_version_out")"
+        if [ -z "$cf_version" ]; then
+            warn_env "could not parse clang-format version ('$cf_version_out'); required: $CLANG_FORMAT_REQUIRED."
+        elif [ "$cf_version" != "$CLANG_FORMAT_REQUIRED" ]; then
+            warn_env "clang-format is $cf_version but $CLANG_FORMAT_REQUIRED is required (devel image / CI version)."
+        else
+            have_clang_format=1
+        fi
+    fi
+fi
+
+have_cmake_format=0
+if [ "${#cmf_files[@]}" -gt 0 ]; then
+    if ! command -v cmake-format >/dev/null 2>&1; then
+        warn_env "cmake-format not found (required: $CMAKE_FORMAT_REQUIRED)."
+    elif ! cmf_version_out="$(cmake-format --version 2>/dev/null)"; then
+        warn_env "cmake-format is on PATH but failed to run ('cmake-format --version' exited nonzero)."
+    else
+        cmf_version="$(extract_version "$cmf_version_out")"
+        if [ -z "$cmf_version" ]; then
+            warn_env "could not parse cmake-format version ('$cmf_version_out'); required: $CMAKE_FORMAT_REQUIRED."
+        elif [ "$cmf_version" != "$CMAKE_FORMAT_REQUIRED" ]; then
+            warn_env "cmake-format is $cmf_version but $CMAKE_FORMAT_REQUIRED is required (devel image / CI version)."
+        else
+            have_cmake_format=1
+        fi
+    fi
+fi
+
+# --- Run the checks on the host ----------------------------------------------
+
+run_checks "$have_clang_format" "$have_cmake_format"
+rc=$?
+if [ "$rc" -eq "$VIOLATIONS_EXIT" ]; then
+    report_blocked
+fi
+exit 0

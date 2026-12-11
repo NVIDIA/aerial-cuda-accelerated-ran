@@ -24,11 +24,11 @@ Algorithm:
 
 Usage (from SDK root):
   python3 testBenches/perf/confirm_cell_capacity.py \\
-    --yaml 20260401_phase3CellCapacity_72eSplit/hwFEC_uciHW/cubb_gpu_test_config_perf103_72e.yaml \\
+    --yaml 20260401_phase3CellCapacity_ULPIASplit/hwFEC_uciHW/cubb_gpu_test_config_perf103_ULPIA.yaml \\
     --sm 8 50 72 68 8 \\
     --start 20 \\
     --freq 1610 --power 165 --slots 300 \\
-    --output-dir results/phase3_72e_hwFEC_uciHW/1610MHz
+    --output-dir results/phase3_ULPIA_hwFEC_uciHW/1610MHz
 """
 
 import argparse
@@ -57,7 +57,7 @@ def _read_yaml_usecase(yaml_path: str) -> str:
 
 
 def _run_measure(perf_dir: str, yaml_abs: str, sm_str: str, freq: int, power: int, N: int, slots: int,
-                 max_mps_retries: int = 2, mps_retry_delay: int = 60) -> int:
+                 max_mps_retries: int = 2, mps_retry_delay: int = 60, gpu: Optional[int] = None) -> int:
     """Run measure.py for a single cell count N. Returns returncode.
 
     Retries automatically on CUDA_ERROR_MPS_MAX_CONNECTIONS_REACHED, which is
@@ -75,6 +75,9 @@ def _run_measure(perf_dir: str, yaml_abs: str, sm_str: str, freq: int, power: in
         "--cap", str(N),
         "--slots", str(slots),
     ]
+
+    if gpu is not None:
+        cmd.extend(["--gpu", str(gpu)])
 
     for attempt in range(1 + max_mps_retries):
         if attempt > 0:
@@ -247,6 +250,8 @@ def main() -> int:
                         help="SM allocation per sub-context")
     parser.add_argument("--start", required=True, type=_positive_int,
                         help="Starting cell count estimate N (>=1)")
+    parser.add_argument("--gpu", type=int, default=None,
+                        help="GPU index (overrides YAML)")
     parser.add_argument("--freq", type=int, default=None,
                         help="GPU frequency MHz (overrides YAML)")
     parser.add_argument("--power", type=int, default=None,
@@ -260,6 +265,8 @@ def main() -> int:
     parser.add_argument("--no-compare", action="store_true",
                         help="Skip compare.py plot generation")
     args = parser.parse_args()
+    if args.gpu is not None and args.gpu < 0:
+        parser.error("--gpu must be non-negative")
 
     # Resolve paths
     cubb_sdk = os.environ.get("cuBB_SDK", "/opt/nvidia/cuBB")
@@ -320,7 +327,7 @@ def main() -> int:
 
     # --- Step 1: Test at N ---
     print(f"\n--- Testing {N} cells ---")
-    rc = _run_measure(perf_dir, yaml_abs, sm_str, freq, power, N, slots)
+    rc = _run_measure(perf_dir, yaml_abs, sm_str, freq, power, N, slots, gpu=args.gpu)
     if rc != 0:
         raise RuntimeError(f"measure.py failed for {N} cells with exit code {rc}")
     _rename_to_cell_json(perf_dir, file_name_str, usecase, N)
@@ -334,7 +341,7 @@ def main() -> int:
         while current < max_cells:
             current += 1
             print(f"\n--- Testing {current} cells (stepping up) ---")
-            rc = _run_measure(perf_dir, yaml_abs, sm_str, freq, power, current, slots)
+            rc = _run_measure(perf_dir, yaml_abs, sm_str, freq, power, current, slots, gpu=args.gpu)
             if rc != 0:
                 raise RuntimeError(f"measure.py failed for {current} cells with exit code {rc}")
             _rename_to_cell_json(perf_dir, file_name_str, usecase, current)
@@ -359,7 +366,7 @@ def main() -> int:
                 confirmed_capacity = 0
                 break
             print(f"\n--- Testing {current} cells (stepping down) ---")
-            rc = _run_measure(perf_dir, yaml_abs, sm_str, freq, power, current, slots)
+            rc = _run_measure(perf_dir, yaml_abs, sm_str, freq, power, current, slots, gpu=args.gpu)
             if rc != 0:
                 raise RuntimeError(f"measure.py failed for {current} cells with exit code {rc}")
             _rename_to_cell_json(perf_dir, file_name_str, usecase, current)

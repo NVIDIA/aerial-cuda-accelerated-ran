@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -184,7 +184,6 @@ h5File  = H5F.create([tvDirName filesep TVname '.h5'], 'H5F_ACC_TRUNC', 'H5P_DEF
 hdf5_write_nv(h5File, 'nSsb', uint32(nPdu));
 hdf5_write_nv(h5File, 'SSTxParams', SSTxParamsNew);
 hdf5_write_nv(h5File, 'x_mib', uint32(pbch_payload_list));
-hdf5_write_nv(h5File, 'X_tf', single(Xtf));
 
 for idxPdu = 1:nPdu
     hdf5_write_nv(h5File, ['Ssb_PM_W',num2str(idxPdu-1)], complex(single(PM_W_list{idxPdu})));
@@ -193,12 +192,11 @@ end
 global SimCtrl
 bypassComp = SimCtrl.genTV.bypassComp;
 if ~bypassComp
-    [cSamples_uint8, X_tf_fp16] = oranCompress(Xtf, 0); % generate ORAN compressed samples
-    hdf5_write_nv(h5File, 'X_tf_fp16', X_tf_fp16, 'fp16');
-    for k=1:length(SimCtrl.oranComp.iqWidth)
-        hdf5_write_nv(h5File, ['X_tf_cSamples_bfp',num2str(SimCtrl.oranComp.iqWidth(k))], uint8(cSamples_uint8{k}));
-    end
+    [~, X_tf_fp16] = oranCompress(Xtf, 0);
+else
+    X_tf_fp16 = complex(single(Xtf));
 end
+hdf5_write_nv(h5File, 'X_tf_fp16', X_tf_fp16, 'fp16');
 H5F.close(h5File);
 
 return

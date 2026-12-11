@@ -50,7 +50,8 @@ if(ENABLE_FAPI_STORE_REPLAY)
     # (GNU zero-length arrays trigger -Werror=pedantic). See scf_5g_csirs_helpers.
     target_link_libraries(test_scfl2_csirs_slot_helpers PRIVATE
         scf_5g_csirs_helpers
-        sdk::options)
+        sdk::options
+        slot_command_test_support)
     target_link_system_libraries(test_scfl2_csirs_slot_helpers PRIVATE GTest::gtest_main)
 
     add_test(

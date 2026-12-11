@@ -17,6 +17,7 @@
 
 #include "ldpc/ldpc_cb_kernel_api.h"
 #include "ldpc/ldpc_cb_common.hpp"
+#include "alignment_check.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -443,7 +444,7 @@ cuphyStatus_t cuphyLdpcCbPreparedLaunchInitInPlace(
     {
         return CUPHY_STATUS_INSUFFICIENT_RESOURCES;
     }
-    if (!cuphy::ldpc::cb::is_aligned_to(workspace, static_cast<uint32_t>(required_alignment)))
+    if (!cuphy::is_aligned_to(workspace, required_alignment))
     {
         return CUPHY_STATUS_UNSUPPORTED_ALIGNMENT;
     }

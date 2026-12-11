@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,6 +14,12 @@
 % limitations under the License.
 
 function e = polar_rate_match(d,N,K,E)
+
+persistent P_cached
+if isempty(P_cached)
+    loadedTable = load('P1.mat');
+    P_cached = loadedTable.P;
+end
 
 %function performs polar rate matching
 
@@ -31,7 +37,7 @@ function e = polar_rate_match(d,N,K,E)
 % sub-block interleaving. Section 5.4.1.1
 
 %build interleaving indicies:
-load('P1.mat');
+P = P_cached;
 J = zeros(N,1);
 for n = 0 : (N - 1)
     i = floor(32*n / N);

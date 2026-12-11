@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <utility>
 
+#include "scf_5g_fapi_mcs_enums.hpp"
+
 namespace scf_5g_fapi::lbrm
 {
 
@@ -38,11 +40,11 @@ namespace scf_5g_fapi::lbrm
 /// Maximum number of spatial layers per UE used for the LBRM Nref calculation.
 inline constexpr uint8_t k_max_layers = 4;
 
-/// MCS table index selecting 256-QAM (TS 38.214 Table 5.1.3.1-2 / 6.1.4.1-2).
-inline constexpr uint8_t k_mcs_table_256qam = 1;
-
 /// maxQm for 256-QAM modulation order.
 inline constexpr uint8_t k_max_qm_256qam = 8;
+
+/// maxQm for 1024-QAM modulation order.
+inline constexpr uint8_t k_max_qm_1024qam = 10;
 
 /// maxQm for 64-QAM (and lower) modulation orders.
 inline constexpr uint8_t k_max_qm_64qam = 6;
@@ -92,14 +94,32 @@ inline constexpr uint8_t k_max_qm_64qam = 6;
 /**
  * Derive maxQm from the FAPI MCS table index.
  *
+ * Switches on @c McsTable for compile-time exhaustiveness. Unknown wire values
+ * (indices outside the adapted enumerators) fall back to the conservative
+ * 64-QAM order; on the DL, dl_validate additionally rejects mcs_table > 3
+ * before the parser runs.
+ *
  * @param[in] mcs_table  SCF FAPI mcs_table field.
- * @return  maxQm modulation order: 8 when mcs_table selects the 256-QAM table
- *          (k_mcs_table_256qam), else 6 (64-QAM and lower). The return value
- *          must be checked.
+ * @return  10 for the 1024-QAM MCS table; 8 for the 256-QAM MCS table; 6
+ *          otherwise. The return value must be checked.
  */
-[[nodiscard]] inline constexpr uint8_t compute_max_qm(uint8_t mcs_table) noexcept
+[[nodiscard]] inline constexpr std::uint8_t compute_max_qm(std::uint8_t mcs_table) noexcept
 {
-    return (mcs_table == k_mcs_table_256qam) ? k_max_qm_256qam : k_max_qm_64qam;
+    switch (static_cast<McsTable>(mcs_table))
+    {
+    case McsTable::Qam1024:
+        return k_max_qm_1024qam;
+    case McsTable::Qam256:
+        return k_max_qm_256qam;
+    case McsTable::Qam64:
+    case McsTable::Qam64LowSe:
+        return k_max_qm_64qam;
+    }
+    // Unknown wire value (not an adapted enumerator). No `default:` so -Wswitch
+    // still fires if a new McsTable enumerator is added without a case; abort()
+    // is intentionally avoided — it would break this conservative fallback and
+    // is not constexpr-friendly.
+    return k_max_qm_64qam;
 }
 
 } // namespace scf_5g_fapi::lbrm

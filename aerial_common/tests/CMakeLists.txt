@@ -15,6 +15,7 @@
 
 add_executable(aerial_common_tests
     casts_test.cpp
+    span_helpers_test.cpp
     static_vector_test.cpp)
 target_link_libraries(aerial_common_tests PRIVATE
     aerial_common

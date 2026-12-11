@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -133,6 +133,9 @@ namespace nv {
 
     struct tdd_table {
         uint8_t tdd_period_num;
+        // Rows from a successful SLOT_CONFIG parse on the initial CONFIG.request.
+        // 0 means that TLV was absent.
+        uint16_t slot_count{0};
         std::array<nv::slot_detail_t, nv::NV_MAX_TDD_PERIODICITY> s_detail = {};
     };
 

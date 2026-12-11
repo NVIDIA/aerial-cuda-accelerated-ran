@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -114,7 +114,6 @@ protected:
     std::unique_ptr<dev_buf>    addr_d;    ///< Device buffer (GPU memory)
     size_t                      addr_sz;   ///< Buffer size in bytes
     std::atomic<bool>           active;    ///< Reservation status (true = reserved)
-    Mutex                       mlock;     ///< Mutex for thread-safe operations
     cell_id_t                   cell_id;   ///< Associated cell ID
     GpuDevice*                  gDev;      ///< GPU device structure pointer
 };

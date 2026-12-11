@@ -42,6 +42,12 @@
     // inverse matrix A 
     // ToFix: Current implemention has precision issue
     static void matInverse(cuComplex* A, int A_D, cuComplex* Result);
+    // Explicit FMA variants used by the column-major MMSE-IRC references.
+    static void matMultiplication_ab_mmseIrc(cuComplex* A, int A_R, int A_C, cuComplex* B, int B_C, cuComplex* Result);
+    static void matMultiplication_aHb_mmseIrc(cuComplex* A, int A_R, int A_C, cuComplex* B, int B_C, cuComplex* Result);
+    static void matMultiplication_aaHplusb_mmseIrc(cuComplex* A, int A_R, int A_C, cuComplex* Result);
+    static void matInverse_mmseIrc(cuComplex* A, int A_D, cuComplex* Result);
+
     // inverse matrix A using Eigen
     static void matInverseEigen(cuComplex* A, int A_D, cuComplex* Result);
 

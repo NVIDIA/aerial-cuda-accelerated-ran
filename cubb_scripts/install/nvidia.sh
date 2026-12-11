@@ -21,6 +21,40 @@
 
 FAILED=0
 
+lock_gpu_clocks() {
+    local gpu_indices gpu_index gpu_name target_clock failed=0
+    local -a clock_mode
+    gpu_indices=$(nvidia-smi --query-gpu=index --format=csv,noheader,nounits) || return 1
+    [[ -n "$gpu_indices" ]] || return 1
+    for gpu_index in $gpu_indices; do
+        gpu_name=$(nvidia-smi -i "$gpu_index" --query-gpu=name --format=csv,noheader,nounits) || return 1
+
+        clock_mode=()
+        if [[ "$gpu_name" == "NVIDIA GB10" ]]; then
+            target_clock=2000
+        else
+            if ! target_clock=$(nvidia-smi -i "$gpu_index" --query-gpu=clocks.max.graphics --format=csv,noheader,nounits) ||
+               [[ ! "$target_clock" =~ ^[0-9]+$ ]]; then
+                echo "[ERROR] Failed to query maximum frequency for GPU $gpu_index"
+                failed=1
+                continue
+            fi
+            # GH200 and MGX ARC Pro use mode 1 for their full clock range. Any other
+            # GPU is locked without a mode flag.
+            case "$gpu_name" in
+                *"GH200"*|*"RTX PRO 4500"*) clock_mode=(--mode=1) ;;
+                *) echo "[WARN] Unrecognized GPU '$gpu_name'; locking GPU $gpu_index without a clock mode" ;;
+            esac
+        fi
+
+        if ! nvidia-smi -i "$gpu_index" -lgc "$target_clock" "${clock_mode[@]}"; then
+            echo "[ERROR] Failed to lock GPU $gpu_index frequency"
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
 # Start Mellanox Software Tools
 mst start || { echo "[ERROR] Failed to start MST"; FAILED=1; }
 
@@ -32,9 +66,11 @@ for iface in $AERIAL_INTERFACES; do
     ethtool -A "$iface" rx off tx off 2>/dev/null || true
 done
 
-# Force max frequency when the platform has a GPU (command is substituted during install).
+# Apply each GPU's clock policy unless GPU installation is disabled.
 if command -v nvidia-smi >/dev/null 2>&1; then
-    @GPU_CLOCK_CMD@ || { echo "[ERROR] Failed to lock GPU frequency"; FAILED=1; }
+    if [[ "${INSTALL_GPU:-1}" == "1" ]]; then
+        lock_gpu_clocks || { echo "[ERROR] Failed to lock GPU frequency"; FAILED=1; }
+    fi
     @GPU_MIG_CMD@ || { echo "[ERROR] Failed to configure MIG mode"; FAILED=1; }
 fi
 

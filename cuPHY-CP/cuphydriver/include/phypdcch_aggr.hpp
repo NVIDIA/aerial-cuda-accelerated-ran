@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -27,8 +27,8 @@
  *
  * This class implements the downlink PDCCH transmission pipeline using the cuPHY library.
  * PDCCH carries Downlink Control Information (DCI) messages that schedule uplink and downlink
- * transmissions for UEs. A single PhyPdcchAggr instance handles either PDCCH_DL (for DL scheduling)
- * or PDCCH_UL (for UL grants), configured at construction time. Supports aggregated multi-cell
+ * transmissions for UEs. One instance per slot carries both the DL_TTI DCIs and the DCIs for
+ * uplink grants, which share one set of parameters. Supports aggregated multi-cell
  * processing with both CUDA graph and stream-based execution modes.
  */
 class PhyPdcchAggr : public PhyChannel {
@@ -37,14 +37,14 @@ public:
      * @brief Constructs a PhyPdcchAggr object.
      *
      * Initializes the PDCCH channel with the given cuphydriver handle, GPU device, CUDA stream,
-     * MPS context, and channel type (PDCCH_DL or PDCCH_UL). Sets up memory footprint tracking
+     * MPS context, and channel type. Sets up memory footprint tracking
      * and channel metadata.
      *
      * @param _pdh cuphydriver handle
      * @param _gDev GPU device struct pointer
      * @param _s_channel CUDA stream for asynchronous GPU operations
      * @param _mpsCtx MPS context for GPU resource partitioning
-     * @param ch Channel type (PDCCH_DL for downlink DCIs, PDCCH_UL for uplink grants)
+     * @param ch Channel type; PDCCH_DL is the only registered PDCCH channel
      */
     PhyPdcchAggr(
         phydriver_handle _pdh,
@@ -114,7 +114,7 @@ public:
      * @brief Retrieves the PDCCH group dynamic parameters for the current slot.
      *
      * Extracts the PDCCH parameters (DCI payloads, CORESET configuration) from the aggregated
-     * slot command structure for use in setup(). Works for both PDCCH_DL and PDCCH_UL.
+     * slot command structure for use in setup().
      *
      * @return Pointer to the PDCCH group parameters for the current slot, nullptr on error
      */

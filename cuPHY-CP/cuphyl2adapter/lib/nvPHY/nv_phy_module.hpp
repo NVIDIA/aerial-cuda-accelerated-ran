@@ -33,14 +33,19 @@
 #include "nv_utils.hpp"
 #include "cuphyoam.hpp"
 #include "nv_phy_limit_errors.hpp"
+#include "nv_fapi_rx_dispatch.hpp" // StaleCplaneOutcome, FapiRxLane, eom_bitmap_complete, stale_direct_cplane_decision, ring_rebound_to_other_slot, release_ul_bfw_for_ulpi_a_cell
 #include "nv_fapi_message_storage.hpp"
 #include "active_cell_mask.hpp"
 #ifdef ENABLE_FAPI_STORE_REPLAY
 #include "nv_phy_non_slot_dispatch.hpp"
 #include "nv_slot_telemetry.hpp"  // SlotTelemetrySnapshot, stamp_ring_telemetry
+#include "nv_fapi_msg_rx_window.hpp"    // FapiMsgRxWindow
+#include "scf_5g_fapi_l1_limits.hpp" // scf_5g_fapi::SlotL1Admission
 #endif
 #include "nv_slot_task_pool.hpp"      // SlotTaskPool, SLOT_STORAGE_DEPTH, slot_index_from_u32
+#include "nv_ul_aggr_tasks.hpp"       // UlOrderScratchChannel
 #include "nv_tx_data_ring_buffer.hpp" // TxDataRingBuffer, TxDataSlotState
+#include "nv_tx_data_retire.hpp"      // TxDataRetireAction, tx_data_retire_action
 
 #include <array>
 #include <atomic>
@@ -61,13 +66,16 @@
 #ifdef ENABLE_FAPI_STORE_REPLAY
 #include <optional>
 #endif
+
+class TaskInstrumentation;
+
 namespace nv
 {
 
 namespace detail
 {
 /**
- * L1 mMIMO enable flag from PHYDriverProxy.
+ * @brief L1 mMIMO enable flag from PHYDriverProxy.
  *
  * Queries PHYDriverProxy on every call; the flag is stable within a slot.
  * Call once at the slot boundary and cache the result (e.g. PhyModuleView::mmimo_enabled_)
@@ -77,6 +85,7 @@ namespace detail
  *          non-zero value (L1 mMIMO is enabled); false when it reports zero.
  *          Return value must be checked — callers should cache it at the slot boundary
  *          instead of invoking this function in per-PDU loops.
+ * @thread_safety Safe after @c PHYDriverProxy::make().
  */
 [[nodiscard]] inline bool query_l1_mmimo_enabled()
 {
@@ -86,7 +95,7 @@ namespace detail
 }
 
 /**
- * L1 SRS enable flag from PHYDriverProxy.
+ * @brief L1 SRS enable flag from PHYDriverProxy.
  *
  * Same caching contract as @ref query_l1_mmimo_enabled — call once at the slot
  * boundary and cache the result (e.g. @c PhyModuleView::srs_enabled_) rather
@@ -94,6 +103,7 @@ namespace detail
  *
  * @return  true when @c PHYDriverProxy::getInstance().l1_enable_srs_info() reports a
  *          non-zero value; false when it reports zero. Return value must be checked.
+ * @thread_safety Safe after @c PHYDriverProxy::make().
  */
 [[nodiscard]] inline bool query_l1_srs_enabled()
 {
@@ -209,6 +219,7 @@ struct NonSlotDispatchState final {
     void stop_worker();
     void move_worker_from(PHY_module& owner, NonSlotDispatchState& other);
     [[nodiscard]] bool enqueue_work(phy_mac_msg_desc& smsg);
+    [[nodiscard]] bool enqueue_cplane_publish();
 };
 #endif
 
@@ -224,40 +235,59 @@ int phy_module_reset_callback(phy_mac_transport* transp, PHY_module* phy_module)
  * @brief Concept constraining the @p Policy template argument of
  *        PHY_module::fire_cplane_batch().
  *
- * A conforming Policy is a tag struct with three static member functions that
- * together implement the direction-specific (DL or UL) side effects of one
- * C-plane batch dispatch cycle.  The concept is checked at namespace scope
- * because C++20 concepts are not permitted inside class bodies.
+ * A conforming Policy is a tag struct whose static members implement the
+ * direction-specific (DL or UL) side effects of one C-plane batch dispatch
+ * cycle. The concept is checked at namespace scope because C++20 concepts
+ * are not permitted inside class bodies.
  *
  * @par Required static members
  *
  * @code{.cpp}
  * static nv::cplane_process_cell_fn_t process_cell_fn();
  * @endcode
- * Returns the per-cell processing callback stored in
- * `CplaneBatchTaskArg::process_cell`.  The returned pointer is written into
- * the task argument before the batch worker runs, so it must match the exact
- * function-pointer type `nv::cplane_process_cell_fn_t`.
+ * Per-cell processing callback stored in @c CplaneBatchTaskArg::process_cell.
  *
  * @code{.cpp}
- * static void on_drop(PHY_module* m, uint32_t ring_idx, uint32_t slot_u32);
+ * static nv::post_batch_fn_t post_batch_fn();
  * @endcode
- * Called when `push_task()` fails (e.g. task-pool exhausted).  Must undo the
- * `tasks_in_flight` increment that was performed before the push attempt,
- * without triggering slot release (that is the caller's responsibility).
- * @param m         The owning PHY_module instance.
- * @param ring_idx  Ring-buffer index for the current slot.
- * @param slot_u32  Packed SFN/slot word for the current slot.
+ * Batch-end signaling callback stored in @c CplaneBatchTaskArg::post_batch.
  *
  * @code{.cpp}
- * static bool push_task(uint64_t ts, l1_task_work_fn_t fn, void* arg);
+ * static nv::cplane_on_batch_error_fn_t on_batch_error_fn();
+ * @endcode
+ * Batch-end error fan-out stored in @c CplaneBatchTaskArg::on_batch_error.
+ *
+ * @code{.cpp}
+ * static void* get_slot_map(PHY_module* m, uint32_t ring_idx, uint8_t cell_id);
+ * @endcode
+ * Direction-specific slot map for the first cell in the batch.
+ * @param[in] m        The owning PHY_module instance.
+ * @param[in] ring_idx Ring-buffer index for the current slot.
+ * @param[in] cell_id  First cell in the batch (@c barg.cell_ids[0]).
+ *
+ * @code{.cpp}
+ * static void on_drop(PHY_module* m, nv::RingIdx ring_idx, nv::PackedSlot slot_u32);
+ * @endcode
+ * Called when @c push_task() fails (e.g. task-pool exhausted). Must undo the
+ * @c tasks_in_flight increment that was performed before the push attempt,
+ * without triggering slot release (that is the caller's responsibility).
+ * @param[in] m        The owning PHY_module instance.
+ * @param[in] ring_idx Ring-buffer index for the current slot.
+ * @param[in] slot_u32 Packed SFN/slot word for the current slot.
+ *
+ * @code{.cpp}
+ * static bool push_task(uint64_t ts, l1_task_work_fn_t fn, void* arg, worker_id wid);
  * @endcode
  * Enqueues the task onto the direction-specific worker pool.
- * @param ts   Execution timestamp in nanoseconds (from system_clock).
- * @param fn   Work function to execute on the worker thread.
- * @param arg  Opaque argument forwarded to @p fn.
- * @return     @c true on success, @c false if the push failed (pool full or
- *             driver null); the caller will invoke @c on_drop() on failure.
+ * @param[in] ts   Execution timestamp in nanoseconds (from system_clock).
+ * @param[in] fn   Work function to execute on the worker thread.
+ * @param[in] arg  Opaque argument forwarded to @p fn.
+ * @param[in] wid  Desired worker id, or INVALID_WORKER_ID.
+ *                 DlcBatchPolicy forwards @p wid to the DL TaskList.
+ *                 UlcBatchPolicy discards @p wid and always pushes
+ *                 INVALID_WORKER_ID onto the UL TaskList.
+ * @return @c true on success, @c false if the push failed (pool full or
+ *         driver null); the caller will invoke @c on_drop() on failure.
  *
  * @par Implementers
  * - `PHY_module::DlcBatchPolicy` — routes tasks to the DL worker pool via
@@ -269,10 +299,10 @@ int phy_module_reset_callback(phy_mac_transport* transp, PHY_module* phy_module)
  * @code{.cpp}
  * // Inside PHY_module::fire_cplane_batch (simplified):
  * template <CplaneBatchPolicy Policy>
- * void PHY_module::fire_cplane_batch(uint32_t ring_idx, uint32_t slot_u32, uint64_t ts)
+ * void PHY_module::fire_cplane_batch(nv::RingIdx ring_idx, nv::PackedSlot slot_u32, uint64_t ts)
  * {
  *     arg.process_cell = Policy::process_cell_fn();
- *     if (!Policy::push_task(ts, task_work_fn_cplane_batch, &arg))
+ *     if (!Policy::push_task(ts, task_work_fn_cplane_batch, &arg, wid))
  *         Policy::on_drop(this, ring_idx, slot_u32);
  * }
  * @endcode
@@ -280,18 +310,20 @@ int phy_module_reset_callback(phy_mac_transport* transp, PHY_module* phy_module)
 template <typename Policy>
 concept CplaneBatchPolicy = requires(
     PHY_module* m,
-    uint32_t    ring_idx,
-    uint32_t    slot_u32,
+    nv::RingIdx ring_idx,
+    nv::PackedSlot packed_slot,
     uint64_t    ts,
     uint8_t     cell_id,
     l1_task_work_fn_t fn,
-    void*       arg) {
+    void*       arg,
+    worker_id   wid) {
     { Policy::process_cell_fn()   } -> std::same_as<nv::cplane_process_cell_fn_t>;
+    { Policy::on_complete_fn()    } -> std::same_as<nv::task_complete_fn_t>;
     { Policy::post_batch_fn()     } -> std::same_as<nv::post_batch_fn_t>;
     { Policy::on_batch_error_fn() } -> std::same_as<nv::cplane_on_batch_error_fn_t>;
     { Policy::get_slot_map(m, ring_idx, cell_id) } -> std::same_as<void*>;
-    { Policy::on_drop(m, ring_idx, slot_u32) } -> std::same_as<void>;
-    { Policy::push_task(ts, fn, arg) } -> std::same_as<bool>;
+    { Policy::on_drop(m, ring_idx, packed_slot) } -> std::same_as<void>;
+    { Policy::push_task(ts, fn, arg, wid) } -> std::same_as<bool>;
 };
 
 /**
@@ -321,9 +353,10 @@ public:
      * @brief Move constructor
      * @param other PHY_module instance to move from
      *
-     * NOTE: task_pool_ is intentionally omitted from the initializer list.
-     * nv::SlotTaskPool contains std::atomic members, which are not moveable,
-     * so std::move(other.task_pool_) would not compile. The default-constructed
+     * NOTE: task_pool_ and l1_admission_ are intentionally omitted from the
+     * initializer list. nv::SlotTaskPool contains std::atomic and std::mutex
+     * members and l1_admission_ contains std::atomic members; neither is
+     * moveable, so moving them would not compile. The default-constructed
      * state (all counters zero, bitmaps clear) is the correct initial state for
      * a freshly moved-to instance. PHY_module must only be move-constructed
      * before any tasks are in-flight; moving a live instance would leave the new
@@ -375,6 +408,7 @@ public:
 #ifdef ENABLE_FAPI_STORE_REPLAY
         nonslot_dispatch_state_(std::move(other.nonslot_dispatch_state_)),
         ul_order_scratch_(std::move(other.ul_order_scratch_)),
+        fapi_msg_rx_window_(other.fapi_msg_rx_window_),
 #endif
         // group_command_(std::move(other.group_command_))
         current_slot_cmd_index(other.current_slot_cmd_index),
@@ -383,6 +417,7 @@ public:
         total_cell_num(other.total_cell_num),
         curr_slot_fapi_num(other.curr_slot_fapi_num),
         next_slot_fapi_num(other.next_slot_fapi_num),
+        allowed_fapi_latency(other.allowed_fapi_latency),
 #ifdef ENABLE_L2_SLT_RSP
         active_cell_bitmap(std::move(other.active_cell_bitmap)),
         fapi_eom_rcvd_bitmap(std::move(other.fapi_eom_rcvd_bitmap)),
@@ -390,7 +425,6 @@ public:
 #else
         slot_msgs_received(std::move(other.slot_msgs_received)),
         num_msgs(other.num_msgs),
-        allowed_fapi_latency(std::move(other.allowed_fapi_latency)),
         ss_last(std::move(other.ss_last)),
 #endif
         cell_update_cb_fn(std::move(other.cell_update_cb_fn)),
@@ -471,6 +505,10 @@ public:
      */
     phy_mac_transport& transport(int cell_id) { return transport_wrapper_.get_transport(cell_id); }
 
+    // Called by the slot owner, before submission or after SRS can no longer write to nvIPC.
+    void release_srs_indication_buffers(slot_command_api::srs_params& params,
+                                        const slot_command_api::slot_indication& slot) noexcept;
+
     /**
      * @brief Get the transport wrapper instance
      * @return Reference to the transport wrapper managing all transports
@@ -505,16 +543,16 @@ private:
      */
     [[nodiscard]] FapiSlotMessageStorage& slot_message_storage(const uint32_t slot_u32);
     /**
-     * @brief Convert a packed slot_u32 to its ring-buffer index.
+     * @brief Convert a packed slot to its ring-buffer index.
      *
      * Combines `slot_index_from_u32()` and the modulo-SLOT_STORAGE_DEPTH step
      * that every call site repeats.  The current numerology is read from
      * `tick_updater_.mu_highest_` each call, matching the existing per-site pattern.
      *
-     * @param slot_u32 Packed SFN/slot value.
+     * @param packed_slot Packed SFN/slot value.
      * @return Ring index in [0, SLOT_STORAGE_DEPTH).
      */
-    [[nodiscard]] uint32_t ring_idx_from_slot(uint32_t slot_u32) const noexcept;
+    [[nodiscard]] RingIdx ring_idx_from_slot(PackedSlot packed_slot) const noexcept;
     /**
      * @brief Resolve the non-slot message storage for a given cell.
      * @param cell_id Zero-based cell index; must be less than the configured
@@ -563,9 +601,105 @@ private:
      *        place it in the appropriate storage (slot or non-slot).
      * @note  Replaces recv_msg() when ENABLE_FAPI_STORE_REPLAY=ON.
      *        Triggers EOM-complete and per-slot task dispatch internally.
+     *        Returns once the receive ring is empty.
      * @thread_safety Called exclusively from the msg-processing thread.
      */
     void process_fapi_messages();
+    /**
+     * @brief Handle a CONFIG/START/STOP message offloaded to the nonslot_lp worker.
+     * @param[in,out] smsg Non-slot message descriptor; ownership is transferred to
+     *                     the worker on success (see enqueue_nonslot_lp_work()), or
+     *                     released here (via ERROR.ind + rx_release) on rejection.
+     * @note Decrements tti_event_count in non-per-slot sync mode -- non-slot
+     *       CONFIG/START/STOP must not consume the per-cell slot-sync budget.
+     * @thread_safety Called from the msg-processing thread only.
+     */
+    void dispatch_parallel_nonslot_rx(phy_mac_msg_desc& smsg);
+    /**
+     * @brief Store a non-slot message not handled by the parallel offload path,
+     *        then drain any non-slot messages now pending for its cell.
+     * @param[in,out] smsg Message descriptor received from the transport layer.
+     * @param[in] ss_msg   Slot identifier; expected to equal SFN_SLOT_INVALID.
+     * @thread_safety Called from the msg-processing thread only.
+     */
+    void dispatch_stored_nonslot_rx(phy_mac_msg_desc& smsg, sfn_slot_t ss_msg);
+    /**
+     * @brief Validate the sending cell, then dispatch a control-lane message
+     *        (SLOT.ind / SLOT.resp / ERROR.ind) inline -- no on_msg() needed.
+     * @param[in,out] smsg Message descriptor; released here (Path B never places
+     *                     control-lane messages in slot storage).
+     * @param[in] ss_msg   SFN/slot decoded from @p smsg.
+     * @note run_slot_boundary_reset() is invoked here (after rx_release), not
+     *       inside handle_slot_indication()/handle_slot_response_eom(), so its
+     *       ordering relative to the release stays identical for both message
+     *       types.
+     * @thread_safety Called from the msg-processing thread only.
+     */
+    void dispatch_control_lane_msg(phy_mac_msg_desc& smsg, sfn_slot_t ss_msg);
+    /**
+     * @brief SLOT.indication body: deferred prior-slot finalize, advance
+     *        ss_curr, commit the staged active-cell bitmap, and drain the
+     *        offload PRACH reconfig handover.
+     * @param[in] cell_id Validated sending cell (only used for logging here).
+     * @param[in] ss_msg  SFN/slot decoded from the SLOT.ind message.
+     * @thread_safety Called from the msg-processing thread only.
+     */
+    void handle_slot_indication(std::size_t cell_id, sfn_slot_t ss_msg);
+    /**
+     * @brief SLOT.response EOM-complete gate: ring-rebound/ring-reuse/straggler
+     *        checks, sentinel arm, DLC accumulate, EOM-bitmap update, and dispatch
+     *        to enqueue_channel_tasks() (store ready) or close_unbound_slot_at_eom()
+     *        (store not ready) when all active cells have reported.
+     * @param[in] cell_id Validated sending cell.
+     * @param[in] ss_msg  SFN/slot decoded from the SLOT.resp message.
+     * @thread_safety Called from the msg-processing thread only.
+     */
+    void handle_slot_response_eom(std::size_t cell_id, sfn_slot_t ss_msg);
+    /**
+     * @brief Close an EOM-complete ring slot whose message store isn't ready
+     *        (empty slot, or degraded from a dropped/ring-collided payload).
+     * @param[in] ring_idx_sr    Ring index for this slot (ring_idx_from_slot(ss_msg.u32)).
+     * @param[in] ss_msg         SFN/slot being closed.
+     * @param[in,out] msg_slot_store Slot's message storage entry (already fetched
+     *                               by the caller for the store-ready check).
+     * @note No-ops (leaves cleanup to the completion path) when the ring is
+     *       still owned by draining tasks from an older occupant, or when it has
+     *       already been rebound to a newer, still-live slot.
+     * @thread_safety Called from the msg-processing thread only.
+     */
+    void close_unbound_slot_at_eom(RingIdx ring_idx_sr, sfn_slot_t ss_msg, FapiSlotMessageStorage& msg_slot_store);
+    /**
+     * @brief Payload-lane dispatch: direct-C-plane stale gate, store_slot_message(),
+     *        ingest telemetry, and UL_TTI/TX_DATA post-store side effects.
+     * @param[in,out] smsg Message descriptor received from the transport layer.
+     * @param[in] ss_msg   SFN/slot decoded from @p smsg.
+     * @thread_safety Called from the msg-processing thread only.
+     */
+    void dispatch_payload_msg(phy_mac_msg_desc& smsg, sfn_slot_t ss_msg);
+    /**
+     * @brief Direct-C-plane late-payload gate for one payload-lane message.
+     *
+     * Same handling as the legacy phy::check_sfn_slot(): a message later than
+     * allowed_fapi_latency is dropped and reported to L2 with ERROR.indication
+     * (DL_TTI/UL_TTI: SFN_OUT_OF_SYNC, UL_DCI/TX_DATA: MSG_INVALID_SFN). L1 keeps running.
+     * @param[in,out] smsg Message descriptor; released here on Dropped.
+     * @param[in] ss_msg   SFN/slot decoded from @p smsg.
+     * @param[in] ring_idx_payload ring_idx_from_slot(ss_msg.u32), precomputed by the caller.
+     * @return Keep to proceed to store_slot_message(); Dropped to skip to the
+     *         next message. Return value must be checked.
+     * @thread_safety Called from the msg-processing thread only.
+     */
+    [[nodiscard]] StaleCplaneOutcome try_drop_stale_direct_cplane_payload(
+        phy_mac_msg_desc& smsg, sfn_slot_t ss_msg, RingIdx ring_idx_payload);
+    /**
+     * @brief Validate a stored UL_TTI.request's minimum length, and -- when it
+     *        carries at least one PDU -- arm the ring sentinel if needed and
+     *        accumulate its ULC C-plane task.
+     * @param[in] smsg   Already-stored UL_TTI.request descriptor.
+     * @param[in] ss_msg SFN/slot decoded from @p smsg.
+     * @thread_safety Called from the msg-processing thread only.
+     */
+    void ingest_ul_tti_cplane(const phy_mac_msg_desc& smsg, sfn_slot_t ss_msg);
     /**
      * @brief Path B ring-buffer-aware ERROR.ind recovery.
      *
@@ -595,17 +729,19 @@ private:
      */
     [[nodiscard]] bool store_non_slot_message(phy_mac_msg_desc& smsg, sfn_slot_t ss_msg);
     /**
-     * @brief Store a slot-associated FAPI message (e.g. DL_TTI.request,
-     *        UL_TTI.request) in the ring-buffer slot storage for task handling
-     *        after EOM-complete.
-     * @param smsg   Message descriptor received from the transport layer.
-     * @param ss_msg Packed SFN/slot value identifying the target slot entry.
-     * @return true  if the message was stored in the correct slot ring entry;
-     *         false if the slot entry is not ready to accept the message
-     *               (e.g. ring conflict or storage full).
+     * Store a slot-associated FAPI message (e.g. DL_TTI.request, UL_TTI.request)
+     * in the ring-buffer slot storage for task handling after EOM-complete.
+     * @param[in,out] smsg   Message descriptor received from the transport layer;
+     *                       released here unless the outcome is Stored.
+     * @param[in]     ss_msg Packed SFN/slot value identifying the target slot entry.
+     * @return Stored when the message is in its slot ring entry;
+     *         DroppedUncommittedCell when its cell is not in the slot's fixed
+     *         committed snapshot (the cell is still marked produced);
+     *         Dropped for any other rejection (out of accept window, ring
+     *         conflict, invalid cell, storage full). Return value must be checked.
      * @thread_safety Called from the msg-processing thread only.
      */
-    [[nodiscard]] bool store_slot_message(phy_mac_msg_desc& smsg, sfn_slot_t ss_msg);
+    [[nodiscard]] StoreSlotOutcome store_slot_message(phy_mac_msg_desc& smsg, sfn_slot_t ss_msg);
     /**
      * @brief Dispatch and clear stored non-slot messages for one cell.
      * @param cell_id Cell identifier whose non-slot storage is consumed.
@@ -642,19 +778,38 @@ private:
      */
     void move_nonslot_lp_worker_from(PHY_module& other);
     /**
-     * @brief Parse and install low-priority non-slot worker configuration.
-     * @param node_config L2 adapter YAML node containing message/timer/nonslot thread config.
+     * @brief Install the low-priority non-slot worker: SCHED_OTHER on AppConfig's low_priority_core.
+     *        A stale nonslot_lp_thread_config key in the YAML is ignored.
+     *        Turns the FAPI rx window on when msg_processing runs on low_priority_core.
+     * @param node_config L2 adapter YAML node containing message/timer thread config.
+     * @throws std::runtime_error (after a fatal log) if low_priority_core is the
+     *         timer_thread core but not the msg_processing core.
      */
     void init_nonslot_lp_thread_config(yaml::node node_config);
+    /**
+     * @brief After a drain that emptied the ring, sleep until the receive window
+     *        says to wake, or return at once to keep polling.
+     * @thread_safety Msg-processing thread only.
+     * @note Blocks for up to ~0.8 slot (relative sleep on CLOCK_MONOTONIC); EINTR returns early.
+     */
+    void sleep_in_rx_window();
+    /**
+     * Log a slot the FAPI rx window gave up on: no EOM from every active cell by the next
+     * tick + FapiMsgRxWindow::EOM_GRACE. Warns with the first missing committed cell and the
+     * missing mask; a slot with no committed cell missing (cell startup, stale message) is
+     * logged at INFO only.
+     * @param[in] slot_u32 Packed SFN/slot that was given up.
+     */
+    void report_given_up_slot(uint32_t slot_u32);
     /**
      * @brief Publish staged active-cell state for future slots.
      */
     void commit_staged_active_cell_bitmap() noexcept;
     /**
      * @brief Snapshot committed active-cell state into the ring slot being armed.
-     * @param slot_u32 Packed SFN/slot for the ring entry being prepared.
+     * @param packed_slot Packed SFN/slot for the ring entry being prepared.
      */
-    void snapshot_active_cell_state(uint32_t slot_u32) noexcept;
+    void snapshot_active_cell_state(PackedSlot packed_slot) noexcept;
 #endif
     /**
      * @brief Process and clear all slot-message ring entries marked ready.
@@ -719,9 +874,9 @@ private:
      * the channel path (@c on_slot_channel_aggr_complete).
      *
      * @param ring_idx Ring slot index.
-     * @param slot_u32 Packed SFN/slot for message release.
+     * @param packed_slot Packed SFN/slot for message release.
      */
-    void on_slot_channel_task_complete(uint32_t ring_idx, uint32_t slot_u32);
+    void on_slot_channel_task_complete(RingIdx ring_idx, PackedSlot packed_slot);
 
     /**
      * @brief Completion callback for channel-aggr tasks (two-counter path).
@@ -733,9 +888,9 @@ private:
      * @c on_slot_channel_task_complete instead and never touch the channel counter.
      *
      * @param ring_idx Ring slot index.
-     * @param slot_u32 Packed SFN/slot for message release.
+     * @param packed_slot Packed SFN/slot for message release.
      */
-    void on_slot_channel_aggr_complete(uint32_t ring_idx, uint32_t slot_u32);
+    void on_slot_channel_aggr_complete(RingIdx ring_idx, PackedSlot packed_slot);
 
     /**
      * @brief Publish the U-plane slot command to cuphydriver (fires at channel-done).
@@ -747,7 +902,18 @@ private:
      *
      * @param ring_idx Ring slot index used to look up slot_cmd_idx and slot_u32.
      */
-    void publish_slot_command(uint32_t ring_idx);
+    void publish_slot_command(RingIdx ring_idx);
+
+    /**
+     * @brief Publish the slot command, then send one ERROR.indication per
+     *        (cell, request) with PDUs dropped for an L1 limit.
+     *
+     * Must run once per slot, after every channel of the slot has been parsed
+     * and before the slot's stored FAPI messages are released.
+     *
+     * @param ring_idx Ring slot index.
+     */
+    void on_slot_channels_parsed(RingIdx ring_idx);
 
     /**
      * @brief Per-slot cleanup, deferred to all-tasks-done (channel + C-plane).
@@ -756,9 +922,9 @@ private:
      * task (incl. C-plane, the last stored-FAPI reader) has finished.
      *
      * @param ring_idx Ring slot index.
-     * @param slot_u32 Packed SFN/slot for message release.
+     * @param packed_slot Packed SFN/slot for message release.
      */
-    void finalize_slot_cleanup(uint32_t ring_idx, uint32_t slot_u32);
+    void finalize_slot_cleanup(RingIdx ring_idx, PackedSlot packed_slot);
 
 #ifdef ENABLE_FAPI_STORE_REPLAY
     /**
@@ -769,7 +935,7 @@ private:
      * @param[in] ss_curr      SFN/slot reaching EOM.
      * @param[in] slot_cmd_idx Slot-command-array index for this slot.
      */
-    void stash_slot_telemetry_for_worker_publish(uint32_t   ring_idx,
+    void stash_slot_telemetry_for_worker_publish(RingIdx    ring_idx,
                                                  sfn_slot_t ss_curr,
                                                  uint32_t   slot_cmd_idx);
 
@@ -799,17 +965,17 @@ private:
 #endif
 
     /**
-     * @brief Release SRS.IND nvIPC buffers owned by a slot command.
+     * Report a slot that l1_enqueue_phy_work() rejected with
+     * @c L1_ENQUEUE_ERR_OBJ_UNAVAILABLE: one ERROR.indication per carrier.
      *
-     * Used on the task-framework submit failure path after SRS parser state has
-     * been registered in the slot command but before ownership can transfer to
-     * cuphydriver.
+     * A send that throws is logged and the remaining PHY instances still report,
+     * so no exception reaches the caller (a driver worker on the task-based path).
      *
-     * @param srs_params SRS params from the slot command.
-     * @param slot       Slot indication for diagnostics.
+     * @param[in] slot       Slot the driver rejected.
+     * @param[in] is_ul_slot true reports against UL_TTI.request, false against DL_TTI.request.
      */
-    void release_srs_indication_buffers(slot_command_api::srs_params& srs_params,
-                                        const slot_command_api::slot_indication& slot);
+    void send_l1_enqueue_error_indications(const slot_command_api::slot_indication& slot,
+                                           bool is_ul_slot) noexcept;
 
     /**
      * @brief Handle a slot with no channel tasks (n_dl_tasks + n_ul_tasks == 0 at EOM).
@@ -819,14 +985,85 @@ private:
     void submit_slot_command_empty(uint32_t slot_u32);
 
     /**
-     * @brief EOM scan — build active channel masks for DL and UL, then enqueue all
-     * channel aggr tasks under a single combined sentinel drop.
-     * Called after global EOM (all cells reported SLOT.response).
-     * Adds n_dl_tasks + n_ul_tasks to @c task_pool_.tasks_in_flight[ring_idx]
-     * then drops the sentinel.
-     * @param ss_curr Current slot at EOM.
+     * @brief EOM path: fire C-plane batches, then enqueue DL/UL channel-aggr tasks.
+     *
+     * Called from the msg-processing thread once the EOM gate fires (all
+     * active cells have delivered SLOT.response). Order:
+     *
+     *   1. Wire early C-plane DL/UL slot maps. @c plan_and_fire_eom_batches
+     *      even-splits pending cells into @c min(N, W) batches;
+     *      @c fire_cplane_batch pushes each batch (DL C-plane onto the DL
+     *      TaskList, optionally pinned; UL C-plane onto the UL TaskList,
+     *      never pinned).
+     *   2. @c arm_tx_data_h2d (CPU count + arm; no CUDA).
+     *   3. Push one worker task per active DL channel (PDSCH, CSI-RS, PDCCH,
+     *      SSB, DL_BFW) onto the DL pool, then push UL L2A channel-aggr
+     *      (PUSCH, PRACH, PUCCH, SRS, UL_BFW) onto the same DL pool with
+     *      @c INVALID_WORKER_ID. UL C-plane batches stay on the UL pool.
+     *   4. Drop both sentinels. Channel-aggr count is added to
+     *      @c tasks_in_flight (already includes C-plane batches) and to
+     *      @c channel_tasks_in_flight.
+     *
+     * When @c channel_tasks_in_flight drains, @c publish_slot_command
+     * enqueues U-plane work independent of C-plane. When @c tasks_in_flight
+     * drains, @c finalize_slot_cleanup releases stored FAPI. Either step
+     * runs inline here if its set already drained, else from the last
+     * completing task. No serial replay runs on the msg thread.
+     *
+     * @param[in] ss_curr Packed SFN/slot of the slot that just reached EOM.
+     * @thread_safety Must be called from the PHY_module message-processing thread only.
      */
     void enqueue_channel_tasks(sfn_slot_t ss_curr);
+
+    /**
+     * @brief Channel masks and slot type after one EOM PDU-count scan.
+     *
+     * Masks are the values after the channel_idx re-read, not the raw FAPI counts.
+     * PDCCH-DL and UL_DCI presence stay inside the scan; they only feed prime.
+     */
+    struct SlotChannelScan final
+    {
+        uint32_t     active_dl_ch_mask{}; ///< DL channel bits registered on the slot command.
+        uint32_t     active_ul_ch_mask{}; ///< UL channel bits registered on the slot command.
+        bool         has_dl_bfw{};        ///< DL BFW present after the both-BFW drop.
+        bool         has_ul_bfw{};        ///< UL BFW present after the both-BFW drop.
+        SlotTypeMask slot_type{SlotTypeMask::NONE}; ///< DL/UL/CSI-RS classification for slot_type_from_mask.
+    };
+
+    /**
+     * @brief Scan stored FAPI counts, prime the current slot command, and classify the slot.
+     *
+     * Primes slot_command_array[current_slot_cmd_index]. Does not advance that index.
+     *
+     * @param[in] ss_curr Packed SFN/slot of the slot that just reached EOM.
+     * @return Masks after the channel_idx re-read, the BFW flags, and slot_type.
+     *         Discarding the result enqueues or parses the wrong channels.
+     * @thread_safety Must be called from the PHY_module message-processing thread only.
+     */
+    [[nodiscard]] SlotChannelScan scan_and_prime_slot_channels(sfn_slot_t ss_curr);
+
+    /**
+     * @brief Start the slot's L1-limit admission, and plan its quotas from the
+     *        stored DL_TTI, UL_DCI and UL_TTI messages when admission is enabled.
+     *
+     * Must run before any channel of the slot is parsed.
+     *
+     * @param[in] ring_idx   Ring slot index.
+     * @param[in] slot_store The slot's stored FAPI messages.
+     */
+    void plan_l1_admission(RingIdx ring_idx, const FapiSlotMessageStorage& slot_store) noexcept;
+
+    /**
+     * @brief Finish an L2SA slot on the message thread.
+     *
+     * Called only when driver_ == nullptr and test_type == kTestTypeL2AdapterStandalone.
+     * Parses every active channel into the captured slot command, publishes that command
+     * into SimulatePhyDriver, releases stored FAPI, and stores tasks_in_flight as 0.
+     *
+     * @param[in] ss_curr Packed SFN/slot of the slot that just reached EOM.
+     * @thread_safety Must be called from the PHY_module message-processing thread only.
+     */
+    void complete_standalone_slot(sfn_slot_t ss_curr);
 
     /**
      * @brief Drop a direct C-plane slot whose FAPI input arrived too late to launch.
@@ -844,7 +1081,7 @@ private:
      * @return @c true if the slot was dropped and the caller must return; @c false to proceed.
      */
     [[nodiscard]] bool try_drop_stale_direct_cplane_slot(sfn_slot_t               ss_curr,
-                                                         uint32_t                 ring_idx,
+                                                         RingIdx                   ring_idx,
                                                          uint32_t                 slot_interval,
                                                          sfn_slot_t               ss_tick_snapshot,
                                                          std::chrono::nanoseconds curr_tick_snapshot);
@@ -870,16 +1107,20 @@ private:
     /**
      * @brief Accumulate a per-cell DL C-plane entry for EOM batch scheduling.
      *
-     * Replaces the former one-task-per-cell enqueue_dlc_task_for_cell().
-     * Fills dlc_task_args[cell_id] and appends cell_id to the pending batch for
-     * this ring slot.  EOM planning in enqueue_channel_tasks() partitions the
-     * accumulated cells into one or more DL batches using
-     * config_options_.cplane_processing_dl_batch_size.
+     * Called from the msg-processing thread on each SLOT.response, before
+     * the global EOM gate. Locates this cell's DL_TTI.req and UL_DCI.req,
+     * sets @c dlc_accumulated_bitmap (including PDU-empty deliveries, as a
+     * duplicate-SLOT.resp guard), stores per-cell data in
+     * @c dlc_task_args[ring_idx * MAX_CELLS_PER_SLOT + cell_id], and appends
+     * @p cell_id onto @c CplaneBatchAccum in arrival order.
      *
-     * tasks_in_flight[ring_idx] is incremented by 1 per batch (not per cell).
+     * EOM planning in @c enqueue_channel_tasks even-splits pending cells
+     * into @c min(N, W_dl) DL batches. @c tasks_in_flight is incremented
+     * by 1 per batch in @c fire_cplane_batch, not here.
      *
-     * @param cell_id   Cell that sent SLOT.response.
-     * @param ss_curr   Current slot.
+     * @param[in] cell_id FAPI cell identifier (0 … MAX_CELLS_PER_SLOT-1).
+     * @param[in] ss_curr Packed SFN/slot of the current slot.
+     * @thread_safety Must be called from the PHY_module message-processing thread only.
      */
     void accumulate_dlc_for_cell(uint32_t cell_id, sfn_slot_t ss_curr);
 
@@ -893,8 +1134,9 @@ private:
      * @todo For each PDSCH PDU, call the per-cell PDSCH update function and
      *       write into slot_command_array[ctx.slot_cmd_idx] directly.
      * @param ctx  Read-only shared context captured at EOM.
+     * @param ti   Worker TI for this L2A PDSCH aggr task; used to mark TB H2D launch.
      */
-    void process_aggr_pdsch_channel(const DlAggrTaskArg& ctx);
+    void process_aggr_pdsch_channel(const DlAggrTaskArg& ctx, TaskInstrumentation& ti);
 
     /**
      * @brief Parallel DL aggregation handler for CSI-RS across all cells.
@@ -907,16 +1149,18 @@ private:
      * @note PDSCH co-scheduling uses dl_tti_has_pdsch_pdu() to determine
      *       whether the CSI-RS mirrors into PDSCH RrcDynPrms.
      * @param ctx  Read-only shared context captured at EOM.
+     * @param ti   Worker TI for this L2A CSI-RS aggr task (unused; uniform dl_channel_fn_t).
      */
-    void process_aggr_csirs_channel(const DlAggrTaskArg& ctx);
+    void process_aggr_csirs_channel(const DlAggrTaskArg& ctx, TaskInstrumentation& ti);
 
     /**
      * @brief Framework iteration layer for PDCCH across all cells.
      * @todo For each DL_TTI PDCCH PDU and each UL_DCI message, call
      *       the per-cell PDCCH update function.
      * @param ctx  Read-only shared context captured at EOM.
+     * @param ti   Worker TI for this L2A PDCCH aggr task (unused; uniform dl_channel_fn_t).
      */
-    void process_aggr_pdcch_channel(const DlAggrTaskArg& ctx);
+    void process_aggr_pdcch_channel(const DlAggrTaskArg& ctx, TaskInstrumentation& ti);
 
     /**
      * @brief Runs the DL_TTI PDCCH aggregation pass for one slot.
@@ -937,49 +1181,53 @@ private:
      * @todo For each DL_TTI_PDU_TYPE_SSB PDU, populate pbch_group_params
      *       in cell_group_command.
      * @param ctx  Read-only shared context captured at EOM.
+     * @param ti   Worker TI for this L2A SSB aggr task (unused; uniform dl_channel_fn_t).
      */
-    void process_aggr_ssb_channel(const DlAggrTaskArg& ctx);
+    void process_aggr_ssb_channel(const DlAggrTaskArg& ctx, TaskInstrumentation& ti);
 
     /**
      * @brief Framework iteration layer for DL beamforming weights across all cells.
      * @todo For each stored DL_BFW_CVI_REQUEST, call
      *       PHY_instances()[cell_id].get().on_dl_bfw_request().
      * @param ctx  Read-only shared context captured at EOM.
+     * @param ti   Worker TI for this L2A DL-BFW aggr task (unused; uniform dl_channel_fn_t).
      */
-    void process_aggr_dlbfw_channel(const DlAggrTaskArg& ctx);
+    void process_aggr_dlbfw_channel(const DlAggrTaskArg& ctx, TaskInstrumentation& ti);
 
     /**
-     * @brief Phase 1 — stage one cell's TX_DATA.req descriptor for batched H2D copy.
+     * @brief Stage one cell's TX_DATA.req GPU/host/len into the ring (CPU-only).
      *
-     * CPU-only. Called on the msg thread per TX_DATA.req arrival (before EOM).
-     * Accumulates copy descriptors into the per-slot batched memcpy helper.
-     * Phase 2 (launch_tx_data_h2d) is fired at EOM from enqueue_channel_tasks()
-     * after all TX_DATA.req messages have been staged — this eliminates any
-     * TX_DATA.req / DL_TTI.req arrival-order dependency.
+     * Called on the msg thread per TX_DATA.req arrival (before EOM).
+     * DriverH2D: resolves the GPU TB pointer via @c l1_stage_tb_h2d and stores
+     * {gpu, host, len, msg_buf}. L2StagedGpuData: stores the NVIPC GPU_DATA
+     * pointer with host=null, len=0. Does not submit CUDA.
      *
      * @param cell_id   Physical cell ID of the arriving TX_DATA.req.
      * @param smsg      Message descriptor; msg_buf and data_buf fields are valid.
      * @param ring_idx  Ring slot index (slot % SLOT_STORAGE_DEPTH).
      * @param ss_msg    Packed SFN/slot of the message (already computed at call site).
      */
-    void stage_tx_data_h2d(uint32_t cell_id, const phy_mac_msg_desc& smsg, uint32_t ring_idx, sfn_slot_t ss_msg);
+    void stage_tx_data_h2d(uint32_t cell_id, const phy_mac_msg_desc& smsg, RingIdx ring_idx, sfn_slot_t ss_msg);
 
     /**
-     * @brief Phase 2 — validate staged TX_DATA count against DL_TTI PDSCH cells
-     *        and launch the batched H2D copy for this slot (non-blocking CUDA).
+     * Validate staged TX_DATA vs DL_TTI PDSCH and arm the ring.
      *
-     * Called from enqueue_channel_tasks() at EOM. Validates that the number of
-     * staged TX_DATA cells matches the PDSCH cell count from DL_TTI, then calls
-     * l1_launch_tb_h2d() to fire the batched DMA. On mismatch or launch failure,
-     * clears split-phase state so workers skip PDSCH (pTbInput null guard).
+     * CPU-only count + arm. Called at EOM before L2A push so staged GPU TB
+     * pointers are visible to PDSCH. Does not submit CUDA.
      *
-     * @param ss_curr   Current slot SFN/slot.
-     * @param ring_idx  Ring slot index for per-slot event selection.
+     * When there is no PDSCH, or the TX_DATA vs PDSCH counts mismatch, the ring
+     * is reset so PDSCH sees no staged TB pointers and skips.
+     *
+     * @param[in] ss_curr   Current slot SFN/slot.
+     * @param[in] ring_idx  Ring slot index (slot % SLOT_STORAGE_DEPTH).
      */
-    void launch_tx_data_h2d(sfn_slot_t ss_curr, uint32_t ring_idx);
+    void arm_tx_data_h2d(sfn_slot_t ss_curr, RingIdx ring_idx);
 
     /**
-     * @brief Clear per-ring TX_DATA staging when the slot store is released.
+     * @brief Clear per-ring TX_DATA staging (GPU/host TB pointers, counts).
+     *
+     * Staging only: the TX_DATA nvIPC buffers themselves stay in the slot store
+     * until retire_tx_data_locked() releases them.
      *
      * @param[in] ring_idx  Ring slot index in [0, SLOT_STORAGE_DEPTH). No-op when
      *                      @p ring_idx is out of range.
@@ -987,16 +1235,36 @@ private:
     void reset_txdata_h2d_state_for_ring(std::size_t ring_idx);
 
     /**
-     * Reset the driver's shared batched-memcpy accumulator, unless a sibling
-     * ring slot holds staged-but-unlaunched TX_DATA — a global reset would
-     * cancel the sibling's pending copies and its PDSCH would transmit stale
-     * GPU TB data. When skipped, this ring's orphaned entries are flushed
-     * harmlessly by the sibling's launch (copies land in per-slot buffers).
-     *
-     * @param[in] ring_idx  Ring slot being dropped/cleared; excluded from the
-     *                      sibling staged-count check.
+     * @brief Ring-entry lock for @p slot_u32's entry in @c slot_message_storage_.
+     * @param[in] slot_u32  Absolute packed slot.
+     * @return The mutex guarding that entry's binding and TX_DATA lane.
      */
-    void reset_batched_memcpy_unless_sibling_staged(uint32_t ring_idx);
+    [[nodiscard]] std::mutex& ring_entry_mutex(uint32_t slot_u32) noexcept;
+
+    /**
+     * @brief Release the TX_DATA held by a ring entry before @p incoming_slot reuses it.
+     *
+     * The single release point for TX_DATA nvIPC buffers. The previous owner's
+     * buffers are released only once its L2A tasks have drained (see
+     * tx_data_retire_action()); otherwise they are kept and the caller must not
+     * rebind the entry.
+     *
+     * @param[in] incoming_slot  Packed SFN/slot about to reuse the entry.
+     * @return The action applied.
+     * @thread_safety Caller holds ring_entry_mutex(incoming_slot).
+     */
+    [[nodiscard]] TxDataRetireAction retire_tx_data_locked(uint32_t incoming_slot);
+
+    /**
+     * @brief Retire the TX_DATA of the slot whose ring entry @p tick_slot reuses.
+     *
+     * Runs on every slot tick before SLOT.indication(@p tick_slot) goes to L2, so
+     * L2 allocates the new slot's buffers only after the old ones are returned.
+     *
+     * @param[in] tick_slot  Slot about to be indicated.
+     * @thread_safety Timer thread; takes ring_entry_mutex(tick_slot).
+     */
+    void retire_tx_data_at_tick(sfn_slot_t tick_slot);
 
     /**
      * @brief Clear the per-cell DLC in-flight guard for a given cell.
@@ -1011,15 +1279,36 @@ private:
     // DL static shims: bridge instance methods to raw function-pointer signatures
     // required by DlChannelDispatch / DlcTaskArg. Assigned into DL_DISPATCH_TABLE.
     // -----------------------------------------------------------------------
-    static void s_pdsch(PHY_module* s, const DlAggrTaskArg& c) { s->process_aggr_pdsch_channel(c); }
-    static void s_csirs(PHY_module* s, const DlAggrTaskArg& c) { s->process_aggr_csirs_channel(c); }
-    static void s_pdcch(PHY_module* s, const DlAggrTaskArg& c) { s->process_aggr_pdcch_channel(c); }
-    static void s_ssb(PHY_module* s, const DlAggrTaskArg& c) { s->process_aggr_ssb_channel(c); }
-    static void s_dlbfw(PHY_module* s, const DlAggrTaskArg& c) { s->process_aggr_dlbfw_channel(c); }
-    static void s_done(PHY_module* s, uint32_t r, uint32_t sl) { s->on_slot_channel_task_complete(r, sl); }
+    static void s_pdsch(PHY_module* s, const DlAggrTaskArg& c, TaskInstrumentation& ti)
+    {
+        s->process_aggr_pdsch_channel(c, ti);
+    }
+    static void s_csirs(PHY_module* s, const DlAggrTaskArg& c, TaskInstrumentation& ti)
+    {
+        s->process_aggr_csirs_channel(c, ti);
+    }
+    static void s_pdcch(PHY_module* s, const DlAggrTaskArg& c, TaskInstrumentation& ti)
+    {
+        s->process_aggr_pdcch_channel(c, ti);
+    }
+    static void s_ssb(PHY_module* s, const DlAggrTaskArg& c, TaskInstrumentation& ti)
+    {
+        s->process_aggr_ssb_channel(c, ti);
+    }
+    static void s_dlbfw(PHY_module* s, const DlAggrTaskArg& c, TaskInstrumentation& ti)
+    {
+        s->process_aggr_dlbfw_channel(c, ti);
+    }
+    static void s_done(PHY_module* s, const nv::RingIdx r, const nv::PackedSlot sl)
+    {
+        s->on_slot_channel_task_complete(r, sl);
+    }
     // Channel-aggr completion trampoline (dispatch-table 'done'): decrements BOTH the
     // channel-only and all-tasks counters. C-plane batches must NOT use this (they keep s_done).
-    static void s_aggr_done(PHY_module* s, uint32_t r, uint32_t sl) { s->on_slot_channel_aggr_complete(r, sl); }
+    static void s_aggr_done(PHY_module* s, const nv::RingIdx r, const nv::PackedSlot sl)
+    {
+        s->on_slot_channel_aggr_complete(r, sl);
+    }
 
     /// Batch DLC shim: build DL C-plane for one cell.
     /// Storage is ring-indexed (ring_idx * MAX_CELLS_PER_SLOT + cell_id) so no
@@ -1027,11 +1316,12 @@ private:
     /// Returns the int from build_and_send_dl_cplane so the dispatcher can
     /// accumulate failing cells for batch-end L2 fan-out.
     [[nodiscard]] static int s_process_dlc_cell(PHY_module* s,
-                                               uint32_t ring_idx,
+                                               const nv::RingIdx ring_idx,
                                                uint32_t cid,
                                                std::size_t transaction_id)
     {
-        auto& cell = s->task_pool_.dlc_task_args[ring_idx * MAX_CELLS_PER_SLOT + cid];
+        const auto raw_ring_idx = ring_idx.get();
+        auto& cell = s->task_pool_.dlc_task_args[raw_ring_idx * MAX_CELLS_PER_SLOT + cid];
         return cell.phy_inst->build_and_send_dl_cplane(
             cell.dl_tti, cell.ul_dci, transaction_id, cell.slot_map_dl);
     }
@@ -1045,15 +1335,15 @@ private:
         static nv::post_batch_fn_t post_batch_fn() { return &l1_signal_dl_cplane_batch_done; }
         static nv::cplane_on_batch_error_fn_t on_batch_error_fn() { return &l1_handle_dl_cplane_batch_error; }
         static constexpr auto on_complete_fn() { return &PHY_module::s_done; }
-        static void* get_slot_map(PHY_module* m, uint32_t ring_idx, uint8_t cell_id)
+        static void* get_slot_map(PHY_module* m, const nv::RingIdx ring_idx, uint8_t cell_id)
         {
-            return m->task_pool_.dlc_task_args[ring_idx * MAX_CELLS_PER_SLOT + cell_id].slot_map_dl;
+            return m->task_pool_.dlc_task_args[ring_idx.get() * MAX_CELLS_PER_SLOT + cell_id].slot_map_dl;
         }
-        static void on_drop(PHY_module* m, uint32_t ring_idx, uint32_t)
+        static void on_drop(PHY_module* m, const nv::RingIdx ring_idx, const nv::PackedSlot)
         {
-            m->task_pool_.tasks_in_flight[ring_idx].fetch_sub(1, std::memory_order_acq_rel);
+            m->task_pool_.tasks_in_flight[ring_idx.get()].fetch_sub(1, std::memory_order_acq_rel);
         }
-        [[nodiscard]] static bool push_task(uint64_t ts, l1_task_work_fn_t fn, void* arg);
+        [[nodiscard]] static bool push_task(uint64_t ts, l1_task_work_fn_t fn, void* arg, worker_id wid);
     };
 
     struct UlcBatchPolicy
@@ -1062,20 +1352,38 @@ private:
         static nv::post_batch_fn_t post_batch_fn() { return &l1_signal_ul_cplane_batch_done; }
         static nv::cplane_on_batch_error_fn_t on_batch_error_fn() { return &l1_handle_ul_cplane_batch_error; }
         static constexpr auto on_complete_fn() { return &PHY_module::s_done; }
-        static void* get_slot_map(PHY_module* m, uint32_t ring_idx, uint8_t cell_id)
+        static void* get_slot_map(PHY_module* m, const nv::RingIdx ring_idx, uint8_t cell_id)
         {
-            return m->task_pool_.ulc_task_args[ring_idx * MAX_CELLS_PER_SLOT + cell_id].slot_map_ul;
+            return m->task_pool_.ulc_task_args[ring_idx.get() * MAX_CELLS_PER_SLOT + cell_id].slot_map_ul;
         }
-        static void on_drop(PHY_module* m, uint32_t ring_idx, uint32_t /*slot_u32*/)
+        static void on_drop(PHY_module* m, const nv::RingIdx ring_idx, const nv::PackedSlot /*slot_u32*/)
         {
-            m->task_pool_.tasks_in_flight[ring_idx].fetch_sub(1, std::memory_order_acq_rel);
+            m->task_pool_.tasks_in_flight[ring_idx.get()].fetch_sub(1, std::memory_order_acq_rel);
         }
-        [[nodiscard]] static bool push_task(uint64_t ts, l1_task_work_fn_t fn, void* arg);
+        [[nodiscard]] static bool push_task(uint64_t ts, l1_task_work_fn_t fn, void* arg, worker_id wid);
     };
 
+    /**
+     * @brief Fill one CplaneBatchTaskArg and push it onto the direction TaskList.
+     *
+     * Does not split cells. The caller (@c plan_and_fire_eom_batches) already
+     * wrote @c n_cells / @c cell_ids for @p local_batch_idx. Increments
+     * @c tasks_in_flight by 1 before the push.
+     *
+     * @param[in] ring_idx          Ring-buffer index for the current slot.
+     * @param[in] ss_curr           Packed SFN/slot being fired.
+     * @param[in,out] accums        Per-ring @c CplaneBatchAccum span.
+     * @param[in,out] batch_pool    Per-ring @c CplaneBatchTaskArg pool.
+     * @param[in] local_batch_idx   Index within this slot's batches (storage key).
+     * @param[in] n_cells_in_batch  Cells in this batch.
+     * @param[in] batch_id          0-based batch id written into the task arg.
+     * @param[in] total_batches     Planned batch count for this direction+slot.
+     * @param[in] task_ts_ns        Execution timestamp forwarded to @c push_task.
+     * @thread_safety Must be called from the PHY_module message-processing thread only.
+     */
     template <CplaneBatchPolicy Policy>
     void fire_cplane_batch(
-        uint32_t                          ring_idx,
+        RingIdx                           ring_idx,
         sfn_slot_t                        ss_curr,
         std::span<nv::CplaneBatchAccum>   accums,
         std::span<nv::CplaneBatchTaskArg> batch_pool,
@@ -1101,16 +1409,18 @@ private:
     /**
      * @brief Accumulate a per-cell UL C-plane entry for EOM batch scheduling.
      *
-     * Replaces the former one-task-per-cell enqueue_ulc_task_for_cell().
-     * Mirrors accumulate_dlc_for_cell() for the UL path: fills ulc_task_args[cell_id]
-     * and appends cell_id to the pending ULC batch. EOM planning in
-     * enqueue_channel_tasks() partitions accumulated cells into one or more
-     * UL batches using config_options_.cplane_processing_ul_batch_size.
+     * Called from @c process_fapi_messages() on UL_TTI.req arrival, before
+     * EOM. Guards duplicates via @c ulc_accumulated_bitmap, stores per-cell
+     * data in @c ulc_task_args[ring_idx * MAX_CELLS_PER_SLOT + cell_id], and
+     * appends @p cell_id onto @c CplaneBatchAccum in arrival order.
      *
-     * tasks_in_flight[ring_idx] is incremented by 1 per batch (not per cell).
+     * EOM planning in @c enqueue_channel_tasks even-splits pending cells
+     * into @c min(N, W_ul) UL batches. @c tasks_in_flight is incremented
+     * by 1 per batch in @c fire_cplane_batch, not here.
      *
-     * @param cell_id   Cell that sent UL_TTI.req.
-     * @param ss_curr   Current slot.
+     * @param[in] cell_id Cell index from the UL_TTI.req message.
+     * @param[in] ss_curr Packed SFN/slot of the current slot.
+     * @thread_safety Must be called from the PHY_module message-processing thread only.
      */
     void accumulate_ulc_for_cell(uint32_t cell_id, sfn_slot_t ss_curr);
 
@@ -1186,20 +1496,27 @@ private:
     static void su_pucch(PHY_module* s, const UlAggrTaskArg& c) { s->process_aggr_pucch_channel(c); }
     static void su_srs(PHY_module* s, const UlAggrTaskArg& c) { s->process_aggr_srs_channel(c); }
     static void su_ulbfw(PHY_module* s, const UlAggrTaskArg& c) { s->process_aggr_ulbfw_channel(c); }
-    static void su_done(PHY_module* s, uint32_t r, uint32_t sl) { s->on_slot_channel_task_complete(r, sl); }
+    static void su_done(PHY_module* s, const nv::RingIdx r, const nv::PackedSlot sl)
+    {
+        s->on_slot_channel_task_complete(r, sl);
+    }
     // UL channel-aggr completion trampoline: same two-counter semantics as s_aggr_done.
-    static void su_aggr_done(PHY_module* s, uint32_t r, uint32_t sl) { s->on_slot_channel_aggr_complete(r, sl); }
+    static void su_aggr_done(PHY_module* s, const nv::RingIdx r, const nv::PackedSlot sl)
+    {
+        s->on_slot_channel_aggr_complete(r, sl);
+    }
 
     /// Batch ULC shim: build UL C-plane for one cell.
     /// Storage is ring-indexed (ring_idx * MAX_CELLS_PER_SLOT + cell_id).
     /// Returns the int from build_and_send_ul_cplane so the dispatcher can
     /// accumulate failing cells for batch-end L2 fan-out.
     [[nodiscard]] static int su_process_ulc_cell(PHY_module* s,
-                                                uint32_t ring_idx,
+                                                const nv::RingIdx ring_idx,
                                                 uint32_t cid,
                                                 std::size_t transaction_id)
     {
-        auto& cell = s->task_pool_.ulc_task_args[ring_idx * MAX_CELLS_PER_SLOT + cid];
+        const auto raw_ring_idx = ring_idx.get();
+        auto& cell = s->task_pool_.ulc_task_args[raw_ring_idx * MAX_CELLS_PER_SLOT + cid];
         return cell.phy_inst->build_and_send_ul_cplane(
             cell.ul_tti, transaction_id, cell.slot_map_ul);
     }
@@ -1216,8 +1533,8 @@ public:
     /**
      * @brief True when the FAPI store-replay path is active (ENABLE_FAPI_STORE_REPLAY).
      *
-     * TX_DATA nvipc buffer lifetime is managed by FapiSlotMessageStorage and the
-     * tx_data_release_fn callback, not by dl_tbs_queue_.
+     * TX_DATA nvipc buffer lifetime is managed by FapiSlotMessageStorage (released
+     * by retire_tx_data_locked() when the ring entry is reused), not by dl_tbs_queue_.
      *
      * @return  true when ENABLE_FAPI_STORE_REPLAY is defined (split-phase path active);
      *          false otherwise (legacy single-phase path).
@@ -1226,41 +1543,24 @@ public:
     [[nodiscard]] bool use_split_phase_txdata_h2d() noexcept;
 
     /**
-     * @brief Callback shim for cuphydriver's dl_slot_callbacks::tx_data_release_fn.
-     *
-     * Casts the opaque void* context back to @c PHY_module* and delegates to
-     * @c release_deferred_tx_data().
-     *
-     * @param[in] ctx   Opaque context registered with cuphydriver — must be a
-     *                  valid @c PHY_module*.
-     * @param[in] sfn   System frame number of the completed DL slot.
-     * @param[in] slot  Slot number of the completed DL slot.
-     */
-    static void s_tx_data_release(void* ctx, uint16_t sfn, uint8_t slot);
-
-    /**
-     * @brief Release deferred TX_DATA lane for a given SFN/slot.
-     *
-     * Called from cuphydriver's task_work_function_dl_aggr_1_pdsch via the
-     * tx_data_release_fn callback after PhyPdschAggr::setup() has waited on the
-     * H2D copy event.  Idempotent: no-op when the flag is already false.
-     *
-     * @param[in] sfn   System frame number.
-     * @param[in] slot  Slot number.
-     */
-    void release_deferred_tx_data(uint16_t sfn, uint8_t slot);
-
-    /**
      * @brief Process PHY commands for current slot
      * @param force_process Force processing even if conditions not met
      */
     void process_phy_commands(bool);
     /**
-     * @brief Release all buffered slot messages for the ring entry mapped by slot.
+     * @brief Release the buffered slot messages of @p slot_u32, except its TX_DATA.
      * @param slot_u32 Absolute slot encoded as SFN/slot u32.
-     * @note Slot-to-ring mapping uses modulo depth; this releases the mapped entry.
+     * @note No-op when the ring entry has already been rebound to another slot.
+     *       TX_DATA stays until retire_tx_data_locked() runs for the entry.
+     * @thread_safety Takes ring_entry_mutex(slot_u32).
      */
     void release_stored_slot_messages(uint32_t slot_u32);
+    /**
+     * @brief release_stored_slot_messages() for a caller that holds ring_entry_mutex(slot_u32).
+     * @param slot_u32 Absolute slot encoded as SFN/slot u32.
+     * @return false when the entry is bound to another slot (nothing released).
+     */
+    [[nodiscard]] bool release_stored_slot_messages_locked(uint32_t slot_u32);
     /**
      * @brief Release all buffered non-slot messages for one cell.
      * @param cell_id Cell identifier whose non-slot buffers are released.
@@ -1513,13 +1813,27 @@ public:
     // produced slot is not awaited and a late join cannot reopen an already-finalized slot.
     void mark_cell_produced(uint16_t cell_id) noexcept;
     void update_eom_rcvd_bitmap(uint16_t cell_id) {  fapi_eom_rcvd_bitmap |= 1ULL << cell_id; }
+    /**
+     * @brief Record whether a cell runs ULPI-A. Set at cell start, read per message by the store path.
+     * @param[in] cell_id Cell index; ignored when it is out of the 64-bit bitmap range.
+     * @param[in] enabled true when the cell runs ULPI-A.
+     */
+    void set_ulpi_a_cell(uint16_t cell_id, bool enabled) noexcept
+    {
+        if (cell_id >= 64U) { return; }
+        const uint64_t bit = 1ULL << cell_id;
+        if (enabled) { ulpi_a_cell_bitmap_.fetch_or(bit, std::memory_order_release); }
+        else { ulpi_a_cell_bitmap_.fetch_and(~bit, std::memory_order_release); }
+    }
+    /// @return Bitmap of cells that run ULPI-A (one bit per cell).
+    [[nodiscard]] uint64_t ulpi_a_cell_bitmap() const noexcept { return ulpi_a_cell_bitmap_.load(std::memory_order_acquire); }
 #else
+    sfn_slot_t&                           get_last_sfn_slot() { return ss_last; }
+#endif
     uint32_t get_allowed_fapi_latency()
     {
         return allowed_fapi_latency;
     }
-    sfn_slot_t&                           get_last_sfn_slot() { return ss_last; }
-#endif
     void set_first_tick(bool ft)
     {
         first_tick = ft;
@@ -1530,26 +1844,69 @@ public:
     {
         return &(slot_command_array.at(current_slot_cmd_index).cell_groups);
     }
+
+    /**
+     * Reset the current slot's cell-group command.
+     *
+     * Store-replay builds use occupancy-aware @c reset_active(); otherwise legacy @c reset().
+     * @thread_safety Called from the msg-processing thread only.
+     */
+    void reset_group_command() noexcept;
+
+    /**
+     * Reset one cell sub-command in the current slot command.
+     *
+     * Store-replay builds use occupancy-aware @c reset_active(); otherwise legacy @c reset().
+     *
+     * @param[in] cell_index  Index into the current slot's @c cells array.
+     * @thread_safety Called from the msg-processing thread only.
+     */
+    void reset_cell_sub_command(uint32_t cell_index) noexcept;
+
+    /**
+     * Unconditionally legacy-reset the current slot's cell-group command.
+     *
+     * Unlike @c reset_group_command(), never takes the occupancy-aware
+     * @c reset_active() path, even in store-replay builds. Use this on error/abort
+     * recovery paths (e.g. late-slot error), where the occupancy counters
+     * reset_active() trusts may not accurately bound what a partially-completed
+     * parse actually wrote -- some parsers commit a counter before every field
+     * of that entry is written, with no rollback on an unhandled exception.
+     * @thread_safety Called from the msg-processing thread only.
+     */
+    void reset_group_command_legacy() noexcept;
+
+    /**
+     * Unconditionally legacy-reset one cell sub-command in the current slot command.
+     *
+     * See @c reset_group_command_legacy() for why this bypasses @c reset_active().
+     *
+     * @param[in] cell_index  Index into the current slot's @c cells array.
+     * @thread_safety Called from the msg-processing thread only.
+     */
+    void reset_cell_sub_command_legacy(uint32_t cell_index) noexcept;
     /**
      * Resolve the per-ring, per-channel, per-cell UL ordering sym_prb_info scratch slot.
      *
      * Parallel UL channel tasks (PRACH, PUSCH, PUCCH, SRS) write their order
      * metadata here instead of the shared slot-command sym_prb_info;
      * merge_ul_order_scratch() consolidates the scratch at channel-drain.
-     * Entries are pre-allocated at construction; no allocation on this path.
+     * Entries for configured cells are pre-allocated at construction; no
+     * allocation occurs on this path.
      * Called from worker-thread channel tasks via the order-scratch resolver.
      *
      * @param[in] ring_idx    Ring slot index in [0, SLOT_STORAGE_DEPTH).
      * @param[in] channel_idx UL ordering-scratch channel in [0, kUlOrderScratchChannels).
      * @param[in] cell_idx    Cell index in [0, MAX_CELLS_PER_SLOT).
-     * @return Scratch slot_info for the (ring, channel, cell), or nullptr when any
-     *         index is out of range (or in non-store-replay builds).
+     * @return Scratch slot_info for the (ring, channel, cell), or nullptr when an
+     *         index is out of range, the cell is not configured, or store-replay
+     *         support is disabled.
      */
     [[nodiscard]] slot_command_api::slot_info_t*
     ul_order_scratch_sym_prb_info(uint32_t ring_idx, uint32_t channel_idx, uint32_t cell_idx);
 
     /**
-     * Allocate every UL ordering-scratch entry once, at construction.
+     * Allocate each configured cell's UL ordering-scratch entry at construction.
      *
      * Runs on the constructor thread so the per-slot reset_ul_order_scratch and
      * worker-side ul_order_scratch_sym_prb_info paths never allocate on live
@@ -1559,7 +1916,7 @@ public:
     void prealloc_ul_order_scratch();
 
     /**
-     * Reset every UL ordering-scratch entry of @p ring_idx for the next occupant.
+     * Reset each configured cell's UL ordering-scratch entry in @p ring_idx.
      *
      * Called from reset_for_slot() on the msg-processing thread. noexcept:
      * out-of-range @p ring_idx is a no-op. This path only clears pre-allocated
@@ -1567,7 +1924,7 @@ public:
      *
      * @param[in] ring_idx  Ring slot index in [0, SLOT_STORAGE_DEPTH).
      */
-    void reset_ul_order_scratch(uint32_t ring_idx) noexcept;
+    void reset_ul_order_scratch(RingIdx ring_idx) noexcept;
 
     /**
      * Clear per-cell direct C-plane task/batch args for @p ring_idx.
@@ -1579,7 +1936,7 @@ public:
      *
      * @param[in] ring_idx  Ring slot index in [0, SLOT_STORAGE_DEPTH).
      */
-    void clear_direct_cplane_task_args_for_ring(uint32_t ring_idx) noexcept;
+    void clear_direct_cplane_task_args_for_ring(RingIdx ring_idx) noexcept;
 
     /**
      * Merge all UL ordering-scratch entries of @p ring_idx into the slot
@@ -1593,35 +1950,62 @@ public:
      *
      * @param[in] ring_idx  Ring slot index in [0, SLOT_STORAGE_DEPTH).
      */
-    void merge_ul_order_scratch(uint32_t ring_idx) noexcept;
+    void merge_ul_order_scratch(RingIdx ring_idx) noexcept;
     void update_slot_cmds_indexes()
     {
         current_slot_cmd_index = (current_slot_cmd_index + 1) % slot_command_array.size();
     }
 
+    /// Identifies one coefficient store so cell and slot indexes cannot be swapped.
+    struct BfwCoeffBuffKey final {
+        uint32_t cell_index{};      ///< Logical cell index
+        uint8_t slot_store_index{}; ///< Slot rotation index (0 .. MAX_BFW_COFF_STORE_INDEX-1)
+    };
+
+    /// Direct C-plane keeps a live owner; legacy may force the store back to FREE.
+    enum class BfwCoeffReclaimPolicy { Force, KeepOwner };
+
     bfw_coeff_mem_info_t* get_bfw_coeff_buff_info(uint32_t cell_index, uint8_t slot_index) { return &(bfwCoeff_mem_info[cell_index][slot_index]); }
 
-    /// @brief Acquire a beamforming coefficient buffer guaranteed to be in FREE state.
-    ///
-    /// Tell-don't-ask wrapper around get_bfw_coeff_buff_info(): if the buffer's
-    /// header was left in a non-FREE state by a previous slot, it is reset to
-    /// BFW_COFF_MEM_FREE before returning. Callers no longer need to inspect or
-    /// mutate the header field directly.
-    ///
-    /// @param cell_index        Logical cell index.
-    /// @param slot_store_index  Slot rotation index (0 .. MAX_BFW_COFF_STORE_INDEX-1).
-    /// @return Non-null pointer to the buffer info; *header is guaranteed FREE.
-    slot_command_api::bfw_coeff_mem_info_t* acquire_free_bfw_coeff_buff(
-        uint32_t cell_index, uint8_t slot_store_index)
+    /**
+     * Acquire a beamforming coefficient buffer guaranteed to be in FREE state.
+     *
+     * Tell-don't-ask wrapper around get_bfw_coeff_buff_info(). When reclaiming is
+     * allowed, a buffer left non-FREE by a previous slot is reset to
+     * BFW_COFF_MEM_FREE before returning. Otherwise the buffer stays with its
+     * current owner until it is released.
+     *
+     * @param[in] key      Cell and slot-store indexes for the buffer.
+     * @param[in] reclaim  Force resets a BUSY header; KeepOwner returns nullptr.
+     * @return Buffer info with a FREE header, or nullptr if a BUSY buffer
+     *         cannot be reclaimed. Return value must be checked.
+     */
+    [[nodiscard]] slot_command_api::bfw_coeff_mem_info_t* acquire_free_bfw_coeff_buff(
+        const BfwCoeffBuffKey& key,
+        BfwCoeffReclaimPolicy reclaim = BfwCoeffReclaimPolicy::Force)
     {
-        auto* info = get_bfw_coeff_buff_info(cell_index, slot_store_index);
+        auto* const info = get_bfw_coeff_buff_info(key.cell_index, key.slot_store_index);
+        if (*info->header != slot_command_api::BFW_COFF_MEM_FREE &&
+            reclaim == BfwCoeffReclaimPolicy::KeepOwner)
+        {
+            NVLOGE_FMT(NVLOG_TAG_BASE_L2_ADAPTER + 6,
+                       AERIAL_L2ADAPTER_EVENT,
+                       "BFW coeff buffer still BUSY; refusing reuse before direct C-plane consumes it "
+                       "cell_index={} slot_store_index={} header={} prev_sfn={} prev_slot={}",
+                       key.cell_index,
+                       key.slot_store_index,
+                       static_cast<uint32_t>(*info->header),
+                       info->sfn,
+                       info->slot);
+            return nullptr;
+        }
         if (*info->header != slot_command_api::BFW_COFF_MEM_FREE)
         {
             NVLOGW_FMT(NVLOG_TAG_BASE_L2_ADAPTER + 6,
                        "BFW coeff buffer header not marked as FREE; forcing FREE before reuse "
                        "cell_index={} slot_store_index={} header={} prev_sfn={} prev_slot={}",
-                       cell_index,
-                       slot_store_index,
+                       key.cell_index,
+                       key.slot_store_index,
                        static_cast<uint32_t>(*info->header),
                        info->sfn,
                        info->slot);
@@ -1648,6 +2032,19 @@ public:
      * @param cell_id Carrier index to clear in staged state.
      */
     void stage_cell_stopped(uint16_t cell_id) noexcept;
+
+    /**
+     * @brief Mark one cell's C-plane state for replacement.
+     * @param cell_id PHY cell id whose C-plane cell must be reinstalled.
+     */
+    void arm_cplane_replace(std::uint16_t cell_id) noexcept;
+
+    /**
+     * @brief Reinstall each cell whose service pending bit is set.
+     * @note Runs on the nonslot_lp worker. A failed reinstall clears that cell's
+     *       bit and is not retried until the next arm. Busy leaves the bit set.
+     */
+    void publish_pending_cplane_replaces();
 #endif
 
     void oam_cell_eaxcids_update(uint16_t mplane_id, std::unordered_map<int, std::vector<uint16_t>>& eaxcids_ch_map);
@@ -1664,8 +2061,24 @@ public:
 
     inline phy_config_option& config_options() { return config_options_; }
     uint16_t                  get_stat_prm_idx_to_cell_id_map_size() { return stat_prm_idx_to_cell_id_map.size(); };
-    void                      insert_cell_id_in_stat_prm_map(uint16_t cell_id, uint16_t stat_idx) { stat_prm_idx_to_cell_id_map.insert({stat_idx, cell_id}); };
-    uint16_t                  get_cell_id_from_stat_prm_idx(uint16_t stat_idx) { return stat_prm_idx_to_cell_id_map[stat_idx]; };
+    // The UL indication senders look up the cell of every UE in every slot. A flat-array copy of
+    // the map serves that lookup; it holds the map's value (the map keeps the first insert of a key).
+    void insert_cell_id_in_stat_prm_map(const uint16_t cell_id, const uint16_t stat_idx)
+    {
+        const auto res = stat_prm_idx_to_cell_id_map.insert({stat_idx, cell_id});
+        if(stat_idx < stat_prm_idx_to_cell_id_arr.size())
+        {
+            stat_prm_idx_to_cell_id_arr[stat_idx] = res.first->second;
+        }
+    };
+    uint16_t get_cell_id_from_stat_prm_idx(const uint16_t stat_idx)
+    {
+        if((stat_idx < stat_prm_idx_to_cell_id_arr.size()) && stat_prm_idx_to_cell_id_arr[stat_idx].has_value())
+        {
+            return *stat_prm_idx_to_cell_id_arr[stat_idx];
+        }
+        return stat_prm_idx_to_cell_id_map[stat_idx];
+    };
     uint64_t                  fapi_config_check_mask() { return fapi_config_check_mask_; };
 
 #ifdef SCF_FAPI_10_04
@@ -1759,6 +2172,7 @@ private:
     uint16_t                    rsrp_                          = 0xffff;
 
     // test_type: 0 - normal; 1 - l2adapter standalone; 2 - tick unit test
+    static constexpr int32_t kTestTypeL2AdapterStandalone = 1;
     int32_t test_type = 0;
 
     bool cell_group_ = false;
@@ -1790,12 +2204,13 @@ private:
     /// with publish_slot_command() because the two paths are selected by
     /// the runtime fapi_to_cplane_direct flag and are mutually exclusive.
     std::mutex slot_latency_mu_;
+    // ss_curr of the last slot that got an "L2A Msg Thread" record (one per slot). Msg-thread-only.
+    uint32_t msg_ti_traced_slot_ = SFN_SLOT_INVALID;
 #endif
     pucch_dtx_t_list dtx_thresholds_;
     float            dtx_thresholds_pusch_;
-    /// Consolidated ring-buffer replacing five scattered per-slot arrays
-    /// (tx_data_deferred_, expected_tx_data_count_, tx_batch_state_,
-    /// txdata_staged_gpu_ptr_, txdata_staged_msg_buf_). See TxDataRingBuffer.
+    /// Per-slot TX_DATA H2D staging (expected count, batch state, staged GPU TB
+    /// pointers and msg_bufs). See TxDataRingBuffer.
     nv::TxDataRingBuffer tx_data_ring_;
     //SE sync params
     std::string       server_addr;
@@ -1806,9 +2221,10 @@ private:
 
     bool new_slot_ = true;
     // One-shot boot latch: set the first time a slot at or past the startup window
-    // (SFN >= kStartupDirectCplaneWarmupSfns) is armed. Gates the SFN-based startup
-    // warmup drop and ring-reuse tolerance so they fire only at boot, not on every
-    // ~10.24 s SFN rollover (SFN 0-3 recur every cycle). Msg-thread-only.
+    // (SFN >= kStartupDirectCplaneWarmupSfns) is armed. Gates the stale-drop fatal
+    // budget exemption so it fires only at boot, not on every ~10.24 s SFN rollover
+    // (SFN 0-3 recur every cycle). On-time slots in the window are still launched.
+    // Msg-thread-only.
     bool startup_boot_complete_ = false;
     std::array<std::chrono::nanoseconds,10> current_tick_list_;//Array for storing last 10 ticks (indexed based on slot%10)
     std::array<std::chrono::nanoseconds,10> l1_slot_ind_tick_;//Array for storing last 10 slot indicator times (indexed based on slot%10)
@@ -1821,12 +2237,28 @@ private:
     std::array<FapiSlotMessageStorage, SLOT_STORAGE_DEPTH> slot_message_storage_{};
 #ifdef ENABLE_FAPI_STORE_REPLAY
     NonSlotDispatchState nonslot_dispatch_state_{};
-    static constexpr uint32_t kUlOrderScratchChannels = 4U; // PRACH, PUSCH, PUCCH, SRS
+    static constexpr std::size_t kUlOrderScratchChannels =
+        wise_enum::size<UlOrderScratchChannel>;
     std::array<
         std::array<
             std::array<std::unique_ptr<slot_command_api::slot_info_t>, MAX_CELLS_PER_SLOT>,
             kUlOrderScratchChannels>,
         SLOT_STORAGE_DEPTH> ul_order_scratch_{};
+    /// Decides when msg_processing sleeps between receive bursts; enabled by the core layout
+    /// in init_nonslot_lp_thread_config(). Msg-thread-only.
+    FapiMsgRxWindow fapi_msg_rx_window_;
+    /// clock_nanosleep failures (other than EINTR) in sleep_in_rx_window(); the first one and
+    /// every RX_SLEEP_ERROR_LOG_INTERVAL-th after it are logged. Msg-thread-only.
+    static constexpr uint64_t RX_SLEEP_ERROR_LOG_INTERVAL = 1'000'000;
+    uint64_t                  rx_sleep_error_count_{0};
+    /// Missing-EOM and late-EOM reports from the FAPI rx window: the first one and every
+    /// RX_EOM_LOG_INTERVAL-th after it are logged, so a silent cell cannot flood the log.
+    /// Msg-thread-only.
+    static constexpr uint64_t RX_EOM_LOG_INTERVAL = 1000;
+    uint64_t                  rx_missing_eom_count_{0};
+    uint64_t                  rx_late_eom_count_{0};
+    /// L1 PDU-limit admission per ring entry; reset when the entry is re-armed.
+    std::array<scf_5g_fapi::SlotL1Admission, SLOT_STORAGE_DEPTH> l1_admission_{};
 #endif
     SlotReadyCallback slot_ready_callback_{};
 
@@ -1836,23 +2268,28 @@ private:
     // this so slot N is finalized at SLOT.ind for N+2, matching the store_slot_message
     // lag > 2 acceptance window.
     uint32_t                                                  deferred_prior_slot_u32_{SFN_SLOT_INVALID};
+    sfn_slot_t                                                last_slot_ind_{.u32 = SFN_SLOT_INVALID}; //!< Slot of the last SLOT.ind; its ring's active-cell snapshot is fixed (store_slot_message).
+    uint32_t                                                  l1_recovery_slots_{0}; //!< SLOT.inds seen in the current L1_RECOVERY episode; 0 when running.
     int32_t                                                   tti_event_count;
     uint32_t                                                  current_slot_cmd_index;
     uint                                                      num_cells_active;
     uint16_t                                                  curr_slot_fapi_num{};
     uint16_t                                                  next_slot_fapi_num{};
     std::array<nv::phy_mac_msg_desc, MAX_CELLS_PER_SLOT * 12> next_slot_fapi_cache;
+    /// FAPI messages later than this many slots are dropped and reported with ERROR.indication.
+    uint32_t allowed_fapi_latency{0};
 #ifdef ENABLE_L2_SLT_RSP
     // Store-replay builds keep canonical active-cell state in NonSlotDispatchState.
     // These legacy fields remain mirrored for existing PHY_module call sites.
     uint64_t active_cell_bitmap{};
     uint64_t fapi_eom_rcvd_bitmap{};
     uint64_t cached_cell_bitmap{};
+    /// Cells that run ULPI-A; written at cell start, read by the store path.
+    std::atomic<uint64_t> ulpi_a_cell_bitmap_{0};
 
     /// Slot task scheduling state — in-flight counters, task arg pools, DLC/ULC guards.
     nv::SlotTaskPool task_pool_;
 #else
-    uint32_t                              allowed_fapi_latency;
     std::array<nv::phy_mac_msg_desc, 128> slot_msgs_received;
     uint16_t                              num_msgs;
     sfn_slot_t                            ss_last;
@@ -1874,6 +2311,9 @@ public:
 
     phy_config_option            config_options_;
     std::map<uint16_t, uint16_t> stat_prm_idx_to_cell_id_map;
+    /// Indexes at or above this size are looked up in stat_prm_idx_to_cell_id_map only.
+    static constexpr std::size_t STAT_PRM_IDX_LOOKUP_SIZE = 256;
+    std::array<std::optional<uint16_t>, STAT_PRM_IDX_LOOKUP_SIZE> stat_prm_idx_to_cell_id_arr{}; //!< Copy of stat_prm_idx_to_cell_id_map, see insert_cell_id_in_stat_prm_map
 
     bfw_coeff_mem_info_t                  bfwCoeff_mem_info[MAX_CELLS_PER_SLOT][MAX_BFW_COFF_STORE_INDEX];
     bfw_coeff_mem_info_t                  static_bfwCoeff_mem_info[MAX_CELLS_PER_SLOT][MAX_STATIC_BFW_COFF_STORE_INDEX];

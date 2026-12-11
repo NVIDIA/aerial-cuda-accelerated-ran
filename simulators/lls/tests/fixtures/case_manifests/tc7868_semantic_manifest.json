@@ -1,0 +1,50 @@
+{
+  "source_revision": "1a26deb20912426e54fdc8609f6808eabc72c711",
+  "configuration": {
+    "case_table_row": {
+      "caseNum": 7868, "mcsTable": 0, "mcs": 27, "nl": 4,
+      "rb0": 0, "Nrb": 273, "sym0": 0, "Nsym": 8, "SCID": 0,
+      "BWP0": 0, "nBWP": 273, "RNTI": 1, "rvIdx": 0,
+      "dataScId": 41, "dmrs0": 2, "maxLen": 2, "addPos": 0,
+      "dmrsScId": 41, "nCdm": 2, "port0": 0, "nAnt": 8,
+      "slotIdx": 0
+    },
+    "carrier": {
+      "N_ID_CELL": 0, "N_grid_size_mu": 273, "Nant_UE": 4,
+      "Nant_gNB": 8, "Nant_gNB_srs": 64, "N_FhPort_DL": 8,
+      "N_FhPort_UL": 8, "mu": 1
+    },
+    "channel": {"type": "AWGN", "SNR": 40, "gain": 1},
+    "pusch": {
+      "BWPSize": 273, "BWPStart": 0, "DmrsScramblingId": 41,
+      "DmrsSymbPos": [0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      "NrOfSymbols": 8, "RNTI": 1, "SCID": 0,
+      "StartSymbolIndex": 0, "TransformPrecoding": 1,
+      "alphaScaling": 3, "betaOffsetCsi1": 0, "betaOffsetCsi2": 0,
+      "betaOffsetHarqAck": 0, "dataScramblingId": 41,
+      "dmrsConfigType": 0, "groupOrSequenceHopping": 0, "idxUE": 0,
+      "idxUeg": 0, "maxLayers": 4, "maxQm": 6, "mcsIndex": 27,
+      "mcsTable": 0, "n_PRB_LBRM": 273, "nrOfLayers": 4,
+      "numDmrsCdmGrpsNoData": 2, "pduBitmap": 1, "portIdx": 0,
+      "prcdBf": 0, "puschIdentity": 0, "rbSize": 273, "rbStart": 0,
+      "rvIndex": 0, "harqAckBitLength": 0, "csiPart1BitLength": 0,
+      "csiPart2BitLength": 0, "prgSize": 272, "digBFInterfaces": 8,
+      "beamIdx": [1, 2, 3, 4, 5, 6, 7, 8]
+    },
+    "rng": {"family": "threefry", "seed": 0, "matrix_seed": 7868},
+    "simulation": {
+      "N_frame": 1, "N_slot_run": 1, "UL_Rx_power_scaling_dB": 0,
+      "fp16AlgoSel": 2, "normalize_pusch_tx_power_over_layers": 0,
+      "enable_dynamic_BF": 1, "enable_static_dynamic_beamforming": 1,
+      "alg": {
+        "ChEst_MMSE_w_delay_and_spread_est_opt": 2,
+        "ChEst_alg_selector": 1, "LDPC_enableEarlyTerm": 0,
+        "LDPC_flags": 2, "LDPC_maxItr": 10, "TdiMode": 0,
+        "enableCfoCorrection": 0, "enableCfoEstimation": 0,
+        "enableIrc": 1, "enableRssiMeas": 1, "enableSinrMeas": 1,
+        "enableToCorrection": 0, "enableToEstimation": 0,
+        "pusch_sinr_selector": 1
+      }
+    }
+  }
+}

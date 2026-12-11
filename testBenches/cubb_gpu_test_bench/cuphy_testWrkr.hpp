@@ -22,13 +22,17 @@
 #include "testbench_common.hpp"
 
 // cuPHY header
-#include "util.hpp"
 #include "cuphy_channels.hpp"
 #include "datasets.hpp"
-#include "pdsch_tx.hpp"
+#include "dl_bfw_config.hpp"
 #include "pdcch_tx.hpp"
-#include "pusch_rx_test.hpp"
+#include "pdsch_tx.hpp"
 #include "pucch_rx.hpp"
+#include "pusch_rx_test.hpp"
+#include "setup_replay.hpp"
+#include "util.hpp"
+
+#include <exception>
 
 // #define ENABLE_F01_STREAM_PRIO
 
@@ -70,6 +74,7 @@ struct cuPHYTestDeinitMsgPayload
 // CUPHY_TEST_WRKR_CMD_MSG_PUSCH_SETUP payload
 struct cuPHYTestPuschRxSetupMsgPayload
 {
+    int replay_level = 2;
     std::vector<std::string> inFileNamesPuschRx;
     bool                     rsp;
 };
@@ -77,6 +82,7 @@ struct cuPHYTestPuschRxSetupMsgPayload
 // CUPHY_TEST_WRKR_CMD_MSG_PDSCH_SETUP payload
 struct cuPHYTestPdschTxSetupMsgPayload
 {
+    int replay_level = 2;
     std::vector<std::string> inFileNamesPdschTx;
     bool                     rsp;
 };
@@ -118,6 +124,7 @@ struct cuPHYTestPuschRxRunRspMsgPayload
 {
     uint32_t                      workerId;
     std::shared_ptr<cuphy::event> shPtrStopEvent;
+    std::exception_ptr failure;
 };
 
 // CUPHY_TEST_WRKR_RSP_MSG_PDSCH_RUN payload
@@ -125,6 +132,7 @@ struct cuPHYTestPdschTxRunRspMsgPayload
 {
     uint32_t                      workerId;
     std::shared_ptr<cuphy::event> shPtrStopEvent;
+    std::exception_ptr failure;
 };
 
 // CUPHY_TEST_WRKR_RSP_MSG_PSCH_RUN payload
@@ -132,6 +140,7 @@ struct cuPHYTestPschRunRspMsgPayload
 {
     uint32_t                      workerId;
     std::shared_ptr<cuphy::event> shPtrStopEvent;
+    std::exception_ptr failure;
 };
 
 // CUPHY_TEST_WRKR_RSP_MSG_SRS_RUN payload
@@ -147,7 +156,25 @@ struct cuPHYTestSRSRunRspMsgPayload
 //----------------------------------------------------------------------------------------------------------
 class cuPHYTestWorker : public testWorker{
 public:
-    cuPHYTestWorker(std::string const& name, uint32_t workerId, int cpuId, int gpuId, int cpuThrdSchdPolicy, int cpuThrdPrio, uint32_t mpsSubctxSmCount, std::shared_ptr<testWrkrCmdQ>& cmdQ, std::shared_ptr<testWrkrRspQ>& rspQ, int uldlMode, uint32_t debugMessageLevel, bool useGreenContexts, const cuphy::cudaGreenContext& greenCtx);
+    /**
+     * Construct a PHY worker with its execution resources and DL BFW settings.
+     *
+     * @param[in] name Worker name used in diagnostics.
+     * @param[in] workerId Worker identifier.
+     * @param[in] cpuId CPU affinity for the worker thread.
+     * @param[in] gpuId GPU device identifier.
+     * @param[in] cpuThrdSchdPolicy CPU thread scheduling policy.
+     * @param[in] cpuThrdPrio CPU thread scheduling priority.
+     * @param[in] mpsSubctxSmCount SM count requested for the MPS sub-context.
+     * @param[in] cmdQ Command queue shared with the controller.
+     * @param[in] rspQ Response queue shared with the controller.
+     * @param[in] uldlMode UL/DL processing mode.
+     * @param[in] debugMessageLevel Diagnostic verbosity.
+     * @param[in] useGreenContexts Whether to use CUDA green contexts.
+     * @param[in] greenCtx Caller-provided CUDA green context.
+     * @param[in] dlBfwConfig DL BFW module settings; the default selects rZF.
+     */
+    cuPHYTestWorker(std::string const& name, uint32_t workerId, int cpuId, int gpuId, int cpuThrdSchdPolicy, int cpuThrdPrio, uint32_t mpsSubctxSmCount, std::shared_ptr<testWrkrCmdQ>& cmdQ, std::shared_ptr<testWrkrRspQ>& rspQ, int uldlMode, uint32_t debugMessageLevel, bool useGreenContexts, const cuphy::cudaGreenContext& greenCtx, const cuphy::examples::DlBfwConfig& dlBfwConfig);
 
     cuPHYTestWorker(cuPHYTestWorker const&) 
     { 
@@ -156,36 +183,67 @@ public:
     cuPHYTestWorker& operator=(cuPHYTestWorker const&) = delete;
     ~cuPHYTestWorker();
 
+    /** Queue adapters for callers outside the owner context. Synchronous calls return the outcome. */
+    setup_replay::PreparationResult prepare(setup_replay::Channel channel,
+            const setup_replay::PreparationRequest &request, bool waitRsp = true);
+    setup_replay::PreparationResult restoreCurrentTrial(setup_replay::Channel channel, bool waitRsp = true);
+    /** Transport-independent operations; caller must serialize access on the owning CUDA context. */
+    setup_replay::PreparationResult prepareChannel(setup_replay::Channel channel,
+            const setup_replay::PreparationRequest &request);
+    setup_replay::PreparationResult restoreChannelCurrentTrial(setup_replay::Channel channel);
+
     void init(uint32_t nStrms, uint32_t nSlotsPerPattern, uint32_t nItrsPerStrm, uint32_t nTimingItrs, std::map<std::string, int>& cuStrmPrioMap, std::shared_ptr<cuphy::buffer<uint32_t, cuphy::pinned_alloc>>& shPtrCpuGpuSyncFlag, numPhyCells_t numPhyCells, bool srsSplit = false, bool waitRsp = true, uint32_t longPattern = 0, bool srsCtx = false); // nSlotsPattern is the number of slots (may or may not have workload) per pattern, nItrsPerStrm is the number of iterations with workloads per stream
     // NOTE on BFW workloads
     // currently we do not differentiate DLBFW and ULBFW workload, so we use the same proc_mode for both DLBFW and ULBFW
     // For DLBFW, it runs in the same subcontext of PDSCH, pdsch_proc_mode is set during pdschTxInit()
     // For ULBFW, it runs in the same subcontext of PUSCH, need to explicitly pass pdsch_proc_mode to the worker
     void dlbfwInit(std::vector<std::string> inFileNamesDLBFW, uint32_t dlbfw_nItrsPerStrm, bool ref_check_bfw, bool waitRsp = true);
-    void dlbfwSetup(std::vector<std::string> inFileNamesDLBFW, bool waitRsp = true);
+    void
+    dlbfwSetup(std::vector<std::string> inFileNamesDLBFW, bool waitRsp = true, int replay_level = 2);
     void ulbfwInit(std::vector<std::string> inFileNamesULBFW, bool ref_check_bfw, cuphyPdschProcMode_t pdsch_proc_mode, bool waitRsp = true);
-    void ulbfwSetup(std::vector<std::string> inFileNamesULBFW, bool waitRsp = true);
+    void
+    ulbfwSetup(std::vector<std::string> inFileNamesULBFW, bool waitRsp = true, int replay_level = 2);
     void prachInit(std::vector<std::string> inFileNamesPRACH, uint64_t proc_mode, bool ref_check_prach, bool group_cells, uint32_t cells_per_stream, bool waitRsp = true);
-    void prachSetup(std::vector<std::string> inFileNamesPRACH, bool waitRsp = true);
+    void
+    prachSetup(std::vector<std::string> inFileNamesPRACH, bool waitRsp = true, int replay_level = 2);
     // for DL workloads, channelSlotRunFlag is an array of 0 or 1, with length equal to the number of slots per pattern.
     // pdcchSlotRunFlag[slotIdx] = 0 means not running this channel in slot slotIdx
     // pdcchSlotRunFlag[slotIdx] = 1 means running this channel in slot slotIdx
-    void pdcchTxSetup(std::vector<std::string> inFileNamesPDCCH, uint8_t* pdcchSlotRunFlag, bool waitRsp = true);
-    void srsSetup(std::vector<std::string> inFileNamesBFC, bool waitRsp = true);
+    void pdcchTxSetup(
+            std::vector<std::string> inFileNamesPDCCH,
+            uint8_t *pdcchSlotRunFlag,
+            bool waitRsp = true,
+            int replay_level = 2);
+    void
+    srsSetup(std::vector<std::string> inFileNamesBFC, bool waitRsp = true, int replay_level = 2);
     void csirsInit(std::vector<std::string> inFileNamesCSIRS, uint32_t csirs_nItrsPerStrm, bool ref_check_csirs, bool group_cells, uint64_t csirs_proc_mode, bool waitRsp = true);
-    void csirsSetup(std::vector<std::string> inFileNamesCSIRS, uint8_t* csirsSlotRunFlag, bool waitRsp = true);
+    void csirsSetup(
+            std::vector<std::string> inFileNamesCSIRS,
+            uint8_t *csirsSlotRunFlag,
+            bool waitRsp = true,
+            int replay_level = 2);
     void ssbInit(std::vector<std::string> inFileNamesSSB, uint32_t pbch_nItrsPerStrm, bool ref_check_ssb, bool group_cells, uint64_t ssb_proc_mode, bool waitRsp = true);
-    void ssbSetup(std::vector<std::string> inFileNamesSSB, uint8_t* pbchSlotRunFlag, bool waitRsp = true);
+    void ssbSetup(
+            std::vector<std::string> inFileNamesSSB,
+            uint8_t *pbchSlotRunFlag,
+            bool waitRsp = true,
+            int replay_level = 2);
     void srsInit(std::vector<std::string> inFileNamesSRS, bool ref_check_srs, uint64_t srs_proc_mode, bool splitSRS = false, bool waitRsp = true);
     void pdcchTxInit(std::vector<std::string> inFileNamesPDCCH, uint32_t m_pdcch_nItrsPerStrm, bool group_cells, uint32_t cells_per_stream, bool ref_check_pdcch, uint64_t pdcch_proc_mode, bool waitRsp = true);
     void pucchRxInit(std::vector<std::string> inFileNamesPUCCH, bool ref_check_pucch, bool groupCells, uint64_t pucch_proc_mode, bool waitRsp = true);
-    void pucchRxSetup(std::vector<std::string> inFileNamesPUCCH, bool waitRsp = true);
+    void pucchRxSetup(
+            std::vector<std::string> inFileNamesPUCCH, bool waitRsp = true, int replay_level = 2);
     void puschRxInit(std::vector<std::string> inFileNamesPuschRx, uint32_t fp16Mode, int puschRxDescramblingOn, bool printCbErrors, uint64_t pusch_proc_mode, bool enableLdpcThroughputMode, bool groupCells, maxPUSCHPrms puschPrms, uint32_t ldpcLaunchMode, uint8_t* puschSubslotProcFlag, bool uciTiming = false, bool waitRsp = true);
     void pdschTxInit(std::vector<std::string> inFileNamesPdschTx, uint32_t pdsch_nItrsPerStrm, bool ref_check_pdsch, bool identical_ldpc_configs, cuphyPdschProcMode_t pdsch_proc_mode, bool group_cells, uint32_t cells_per_stream, maxPDSCHPrms pdschPrms, bool waitRsp = true);
 
     void deinit(bool waitRsp = true);
-    void puschRxSetup(std::vector<std::string> inFileNamesPuschRx, bool waitRsp = true);
-    void pdschTxSetup(std::vector<std::string> inFileNamesPdschTx, uint8_t* pdschSlotRunFlag, bool waitRsp = true);
+    void puschRxSetup(
+            std::vector<std::string> inFileNamesPuschRx, bool waitRsp = true, int replay_level = 2);
+    void pdschTxSetup(
+            std::vector<std::string> inFileNamesPdschTx,
+            uint8_t *pdschSlotRunFlag,
+            bool waitRsp = true,
+            int replay_level = 2);
     void puschRxRun(cudaEvent_t startEvent, std::shared_ptr<cuphy::event>& shPtrStopEvent, cudaEvent_t prachStartEvent = nullptr, cudaEvent_t pucchStartEvent = nullptr, bool waitRsp = true); // pucchStartEvent is the start time of PUCCH1, prachStartEvent is the start time of PRACH and PUCCH2
     void pdschTxRun(cudaEvent_t startEvent, std::shared_ptr<cuphy::event>& shPtrStopEvent, bool waitRsp = true, std::vector<cuphy::event>* pdcchStopEventVec = nullptr, std::vector<cuphy::event>* pdschInterSlotEventVec = nullptr);
     void pschTxRxRun(cudaEvent_t startEvent, std::shared_ptr<cuphy::event>& shPtrStopEvent, bool waitRsp = true);
@@ -242,6 +300,11 @@ public:
     float                      getTotUlbfw2RunTime();
     std::vector<cuphy::event>* getPdschInterSlotEventVecPtr();
     std::vector<cuphy::event>* getSlotBoundaryEventVecPtr();
+    [[nodiscard]] std::vector<CUipcEventHandle> getSlotBoundaryIpcHandles() const;
+    /** Read after synchronous eval() on the coordination thread.
+     * @return Last evaluated physical slot-zero GPU timestamp in nanoseconds.
+     */
+    [[nodiscard]] uint64_t getTimelineOriginNs() const noexcept { return m_timelineOriginNs; }
     /**
      * @brief Returns the CUDA event PDCCH/SSB should anchor against for iteration @p itrIdx.
      *
@@ -277,8 +340,49 @@ public:
      */
     cudaEvent_t                getPucchStartEvent();
     cudaEvent_t                getPusch1EndEvent();
+    /**
+     * Get the event marking the end of the last cuPHY DL compute kernel (before the
+     * slot-boundary padding delay), for use by the CUPHY_PHY_CHANNELS profiling scope.
+     * @return cudaEvent_t handle, or nullptr if this worker/run did not record it (caller should
+     *         then fall back to the worker stop event).
+     */
+    [[nodiscard]] cudaEvent_t  getCuphyScopeEndEvent();
 private:
     void msgProcess(std::shared_ptr<testWrkrCmdMsg>& shPtrMsg); // reference to shared_ptr optional (used for performance)
+    struct ChannelPreparation final {
+        setup_replay::PreparationRequest selected;
+        setup_replay::Identity identity;
+        setup_replay::Identity creation_identity;
+        setup_replay::EffectiveConfiguration configuration;
+        setup_replay::EffectiveConfiguration creation_configuration;
+        std::vector<uint64_t> creation_options;
+        setup_replay::BindingState binding;
+        setup_replay::PreparationResult result;
+        bool initialized = false;
+        bool selected_valid = false;
+    };
+    std::array<ChannelPreparation, static_cast<size_t>(setup_replay::Channel::Count)> m_preparation;
+    CUcontext m_ownerContext{};
+    void checkPreparationContext() const;
+    void requirePrepared() const;
+    void setChannelEnabled(setup_replay::Channel channel, bool enabled);
+    void rememberCreation(setup_replay::Channel channel, const std::vector<std::string> &files);
+    setup_replay::EffectiveConfiguration effectiveConfiguration(setup_replay::Channel channel) const;
+    bool compatibleBinding(setup_replay::Channel channel, const setup_replay::Identity &identity,
+            uint64_t storage_id, bool sample_updates = false);
+    void reportPreparation(setup_replay::Channel channel, bool retained, bool setup_required);
+    void preparationHandler(std::shared_ptr<void> &payload);
+    void preparePusch(const setup_replay::PreparationRequest &request, const setup_replay::Identity &replay_identity);
+    void preparePdsch(const setup_replay::PreparationRequest &request, const setup_replay::Identity &replay_identity);
+    void preparePucch(const setup_replay::PreparationRequest &request, const setup_replay::Identity &replay_identity);
+    void preparePdcch(const setup_replay::PreparationRequest &request, const setup_replay::Identity &replay_identity);
+    void prepareCsirs(const setup_replay::PreparationRequest &request, const setup_replay::Identity &replay_identity);
+    void prepareSsb(const setup_replay::PreparationRequest &request, const setup_replay::Identity &replay_identity);
+    void prepareDlbfw(const setup_replay::PreparationRequest &request, const setup_replay::Identity &replay_identity);
+    void prepareUlbfw(const setup_replay::PreparationRequest &request, const setup_replay::Identity &replay_identity);
+    void prepareSrs(const setup_replay::PreparationRequest &request, const setup_replay::Identity &replay_identity);
+    void preparePrach(const setup_replay::PreparationRequest &request, const setup_replay::Identity &replay_identity);
+
     void initHandler(std::shared_ptr<void>& shPtrPayload);
     void puschRxInitHandler(std::shared_ptr<void>& shPtrPayload);
     void pdschTxInitHandler(std::shared_ptr<void>& shPtrPayload);
@@ -287,6 +391,8 @@ private:
     void ssbInitHandler(std::shared_ptr<void>& shPtrPayload);
     void dlbfwInitHandler(std::shared_ptr<void>& shPtrPayload);
     void dlbfwSetupHandler(std::shared_ptr<void>& shPtrPayload);
+    void checkDlbfwMi();
+    void recordDlbfwMiRun(size_t slot);
     void ulbfwInitHandler(std::shared_ptr<void>& shPtrPayload);
     void ulbfwSetupHandler(std::shared_ptr<void>& shPtrPayload);
     void pdcchTxSetupHandler(std::shared_ptr<void>& shPtrPayload);
@@ -317,6 +423,7 @@ private:
 
     void run(const cuphy::cudaGreenContext& my_green_context);
     void createCuOrGreenCtx(const cuphy::cudaGreenContext& my_green_context);
+    void recordTimelineBoundaryTimestamp(uint32_t slotIdx, cudaStream_t stream);
 
     // Run parameters (specify how workload divided for each slot pattern)
     uint32_t m_nPUSCHCells;  // number of PUSCH cells
@@ -376,6 +483,12 @@ private:
     std::vector<std::vector<cuphy::pucch_rx>> m_pucchRxPipes;
 
     std::unique_ptr<cuphy::event>  m_uqPtrPdschIterStopEvent;
+    // Marks the end of the last cuPHY DL compute kernel (PDSCH/DLBFW/PDCCH) in a slot, recorded
+    // before the slot-boundary padding delay. Used by the CUPHY_PHY_CHANNELS scope to end the NVTX
+    // range at the last cuPHY kernel rather than at the trailing pad delay. m_cuphyScopeEndValid is
+    // set when it has been recorded in the current run (false for run paths that do not record it).
+    std::unique_ptr<cuphy::event>  m_uqPtrCuphyScopeEndEvent;
+    bool                           m_cuphyScopeEndValid{};
     std::unique_ptr<cuphy::event>  m_uqPtrUlbfwDelayStopEvent;
     std::unique_ptr<cuphy::event>  m_uqPtrUlbfw2DelayStopEvent;
     std::unique_ptr<cuphy::event>  m_uqPtrPuschDelayStopEvent;
@@ -401,6 +514,11 @@ private:
     std::vector<cuphy::event> m_PUCCHStop2Events; // Dim: m_nStrms
     std::vector<cuphy::event> m_pdschInterSlotStartEventVec;
     std::vector<cuphy::event> m_SlotBoundaryEventVec; // only used in u6 where PDSCH start in the middle of a slot, otherwise, it's empty and m_pdschInterSlotStartEventVec should be used for slot boundary per 500 us
+    std::vector<CUipcEventHandle> m_slotBoundaryIpcHandles;
+    cuphy::buffer<uint64_t, cuphy::device_alloc> m_timelineBoundaryTimestamps_d;
+    bool m_timelineDebugTimestamps = false;
+    uint64_t m_timelineDebugFrameId = 0;
+    uint64_t m_timelineOriginNs{};
     std::vector<cuphy::event> m_pdcchCsirsInterSlotEndEventVec;
 
     std::unique_ptr<cuphy::event> m_uqPtrTimeStartEvent;
@@ -460,8 +578,8 @@ private:
     std::vector<std::vector<srsDynApiDataset>>    m_srsDynamicApiDatasetVec2;
     std::vector<std::vector<srsEvalDataset>>      m_srsEvalDatasetVec2;
 
-    cuphySrsRxHndl_t m_srsRxHndl;
-    cuphySrsRxHndl_t m_srsRxHndl2;
+    cuphySrsRxHndl_t m_srsRxHndl{};
+    cuphySrsRxHndl_t m_srsRxHndl2{};
 
     std::vector<std::vector<uint32_t>>                                    m_nSRSCellsVec;
     std::vector<std::vector<cuphy::tensor_device>>                        m_tDataRxVec;
@@ -500,6 +618,34 @@ private:
     std::vector<std::vector<cuphy::csirs_tx>>       m_csirsTxPipes;
     std::vector<std::vector<csirsStaticApiDataset>> m_csirsTxStaticApiDataSets;
     std::vector<std::vector<csirsDynApiDataset>>    m_csirsTxDynamicApiDataSets;
+
+    setup_replay::ContentCache m_replayContent;
+    setup_replay::Identity m_prachReplayIdentity;
+    bool m_prachReplayInitialized = false;
+    setup_replay::
+            DatasetCache<decltype(m_puschRxDynamicApiDataSets), decltype(m_puschRxEvalDataSets)>
+                    m_puschReplay;
+    setup_replay::DatasetCache<decltype(m_pdschTxDynamicApiDataSets)> m_pdschReplay;
+    setup_replay::DatasetCache<decltype(m_pucchDynDatasetVec), decltype(m_pucchEvalDatasetVec)>
+            m_pucchReplay;
+    setup_replay::DatasetCache<decltype(m_pdcchTxDynamicApiDataSets)> m_pdcchReplay;
+    setup_replay::DatasetCache<decltype(m_csirsTxDynamicApiDataSets)> m_csirsReplay;
+    setup_replay::DatasetCache<decltype(m_ssbTxDynamicApiDataSets)> m_ssbReplay;
+    setup_replay::
+            DatasetCache<decltype(m_dlbfwDynamicApiDatasetVec), decltype(m_dlbfwEvalDatasetVec)>
+                    m_dlbfwReplay;
+    setup_replay::
+            DatasetCache<decltype(m_ulbfwDynamicApiDatasetVec), decltype(m_ulbfwEvalDatasetVec)>
+                    m_ulbfwReplay;
+    setup_replay::DatasetCache<
+            decltype(m_srsDynamicApiDatasetVec),
+            decltype(m_srsEvalDatasetVec),
+            decltype(m_srsDynamicApiDatasetVec2),
+            decltype(m_srsEvalDatasetVec2)>
+            m_srsReplay;
+    setup_replay::SampleCache<PuschReplaySamples> m_puschReplayInputs;
+    std::vector<std::shared_ptr<PuschReplayInputs>> m_puschReplayBuffers;
+    std::vector<std::shared_ptr<PdschReplayOutput>> m_pdschReplayOutputs;
 
     // timing objects.
     std::vector<float>                           m_totRunTimePdschItr;    // Dim: pdsch_nItrsPerStrm
@@ -557,6 +703,10 @@ private:
     bool                                         m_ref_check_srs;
     bool                                         m_ref_check_dlbfw;
     bool                                         m_ref_check_ulbfw;
+    cuphy::examples::DlBfwConfig                 m_dlBfwConfig{};
+    bool                                         m_ref_check_mlbf{false};
+    std::vector<std::string>                     m_dlbfwMiSources;
+    std::vector<bool>                            m_dlbfwMiExecuted;
     bool                                         m_identical_ldpc_configs;
     cuphyPdschProcMode_t                         m_pdsch_proc_mode;
     uint64_t                                     m_pdcch_proc_mode;

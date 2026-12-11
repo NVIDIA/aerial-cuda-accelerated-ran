@@ -1,0 +1,145 @@
+{
+  "scope": "Exact tutorial setup and sequential model blocks, including Quickstart and optional native help/debug paths",
+  "environment": "Aerial container; existing standalone Release build; component Python environment; GNU Octave 8.4.0",
+  "build_scope": "Incremental builds; package installation and clean builds are not part of this check",
+  "hidden_library_overrides": false,
+  "steps": [
+    {
+      "step": "cpp-setup-and-models",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 1.516,
+      "expected_markers": [
+        "TTI 9: channel model run completed",
+        "TDL channel test done:",
+        "CDL channel test done:",
+        "STEP_CDL_PASS"
+      ]
+    },
+    {
+      "step": "cpp-help-and-debug",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.765,
+      "expected_markers": [
+        "TDL channel test done:",
+        "CDL channel test done:"
+      ]
+    },
+    {
+      "step": "python-setup-and-models",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.965,
+      "expected_markers": [
+        "Python dependencies loaded",
+        "UMa links: 1",
+        "Finite path loss: True",
+        "TDL shape: (1, 1, 1, 14, 3276)",
+        "CDL shape: (1, 1, 1, 14, 3276)",
+        "STEP_CDL_PASS"
+      ]
+    },
+    {
+      "step": "quickstart",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 1.016,
+      "expected_markers": [
+        "(1, 1, 1, 14, 3276)",
+        "True"
+      ]
+    },
+    {
+      "step": "mex-build",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.364,
+      "expected_markers": []
+    },
+    {
+      "step": "octave-paths-and-models",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.515,
+      "expected_markers": [
+        "UMa cells: 3, UEs: 20, active links: 60",
+        "Finite CIR and path loss: 1",
+        "TDL links: 1, BS antennas: 4, UE antennas: 4",
+        "CDL links: 1, BS antennas: 4, UE antennas: 4",
+        "STEP_CDL_PASS"
+      ]
+    },
+    {
+      "step": "matlab-runtime",
+      "status": "NOT_RUN",
+      "reason": "MATLAB executable unavailable"
+    }
+  ],
+  "diagnostics": [
+    {
+      "file": "tdlChan_1cell1Ue_4x4_A30_dopp5_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "finite_channel_datasets": [
+        {
+          "dataset": "firNzDelayScFreq2Pi",
+          "shape": [
+            48960
+          ]
+        },
+        {
+          "dataset": "freqChanPrbg",
+          "shape": [
+            1088
+          ]
+        },
+        {
+          "dataset": "freqChanScLink0",
+          "shape": [
+            52224
+          ]
+        },
+        {
+          "dataset": "timeChan",
+          "shape": [
+            240
+          ]
+        }
+      ]
+    },
+    {
+      "file": "cdlChan_1cell1Ue_4x4_A30_dopp10_cfo200_runMode2_freqConvert1_scSampling1_FP32_swap0_TTI0.h5",
+      "finite_channel_datasets": [
+        {
+          "dataset": "firNzDelayScFreq2Pi",
+          "shape": [
+            48960
+          ]
+        },
+        {
+          "dataset": "freqChanPrbg",
+          "shape": [
+            1088
+          ]
+        },
+        {
+          "dataset": "freqChanScLink0",
+          "shape": [
+            52224
+          ]
+        },
+        {
+          "dataset": "timeChan",
+          "shape": [
+            240
+          ]
+        }
+      ]
+    }
+  ],
+  "code_block_sha256": {
+    "tutorials/system-level.md": "fb8666241a84ec60d54f991b14587180d9b6efedbee580e8f473a933113ef0fc",
+    "tutorials/matlab.md": "044cc053fb4888e58e9ccae613114e97e9b695830235cbe26b9f4e3d041c0ec1"
+  },
+  "followup_record": "quickstart-results.json",
+  "followup_scope": "The tabbed Quickstart and Gaussian-input Python examples are verified in quickstart-results.json; other instruction checks remain as recorded here."
+}

@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -197,7 +197,15 @@ if isfield(SysPar.bfw{1},'srsTv')
     end
     % Remove duplicates and sort
     allSrsTvs = unique(allSrsTvs);
-    
+    % Unshifted SRS TVs store the estimate at chan_BF{RNTI} because
+    % RNTI == srsChestBufferIndex + 1. A shifted RNTI (SRS 0763 is 9..16,
+    % chest buffers still 0..7) is stored at the chest buffer the BFW PDU
+    % reads. When another SRS TV already owns that buffer (21833 RNTI 7
+    % buffer 6, then 21843 RNTI 31), the shifted TV keeps the RNTI slot.
+    nBuf = numel(chan_BF);
+    chestFilled = false(1, nBuf);
+    deferredSrs = struct('rnti', {}, 'chest0', {}, 'Hest', {}, 'startValidPrg', {}, 'nValidPrg', {});
+
     for srsTvNum = allSrsTvs
         if(srsTvNum > 21000)
             tvName = strcat(SimCtrl.genTV.tvDirName,'/TVnr_ULMIX_', num2str(srsTvNum,'%04d'), '_gNB_FAPI_s*.h5');
@@ -212,8 +220,9 @@ if isfield(SysPar.bfw{1},'srsTv')
         % Open HDF5 file once for all channel estimate reads
         fileID = H5F.open(tvName, 'H5F_ACC_RDONLY', 'H5P_DEFAULT');
         for i = 1:length(srsChestMap.rntis)
-            srsIdx = srsChestMap.rntis(i);
-            
+            rnti = double(srsChestMap.rntis(i));
+            chest0 = double(srsChestMap.chestBufIdx(i));
+
             % Read channel estimate using low-level HDF5 API
             dsetID = H5D.open(fileID, ['/' srsChestMap.hest_fields{i}]);
             SRS_IND_Hest = H5D.read(dsetID);
@@ -221,44 +230,35 @@ if isfield(SysPar.bfw{1},'srsTv')
                 SRS_IND_Hest = SRS_IND_Hest.re + 1i * SRS_IND_Hest.im;
             end
             H5D.close(dsetID);
-            
-            nPrg = size(SRS_IND_Hest,1);
-            % Populate Channel Estimate buffers based on SRS RNTI
-            chan_BF{srsIdx}(1:nPrg,:,:) = SRS_IND_Hest;
-            
-            % Get SRS valid PRG range for padding (SRS may not cover full BW)
-            startValidPrg = srsChestMap.startValidPrg(i);  % 0-based
-            nValidPrg = srsChestMap.nValidPrg(i);
-            
-            % Only perform padding if there are valid PRGs
-            if nValidPrg > 0
-                endValidPrg = startValidPrg + nValidPrg - 1;  % 0-based
-                
-                % Pad PRGs before startValidPrg by copying first valid PRG
-                if startValidPrg > 0
-                    for padPrgIdx = 1 : startValidPrg  % 1-based index
-                        chan_BF{srsIdx}(padPrgIdx,:,:) = chan_BF{srsIdx}(startValidPrg + 1,:,:);
-                    end
+
+            if rnti == chest0 + 1
+                chan_BF = writeSrsChest(chan_BF, rnti, SRS_IND_Hest, srsChestMap.startValidPrg(i), srsChestMap.nValidPrg(i));
+                if rnti >= 1 && rnti <= nBuf
+                    chestFilled(rnti) = true;
                 end
-                
-                % Pad PRGs after endValidPrg by copying last valid PRG
-                % First pad within nPrg (SRS buffer size)
-                if endValidPrg < (nPrg - 1)
-                    for padPrgIdx = (endValidPrg + 2) : nPrg  % 1-based index
-                        chan_BF{srsIdx}(padPrgIdx,:,:) = chan_BF{srsIdx}(endValidPrg + 1,:,:);
-                    end
-                end
-            end
-            
-            % Then pad if BFW buffer is larger than SRS buffer
-            if(size(chan_BF{srsIdx},1) > nPrg)
-                for padPrgIdx = (nPrg+1) : size(chan_BF{srsIdx},1)
-                    chan_BF{srsIdx}(padPrgIdx,:,:) = chan_BF{srsIdx}(nPrg,:,:);
-                end
+            else
+                deferredSrs(end + 1) = struct( ...
+                    'rnti', rnti, ...
+                    'chest0', chest0, ...
+                    'Hest', SRS_IND_Hest, ...
+                    'startValidPrg', srsChestMap.startValidPrg(i), ...
+                    'nValidPrg', srsChestMap.nValidPrg(i));
             end
         end
         H5F.close(fileID);
-    end    
+    end
+    for k = 1:numel(deferredSrs)
+        chestIdx = deferredSrs(k).chest0 + 1;
+        if chestIdx >= 1 && chestIdx <= nBuf && ~chestFilled(chestIdx)
+            srsIdx = chestIdx;
+        else
+            srsIdx = deferredSrs(k).rnti;
+        end
+        chan_BF = writeSrsChest(chan_BF, srsIdx, deferredSrs(k).Hest, deferredSrs(k).startValidPrg, deferredSrs(k).nValidPrg);
+        if srsIdx >= 1 && srsIdx <= nBuf
+            chestFilled(srsIdx) = true;
+        end
+    end
     SimCtrl.genTV.srsTv = allSrsTvs; % Store all SRS TV numbers
 end
 
@@ -619,6 +619,43 @@ function [gNB, UE] = L2Scheduler_UpdateSlotConfigBeforeTx(SimCtrl, gNB, UE)
             end
         end
     end
+return
+
+function chan_BF = writeSrsChest(chan_BF, srsIdx, SRS_IND_Hest, startValidPrg, nValidPrg)
+% Place one SRS estimate into chan_BF{srsIdx} and pad PRGs the BFW buffer does not estimate.
+nPrg = size(SRS_IND_Hest,1);
+chan_BF{srsIdx}(1:nPrg,:,:) = SRS_IND_Hest;
+
+% Get SRS valid PRG range for padding (SRS may not cover full BW)
+startValidPrg = double(startValidPrg);
+nValidPrg = double(nValidPrg);
+
+% Only perform padding if there are valid PRGs
+if nValidPrg > 0
+    endValidPrg = startValidPrg + nValidPrg - 1;  % 0-based
+
+    % Pad PRGs before startValidPrg by copying first valid PRG
+    if startValidPrg > 0
+        for padPrgIdx = 1 : startValidPrg  % 1-based index
+            chan_BF{srsIdx}(padPrgIdx,:,:) = chan_BF{srsIdx}(startValidPrg + 1,:,:);
+        end
+    end
+
+    % Pad PRGs after endValidPrg by copying last valid PRG
+    % First pad within nPrg (SRS buffer size)
+    if endValidPrg < (nPrg - 1)
+        for padPrgIdx = (endValidPrg + 2) : nPrg  % 1-based index
+            chan_BF{srsIdx}(padPrgIdx,:,:) = chan_BF{srsIdx}(endValidPrg + 1,:,:);
+        end
+    end
+end
+
+% Then pad if BFW buffer is larger than SRS buffer
+if(size(chan_BF{srsIdx},1) > nPrg)
+    for padPrgIdx = (nPrg+1) : size(chan_BF{srsIdx},1)
+        chan_BF{srsIdx}(padPrgIdx,:,:) = chan_BF{srsIdx}(nPrg,:,:);
+    end
+end
 return
 
 

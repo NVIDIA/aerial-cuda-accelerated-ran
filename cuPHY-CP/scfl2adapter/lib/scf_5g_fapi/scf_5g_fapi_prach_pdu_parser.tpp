@@ -46,12 +46,9 @@ bool PrachPduParser<V>::parse(const uint16_t           sfn,
         return true;
     }
 
-    // TODO: re-enable L1-limit validation here. The legacy path calls
-    // validate_prach_pdu_l1_limits() and sets
-    // cell_errors.error_mask |= SCF_FAPI_PRACH_L1_LIMIT_EXCEEDED on failure;
-    // wiring that into the new parser is deferred to a follow-up so the
-    // FCIS/DOP cutover lands with a minimal diff. The Group-F-L1Limit test
-    // placeholder in test_prach_pdu_parser.cpp documents the contract.
+    if (l1_admission_.enabled() && l1_admission_.admit(pdu) == Admission::Rejected) [[unlikely]] {
+        return true;
+    }
 
     // Logical carrier index, stashed by setup_cell() from the dispatcher's
     // per-message msg.cell_id. NOT pdu.phys_cell_id (which is the 3GPP PCI
@@ -82,9 +79,11 @@ bool PrachPduParser<V>::parse(const uint16_t           sfn,
         .slot_detail            = slot_detail,
         .cell_index             = static_cast<int32_t>(cell_id),
         .ru                     = view_->ru_type_for_cell(cell_id),
-        .bf_enabled             = view_->bf_enabled(),
-        .mmimo_enabled          = view_->mmimo_enabled(),
-        .fapi_to_cplane_direct  = view_->is_fapi_to_cplane_direct(),
+        .flags                  = prach::BuildContextFlags{
+            prach::BfEnabled{view_->bf_enabled()},
+            prach::MmimoEnabled{view_->mmimo_enabled()},
+            prach::FapiToCplaneDirect{view_->is_fapi_to_cplane_direct()},
+        },
     };
 
     if (!prach::populate_slot_command(ctx, pdu, view_->order_sym_prb_info(cell_id))) [[unlikely]] {

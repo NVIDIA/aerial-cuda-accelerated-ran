@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -31,20 +31,21 @@
  */
 
 #include "nv_phy_module.hpp"
-#include "nv_phy_driver_proxy.hpp"
 #include "aerial/casts/casts.hpp"     // aerial::casts::assume_cast (alignment-checked)
 #include "nv_fapi_pdu_utils.hpp"
 #include "nv_dl_aggr_tasks.hpp"
-#include "nv_bfw_debug_cleanup.hpp"
 #include "scf_5g_fapi_dl_slot_processor.hpp"
 #include "scf_5g_fapi_message_context.hpp"
 #include "scf_5g_csirs_slot_command_helpers.hpp"
-#include "nv_tx_data_h2d_helpers.hpp"
 #include "nv_pdsch_tb_merge.hpp"
 #include "scf_5g_fapi.h"
 #include "scf_5g_slot_commands_common.hpp"
 #include "cuphy_api.h"
+#include "task_instrumentation/task_instrumentation_v3.hpp"
 
+#include <gsl-lite/gsl-lite.hpp>
+
+#include <array>
 #include <cstddef>
 #include <span>
 #include <type_traits>
@@ -68,61 +69,121 @@ constexpr std::size_t kDlBfwCviMsgMinBytes =
 namespace nv
 {
 
+namespace
+{
+
+/// Pack the armed ring into a dense copy list and submit. Returns true only when CUDA was submitted.
+[[nodiscard]] bool try_submit_tb_h2d(const DlAggrTaskArg& ctx, const TxDataRingBuffer& ring)
+{
+    std::array<l1_tb_h2d_copy, MAX_CELLS_PER_SLOT> copies{};
+    const std::size_t n = ring.pack_h2d_copies(ctx.ring_idx.get(), copies);
+    if(n == 0U)
+    {
+        return false;
+    }
+
+    sfn_slot_t ss{};
+    ss.u32              = ctx.packed_slot.get();
+    const uint16_t sfn  = ss.u16.sfn;
+    const uint8_t  slot = static_cast<uint8_t>(ss.u16.slot);
+
+    const int st = PHYDriverProxy::getInstance().l1_submit_tb_h2d(
+        sfn, slot, std::span<const l1_tb_h2d_copy>{copies.data(), n});
+    if(st != static_cast<int>(CUPHY_STATUS_SUCCESS))
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                   "process_aggr_pdsch: l1_submit_tb_h2d failed slot=0x{:08X} ring_idx={} st={} - "
+                   "skipping TB merge",
+                   ctx.packed_slot, ctx.ring_idx, st);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 // ---------------------------------------------------------------------------
 // DL channel aggregation handlers
 // ---------------------------------------------------------------------------
 
-void PHY_module::process_aggr_pdsch_channel(const DlAggrTaskArg& ctx)
+void PHY_module::process_aggr_pdsch_channel(const DlAggrTaskArg& ctx, TaskInstrumentation& ti)
 {
-    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx];
+    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx.get()];
     NVLOGD_FMT(TAG, "process_aggr_pdsch: slot=0x{:08X} ring_idx={} dl_tti_msgs={} "
                     "split_phase={}",
-               ctx.slot_u32,
+               ctx.packed_slot,
                ctx.ring_idx,
                slot_store.dl_tti_count(),
-               ctx.staged_tb_ptrs != nullptr);
+               !ctx.staged_tb_ptrs.empty());
     const phy_mac_msg_desc* msgs = slot_store.dl_tti_messages();
     const uint16_t          n    = slot_store.dl_tti_count();
     if(msgs == nullptr && n > 0u) [[unlikely]]
     {
-        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "process_aggr_pdsch: slot=0x{:08X} ring_idx={} msgs=nullptr but n={} - skipping", ctx.slot_u32, ctx.ring_idx, n);
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "process_aggr_pdsch: slot=0x{:08X} ring_idx={} msgs=nullptr but n={} - skipping", ctx.packed_slot, ctx.ring_idx, n);
         return;
     }
+    const bool tb_on_gpu =
+        PHYDriverProxy::getInstance().l1_pdsch_tb_source() == PdschTbSource::L2StagedGpuData;
+    const auto submit_tb_h2d = [&]() -> bool {
+        // Host cost of packing + l1_submit_tb_h2d (setCtx / cuMemcpyBatchAsync / event
+        // record). DMA duration is pdsch_h2d_copy_duration on DRV.MAP_DL, not this marker.
+        ti.add("TB H2D Launch");
+        const bool ok = try_submit_tb_h2d(ctx, tx_data_ring_);
+        ti.add("PDSCH FAPI");
+        return ok;
+    };
+    // L2StagedGpuData: TBs are already on device (host/len empty in the ring).
+    // Merge GPU pointers without l1_submit_tb_h2d.
+    bool merge_tb = tb_on_gpu;
     if(n != 0u) [[likely]]
     {
+        scf_5g_fapi::PhyModuleView::LimitErrors limit_errors{};
         scf_5g_fapi::PhyModuleView module_view{*this, detail::query_l1_mmimo_enabled(),
-                                               detail::query_l1_srs_enabled(), ctx.slot_cmd_idx};
+                                               detail::query_l1_srs_enabled(), ctx.slot_cmd_idx.get(), limit_errors};
         auto*                      grp_cmd = module_view.group_command();
         if(!grp_cmd || !grp_cmd->pdsch) { return; }
 
+        // DriverH2D: submit after the two cheap checks so a missing message
+        // array or PDSCH group command cannot leave DMA in flight against a
+        // lane that may never wait. Still above the slot processor so copy
+        // overlaps FAPI walk.
+        if(!tb_on_gpu)
+        {
+            merge_tb = submit_tb_h2d();
+        }
+
         scf_5g_fapi::DLSlotProcessor<scf_5g_fapi::PhyModuleView> processor{module_view};
-        if(auto const result = processor.process<DL_TTI_PDU_TYPE_PDSCH>(std::span{msgs, n});
+        if(auto const result = processor.process<DL_TTI_PDU_TYPE_PDSCH>(
+               std::span{msgs, n},
+               slot_store.dl_tti_pdu_counts_span(),
+               &l1_admission_[ctx.ring_idx.get()]);
            !result.has_value())
         {
             const auto& err = result.error();
-            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "process_aggr_pdsch: slot=0x{:08X} DLSlotProcessor failed code={} sfn={} slot={}", ctx.slot_u32, scf_5g_fapi::to_string(err.code), err.sfn, err.slot);
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "process_aggr_pdsch: slot=0x{:08X} DLSlotProcessor failed code={} sfn={} slot={}", ctx.packed_slot, scf_5g_fapi::to_string(err.code), err.sfn, err.slot);
         }
     }
-    // Split-phase TX_DATA H2D: staged_tb_ptrs is non-null only when
-    // launch_tx_data_h2d (Phase 2) succeeded and all per-cell GPU TB pointers
-    // were frozen into the task arg at EOM.  On mismatch/failure paths both
-    // staged_tb_ptrs and staged_tx_msg_bufs are nullptr, skipping this block
-    // entirely and leaving pTbInput null so cuPHY skips PDSCH for this slot.
-    if(ctx.staged_tb_ptrs != nullptr)
+    else if(!tb_on_gpu)
     {
-        auto& slot_cmd_entry = slot_command_array[ctx.slot_cmd_idx];
+        merge_tb = submit_tb_h2d();
+    }
+    // DriverH2D: merge only after a successful submit. L2StagedGpuData: merge
+    // staged GPU_DATA pointers with no H2D. Empty ring or submit failure leaves
+    // pTbInput null so PDSCH has no TB pointer.
+    if(merge_tb && !ctx.staged_tb_ptrs.empty())
+    {
+        auto& slot_cmd_entry = slot_command_array[ctx.slot_cmd_idx.get()];
         auto* pdsch          = slot_cmd_entry.cell_groups.get_pdsch_params();
         if(pdsch != nullptr) [[likely]]
         {
-            const auto gpu_span = std::span<uint8_t* const>{ctx.staged_tb_ptrs, ctx.n_staged_tb_ptrs};
-            const auto msg_span = (ctx.staged_tx_msg_bufs != nullptr) ? std::span<const void* const>{ctx.staged_tx_msg_bufs, ctx.n_staged_tb_ptrs} : std::span<const void* const>{};
             const auto stats    = nv::pdsch_merge::merge_and_patch(
-                slot_store, gpu_span, msg_span, *pdsch, ctx.slot_u32);
+                slot_store, ctx.staged_tb_ptrs, ctx.staged_tx_msg_bufs, *pdsch, ctx.packed_slot.get(),
+                l1_admission_[ctx.ring_idx.get()].pdsch_quotas());
             NVLOGD_FMT(TAG,
                        "process_aggr_pdsch: split-phase merge slot=0x{:08X} "
                        "ue_tb_assigned={} tb_offsets_applied={} overflow={} "
                        "bufferType=GPU",
-                       ctx.slot_u32,
+                       ctx.packed_slot,
                        stats.ue_tb_assigned,
                        stats.tb_offsets_applied,
                        stats.overflow_count);
@@ -130,17 +191,26 @@ void PHY_module::process_aggr_pdsch_channel(const DlAggrTaskArg& ctx)
     }
 }
 
-void PHY_module::process_aggr_csirs_channel(const DlAggrTaskArg& ctx)
+void PHY_module::process_aggr_csirs_channel(const DlAggrTaskArg& ctx, [[maybe_unused]] TaskInstrumentation& ti)
 {
-    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx];
+    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx.get()];
     const uint16_t n_dl_tti = slot_store.dl_tti_count();
 
     NVLOGD_FMT(TAG, "process_aggr_csirs: slot=0x{:08X} ring_idx={} dl_tti_msgs={}",
-               ctx.slot_u32, ctx.ring_idx, n_dl_tti);
+               ctx.packed_slot.get(), ctx.ring_idx.get(), n_dl_tti);
+
+    // A DL_TTI message builds a PDSCH cell when it carries PDSCH; under L1-limit
+    // admission, only when it has a PDSCH quota.
+    auto&                           l1           = l1_admission_[ctx.ring_idx.get()];
+    const std::span<const uint16_t> pdsch_quotas = l1.pdsch_quotas();
+    const auto builds_pdsch_cell = [&slot_store, &l1, pdsch_quotas](const uint16_t j) {
+        return l1.enabled() ? (pdsch_merge::pdsch_quota_at(pdsch_quotas, j) != 0u)
+                            : slot_store.dl_tti_has_pdsch_pdu(j);
+    };
 
     // Precompute PDSCH dynamic-info ordinals from DL_TTI storage order.
-    // pdsch_ordinal[i] = number of PDSCH-carrying DL_TTI messages at
-    // indices 0..i-1, which is the dyn_idx into cell_dyn_info[] for
+    // pdsch_ordinal[i] = number of DL_TTI messages at indices 0..i-1 that
+    // build a PDSCH cell, which is the dyn_idx into cell_dyn_info[] for
     // cell i when it has PDSCH.
     std::array<uint32_t, MAX_CELLS_PER_SLOT> pdsch_ordinal{};
     uint32_t pdsch_cell_count = 0;
@@ -148,7 +218,7 @@ void PHY_module::process_aggr_csirs_channel(const DlAggrTaskArg& ctx)
     {
         pdsch_ordinal[j] = std::exchange(
             pdsch_cell_count,
-            pdsch_cell_count + (slot_store.dl_tti_has_pdsch_pdu(j) ? 1u : 0u));
+            pdsch_cell_count + (builds_pdsch_cell(j) ? 1u : 0u));
     }
 
     const bool mmimo_enabled = detail::query_l1_mmimo_enabled();
@@ -160,8 +230,8 @@ void PHY_module::process_aggr_csirs_channel(const DlAggrTaskArg& ctx)
         [&slot_store](uint16_t i, const scf_fapi_dl_tti_req_t&) {
             return slot_store.dl_tti_pdu_counts(i).by_type[DL_TTI_NPDUS_IDX_CSI_RS] > 0;
         },
-        ctx.slot_u32, ctx.ring_idx,
-        [&slot_store, &pdsch_ordinal, mmimo_enabled, &ctx, this]
+        ctx.packed_slot.get(), ctx.ring_idx.get(),
+        [&slot_store, &pdsch_ordinal, &builds_pdsch_cell, &l1, mmimo_enabled, &ctx, this]
         (uint16_t i, const phy_mac_msg_desc& msg, const scf_fapi_dl_tti_req_t& req) {
             NVLOGD_FMT(TAG, "  csirs[{}]: cell_id={} num_pdus={} num_csirs_pdus={}",
                        i, msg.cell_id, req.num_pdus,
@@ -169,12 +239,12 @@ void PHY_module::process_aggr_csirs_channel(const DlAggrTaskArg& ctx)
 
             const int32_t carrier_id   = PHY_instances()[msg.cell_id].get().get_carrier_id();
             const uint16_t phy_cell_id = PHY_instances()[msg.cell_id].get().get_phy_cell_id();
-            const bool has_pdsch       = slot_store.dl_tti_has_pdsch_pdu(i);
+            const bool has_pdsch       = builds_pdsch_cell(i);
             const uint32_t dyn_idx     = pdsch_ordinal[i];
             bool captured_csirs_offset = false;
             uint32_t csirs_offset      = 0;
 
-            auto& slot_cmd_entry = slot_command_array[ctx.slot_cmd_idx];
+            auto& slot_cmd_entry = slot_command_array[ctx.slot_cmd_idx.get()];
             auto& cell_grp_cmd   = slot_cmd_entry.cell_groups;
 
             if (carrier_id < 0 ||
@@ -183,7 +253,7 @@ void PHY_module::process_aggr_csirs_channel(const DlAggrTaskArg& ctx)
                            "process_aggr_csirs: carrier_id={} out of range (cells.size={}) "
                            "cell_id={} slot=0x{:08X} - skipping DL_TTI msg",
                            carrier_id, slot_cmd_entry.cells.size(),
-                           msg.cell_id, ctx.slot_u32);
+                           msg.cell_id, ctx.packed_slot.get());
                 return;
             }
             auto& cell_cmd       = slot_cmd_entry.cells[carrier_id];
@@ -191,17 +261,28 @@ void PHY_module::process_aggr_csirs_channel(const DlAggrTaskArg& ctx)
 
             cell_cmd.cell = phy_cell_id;
 
+            // A CSI-RS PDU over its L1 limit is dropped before it is applied.
+            auto csirs_admission = l1.admission<scf_5g_fapi::CsirsL1Limit>(PhyCellId{msg.cell_id}, i);
+            // CSI-RS cells registered before this message; a message whose
+            // CSI-RS PDUs are all dropped registers none.
+            const uint32_t csirs_cells_before =
+                cell_grp_cmd.csirs ? static_cast<uint32_t>(cell_grp_cmd.csirs->nCells) : 0U;
+
             for_each_pdu<TAG>(msg.cell_id,
                 aerial::casts::assume_cast<const scf_fapi_generic_pdu_info_t>(req.payload),
                 req.num_pdus,
                 [&cell_grp_cmd, &cell_cmd, &slotinfo,
-                 &captured_csirs_offset, &csirs_offset,
+                 &captured_csirs_offset, &csirs_offset, &csirs_admission,
                  carrier_id, has_pdsch, mmimo_enabled, dyn_idx,
                  &msg, this]
                 (uint16_t p, const scf_fapi_generic_pdu_info_t& pdu) {
                     if (pdu.pdu_type == DL_TTI_PDU_TYPE_CSI_RS) {
                         const auto& csi_pdu =
                             *aerial::casts::assume_cast<const scf_fapi_csi_rsi_pdu_t>(pdu.pdu_config);
+                        if (csirs_admission.enabled()
+                            && csirs_admission.admit(csi_pdu) == scf_5g_fapi::Admission::Rejected) [[unlikely]] {
+                            return;
+                        }
                         NVLOGD_FMT(TAG,
                                    "    csirs pdu[{}]: applying slot_cmd cell_id={} carrier_id={} has_pdsch={} "
                                    "csirs_offset={} captured={} mmimo={} pdsch_dyn_idx={}",
@@ -219,8 +300,8 @@ void PHY_module::process_aggr_csirs_channel(const DlAggrTaskArg& ctx)
             // TEMPORARY(csirs-fh-aggr-path): begin -- populate FH params for CSI-RS cell
             {
                 slot_command_api::csirs_params* csirs = cell_grp_cmd.csirs.get();
-                const uint32_t nCsirs = csirs
-                    ? csirs->cellInfo[csirs->nCells > 0 ? csirs->nCells - 1 : 0].nRrcParams
+                const uint32_t nCsirs = (csirs && csirs->nCells > csirs_cells_before)
+                    ? csirs->cellInfo[csirs->nCells - 1].nRrcParams
                     : 0;
                 if (has_pdsch || nCsirs > 0)
                 {
@@ -241,45 +322,50 @@ void PHY_module::process_aggr_csirs_channel(const DlAggrTaskArg& ctx)
 void PHY_module::process_aggr_pdcch_dl_tti(const DlAggrTaskArg& ctx,
                                            const phy_mac_msg_desc* msgs, uint16_t n)
 {
+    scf_5g_fapi::PhyModuleView::LimitErrors limit_errors{};
     scf_5g_fapi::PhyModuleView module_view{*this, detail::query_l1_mmimo_enabled(),
-                                           detail::query_l1_srs_enabled(), ctx.slot_cmd_idx};
+                                           detail::query_l1_srs_enabled(), ctx.slot_cmd_idx.get(), limit_errors};
     auto* grp_cmd = module_view.group_command();
     if (grp_cmd == nullptr
         || grp_cmd->channel_idx[slot_command_api::channel_type::PDCCH_DL]
             == slot_command_api::channel_type::NONE) {
         NVLOGD_FMT(TAG,
                    "process_aggr_pdcch: slot=0x{:08X} no DL PDCCH common registration; skipping DL_TTI PDCCH aggregation",
-                   ctx.slot_u32);
+                   ctx.packed_slot.get());
         return;
     }
 
     scf_5g_fapi::DLSlotProcessor<scf_5g_fapi::PhyModuleView> processor{module_view};
-    auto const result = processor.process<DL_TTI_PDU_TYPE_PDCCH>(std::span{msgs, n});
+    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx.get()];
+    auto const result = processor.process<DL_TTI_PDU_TYPE_PDCCH>(
+        std::span{msgs, n},
+        slot_store.dl_tti_pdu_counts_span(),
+        &l1_admission_[ctx.ring_idx.get()]);
     if (!result.has_value())
     {
         const auto& err = result.error();
         NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                    "process_aggr_pdcch: slot=0x{:08X} DLSlotProcessor failed code={} sfn={} slot={}",
-                   ctx.slot_u32,
+                   ctx.packed_slot,
                    scf_5g_fapi::to_string(err.code),
                    err.sfn,
                    err.slot);
     }
 }
 
-void PHY_module::process_aggr_pdcch_channel(const DlAggrTaskArg& ctx)
+void PHY_module::process_aggr_pdcch_channel(const DlAggrTaskArg& ctx, [[maybe_unused]] TaskInstrumentation& ti)
 {
-    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx];
+    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx.get()];
 
     NVLOGD_FMT(TAG, "process_aggr_pdcch: slot=0x{:08X} ring_idx={} dl_tti_msgs={} ul_dci_msgs={}",
-               ctx.slot_u32, ctx.ring_idx, slot_store.dl_tti_count(), slot_store.ul_dci_count());
+               ctx.packed_slot.get(), ctx.ring_idx.get(), slot_store.dl_tti_count(), slot_store.ul_dci_count());
 
     const phy_mac_msg_desc* msgs = slot_store.dl_tti_messages();
     const uint16_t          n    = slot_store.dl_tti_count();
     if (msgs == nullptr && n > 0u) [[unlikely]] {
         NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                    "process_aggr_pdcch: slot=0x{:08X} ring_idx={} dl_tti msgs=nullptr but n={} - skipping DL PDCCH",
-                   ctx.slot_u32, ctx.ring_idx, n);
+                   ctx.packed_slot.get(), ctx.ring_idx.get(), n);
     }
     else if (n != 0u) [[likely]] {
         process_aggr_pdcch_dl_tti(ctx, msgs, n);
@@ -290,7 +376,7 @@ void PHY_module::process_aggr_pdcch_channel(const DlAggrTaskArg& ctx)
     const uint16_t          ul_n    = slot_store.ul_dci_count();
     if(ul_msgs == nullptr && ul_n > 0)
     {
-        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "process_aggr_pdcch: slot=0x{:08X} ring_idx={} ul_dci msgs=nullptr but n={} - skipping loop", ctx.slot_u32, ctx.ring_idx, ul_n);
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "process_aggr_pdcch: slot=0x{:08X} ring_idx={} ul_dci msgs=nullptr but n={} - skipping loop", ctx.packed_slot, ctx.ring_idx, ul_n);
         return;
     }
     if(ul_n == 0u)
@@ -298,15 +384,27 @@ void PHY_module::process_aggr_pdcch_channel(const DlAggrTaskArg& ctx)
         return;
     }
 
+    // Past the two returns above, a UL_DCI.req is present for this slot. Record
+    // it: the slot-level error paths name a FAPI message, and this is the only
+    // place that knows. The meaning matches has_ul_dci in enqueue_channel_tasks
+    // — the request is present, not that it produced any DCI — so the reported
+    // message id agrees with what was registered.
+    auto* const pdcch = slot_command_array[ctx.slot_cmd_idx.get()].cell_groups.get_pdcch_params();
+    gsl_Expects(pdcch != nullptr);   // pdcch_group_params is eagerly allocated in the
+                                     // cell_groups constructor, so this getter never
+                                     // returns null; enforce it rather than trust it.
+    pdcch->had_ul_dci = true;
+
+    scf_5g_fapi::PhyModuleView::LimitErrors limit_errors{};
     scf_5g_fapi::PhyModuleView module_view{*this, detail::query_l1_mmimo_enabled(),
-                                           detail::query_l1_srs_enabled(), ctx.slot_cmd_idx};
+                                           detail::query_l1_srs_enabled(), ctx.slot_cmd_idx.get(), limit_errors};
     scf_5g_fapi::PdcchPduParser<scf_5g_fapi::PhyModuleView> parser{module_view};
 
     for(uint16_t i = 0; i < ul_n; ++i)
     {
         if(ul_msgs[i].msg_buf == nullptr)
         {
-            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "process_aggr_pdcch: slot=0x{:08X} ring_idx={} ul_dci[{}].msg_buf=nullptr - skipping", ctx.slot_u32, ctx.ring_idx, i);
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "process_aggr_pdcch: slot=0x{:08X} ring_idx={} ul_dci[{}].msg_buf=nullptr - skipping", ctx.packed_slot, ctx.ring_idx, i);
             continue;
         }
         constexpr std::size_t k_min_ul_dci_msg_len =
@@ -318,7 +416,7 @@ void PHY_module::process_aggr_pdcch_channel(const DlAggrTaskArg& ctx)
         {
             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                        "process_aggr_pdcch: slot=0x{:08X} ring_idx={} ul_dci[{}].msg_len={} too small (need {}) - skipping",
-                       ctx.slot_u32, ctx.ring_idx, i, ul_msgs[i].msg_len, k_min_ul_dci_msg_len);
+                       ctx.packed_slot.get(), ctx.ring_idx.get(), i, ul_msgs[i].msg_len, k_min_ul_dci_msg_len);
             continue;
         }
         const std::size_t msg_len = static_cast<std::size_t>(ul_msgs[i].msg_len);
@@ -335,6 +433,10 @@ void PHY_module::process_aggr_pdcch_channel(const DlAggrTaskArg& ctx)
             // UL_DCI message does not register a dangling carrier on the parser.
             continue;
         }
+
+        // A UL_DCI PDU over its L1 limit is dropped whole, before it is parsed.
+        auto ul_dci_admission = l1_admission_[ctx.ring_idx.get()].admission<scf_5g_fapi::PdcchUlDciL1Limit>(
+            PhyCellId{ul_msgs[i].cell_id}, i);
 
         // UL_DCI path: testMode is always 0; bridge flag derived from the
         // view's mode (legacy enables, direct disables).
@@ -353,7 +455,7 @@ void PHY_module::process_aggr_pdcch_channel(const DlAggrTaskArg& ctx)
             {
                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                            "process_aggr_pdcch: slot=0x{:08X} ring_idx={} ul_dci[{}] pdu[{}] header exceeds payload - stopping",
-                           ctx.slot_u32, ctx.ring_idx, i, pdu_idx);
+                           ctx.packed_slot.get(), ctx.ring_idx.get(), i, pdu_idx);
                 break;
             }
             const auto* pdu_info = aerial::casts::assume_cast<const scf_fapi_generic_pdu_info_t>(cursor);
@@ -368,7 +470,7 @@ void PHY_module::process_aggr_pdcch_channel(const DlAggrTaskArg& ctx)
             {
                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                            "process_aggr_pdcch: slot=0x{:08X} ring_idx={} ul_dci[{}] pdu[{}] invalid pdu_size={} (need >= {}) - stopping",
-                           ctx.slot_u32, ctx.ring_idx, i, pdu_idx, pdu_info->pdu_size, k_min_pdcch_pdu_size);
+                           ctx.packed_slot.get(), ctx.ring_idx.get(), i, pdu_idx, pdu_info->pdu_size, k_min_pdcch_pdu_size);
                 break;
             }
             if(pdu_info->pdu_type != k_ul_dci_pdu_type_pdcch)
@@ -377,56 +479,69 @@ void PHY_module::process_aggr_pdcch_channel(const DlAggrTaskArg& ctx)
                 // walking — we cannot trust pdu_size from a wrong-typed header.
                 NVLOGW_FMT(TAG,
                            "process_aggr_pdcch: slot=0x{:08X} ring_idx={} ul_dci[{}] pdu[{}] unexpected pdu_type={} - stopping",
-                           ctx.slot_u32, ctx.ring_idx, i, pdu_idx, pdu_info->pdu_type);
+                           ctx.packed_slot.get(), ctx.ring_idx.get(), i, pdu_idx, pdu_info->pdu_type);
                 break;
             }
 
             const auto* pdcch = aerial::casts::assume_cast<const scf_fapi_pdcch_pdu_t>(pdu_info->pdu_config);
-            if(!parser.parse(req->sfn, req->slot, *pdcch))
+            // The PDU's bytes after its generic header, all within the payload (checked above).
+            const std::size_t pdcch_bytes =
+                static_cast<std::size_t>(pdu_info->pdu_size) - sizeof(scf_fapi_generic_pdu_info_t);
+            if(ul_dci_admission.enabled()
+               && ul_dci_admission.admit(*pdcch, pdcch_bytes) == scf_5g_fapi::Admission::Rejected) [[unlikely]]
+            {
+                cursor += pdu_info->pdu_size;
+                continue;
+            }
+            if(!parser.parse(req->sfn, req->slot, *pdcch, pdcch_bytes))
             {
                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                            "process_aggr_pdcch: slot=0x{:08X} ring_idx={} ul_dci[{}] pdu[{}] PDCCH parser failed",
-                           ctx.slot_u32, ctx.ring_idx, i, pdu_idx);
+                           ctx.packed_slot.get(), ctx.ring_idx.get(), i, pdu_idx);
             }
             cursor += pdu_info->pdu_size;
         }
     }
 }
 
-void PHY_module::process_aggr_ssb_channel(const DlAggrTaskArg& ctx)
+void PHY_module::process_aggr_ssb_channel(const DlAggrTaskArg& ctx, [[maybe_unused]] TaskInstrumentation& ti)
 {
-    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx];
+    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx.get()];
     const auto* msgs = slot_store.dl_tti_messages();
     const auto  n    = slot_store.dl_tti_count();
 
     NVLOGD_FMT(TAG, "process_aggr_ssb: slot=0x{:08X} ring_idx={} dl_tti_msgs={}",
-               ctx.slot_u32, ctx.ring_idx, n);
+               ctx.packed_slot.get(), ctx.ring_idx.get(), n);
 
     if(msgs == nullptr && n > 0u) [[unlikely]]
     {
         NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                    "process_aggr_ssb: slot=0x{:08X} ring_idx={} msgs=nullptr but n={} - skipping",
-                   ctx.slot_u32, ctx.ring_idx, n);
+                   ctx.packed_slot.get(), ctx.ring_idx.get(), n);
         return;
     }
 
     if(n != 0u) [[likely]]
     {
+        scf_5g_fapi::PhyModuleView::LimitErrors limit_errors{};
         scf_5g_fapi::PhyModuleView module_view{*this, detail::query_l1_mmimo_enabled(),
-                                               detail::query_l1_srs_enabled(), ctx.slot_cmd_idx};
+                                               detail::query_l1_srs_enabled(), ctx.slot_cmd_idx.get(), limit_errors};
         auto* grp_cmd = module_view.group_command();
         if(!grp_cmd) { return; }
 
         scf_5g_fapi::DLSlotProcessor<scf_5g_fapi::PhyModuleView> processor{module_view};
         // On partial-PDU failure pbch_group_params may already carry accepted entries;
         // the slot is still submitted downstream — mirrors process_aggr_pdsch_channel.
-        if(auto const result = processor.process<DL_TTI_PDU_TYPE_SSB>(std::span{msgs, n});
+        if(auto const result = processor.process<DL_TTI_PDU_TYPE_SSB>(
+               std::span{msgs, n},
+               slot_store.dl_tti_pdu_counts_span(),
+               &l1_admission_[ctx.ring_idx.get()]);
            !result.has_value())
         {
             const auto& err = result.error();
             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                        "process_aggr_ssb: slot=0x{:08X} DLSlotProcessor failed code={} sfn={} slot={}",
-                       ctx.slot_u32,
+                       ctx.packed_slot,
                        scf_5g_fapi::to_string(err.code),
                        err.sfn,
                        err.slot);
@@ -434,15 +549,15 @@ void PHY_module::process_aggr_ssb_channel(const DlAggrTaskArg& ctx)
     }
 }
 
-void PHY_module::process_aggr_dlbfw_channel(const DlAggrTaskArg& ctx)
+void PHY_module::process_aggr_dlbfw_channel(const DlAggrTaskArg& ctx, [[maybe_unused]] TaskInstrumentation& ti)
 {
-    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx];
+    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx.get()];
 
-    auto& slot_cmd_entry = slot_command_array[ctx.slot_cmd_idx];
+    auto& slot_cmd_entry = slot_command_array[ctx.slot_cmd_idx.get()];
     auto* grp_cmd        = &slot_cmd_entry.cell_groups;
 
     dispatch_dl_bfw_messages(
-        slot_store, phy_refs_.size(), [this, &slot_cmd_entry, grp_cmd, slot_u32 = ctx.slot_u32](const int cell_id, const phy_mac_msg_desc& msg) {
+        slot_store, phy_refs_.size(), [this, &slot_cmd_entry, grp_cmd, slot_u32 = ctx.packed_slot.get()](const int cell_id, const phy_mac_msg_desc& msg) {
             if(msg.msg_buf == nullptr)
             {
                 NVLOGW_FMT(TAG, "process_aggr_dlbfw: msg_buf=nullptr cell_id={} slot=0x{:08X}", cell_id, slot_u32);
@@ -483,13 +598,28 @@ void PHY_module::process_aggr_dlbfw_channel(const DlAggrTaskArg& ctx)
 
             slot_command_api::slot_indication slot_ind{req->sfn, req->slot, /*tick=*/0};
 
-            auto* const bfw_info = acquire_free_bfw_coeff_buff(
-                static_cast<uint32_t>(cell_id),
-                req->slot % MAX_BFW_COFF_STORE_INDEX);
-
             const std::size_t available_bytes =
                 static_cast<std::size_t>(msg.msg_len) - kDlBfwCviMsgMinBytes;
-            const uint8_t* data       = aerial::casts::assume_cast<const uint8_t>(req->config_pdu);
+            const uint8_t* data = aerial::casts::assume_cast<const uint8_t>(req->config_pdu);
+
+            auto* const bfw_info = acquire_free_bfw_coeff_buff(
+                BfwCoeffBuffKey{
+                    .cell_index = static_cast<uint32_t>(cell_id),
+                    .slot_store_index = static_cast<uint8_t>(req->slot % MAX_BFW_COFF_STORE_INDEX),
+                },
+                BfwCoeffReclaimPolicy::Force);
+            if (bfw_info == nullptr)
+            {
+                const uint32_t n_present =
+                    count_present_bfw_group_pdus(data, available_bytes, req->npdus);
+                NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                           "process_aggr_dlbfw: refusing to overwrite live direct-C-plane BFW buffer "
+                           "cell_id={} sfn={} slot={} npdus={} present={}",
+                           cell_id, req->sfn, req->slot, req->npdus, n_present);
+                phy_refs_[cell_id].get().send_bfw_error_indications(
+                    req->msg_hdr.type_id, req->sfn, req->slot, n_present);
+                return;
+            }
             std::size_t    offset     = 0;
             uint32_t       droppedPdu = 0;
 
@@ -545,20 +675,9 @@ void PHY_module::process_aggr_dlbfw_channel(const DlAggrTaskArg& ctx)
                 phy_refs_[cell_id].get().send_bfw_error_indications(
                     req->msg_hdr.type_id, req->sfn, req->slot, droppedPdu);
             }
-
-            const bool bfw_coeff_header_freed = detail::debug_free_busy_bfw_coeff_header(bfw_info);
-            if (!bfw_coeff_header_freed)
-            {
-                NVLOGW_FMT(TAG,
-                           "process_aggr_dlbfw: BFW coeff debug cleanup skipped for cell_id={} sfn={} slot={}; "
-                           "header was null or not BUSY",
-                           cell_id,
-                           req->sfn,
-                           req->slot);
-            }
         },
-        ctx.slot_u32,
-        ctx.ring_idx);
+        ctx.packed_slot.get(),
+        ctx.ring_idx.get());
 }
 
 } // namespace nv

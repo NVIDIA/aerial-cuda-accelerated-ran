@@ -1,0 +1,117 @@
+{
+  "schema": "lls.architecture-exception-inventory.v1",
+  "generated_date": "2026-08-25",
+  "policy": {
+    "direct_writers": "Numerical packages may queue DeferredArtifactRequest values but may not import HDF5 or artifact writers.",
+    "host_numerical": "Fast/performance forbids host numerical compatibility; exact compatibility requires a named registry entry.",
+    "production_imports": "Production code must not import retired donor namespaces; artifact serialization belongs to aerial_lls.artifacts."
+  },
+  "direct_writer_exceptions": [
+    {
+      "path": "src/aerial_lls/bfw/dependencies.py",
+      "category": "dependency_input",
+      "owner": "BFW",
+      "reason": "Loads accepted SRS/ULMIX dependency artifacts as authored inputs.",
+      "evidence": "tests/integration/bfw/test_bfw_dependency_estimates.py",
+      "retirement_condition": "Replace only when BFW dependency exchange uses an equally versioned typed snapshot."
+    },
+    {
+      "path": "src/aerial_lls/sim/runsim/schedule_support.py",
+      "category": "dependency_input",
+      "owner": "RUNSIM/SRS",
+      "reason": "Loads an accepted SRS estimate dependency; it does not emit numerical artifacts.",
+      "evidence": "tests/integration/sim/test_runsim.py",
+      "retirement_condition": "Replace after the typed SRS estimate store covers external dependency replay."
+    }
+  ],
+  "host_numerical_exceptions": [
+    {
+      "name": "reference-flat-channel-reduction",
+      "paths": [
+        "src/aerial_lls/channel/propagation.py"
+      ],
+      "modes": [
+        "gentv",
+        "compliance",
+        "exact"
+      ],
+      "owner": "radio-link",
+      "reason": "The reference-compatibility profile retains the frozen NumPy accumulation order for exact flat-channel artifacts.",
+      "evidence": "docs/lls_vs_lls_fast_full_levels_3_2_1_2026-08-25.md",
+      "retirement_condition": "Remove after a device reduction matches accepted exact artifacts and RNG/state traces."
+    },
+    {
+      "name": "reference-runsim-ofdm-fronthaul",
+      "paths": [
+        "src/aerial_lls/sim/runsim/uplink_receiver.py"
+      ],
+      "modes": [
+        "gentv",
+        "compliance",
+        "exact"
+      ],
+      "owner": "RUNSIM PHY-RU/fronthaul",
+      "reason": "The reference-compatibility profile preserves NumPy FFT and O-RAN fixed-point/BFP bit layout; fast performance selects the tensor paths.",
+      "evidence": "tests/integration/sim/test_runsim.py",
+      "retirement_condition": "Remove after tensor-native FFT and compression reproduce the frozen reference bytes for all accepted split profiles."
+    },
+    {
+      "name": "reference-prach-rate-conversion",
+      "paths": [
+        "src/aerial_lls/prach/convertPreamble.py"
+      ],
+      "modes": [
+        "gentv",
+        "compliance",
+        "exact"
+      ],
+      "owner": "PRACH",
+      "reason": "Non-native-rate PRACH reference conversion retains its accepted NumPy FFT path; the native-rate CUDA path remains device resident.",
+      "evidence": "tests/integration/prach/test_prach_conversion_layouts.py",
+      "retirement_condition": "Remove after the non-native-rate Torch implementation matches all accepted PRACH artifacts."
+    },
+    {
+      "name": "reference-control-channel-decode",
+      "paths": [
+        "src/aerial_lls/pdcch/detector.py",
+        "src/aerial_lls/ssb/detector.py"
+      ],
+      "modes": [
+        "gentv",
+        "compliance",
+        "exact"
+      ],
+      "owner": "PDCCH/SSB UE high-PHY",
+      "reason": "CA-SCL DCI and BCH reference decoding retain a host input adapter while resource extraction and correlation remain tensor native.",
+      "evidence": "tests/integration/sim/test_runsim.py",
+      "retirement_condition": "Remove after one device-native Polar/BCH decoder satisfies exact payload, mask, and diagnostic parity."
+    },
+    {
+      "name": "receiver-final-decision-scalar",
+      "paths": [
+        "src/aerial_lls/fec/ldpc/decoder.py",
+        "src/aerial_lls/sim/runsim/uplink_receiver.py",
+        "src/aerial_lls/ssb/detector.py"
+      ],
+      "modes": [
+        "gentv",
+        "compliance",
+        "performance",
+        "exact"
+      ],
+      "owner": "receiving high-PHY",
+      "reason": "A bounded scalar synchronization publishes final syndrome, detection, and HARQ decisions; it does not transfer intermediate numerical arrays.",
+      "evidence": "tests/integration/sim/test_phase3_runtime.py",
+      "retirement_condition": "Remove individual paths when device-side loop control and indication publication no longer require host branching."
+    }
+  ],
+  "graph_eager_only_policy": {
+    "owner": "runtime",
+    "reason": "Capabilities are registered per full ExecutionSignature and unproven graph selection fails closed.",
+    "evidence": [
+      "tests/integration/sim/test_phase3_runtime.py",
+      "tests/integration/runtime/test_runtime_contracts.py"
+    ],
+    "retirement_condition": "A signature becomes graph-capable only after retained eager/graph state, RNG, and output equivalence evidence."
+  }
+}

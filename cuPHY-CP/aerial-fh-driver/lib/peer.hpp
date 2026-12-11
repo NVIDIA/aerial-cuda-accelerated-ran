@@ -233,7 +233,7 @@ public:
      * @param[in] eAxC_list_srs SRS eAxC ID list
      * @param[in] eAxC_list_dl Downlink eAxC ID list
      */
-    Peer(Nic* nic, PeerInfo const* info,std::vector<uint16_t>& eAxC_list_ul,std::vector<uint16_t>& eAxC_list_srs,std::vector<uint16_t>& eAxC_list_dl);
+    Peer(Nic* nic, PeerInfo const* info, std::vector<uint16_t>& eAxC_list_ul, std::vector<uint16_t>& eAxC_list_srs, const std::vector<uint16_t>& eAxC_list_ulpia, std::vector<uint16_t>& eAxC_list_dl);
 
     /**
      * Destructor - cleanup peer resources
@@ -281,6 +281,12 @@ public:
      * @return Pointer to SRS RXQ
      */
     Rxq*            get_rxq_srs();
+
+    /**
+     * Get RX queue for ULPI-A equalized U-plane traffic
+     * @return Pointer to ULPI-A RXQ; callers must check it
+     */
+    [[nodiscard]] Rxq*            get_rxq_ulpia();
 
     /**
      * Get peer configuration
@@ -501,6 +507,13 @@ public:
     void   prepare_uplane_with_preallocated_tx_request(UPlaneMsgMultiSectionSendInfo const* info, UPlaneTxCompleteNotification notification, TxRequestUplane** tx_request, int txq_index);
 
     /**
+     * Prepare one prebuilt C-plane message with pre-allocated TX request
+     * @param[in] info Message info: C-plane flow, TX window and payload
+     * @param[in,out] tx_request Pre-allocated TX request
+     */
+    void   prepare_cplane_raw_with_preallocated_tx_request(CPlaneRawMsgSendInfo const* info, TxRequestUplane** tx_request);
+
+    /**
      * Send U-plane without freeing TX request (for reuse)
      * @param[in] tx_request TX request to send
      * @param[in] txq TX queue to use
@@ -691,38 +704,49 @@ protected:
     Iterator<Txq*>    txqs_uplane_gpu_;                 //!< GPU U-plane TX queue iterator
     Rxq*              rxq_{};                           //!< Regular RX queue
     Rxq*              rxqSrs_{};                        //!< SRS RX queue
+    Rxq*              rxqUlpia_{};                      //!< ULPI-A RX queue
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+    bool              hybrid_cplane_catchall_deferred_{false};
+    uint8_t           hybrid_cplane_dst_mac_[6]{};
+    uint8_t           hybrid_cplane_src_mac_[6]{};
+    uint16_t          hybrid_cplane_vlan_tci_{0};
+    uint16_t          hybrid_cplane_queue_{0};
+    void              install_deferred_hybrid_cplane_catchall();
+#endif
     PeerMetrics       metrics_;                         //!< Performance metrics
     RxFlowRulesUnique rx_flow_rules_;                   //!< RX flow steering rules
-    UplaneSlotInfo_t* d_up_slot_info_;                  //!< U-plane slot info (GPU device memory)
-    UplaneSlotInfoHost_t* h_up_slot_info_;              //!< U-plane slot info (host memory)
-    PartialUplaneSlotInfo_t* partial_up_slot_info_;     //!< Partial U-plane slot info (host pinned)
-    uint32_t* d_flow_pkt_hdr_index_;                    //!< Flow packet header index (GPU)
-    uint32_t* d_flow_sym_pkt_hdr_index_;                //!< Flow symbol packet header index (GPU)
-    uint32_t *d_block_count_;                           //!< Block count (GPU)
-    uint32_t* d_ecpri_seq_id_;                          //!< eCPRI sequence ID (GPU, uint32_t for atomicInc)
-    FlowPtrInfo* h_flow_hdr_size_info_;                 //!< Flow header size info (host pinned)
+    UplaneSlotInfo_t* d_up_slot_info_{};                //!< U-plane slot info (GPU device memory)
+    UplaneSlotInfoHost_t* h_up_slot_info_{};            //!< U-plane slot info (host memory)
+    PartialUplaneSlotInfo_t* partial_up_slot_info_{};   //!< Partial U-plane slot info (host pinned)
+    uint32_t* d_flow_pkt_hdr_index_{};                  //!< Flow packet header index (GPU)
+    uint32_t* d_flow_sym_pkt_hdr_index_{};              //!< Flow symbol packet header index (GPU)
+    uint32_t* d_block_count_{};                         //!< Block count (GPU)
+    uint32_t* d_ecpri_seq_id_{};                        //!< eCPRI sequence ID (GPU, uint32_t for atomicInc)
+    FlowPtrInfo* h_flow_hdr_size_info_{};               //!< Flow header size info (host pinned)
     FlowPtrInfo* d_flow_hdr_size_info_{};               //!< Flow header size info (GPU)
-    uint32_t* d_hdr_template_;                          //!< Header template (GPU)
+    uint32_t* d_hdr_template_{};                        //!< Header template (GPU)
     std::unordered_map<u_int16_t, u_int16_t> eaxcid_idx_mp;    //!< eAxC ID to index map (uplink)
     std::unordered_map<u_int16_t, u_int16_t> dlu_eaxcid_idx_mp;  //!< eAxC ID to index map (downlink)
     bool defer_flow_hdr_sync_{};                               //!< Batch H2D of flow_hdr_size_info during multi-flow OAM setup
     CUstream setup_stream_{};                                  //!< Non-blocking stream for flow-setup H2D (avoids GpuComm stall)
 
-    slot_command_api::cplane_sections_info_t* cplane_sections_info_list_;  //!< C-plane sections cache
-    std::atomic<uint32_t>                     cplane_sections_info_list_cnt_;  //!< C-plane sections count
+    slot_command_api::cplane_sections_info_t* cplane_sections_info_list_{nullptr};  //!< C-plane sections cache; null only when fapi_to_cplane_direct skips it
+    std::atomic<uint32_t>                     cplane_sections_info_list_cnt_{0};  //!< C-plane sections count
+    std::atomic<bool>                         cplane_cache_absent_logged_{false};  //!< Rate-limits the absent-cache error to once per Peer; it fires on a real-time thread
 
-    UplaneSymbolInfoGpu_t*           up_symbol_info_gpu_;      //!< U-plane symbol info for GPU
-    uint32_t                         up_slot_info_cnt_;        //!< U-plane slot info counter
+    UplaneSymbolInfoGpu_t*           up_symbol_info_gpu_{};    //!< U-plane symbol info for GPU
+    uint32_t                         up_slot_info_cnt_{};      //!< U-plane slot info counter
     aerial_fh::FHMutex               mtx_{};                   //!< Mutex for thread-safe access
     Ns                               last_dl_cplane_tx_ts_{0}; //!< Last DL C-plane TX timestamp
     Ns                               last_ul_cplane_tx_ts_{0}; //!< Last UL C-plane TX timestamp
     Ns                               last_dl_bfw_cplane_tx_ts_{0};  //!< Last DL BFW C-plane TX timestamp
     Ns                               last_ul_bfw_cplane_tx_ts_{0};  //!< Last UL BFW C-plane TX timestamp
-    TxRequestUplaneGpuComm*          up_tx_request_;           //!< GPU comm U-plane TX request
+    TxRequestUplaneGpuComm*          up_tx_request_{};         //!< GPU comm U-plane TX request
+    std::vector<uint16_t>            eAxC_list_ulpia_;       //!< ULPI-A eAxC IDs — saved for update() re-install
 
-    void     create_rx_rules(const std::vector<uint16_t>& eAxC_list_ul,const std::vector<uint16_t>& eAxC_list_srs, const std::vector<uint16_t>& eAxC_list_dl);
-    void     create_rx_rule_for_cplane(const std::vector<uint16_t>& eAxC_list_ul,const std::vector<uint16_t>& eAxC_list_srs, const std::vector<uint16_t>& eAxC_list_dl);
-    void     create_rx_rule(const std::vector<uint16_t>& eAxC_list_ul,const std::vector<uint16_t>& eAxC_list_srs);
+    void     create_rx_rules(const std::vector<uint16_t>& eAxC_list_ul, const std::vector<uint16_t>& eAxC_list_srs, const std::vector<uint16_t>& eAxC_list_ulpia, const std::vector<uint16_t>& eAxC_list_dl);
+    void     create_rx_rule_for_cplane(const std::vector<uint16_t>& eAxC_list_ul, const std::vector<uint16_t>& eAxC_list_srs, const std::vector<uint16_t>& eAxC_list_dl);
+    void     create_rx_rule(const std::vector<uint16_t>& eAxC_list_ul, const std::vector<uint16_t>& eAxC_list_srs, const std::vector<uint16_t>& eAxC_list_ulpia);
     void     create_rx_rule_with_cpu_mirroring();
     void     create_rx_rule_for_dl_uplane(const std::vector<uint16_t>& eAxC_list_dl);
 

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -57,7 +57,6 @@ namespace ch_est {
     class NullChestGraph final : public IChestGraphNodes {
     public:
         void init() final {}
-        void setEarlyHarqModeEnabled([[maybe_unused]] bool earlyHarqModeEnabled) final {}
         void addKernelNodeToGraph([[maybe_unused]] CUgraph graph,
                                   [[maybe_unused]] std::vector<CUgraphNode> &currNodeDeps,
                                   [[maybe_unused]] std::vector<CUgraphNode> &nextNodeDeps,
@@ -68,7 +67,6 @@ namespace ch_est {
                                            [[maybe_unused]] CUDA_KERNEL_NODE_PARAMS &nodeParams) final {}
         void setNodeStatus([[maybe_unused]] ChestCudaUtils::DisableAllNodes disableAllNodes, CUgraphExec graphExec) final {}
         void setSecondaryNodeStatus([[maybe_unused]] ChestCudaUtils::DisableAllNodes disableAllNodes, CUgraphExec graphExec) final {}
-        void disableNodes0Slot([[maybe_unused]] CUgraphExec graphExec) final {}
     };
 
     /**

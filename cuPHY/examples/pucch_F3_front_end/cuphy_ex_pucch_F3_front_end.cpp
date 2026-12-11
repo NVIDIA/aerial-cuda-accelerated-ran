@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -159,9 +159,16 @@ int main(int argc, char* argv[])
 
         //------------------------------------------------------------------
         // Allocate F3 UCI output buffer in GPU memory
-        size_t max_mem = CUPHY_PUCCH_F3_MAX_UCI + CUPHY_PUCCH_F3_MAX_UCI * CUPHY_PUCCH_F3_MAX_E * sizeof(__half);
+        const uint16_t nMaxUcis = statPucchApiDataset.pucchStatPrms.nMaxF3Ucis;
+        if (nF3Ucis > nMaxUcis)
+        {
+            throw std::runtime_error("F3 dynamic UCI count exceeds static capacity");
+        }
+        constexpr size_t NUM_SCALAR_OUTPUTS = 6;
+        const size_t max_mem = nMaxUcis * (sizeof(uint8_t) + NUM_SCALAR_OUTPUTS * sizeof(float)
+                                            + CUPHY_PUCCH_F3_MAX_E * sizeof(__half));
         cuphy::linear_alloc<128, cuphy::device_alloc> linearAlloc(max_mem);
-        std::vector<__half*>  descramLLRaddrsVec(CUPHY_PUCCH_F3_MAX_UCI);
+        std::vector<__half*>  descramLLRaddrsVec(nMaxUcis);
     //    CUDA_CHECK(cudaHostAlloc( &descramLLRaddrsVec, nF3Ucis*sizeof(__half*), 0));
 
         uint8_t* pDTXflags;
@@ -238,14 +245,14 @@ int main(int argc, char* argv[])
         //------------------------------------------------------------------
         // Pucch F3 descriptors
 
-        // descriptors hold Kernel parameters in GPU
-        size_t   dynDescrSizeBytes, dynDescrAlignBytes;
-        cuphyStatus_t statusGetWorkspaceSize = cuphyPucchF3RxGetDescrInfo(&dynDescrSizeBytes,
-                                                                          &dynDescrAlignBytes);
-        if(CUPHY_STATUS_SUCCESS != statusGetWorkspaceSize) throw cuphy::cuphy_exception(statusGetWorkspaceSize);
-
         // increase memory size to account for cell parameters
         int nCells = statPucchApiDataset.pucchStatPrms.nMaxCellsPerSlot;
+
+        // descriptors hold Kernel parameters in GPU
+        size_t   dynDescrSizeBytes, dynDescrAlignBytes;
+        cuphyStatus_t statusGetWorkspaceSize = cuphyPucchF3RxGetDescrInfo(nMaxUcis, &dynDescrSizeBytes,
+                                                                          &dynDescrAlignBytes);
+        if(CUPHY_STATUS_SUCCESS != statusGetWorkspaceSize) throw cuphy::cuphy_exception(statusGetWorkspaceSize);
         dynDescrSizeBytes += nCells * sizeof(cuphyPucchCellPrm_t);
 
         cuphy::buffer<uint8_t, cuphy::pinned_alloc> dynDescrBufCpu(dynDescrSizeBytes);
@@ -267,7 +274,7 @@ int main(int argc, char* argv[])
         // Create Pucch F3 receiver object
 
         cuphyPucchF3RxHndl_t pucchF3RxHndl;
-        cuphyStatus_t statusCreate = cuphyCreatePucchF3Rx(&pucchF3RxHndl, cuStrmMain.handle());
+        cuphyStatus_t statusCreate = cuphyCreatePucchF3Rx(&pucchF3RxHndl, nMaxUcis, cuStrmMain.handle());
 
         if(CUPHY_STATUS_SUCCESS != statusCreate) throw cuphy::cuphy_exception(statusCreate);
 

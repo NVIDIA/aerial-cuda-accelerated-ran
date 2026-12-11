@@ -96,7 +96,6 @@ public:
     /* data */
 }ul_harq_handle_t;
 
-#define FAPI_SCHED_BUFFER_SIZE 4
 struct fapi_sched_t
 {
 public:
@@ -122,6 +121,8 @@ public:
         {
             fapi_msg_cache[i].reset();
         }
+        slot_resp_cache.reset();
+        slot_resp_ss = 0;
     }
 
     int32_t fapi_build_num;
@@ -131,6 +132,11 @@ public:
     std::vector<int32_t> *target_ts_offsets[FAPI_REQ_SIZE];
 
     nv::phy_mac_msg_desc fapi_msg_cache[FAPI_REQ_SIZE];
+
+    // SLOT.resp built by the builder thread so the timed send pass does not
+    // allocate it; slot_resp_ss is the sfn_slot_t (u32) it was built for.
+    nv::phy_mac_msg_desc slot_resp_cache;
+    uint32_t slot_resp_ss{0};
 };
 
 class cell_data_t {
@@ -451,7 +457,7 @@ protected:
     nv_ipc_ring_t* sched_info_ring; // Slot info pending to schedule
 
     std::atomic<sfn_slot_t> ss_tick; //!< SFN/SLOT of the tick
-    int64_t                 ts_tick; //!< Time stamp of the tick
+    std::atomic<int64_t>    ts_tick_{}; //!< Time stamp of the tick (mac_sched write / builder Mode-B read)
     int64_t                 ts_tick_tai = 0; //!< The ideal tick time stamp aligned to TAI
     sfn_slot_t              ss_fapi_last; //!< SFN/SLOT of the last slot
 

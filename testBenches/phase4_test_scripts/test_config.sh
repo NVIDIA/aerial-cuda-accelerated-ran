@@ -56,10 +56,16 @@ show_usage() {
     echo "  --gc-wqs=N                  Enable (1) or disable (0) green context workqueues (default: 1)"
     echo "  --data-lake=N  , -l N       Enable (1) or disable (0) datalake (default: 0)"
     echo "  --dlc-tb=N     , -t N       Enable (1) or disable (0) # Enable/Disable DLC testbench (default: 0)"
+    echo "  --gpu-tb=N                  Enable (1) or disable (0) TestMAC GPU_DATA TB path (fapi_tb_loc=3 / pdsch_tb_source=l2_gpu_data; default: 0)"
     echo "  --ehq=N        , -q N       Enable (1) or disable (0) early-HARQ in PUSCH (default: 1)"
     echo "  --log-nic-timings           Enable additional debug logs related to NIC timings (disabled by default)"
     echo "  --ru-worker-tracing         Enable RU C-plane worker tracing logs (disabled by default)"
     echo "  --reduced-logging           Enable reduced logging mode - disables detailed tracing and processing time logs (disabled by default)"
+    echo "  --ulpia                     Enable ULPI-A (DMRS-BF-EQ) split PUSCH on the active cells (profile ulpi_64tr_phase4 for mMIMO patterns, else ulpi_4t4r_phase4)"
+    echo "  --mlchest                   Enable ML PUSCH channel estimation (disabled by default)"
+    echo "  --mlchest-config=FILE       Override the deployment YAML when using --mlchest"
+    echo "  --mlbfw                    Enable ML DL BFW (default: disabled)"
+    echo "  --mlbfw-config=FILE         Override the deployment YAML when using --mlbfw"
     echo "  --cupti                     Enable CUPTI tracing (disabled by default)"
     echo "  --num-cells=N  , -c N       Set number of cells (default: 20)"
     echo "  --cell-topology=TOPOLOGY    Set per-carrier cell counts for carrier aggregation patterns (for example: 1C_2C). Only needed for 52a/b/c/d patterns."
@@ -69,6 +75,7 @@ show_usage() {
     echo "                              If omitted, existing values in the YAML files are left unchanged"
     echo "  --num-slots=N  , -T N       Set number of test slots (default: 600000)"
     echo "  --STT=N        , -s N       Set schedule total time (default: 455000 for 4T4R and 480000 for MIMO)"
+    echo "  --mig-profile=PROFILE       Size the controller for one MIG instance of this profile (e.g. 1g.16gb)"
     echo "  --enable_32dl=N, -e N       Enable (1) or disable (0) enable_32dl (default: 0)"
     echo "  --work-cancel=N, -w N       Set work cancellation mode (0: disable, 1: conditional graph nodes, 2: device graph launch | default: 2)"
     echo "  --dlc-packing=N             Set DL C-plane core packing scheme (0: default, 1: fixed per-cell, 2: dynamic workload-based [not yet supported] | default: 0)"
@@ -94,6 +101,48 @@ show_usage() {
     echo "  $0 52a --num-cells=8 --cell-topology=4C_4C"
 }
 
+# Always select the module explicitly so subsequent non-ML cases cannot inherit ML ChEst.
+configure_mlchest() {
+    if [[ -n "$MLCHEST_CONFIG" || "$MLCHEST_ENABLED" == 1 ]]; then
+        local mlchest_config="${MLCHEST_CONFIG:-$cuBB_SDK/cuPHY/config/ml_chest_config.yaml}"
+        if [[ ! -r "$mlchest_config" || ! -f "$mlchest_config" ]]; then
+            echo "Error: ML ChEst config is not a readable file: $mlchest_config"
+            return 1
+        fi
+        mlchest_config=$(realpath "$mlchest_config") || return 1
+        MLCHEST_CONFIG_PATH="$mlchest_config" yq -i \
+            '.cuphydriver_config.puschrx_chest_factory_settings_filename = strenv(MLCHEST_CONFIG_PATH)' "$CUPHY_YAML" || return 1
+        echo "Setting ML ChEst configuration to $mlchest_config"
+    fi
+    yq -i ".cuphydriver_config.ml_chest_enabled = $MLCHEST_ENABLED" "$CUPHY_YAML" || return 1
+    echo "Setting ml_chest_enabled to $MLCHEST_ENABLED"
+}
+
+# Always select the module explicitly so subsequent non-ML cases cannot inherit ML-BFW.
+configure_mlbfw() {
+    if [[ "$MLBFW_ENABLED" == 1 ]]; then
+        if [[ "$MUMIMO" != ON ]]; then
+            echo "Error: --mlbfw requires MUMIMO configuration"
+            return 1
+        fi
+    fi
+    if [[ -n "$MLBFW_CONFIG" ]]; then
+        local mlbfw_config="$MLBFW_CONFIG"
+        if [[ ! -r "$mlbfw_config" || ! -f "$mlbfw_config" ]]; then
+            echo "Error: ML BFW config is not a readable file: $mlbfw_config"
+            return 1
+        fi
+        mlbfw_config=$(realpath "$mlbfw_config") || return 1
+        MLBFW_CONFIG_PATH="$mlbfw_config" yq -i \
+            '.cuphydriver_config.ml_bfw_config_filename = strenv(MLBFW_CONFIG_PATH)' "$CUPHY_YAML" || return 1
+        echo "Setting ML DL BFW configuration to $mlbfw_config"
+    elif [[ "$MLBFW_ENABLED" == 1 ]]; then
+        yq -i '.cuphydriver_config.ml_bfw_config_filename = "cuPHY/config/ml_bfw_config.yaml"' "$CUPHY_YAML" || return 1
+    fi
+    yq -i ".cuphydriver_config.ml_bfw_enable = $MLBFW_ENABLED" "$CUPHY_YAML" || return 1
+    echo "Setting ml_bfw_enable to $MLBFW_ENABLED"
+}
+
 # Helper function to compute the number of DLC tasks/cores available
 # This mirrors the logic in cuphydriver_api.cpp get_num_dlc_tasks()
 # Arguments:
@@ -114,9 +163,17 @@ get_num_dlc_tasks() {
 
     if [ "$commViaCpu" -eq 1 ]; then
         if [ "$mMIMO_enable" -eq 1 ]; then
-            echo $((num_workers - 3))
+            if [ "$num_workers" -gt 3 ]; then
+                echo $((num_workers - 3))
+            else
+                echo 1
+            fi
         else
-            echo $((num_workers - 2))
+            if [ "$num_workers" -gt 2 ]; then
+                echo $((num_workers - 2))
+            else
+                echo 1
+            fi
         fi
     elif [ "$mMIMO_enable" -eq 1 ]; then
         if [ "$num_workers" -gt 5 ]; then
@@ -194,6 +251,12 @@ STT=""
 LOG_NIC_TIMINGS=false
 RU_WORKER_TRACING=false
 REDUCED_LOGGING=false
+ULPIA_ENABLED=false
+MIG_PROFILE=""
+MLCHEST_ENABLED=0
+MLCHEST_CONFIG=""
+MLBFW_ENABLED=0
+MLBFW_CONFIG=""
 CUPTI_TRACING=false
 PMU_METRICS=0
 CHANNELS="all"
@@ -201,6 +264,7 @@ CHANNELS_dec=0
 COMPRESSION=1
 DATALAKE=0
 DLC_TB_ENABLED=0
+GPU_TB_ENABLED=0
 ENABLE_32DL=0
 DLC_CORE_PACKING_SCHEME=0
 DLC_CORE_PACKING_SCHEME_USER_SPECIFIED=false
@@ -248,7 +312,7 @@ while [[ $# -gt 0 ]]; do
             RU_TYPE="$2"
             shift 2
             ;;
-        --channels*|--DGL*|--dlc-tb*|--ehq*|--green-ctx*|--gc-wqs*|--num-cells*|--cell-topology*|--num-ports*|--num-slots*|--STT*|--work-cancel*|--pmu*|--compression*|--data-lake*|--ru-type*)
+        --channels*|--DGL*|--dlc-tb*|--gpu-tb*|--ehq*|--green-ctx*|--gc-wqs*|--num-cells*|--cell-topology*|--num-ports*|--num-slots*|--STT*|--work-cancel*|--pmu*|--compression*|--data-lake*|--ru-type*|--mig-profile*)
             if [[ "$1" == *"="* ]]; then
                 # Option with equals sign
                 option="${1%%=*}"
@@ -271,6 +335,7 @@ while [[ $# -gt 0 ]]; do
                 --channels) CHANNELS="$value" ;;
                 --DGL) DEVICE_GRAPH_LAUNCH_ENABLED="$value" ;;
                 --dlc-tb) DLC_TB_ENABLED="$value" ;;
+                --gpu-tb) GPU_TB_ENABLED="$value" ;;
                 --ehq) EARLY_HARQ_ENABLED="$value" ;;
                 --green-ctx) USE_GREEN_CONTEXT="$value" ;;
                 --gc-wqs) USE_GC_WQS="$value" ;;
@@ -284,6 +349,7 @@ while [[ $# -gt 0 ]]; do
                 --compression) COMPRESSION="$value" ;;
                 --data-lake) DATALAKE="$value" ;;
                 --ru-type) RU_TYPE="$value" ;;
+                --mig-profile) MIG_PROFILE="$value" ;;
                 *) echo "Unknown option: $option"; exit 1 ;;
             esac
             shift
@@ -361,6 +427,34 @@ while [[ $# -gt 0 ]]; do
             REDUCED_LOGGING=true
             shift
             ;;
+        --ulpia)
+            ULPIA_ENABLED=true
+            shift
+            ;;
+        --mlchest)
+            MLCHEST_ENABLED=1
+            shift
+            ;;
+        --mlchest-config=*)
+            MLCHEST_CONFIG="${1#*=}"
+            if [[ -z "$MLCHEST_CONFIG" ]]; then
+                echo "Error: --mlchest-config requires a filename"
+                exit 1
+            fi
+            shift
+            ;;
+        --mlbfw)
+            MLBFW_ENABLED=1
+            shift
+            ;;
+        --mlbfw-config=*)
+            MLBFW_CONFIG="${1#*=}"
+            if [[ -z "$MLBFW_CONFIG" ]]; then
+                echo "Error: --mlbfw-config requires a filename"
+                exit 1
+            fi
+            shift
+            ;;
         --cupti)
             CUPTI_TRACING=true
             shift
@@ -436,6 +530,34 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -n "$MLCHEST_CONFIG" && "$MLCHEST_ENABLED" != 1 ]]; then
+    echo "Error: --mlchest-config requires --mlchest"
+    exit 1
+fi
+if [[ -n "$MLCHEST_CONFIG" ]]; then
+    # Preserve the caller's relative path before multi-L2 setup changes directory.
+    MLCHEST_CONFIG=$(realpath -m -- "$MLCHEST_CONFIG") || exit 1
+fi
+
+if [[ -n "$MLBFW_CONFIG" && "$MLBFW_ENABLED" != 1 ]]; then
+    echo "Error: --mlbfw-config requires --mlbfw"
+    exit 1
+fi
+
+# Accept only the MIG profiles that have a sizing block near the end of this
+# script, and check before any YAML is edited.
+case "$MIG_PROFILE" in
+    ""|1g.16gb) ;;
+    *)
+        echo "Error: no controller sizing for MIG profile '$MIG_PROFILE'"
+        exit 1
+        ;;
+esac
+if [[ -n "$MLBFW_CONFIG" ]]; then
+    # Preserve the caller's relative path before multi-L2 setup changes directory.
+    MLBFW_CONFIG=$(realpath -m -- "$MLBFW_CONFIG") || exit 1
+fi
 
 # Apply CONFIG_DIR logic after all parsing is complete
 if [[ "$CONFIG_DIR_SET" == "false" ]]; then
@@ -559,6 +681,15 @@ if [ -n "$CICD_TEST_CASE" ]; then
                 GC)
                     CMD="$CMD --green-ctx=1"
                     ;;
+                GPUTB)
+                    CMD="$CMD --gpu-tb=1"
+                    ;;
+                MLCHEST)
+                    CMD="$CMD --mlchest"
+                    ;;
+                MLBFW)
+                    CMD="$CMD --mlbfw"
+                    ;;
                 DL)
                     CMD="$CMD --data-lake=1"
                     ;;
@@ -649,7 +780,7 @@ if [[ "$topology_total" -ne "$NUM_CELLS" ]]; then
 fi
 
 # Variables appended to VARS (in TEST_CONFIG_FILE) by this script
-    TEST_VARS="PATTERN PATTERN_MODE CHANNELS NUM_CELLS CELL_TOPOLOGY NUM_PORTS TEST_SLOTS WORK_CANCEL_MODE WC_MODE BFP EARLY_HARQ_ENABLED EHQ_STATUS DEVICE_GRAPH_LAUNCH_ENABLED DGL_STATUS USE_GREEN_CONTEXT USE_GC_WQS GC_STATUS PMU_METRICS STT DLC_TB_ENABLED FAPI_TX_DEADLINE_ENABLE FAPI_DEADLINES RU_TYPE ML2_CELL_MASK0 ML2_CELL_MASK1 ML2_CELL_LIST0 ML2_CELL_LIST1 TESTMAC1_YAML"
+    TEST_VARS="PATTERN PATTERN_MODE CHANNELS NUM_CELLS CELL_TOPOLOGY NUM_PORTS TEST_SLOTS WORK_CANCEL_MODE WC_MODE BFP EARLY_HARQ_ENABLED EHQ_STATUS DEVICE_GRAPH_LAUNCH_ENABLED DGL_STATUS USE_GREEN_CONTEXT USE_GC_WQS GC_STATUS PMU_METRICS STT DLC_TB_ENABLED GPU_TB_ENABLED FAPI_TX_DEADLINE_ENABLE FAPI_DEADLINES RU_TYPE ML2_CELL_MASK0 ML2_CELL_MASK1 ML2_CELL_LIST0 ML2_CELL_LIST1 TESTMAC1_YAML MLBFW_ENABLED TEST_MIG_PROFILE"
 
 TEST_CONFIG_FILE=$CONFIG_DIR/testBenches/phase4_test_scripts/test_config_summary.sh
 if [[ ! -f $TEST_CONFIG_FILE ]]; then
@@ -657,7 +788,10 @@ if [[ ! -f $TEST_CONFIG_FILE ]]; then
     exit 1
 fi
 
+# Preserve this invocation's selection when reusing a summary from a prior run.
+requested_mlbfw_enabled=$MLBFW_ENABLED
 source $TEST_CONFIG_FILE
+MLBFW_ENABLED=$requested_mlbfw_enabled
 if [[ ! -v DU_SETUP_COMPLETE ]] || [[ ! -v RU_SETUP_COMPLETE ]]; then
     echo "Error: Please run setup1_DU.sh and setup2_RU.sh before executing $0."
     exit 1
@@ -681,24 +815,19 @@ if [[ "$FORCE" != true ]] && [[ -v TEST_CONFIG_DONE ]]; then
 fi
 
 if [[ "$FORCE" = true ]]; then
-    # remove all TEST_VARS
+    # remove all TEST_VARS (%% leaves the space before PATTERN; trim it so
+    # re-appending below does not accumulate extra spaces across -f runs)
     VARS="${VARS%%PATTERN*}"
+    VARS="${VARS%"${VARS##*[![:space:]]}"}"
 fi
 
-
-
-
+# GPU index is chosen by setup1_DU.sh (this script also runs on the RU, which
+# may have no GPU). DU_GPU_INDEX in the summary is that choice; do not re-query.
 
 
 #--------------------------------------------------------------
 # Additional considerations for some cases
 #--------------------------------------------------------------
-if [[ "$USE_GREEN_CONTEXT" -eq 1 && "$WORK_CANCEL_MODE" -ne 0 ]]; then
-    if [[ "$pattern_name" == "59c" || "$pattern_name" == "62c" ]]; then
-        echo "Warning: --work-cancel is set to $WORK_CANCEL_MODE and Green Context is set to 1. Note that in the CI/CD pipeline for pattern $pattern_name with GC enabled, 'pusch_workCancelMode' is set to 0 as a temporary workaround."
-    fi
-fi
-
 if [[ "$DATALAKE" -eq 1 ]]; then
     yq -i '.cuphydriver_config.data_core = 30' "$CUPHY_YAML"
     yq -i '.cuphydriver_config.datalake_address = "localhost"' "$CUPHY_YAML"
@@ -755,6 +884,79 @@ yq -i ".schedule_total_time = $STT" $TESTMAC_YAML
 yq -i '.builder_thread_enable = 1' $TESTMAC_YAML
 yq -i '.fapi_delay_bit_mask = 0xFF' $TESTMAC_YAML
 yq -i ".test_slots = $TEST_SLOTS" $TESTMAC_YAML
+
+#--------------------------------------------------------------
+# TestMAC / PHY GPU_DATA TB path (fapi_tb_loc=3)
+# offset=-1: immediate cudaMemcpyAsync per staged segment; offset=0: immediate cuMemcpyBatchAsync;
+# offset=1..250000: cuMemcpyBatchAsync at SLOT.ind + offset.
+# Keep these in sync with test_mac_configs::GPU_TB_* constants.
+#--------------------------------------------------------------
+# Validate before arithmetic so a non-numeric arg gets a friendly error.
+if [[ "$GPU_TB_ENABLED" != "0" && "$GPU_TB_ENABLED" != "1" ]]; then
+    echo "Error: --gpu-tb must be either 0 or 1 (got '$GPU_TB_ENABLED')"
+    exit 1
+fi
+# Written onto cuphycontroller pdsch_tb_source on both --gpu-tb=0 and =1 so P4
+# does not replace the values comment with a one-shot enable/disable note.
+PDSCH_TB_SOURCE_COMMENT='pdsch_tb_source: l1_h2d | l2_gpu_data. l1_h2d: PHY copies TB H2D into pdsch_tb_buffer (default; fapi_tb_loc 0/1/2). l2_gpu_data: L2 stages NVIPC GPU_DATA; PHY skips alloc and H2D (fapi_tb_loc 3)'
+GPU_TB_BUF_SIZE=576000   # test_mac_configs::GPU_TB_DEFAULT_BUF_SIZE
+GPU_TB_POOL_LEN=50       # test_mac_configs::GPU_TB_POOL_LEN_PER_CELL
+GPU_TB_BATCH_OFFSET_NS=200000 # matches test_mac_config.yaml (SLOT.ind + 200 us)
+# Do not use yq `// 1`: loc 0 (inline) is falsy and would be rewritten to 1.
+FAPI_TB_LOC=$(yq -r '.fapi_tb_loc' "$TESTMAC_YAML")
+if [ "$FAPI_TB_LOC" = "null" ] || [ -z "$FAPI_TB_LOC" ]; then
+    FAPI_TB_LOC=1
+fi
+# Survives a later --gpu-tb=0 in a new test_config.sh process (loc is already 3 then).
+FAPI_TB_LOC_RESTORE_FILE="${TESTMAC_YAML}.pre_gpu_tb_fapi_tb_loc"
+if [ "$GPU_TB_ENABLED" -eq 1 ]; then
+    if [[ "$MULTI_L2" == true ]]; then
+        echo "Error: --gpu-tb=1 is not supported with --multi-l2 (nvipc_multi_instances.yaml has no gpu_data pool)"
+        exit 1
+    fi
+    if [ "$FAPI_TB_LOC" = "2" ]; then
+        echo "Error: --gpu-tb=1 is not supported with fapi_tb_loc=2 (CPU_LARGE)"
+        exit 1
+    fi
+    # Stash 0/1 before forcing 3. Skip if already 3 so a second enable does not stash 3.
+    if [ "$FAPI_TB_LOC" != "3" ]; then
+        printf '%s\n' "$FAPI_TB_LOC" > "$FAPI_TB_LOC_RESTORE_FILE"
+    fi
+    yq -i '.fapi_tb_loc = 3' "$TESTMAC_YAML"
+    yq -i ".offset_to_start_gpu_batched_copy_ns = ${GPU_TB_BATCH_OFFSET_NS}" "$TESTMAC_YAML"
+    # Required by test_mac_configs.cpp when fapi_tb_loc=3 (also set above for all runs).
+    yq -i '.builder_thread_enable = 1' "$TESTMAC_YAML"
+    yq -i "with(.cuphydriver_config.pdsch_tb_source; . = \"l2_gpu_data\" | . line_comment = \"\" | . head_comment = \"${PDSCH_TB_SOURCE_COMMENT}\")" "$CUPHY_YAML"
+    # pool_len is per-cell; phy_mac_transport scales by cell count
+    yq -i ".transport.shm_config.mempool_size.gpu_data.buf_size = $GPU_TB_BUF_SIZE" "$L2A_YAML"
+    yq -i ".transport.shm_config.mempool_size.gpu_data.pool_len = $GPU_TB_POOL_LEN" "$L2A_YAML"
+    # cuda_device_id is written by setup1_DU.sh. Do not change it here.
+    echo "GPU_TB enabled: testMAC fapi_tb_loc=3, batched offset=${GPU_TB_BATCH_OFFSET_NS}ns, builder_thread_enable=1; cuphy pdsch_tb_source=l2_gpu_data; L2A gpu_data pool_len=$GPU_TB_POOL_LEN"
+else
+    # Only reset the GPUTB-coupling keys; leave cuda_device_id / buf_size alone.
+    # cuda_device_id is the configured DU GPU index, which may be non-zero.
+    # Do not force fapi_tb_loc=1: that would silently drop CPU_LARGE (2) to CPU_DATA.
+    # Undo leftover GPU_DATA (3) from a prior --gpu-tb=1 run; leave 0/1/2 unchanged.
+    # Prefer the stashed pre-GPU loc (inline 0 vs CPU_DATA 1); default 1 if none.
+    if [ "$FAPI_TB_LOC" = "3" ]; then
+        RESTORE_LOC=1
+        if [ -f "$FAPI_TB_LOC_RESTORE_FILE" ]; then
+            read -r RESTORE_LOC < "$FAPI_TB_LOC_RESTORE_FILE" || true
+            rm -f "$FAPI_TB_LOC_RESTORE_FILE"
+        fi
+        case "$RESTORE_LOC" in
+            0|1) ;;
+            *) RESTORE_LOC=1 ;;
+        esac
+        yq -i ".fapi_tb_loc = ${RESTORE_LOC}" "$TESTMAC_YAML"
+    fi
+    yq -i '.offset_to_start_gpu_batched_copy_ns = -1' "$TESTMAC_YAML"
+    # Match the non-GPUTB builder setting written above so a prior --gpu-tb=1 edit
+    # cannot leave an unexpected builder_thread_enable across runs of this block.
+    yq -i '.builder_thread_enable = 1' "$TESTMAC_YAML"
+    yq -i "with(.cuphydriver_config.pdsch_tb_source; . = \"l1_h2d\" | . line_comment = \"\" | . head_comment = \"${PDSCH_TB_SOURCE_COMMENT}\")" "$CUPHY_YAML"
+    yq -i '.transport.shm_config.mempool_size.gpu_data.pool_len = 0' "$L2A_YAML"
+fi
 
 #--------------------------------------------------------------
 # FAPI TX deadline configuration (testMAC)
@@ -858,6 +1060,40 @@ if [ "$DLC_CORE_PACKING_SCHEME" -ge 0 ] && [ "$DLC_CORE_PACKING_SCHEME" -le 2 ];
 else
     echo "Error: --dlc-packing must be 0, 1, or 2"
     exit 1
+fi
+
+# Print the first $2 entries of list key $1 in the physical cores YAML, as a flow list.
+first_worker_cores() {
+    yq -o=json -I=0 ".${1} | to_entries | map(select(.key < ${2})) | map(.value)" "$PHYSICAL_CORES_DU_YAML"
+}
+
+# RTX PRO 4500: run with only the UL/DL workers the cell count needs. The cores
+# come from physical_cores_du.yaml, written by setup1_DU.sh, so a later run with
+# more cells gets the full lists back.
+PHYSICAL_CORES_DU_YAML=${CONFIG_DIR}/testBenches/phase4_test_scripts/physical_cores_du.yaml
+if echo "$DU_GPU_NAME" | grep -qi 'RTX PRO 4500' &&
+    [[ "$CONTROLLER_MODE" != "F08_GL4" && "$MUMIMO" != "ON" && "$DLC_CORE_PACKING_SCHEME" -eq 0 ]]; then
+    if [[ -f "$PHYSICAL_CORES_DU_YAML" ]]; then
+        ul_full=$(yq '.ul_worker_threads | length' "$PHYSICAL_CORES_DU_YAML")
+        dl_full=$(yq '.dl_worker_threads | length' "$PHYSICAL_CORES_DU_YAML")
+        if [ "$NUM_CELLS" -le 6 ]; then
+            ul_keep=1; dl_keep=1
+        elif [ "$NUM_CELLS" -le 9 ]; then
+            ul_keep=2; dl_keep=1
+        elif [ "$NUM_CELLS" -le 16 ]; then
+            ul_keep=2; dl_keep=2
+        else
+            ul_keep=$ul_full; dl_keep=$dl_full
+        fi
+        ul_cores=$(first_worker_cores ul_worker_threads "$ul_keep")
+        dl_cores=$(first_worker_cores dl_worker_threads "$dl_keep")
+        yq -i ".cuphydriver_config.workers_ul = ${ul_cores}" "$CUPHY_YAML"
+        yq -i ".cuphydriver_config.workers_dl = ${dl_cores}" "$CUPHY_YAML"
+        NUM_DL_WORKERS=$(yq '.cuphydriver_config.workers_dl | length' "$CUPHY_YAML")
+        echo "RTX PRO 4500, ${NUM_CELLS} cells: workers_ul=${ul_cores} (of ${ul_full}), workers_dl=${dl_cores} (of ${dl_full})"
+    else
+        echo "Warning: $PHYSICAL_CORES_DU_YAML not found; keeping the UL/DL worker cores from setup1_DU.sh"
+    fi
 fi
 
 # Compute the number of DLC tasks/cores available for bound checking and auto-generation
@@ -966,10 +1202,13 @@ if [[ "$MUMIMO" == "ON" ]]; then
         else
             yq -i '.cuphydriver_config.mps_sm_srs = 32' $CUPHY_YAML
         fi
-        # Adjust SM provisioning for RTX 4500-class GPUs (SM limit ~82)
-        if echo "$DU_GPU_NAME" | grep -qiE 'RTX[^,]*4500|RTX Pro 4500'; then
+        # Adjust SM provisioning for RTX Pro 4500/6000-class GPUs
+        if echo "$DU_GPU_NAME" | grep -qiE 'RTX[^,]*4500|RTX Pro 4500|GB203'; then
             yq -i '.cuphydriver_config.mps_sm_pusch = 40' $CUPHY_YAML
             yq -i '.cuphydriver_config.mps_sm_pdsch = 80' $CUPHY_YAML
+        elif echo "$DU_GPU_NAME" | grep -qiE 'NVIDIA RTX PRO 6000|RTX Pro 6000'; then
+            yq -i '.cuphydriver_config.mps_sm_pusch = 168' $CUPHY_YAML
+            yq -i '.cuphydriver_config.mps_sm_pdsch = 168' $CUPHY_YAML
         fi
     fi
     yq -i '.cuphydriver_config.dlc_bfw_enable_divide_per_cell = 1' $CUPHY_YAML
@@ -1006,16 +1245,8 @@ if [[ "$MUMIMO" == "ON" ]]; then
 #   sed -i "s/T1a_min_cp_ul_ns: [0-9]\+/T1a_min_cp_ul_ns: 285000/g" $CUPHY_YAML
 #   sed -i "s/T1a_min_cp_dl_ns: [0-9]\+/T1a_min_cp_dl_ns: 419000/g" $CUPHY_YAML
 #   sed -i "s/T1a_max_cp_dl_ns: [0-9]\+/T1a_max_cp_dl_ns: 669000/g" $CUPHY_YAML
-    echo "Setting cplane_processing_dl_batch_size to 1 (64T64R: 1 cells per DL task)"
-    yq -i '.cuphydriver_config.cplane_processing_dl_batch_size = 1' $CUPHY_YAML
-    echo "Setting cplane_processing_ul_batch_size to 1 (64T64R: 1 cells per UL task)"
-    yq -i '.cuphydriver_config.cplane_processing_ul_batch_size = 1' $CUPHY_YAML
 else
     yq -i '.cuphydriver_config.bfw_c_plane_chaining_mode = 0' $CUPHY_YAML
-    echo "Setting cplane_processing_dl_batch_size to 10 (4T4R: 10 cells per DL task)"
-    yq -i '.cuphydriver_config.cplane_processing_dl_batch_size = 10' $CUPHY_YAML
-    echo "Setting cplane_processing_ul_batch_size to 20 (4T4R: 20 cells per UL task)"
-    yq -i '.cuphydriver_config.cplane_processing_ul_batch_size = 20' $CUPHY_YAML
 fi
 
 #--------------------------------------------------------------
@@ -1039,9 +1270,48 @@ if [[ -n "$RU_TYPE" ]]; then
     yq -i ".ru_emulator.cell_configs[].ru_type = $RU_TYPE" $RU_YAML
     echo "ru_type $RU_TYPE applied to all cells (cuPHY controller and RU emulator)"
 fi
+
+# ULPI-A (DMRS-BF-EQ) split PUSCH. The profile is named in ulpi_profiles.yaml, which both the
+# controller and the RU emulator read; a cell opts in through its ulpi_profile key. Written on
+# every run, enabled or not, so a previous --ulpia run cannot leak into this one.
+# Reset every cell first, then opt in only the active ones. Enabling ULPI-A on inactive
+# cells is not harmless: each one claims the same profile eAxC group and its own RX queue.
+yq -i '.cuphydriver_config.cells[].ulpi_profile = "ulpi_disabled"' $CUPHY_YAML
+yq -i '.ru_emulator.cell_configs[].ulpi_profile = "ulpi_disabled"' $RU_YAML
+# The ULPI-A PUSCH STREAM1 priority is set later, in the RTX Pro 4500 block. Reset it to the
+# default here so that a previous --ulpia run cannot leave it in place.
+yq -i '.cuphydriver_config.pusch_stream1_priority = -2' "$CUPHY_YAML"
+if [[ "$ULPIA_ENABLED" == true ]]; then
+    # mMIMO (64TR) patterns use the 64TR profile, every other pattern the 4T4R one.
+    if [[ "$MMIMO_ENABLE" -eq 1 ]]; then
+        ULPIA_PROFILE="ulpi_64tr_phase4"
+    else
+        ULPIA_PROFILE="ulpi_4t4r_phase4"
+    fi
+    for ((ulpia_i = 0; ulpia_i < NUM_CELLS; ulpia_i++)); do
+        yq -i ".cuphydriver_config.cells[$ulpia_i].ulpi_profile = \"$ULPIA_PROFILE\"" $CUPHY_YAML
+        yq -i ".ru_emulator.cell_configs[$ulpia_i].ulpi_profile = \"$ULPIA_PROFILE\"" $RU_YAML
+    done
+    echo "ULPI-A enabled ($ULPIA_PROFILE) on the first $NUM_CELLS cell(s) (cuPHY controller and RU emulator)"
+fi
+# Enable ULPI-A in testMAC
+if [[ "$ULPIA_ENABLED" == true ]]; then
+    yq -i '.ulpi_a_enable = 1' "$TESTMAC_YAML"
+else
+    yq -i '.ulpi_a_enable = 0' "$TESTMAC_YAML"
+fi
 yq -i '.ru_emulator.enable_beam_forming = 1' $RU_YAML
 yq -i '.ru_emulator.aerial_fh_split_rx_tx_mempool = 1' $RU_YAML
 yq -i '.ru_emulator.oam_cell_ctrl_cmd = 1' $RU_YAML
+
+# Interleave non-mMIMO PRACH with PUSCH/PUCCH by symbol only on CG1 RU hosts;
+# elsewhere PRACH follows all PUSCH/PUCCH symbols. Set both ways so a reused
+# RU YAML does not keep a stale value.
+ru_prach_interleave_ul_tx=0
+if [[ "$RU_HOST_TYPE" == "_CG1" ]]; then
+    ru_prach_interleave_ul_tx=1
+fi
+yq -i ".ru_emulator.prach_interleave_ul_tx = $ru_prach_interleave_ul_tx" "$RU_YAML"
 
 # Enable/Disable DLC testbench
 if [ "$DLC_TB_ENABLED" -eq 1 ]; then
@@ -1302,10 +1572,14 @@ yq -i '.cuphydriver_config.ul_order_timeout_log_interval_ns = 0' $CUPHY_YAML
 yq -i '.cuphydriver_config.ul_order_timeout_gpu_log_enable = 1' $CUPHY_YAML
 yq -i '.nvlog.nvlog_tags[] |= select(.* == "DRV.UL_PACKET_SUMMARY") .shm_level = 5' $NVLOG_YAML
 yq -i '.nvlog.nvlog_tags[] |= select(.* == "DRV.SRS_PACKET_SUMMARY") .shm_level = 5' $NVLOG_YAML
-# RU-side companion to the DU per-slot UL summary: one lightweight per-slot U-plane TX
-# summary line (incl. Num Packets) per cell, for RU app-miss vs fronthaul-loss triage.
-# Low volume, so enabled unconditionally (not gated behind --log-nic-timings).
-yq -i '.nvlog.nvlog_tags[] |= select(.* == "RU.TX_TIMINGS_SUM") .shm_level = 5' $NVLOG_YAML
+
+# Suppress per-packet late UL TX INFO logs on RTX PRO 6000; keep aggregate counters.
+# Restore the default on other GPUs when reusing a previously generated YAML.
+ru_ul_late_tx_log_level=5
+if echo "$DU_GPU_NAME" | grep -qiE 'NVIDIA RTX PRO 6000|RTX Pro 6000'; then
+    ru_ul_late_tx_log_level=4
+fi
+yq -i ".nvlog.nvlog_tags[] |= select(.* == \"RU.UL_LATE_TX\") .shm_level = $ru_ul_late_tx_log_level" "$NVLOG_YAML"
 
 # Enable detailed tracing and processing time logs unless reduced-logging mode is enabled
 if [ "$REDUCED_LOGGING" != true ]; then
@@ -1342,7 +1616,7 @@ if [ "$LOG_NIC_TIMINGS" = true ]; then
 
     yq -i '.nvlog.nvlog_tags[] |= select(.* == "RU.SYMBOL_TIMINGS") .shm_level = 5' $NVLOG_YAML
     yq -i '.nvlog.nvlog_tags[] |= select(.* == "FH.TX_TIMINGS") .shm_level = 5' $NVLOG_YAML
-    # RU.TX_TIMINGS_SUM is enabled unconditionally in the always-applied logging block above.
+    yq -i '.nvlog.nvlog_tags[] |= select(.* == "RU.TX_TIMINGS_SUM") .shm_level = 5' $NVLOG_YAML
 
     yq -i '.cuphydriver_config.ul_rx_pkt_tracing_level = 1' $CUPHY_YAML
     yq -i '.cuphydriver_config.ul_rx_pkt_tracing_level_srs = 1' $CUPHY_YAML
@@ -1517,42 +1791,156 @@ else
     GC_STATUS=disabled
 fi
 
+# TB copy pacing is off by default (the keys are absent from the controller
+# YAMLs). Reset it here so a YAML generated earlier for an RTX Pro 6000 run does
+# not keep pacing on for another GPU or config; the RTX Pro 6000 branch below
+# enables it again.
+for pace_key in pusch_tb_d2h_pace_chunk_kb pusch_tb_d2h_pace_gap_us \
+                pdsch_tb_h2d_pace_chunk_kb pdsch_tb_h2d_pace_gap_us pdsch_tb_h2d_pace_slot_mask; do
+    yq -i ".cuphydriver_config.${pace_key} = 0" "$CUPHY_YAML"
+done
+
 #
-# Final GPU-based SM cap to handle RTX 4500-class GPUs (SM limit ~82)
+# Final GPU-based SM cap to handle RTX Pro 4500/6000-class GPUs.
 # This override is applied at the end to ensure it takes effect regardless of earlier branches.
 #
 if [[ "$CONTROLLER_MODE" != "F08_GL4" ]]; then
-    if echo "$DU_GPU_NAME" | grep -qiE 'NVIDIA RTX PRO 4500|RTX[^,]*4500'; then
-        echo "Detected GPU '$DU_GPU_NAME' → capping mps_sm_pusch and mps_sm_pdsch to 80"
+    if echo "$DU_GPU_NAME" | grep -qiE 'NVIDIA RTX PRO 4500|RTX[^,]*4500|GB203'; then
+        echo "Detected GPU '$DU_GPU_NAME' → applying RTX Pro 4500 SM and YAML overrides"
 	    if [[ "$MUMIMO" == "ON" ]]; then
             yq -i '.cuphydriver_config.mps_sm_pusch = 40' "$CUPHY_YAML"
             yq -i '.cuphydriver_config.mps_sm_pdsch = 82' "$CUPHY_YAML"
+            # MGX Arc Pro RAN GPU is RTX PRO 4500 (~32 GiB). mMIMO BFW is ~3.6 GiB/cell;
+            # each NIC maps a 1 GiB DOCA GPU TX ring, so multi-port adds +1 GiB/NIC vs 1P
+            # and can OOM on the last cell's PDSCH (F08_3C_79_2P on MGX1). Only trim
+            # when NUM_PORTS>1; 1P keeps the default 512 HARQ pools.
+            if [ "$NUM_PORTS" -gt 1 ]; then
+                echo "RTX Pro 4500 mMIMO ${NUM_PORTS}P: max_harq_pools=256, ul_input_buffer_per_cell=5"
+                yq -i '.cuphydriver_config.max_harq_pools = 256' "$CUPHY_YAML"
+                yq -i '.cuphydriver_config.ul_input_buffer_per_cell = 5' "$CUPHY_YAML"
+            else
+                # Explicitly restore defaults so a prior 2P run's YAML edit does not stick.
+                yq -i '.cuphydriver_config.max_harq_pools = 512' "$CUPHY_YAML"
+                yq -i '.cuphydriver_config.ul_input_buffer_per_cell = 10' "$CUPHY_YAML"
+            fi
 	    else
-            yq -i '.cuphydriver_config.mps_sm_pusch = 66' "$CUPHY_YAML"
+            yq -i '.cuphydriver_config.mps_sm_pusch = 80' "$CUPHY_YAML"
             yq -i '.cuphydriver_config.mps_sm_pucch = 10' "$CUPHY_YAML"
             yq -i '.cuphydriver_config.mps_sm_prach = 8' "$CUPHY_YAML"
-            yq -i '.cuphydriver_config.mps_sm_pdsch = 46' "$CUPHY_YAML"
+            yq -i '.cuphydriver_config.mps_sm_pdsch = 66' "$CUPHY_YAML"
             yq -i '.cuphydriver_config.mps_sm_pdcch = 8' "$CUPHY_YAML"
             yq -i '.cuphydriver_config.mps_sm_pbch = 8' "$CUPHY_YAML"
             yq -i '.cuphydriver_config.mps_sm_gpu_comms = 16' "$CUPHY_YAML"
+            yq -i '.cuphydriver_config.split_ul_cuda_streams = 1' "$CUPHY_YAML"
+            # ULPI-A: run the STREAM1 PUSCH slots (slot % 10 in {3, 4}) above the other PUSCH slots.
+            # DL (-4) stays higher. Without --ulpia the default (-2) applies.
+            if [[ "$ULPIA_ENABLED" == true ]]; then
+                yq -i '.cuphydriver_config.pusch_stream1_priority = -3' "$CUPHY_YAML"
+                # ULPI-A: 24 SMs for GPU_COMM. With 16-22 the DL pre-prepare kernel can wait
+                # 200-400 us for SMs and the DL U-plane is late. With 24 no such stall was seen.
+                yq -i '.cuphydriver_config.mps_sm_gpu_comms = 24' "$CUPHY_YAML"
+            fi
+            # Restore defaults after a prior mMIMO 2P edit of the shared CUPHY_YAML.
+            yq -i '.cuphydriver_config.max_harq_pools = 512' "$CUPHY_YAML"
+            yq -i '.cuphydriver_config.ul_input_buffer_per_cell = 10' "$CUPHY_YAML"
 	    fi
         yq -i '.cuphydriver_config.mps_sm_srs = 16' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.enable_dl_core_affinity = 0' "$CUPHY_YAML"
+    elif echo "$DU_GPU_NAME" | grep -qiE 'NVIDIA RTX PRO 6000|RTX Pro 6000'; then
+        echo "Detected GPU '$DU_GPU_NAME' → applying RTX Pro 6000 SM and YAML overrides"
+        yq -i '.cuphydriver_config.mps_sm_pusch = 168' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.mps_sm_pucch = 23' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.mps_sm_prach = 12' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.mps_sm_ul_order = 30' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.mps_sm_pdsch = 168' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.mps_sm_pdcch = 18' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.mps_sm_pbch = 18' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.mps_sm_gpu_comms = 37' "$CUPHY_YAML"
+        if [[ "$MUMIMO" != "ON" ]]; then
+            yq -i '.cuphydriver_config.split_ul_cuda_streams = 1' "$CUPHY_YAML"
+            yq -i '.cuphydriver_config.split_pucch_cuda_streams = 1' "$CUPHY_YAML"
+            # ULPI-A: run the STREAM1 PUSCH slots (slot % 10 in {3, 4}) above the other PUSCH
+            # slots, as on RTX Pro 4500. Slot *4's PUSCH runs while slot *5's PUSCH setup and
+            # ULPI-A order kernel are on the GPU; at equal priority (-2) its GPU run is ~250 us
+            # longer than slot *5's for the same workload. DL (-4) stays higher.
+            if [[ "$ULPIA_ENABLED" == true ]]; then
+                yq -i '.cuphydriver_config.pusch_stream1_priority = -3' "$CUPHY_YAML"
+            fi
+        fi
+        yq -i '.cuphydriver_config.mps_sm_srs = 16' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.max_harq_pools = 512' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.enable_dl_core_affinity = 0' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.cplane_processing_dl_batch_size = 7' "$CUPHY_YAML"
+        # Pace the bulk TB copies that share the GPU PCIe link with the NIC's DL
+        # U-plane reads (tuned for pattern 103 at 32 cells):
+        # - PUSCH TB D2H: paced in every UL slot. It runs only after PUSCH
+        #   completes, which lands in the DL egress of the slots that follow.
+        # - PDSCH TB H2D: paced only for slot % 10 == 8 (bit 8). That copy is
+        #   submitted early (preponed) and overlaps slot % 10 == 7 egress; the
+        #   other DL slots' copies do not overlap a heavy burst. The mask depends
+        #   on how early the H2D is submitted and on the pattern, so revisit it
+        #   if either changes.
+        # - ULPI-A: PUSCH completes later (ULPI-A U-plane arrives ~T0+1190 us), so the
+        #   paced D2H sits on the t0_to_pusch_completion critical path; 256 KiB chunks
+        #   add ~8 x 10 us of gaps per slot. 1 MiB chunks (~2 gaps at 32 cells) close
+        #   slot *4 PUSCH timing while keeping DL U-plane on time.
+        if [[ "$ULPIA_ENABLED" == true ]]; then
+            yq -i '.cuphydriver_config.pusch_tb_d2h_pace_chunk_kb = 1024' "$CUPHY_YAML"
+        else
+            yq -i '.cuphydriver_config.pusch_tb_d2h_pace_chunk_kb = 256' "$CUPHY_YAML"
+        fi
+        yq -i '.cuphydriver_config.pusch_tb_d2h_pace_gap_us = 10' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.pdsch_tb_h2d_pace_chunk_kb = 1024' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.pdsch_tb_h2d_pace_gap_us = 5' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.pdsch_tb_h2d_pace_slot_mask = 0x100' "$CUPHY_YAML"
     fi
 fi
+
+# A MIG instance has only part of the GPU. This runs after the per-GPU overrides
+# above so the instance's sizing wins. No mps_sm_* value may exceed the instance's
+# SM count: cuphydriver refuses an MPS context larger than the device
+# (cuphydriver/src/common/mps.cpp). The profile is recorded in the summary so
+# run2_cuPHYcontroller.sh can refuse a launch that does not match this sizing.
+TEST_MIG_PROFILE="$MIG_PROFILE"
+case "$MIG_PROFILE" in
+    "") ;;
+    1g.16gb)
+        # Half an RTX Pro 4500: 36 SMs and about 16 GB. Of the values above, only
+        # PUSCH and PDSCH ask for more than 36 SMs. HARQ pools are halved from 512.
+        echo "MIG profile $MIG_PROFILE → mps_sm_pusch 36, mps_sm_pdsch 36, max_harq_pools 256"
+        yq -i '.cuphydriver_config.mps_sm_pusch = 36' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.mps_sm_pdsch = 36' "$CUPHY_YAML"
+        yq -i '.cuphydriver_config.max_harq_pools = 256' "$CUPHY_YAML"
+        ;;
+    *)
+        echo "Error: no controller sizing for MIG profile '$MIG_PROFILE'"
+        exit 1
+        ;;
+esac
+
+configure_mlchest || exit 1
+configure_mlbfw || exit 1
 
 PATTERN=$pattern_name
 for var in ${TEST_VARS}; do
     printf "%-20s : %-20s\n" "$var" "${!var}"
 done
 
-if [[ "$FORCE" != true || "$TEST_CONFIG_DONE" != 1 ]]; then
-    # Running the script for the first time - need to add TEST_VARS and TEST_CONFIG_DONE.
-    # Otherwise, VARS already has these variables when sourcing the TEST_CONFIG_FILE.
-    VARS="$VARS $TEST_VARS TEST_CONFIG_DONE"
+# Preserve the index setup1_DU.sh stored. Do not invent one on the RU.
+if [[ -n "${DU_GPU_INDEX:-}" && " ${VARS} " != *" DU_GPU_INDEX "* ]]; then
+    VARS="${VARS} DU_GPU_INDEX"
+fi
+if [[ -n "${CUDA_DEVICE_ORDER:-}" && " ${VARS} " != *" CUDA_DEVICE_ORDER "* ]]; then
+    VARS="${VARS} CUDA_DEVICE_ORDER"
 fi
 
-# update test_config_summary.sh
+# First run: VARS lacks TEST_VARS / TEST_CONFIG_DONE.
+# --force: those names were stripped from VARS above; always re-append them.
+# (Without --force, an already-configured summary exits earlier.)
 TEST_CONFIG_DONE=1
+VARS="$VARS $TEST_VARS TEST_CONFIG_DONE"
+
+# update test_config_summary.sh
 > "$TEST_CONFIG_FILE"  # Clear the file before writing
 for var in ${VARS}; do
     echo "$var=\"${!var}\"" >> "$TEST_CONFIG_FILE"

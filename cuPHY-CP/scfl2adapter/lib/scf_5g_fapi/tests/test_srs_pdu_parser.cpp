@@ -33,6 +33,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "aerial/casts/casts.hpp"
@@ -43,6 +45,7 @@
 #include "nv_phy_limit_errors.hpp"
 #include "nv_phy_mac_transport.hpp"
 #include "scf_5g_fapi.h"
+#include "slot_command/slot_command_test_layout.hpp"
 
 namespace {
 
@@ -55,6 +58,7 @@ struct MockSrsCellView
         stat_prm_.phyCellId = 42u;
         stat_prm_.nRxAntSrs = 4u;
         stat_prm_.nPrbDlBwp = 106u;
+        stat_prm_.nPrbUlBwp = 106u;
     }
 
     [[nodiscard]] uint16_t num_dl_prb() const noexcept { return stat_prm_.nPrbDlBwp; }
@@ -84,7 +88,7 @@ struct MockUlModuleView
     mutable uint16_t last_error_sfn_{};
     mutable uint16_t last_error_slot_{};
 
-    mutable slot_command_api::slot_command slot_cmd_{};
+    mutable slot_command_api::slot_command slot_cmd_{slot_command_api::make_test_slot_command_layout()};
     mutable slot_command_api::cell_sub_command cell_sub_cmd_{};
     // Distinct from cell_sub_cmd_.sym_prb_info(): SRS publishes its Order PRB
     // metadata to the UL Order scratch, never to the cell command's FH buffer, so
@@ -99,6 +103,25 @@ struct MockUlModuleView
     mutable nv::pucch_dtx_t_list dtx_thresholds_{};
     mutable nv_ipc_config_t transport_config_{};
     mutable nv::phy_mac_transport transport_{transport_config_, 1u};
+
+    ~MockUlModuleView()
+    {
+        const auto* srs = slot_cmd_.cell_groups.srs.get();
+        if (srs == nullptr)
+        {
+            return;
+        }
+
+        for (std::size_t cell_idx = 0; cell_idx < srs->cell_grp_info.nCells; ++cell_idx)
+        {
+            const int last_ind_idx = srs->num_srs_ind_indexes[cell_idx];
+            for (int ind_idx = 0; ind_idx <= last_ind_idx; ++ind_idx)
+            {
+                nv::phy_mac_msg_desc msg_desc(srs->srs_indications[cell_idx][ind_idx]);
+                transport_.tx_release(msg_desc);
+            }
+        }
+    }
 
     [[nodiscard]] slot_command_api::cell_group_command* group_command() const noexcept
     {
@@ -225,6 +248,21 @@ struct MockUlModuleView
     slot_command_api::bfw_coeff_mem_info_t* bfw_coeff_mem_info_{nullptr};
 
     [[nodiscard]] bool enable_weighted_avg_cfo() const noexcept { return false; }
+    /**
+     * PuschModuleView stub. The SRS tests never call it.
+     *
+     * @param[in] channel Unused.
+     * @return false. The return value must be checked.
+     */
+    [[nodiscard]] bool fapi_channel_check_enabled(slot_command_api::channel_type) const noexcept
+    {
+        return false;
+    }
+    [[nodiscard]] scf_5g_fapi::PuschUlpiUeIdConfig
+    pusch_ulpi_ueid_config(uint32_t) const noexcept
+    {
+        return {};
+    }
     [[nodiscard]] slot_command_api::bfw_coeff_mem_info_t*
     bfw_coeff_mem_info(uint32_t, uint8_t) const noexcept { return bfw_coeff_mem_info_; }
 };
@@ -324,6 +362,9 @@ void set_ul_tti_pdu_counts(scf_fapi_ul_tti_req_t& req,
 void expect_no_srs_state_mutation(const MockUlModuleView& view)
 {
     const auto* srs = view.slot_cmd_.cell_groups.srs.get();
+    auto* order_prbs = view.order_sym_prb_info(0u);
+    ASSERT_NE(order_prbs, nullptr);
+    EXPECT_EQ(order_prbs->prbs_size, 0u);
     if (srs == nullptr)
     {
         EXPECT_EQ(view.slot_cmd_.cell_groups.channel_array_size, 0u);
@@ -447,12 +488,35 @@ struct FapiUlSrsMsg
         std::memcpy(buf.data() + hdr_sz + req_sz + gen_hdr_sz, &srs_pdu, sizeof(srs_pdu));
 
         desc.msg_buf = buf.data();
-        desc.msg_len = static_cast<uint32_t>(buf.size());
+        desc.msg_len = static_cast<int32_t>(buf.size());
         desc.cell_id = 0u;
     }
 };
 
 } // namespace
+
+TEST(SrsIndicationCleanup, ReleasesAllUnsentRowsOnceAfterAnEarlyExit)
+{
+    slot_command_api::srs_params params;
+    params.cell_grp_info.nCells = 2;
+    params.cell_index_list = {3, 7};
+    params.num_srs_ind_indexes[0] = 1;
+    int pending[2]{};
+    // Cell 3's first message already transferred to nvIPC; the second one and
+    // all later rows still belong to the SRS callback even if it exits early.
+    params.srs_indications[0][1].msg_buf = &pending[0];
+    params.srs_indications[1][0].msg_buf = &pending[1];
+    std::vector<std::pair<int, void*>> released;
+    auto release = [&](int cell, nv_ipc_msg_t desc) {
+        released.emplace_back(cell, desc.msg_buf);
+    };
+    params.release_unsent_indications(release);
+    params.release_unsent_indications(release);
+
+    ASSERT_EQ(released.size(), 2u);
+    EXPECT_EQ(released[0], std::make_pair(3, static_cast<void*>(&pending[0])));
+    EXPECT_EQ(released[1], std::make_pair(7, static_cast<void*>(&pending[1])));
+}
 
 TEST(SrsPduParser, Validation_SrsDisabledDropsPdu)
 {
@@ -463,7 +527,7 @@ TEST(SrsPduParser, Validation_SrsDisabledDropsPdu)
 
     const auto req = make_ul_tti_req(12u, 3u, 1u, 1u);
 
-    parser.setup_cell(req, 0u);
+    parser.setup_cell(req, 0u, nullptr, 1);
     EXPECT_EQ(view.srs_enabled_calls_, 1u);
 
     EXPECT_TRUE(parser.parse(req.sfn, req.slot, make_valid_srs_pdu()));
@@ -471,6 +535,43 @@ TEST(SrsPduParser, Validation_SrsDisabledDropsPdu)
 
     expect_no_srs_state_mutation(view);
 }
+
+TEST(SrsPduParser, Validation_DisabledSingleSectWithoutPuschDoesNotError)
+{
+    suppress_fmtlog_output();
+
+    MockUlModuleView view{};
+    view.ru_ = SINGLE_SECT_MODE;
+    scf_5g_fapi::SrsPduParser<MockUlModuleView> parser{view};
+
+    const auto req = make_ul_tti_req(17u, 4u, 1u, 1u, 0u);
+    parser.setup_cell(req, 0u, nullptr, 1);
+
+    EXPECT_TRUE(parser.parse(req.sfn, req.slot, make_valid_srs_pdu()));
+    EXPECT_EQ(view.error_indication_calls_, 0u);
+    expect_no_srs_state_mutation(view);
+}
+
+#ifndef SCF_FAPI_10_04_SRS
+TEST(SrsPduParser, Validation_NoSrsExtensionBypassesMalformedSingleSectPdu)
+{
+    suppress_fmtlog_output();
+
+    MockUlModuleView view{};
+    view.srs_enabled_ = true;
+    view.ru_ = SINGLE_SECT_MODE;
+    scf_5g_fapi::SrsPduParser<MockUlModuleView> parser{view};
+
+    const auto req = make_ul_tti_req(18u, 5u, 1u, 1u, 1u);
+    parser.setup_cell(req, 0u, nullptr, 1);
+
+    auto pdu = make_valid_srs_pdu();
+    pdu.num_ant_ports = 0xFFu;
+    EXPECT_TRUE(parser.parse(req.sfn, req.slot, pdu));
+    EXPECT_EQ(view.error_indication_calls_, 0u);
+    expect_no_srs_state_mutation(view);
+}
+#endif
 
 TEST(SrsPduParser, Validation_BadTableIndexDropsPdu)
 {
@@ -501,13 +602,58 @@ TEST(SrsPduParser, Validation_BadTableIndexDropsPdu)
         scf_5g_fapi::SrsPduParser<MockUlModuleView> parser{view};
 
         const auto req = make_ul_tti_req(18u, 5u, 1u, 1u, 1u);
-        parser.setup_cell(req, 0u);
+        parser.setup_cell(req, 0u, nullptr, 1);
 
         auto pdu = make_valid_srs_pdu();
         pdu.num_ant_ports = tc.num_ant_ports;
         pdu.num_symbols = tc.num_symbols;
         pdu.num_repetitions = tc.num_repetitions;
         pdu.comb_size = tc.comb_size;
+
+        EXPECT_TRUE(parser.parse(req.sfn, req.slot, pdu));
+        EXPECT_EQ(view.error_indication_calls_, 0u);
+
+        expect_no_srs_state_mutation(view);
+    }
+}
+
+TEST(SrsPduParser, Validation_BandwidthTableAndSymbolWindowDropPdu)
+{
+    suppress_fmtlog_output();
+
+    struct Case
+    {
+        const char* name;
+        uint8_t config_index;
+        uint8_t bandwidth_index;
+        uint8_t time_start_position;
+        uint8_t num_symbols;
+    };
+
+    // C_SRS 0..63 and B_SRS 0..3 (3GPP TS 38.211 Table 6.4.1.4.3-1); nrOfSymbols index 1 is
+    // 2 symbols, so starting at symbol 13 runs past the 14-symbol slot.
+    constexpr Case cases[] = {
+        {"config_index_oob", 64u, 0u, 10u, 0u},
+        {"bandwidth_index_oob", 0u, 4u, 10u, 0u},
+        {"symbol_window_past_slot", 0u, 0u, 13u, 1u},
+    };
+
+    for (const auto& tc : cases)
+    {
+        SCOPED_TRACE(tc.name);
+
+        MockUlModuleView view{};
+        view.srs_enabled_ = true;
+        scf_5g_fapi::SrsPduParser<MockUlModuleView> parser{view};
+
+        const auto req = make_ul_tti_req(18u, 5u, 1u, 1u, 1u);
+        parser.setup_cell(req, 0u, nullptr, 1);
+
+        auto pdu = make_valid_srs_pdu();
+        pdu.config_index = tc.config_index;
+        pdu.bandwidth_index = tc.bandwidth_index;
+        pdu.time_start_position = tc.time_start_position;
+        pdu.num_symbols = tc.num_symbols;
 
         EXPECT_TRUE(parser.parse(req.sfn, req.slot, pdu));
         EXPECT_EQ(view.error_indication_calls_, 0u);
@@ -526,7 +672,7 @@ TEST(SrsPduParser, Validation_SingleSectModePolicy)
     scf_5g_fapi::SrsPduParser<MockUlModuleView> parser{view};
 
     const auto req = make_ul_tti_req(19u, 7u, 1u, 1u, 0u);
-    parser.setup_cell(req, 0u);
+    parser.setup_cell(req, 0u, nullptr, 1);
 
     EXPECT_TRUE(parser.parse(req.sfn, req.slot, make_valid_srs_pdu()));
 #ifdef SCF_FAPI_10_04_SRS
@@ -573,13 +719,7 @@ TEST(SrsPduParser, Validation_SingleSectWithPuschPolicy)
 #else
     EXPECT_TRUE(parser.parse(req.sfn, req.slot, make_valid_srs_pdu()));
     EXPECT_EQ(view.error_indication_calls_, 0u);
-#ifdef SCF_FAPI_10_04
     expect_no_srs_state_mutation(view);
-#else
-    // Rel-26-2 still parses legacy 10.02 single-section SRS with PUSCH.
-    ASSERT_NE(view.slot_cmd_.cell_groups.srs.get(), nullptr);
-    EXPECT_EQ(view.slot_cmd_.cell_groups.srs->cell_grp_info.nSrsUes, 1u);
-#endif
 #endif
 }
 
@@ -595,7 +735,7 @@ TEST(SrsPduParser, Validation_L1LimitExceededDropsPdu)
     scf_5g_fapi::SrsPduParser<MockUlModuleView> parser{view};
 
     const auto req = make_ul_tti_req(20u, 9u, 1u, 1u, 1u);
-    parser.setup_cell(req, 0u);
+    parser.setup_cell(req, 0u, nullptr, 1);
 
     EXPECT_TRUE(parser.parse(req.sfn, req.slot, make_valid_srs_pdu()));
     ASSERT_EQ(view.error_indication_calls_, 1u);
@@ -621,7 +761,7 @@ TEST(SrsPduParser, Validation_ChestBufferBadStateDropsPdu)
     scf_5g_fapi::SrsPduParser<MockUlModuleView> parser{view};
 
     const auto req = make_ul_tti_req(21u, 11u, 1u, 1u, 1u);
-    parser.setup_cell(req, 0u);
+    parser.setup_cell(req, 0u, nullptr, 1);
 
     EXPECT_TRUE(parser.parse(req.sfn, req.slot, make_valid_srs_pdu()));
     ASSERT_EQ(view.error_indication_calls_, 1u);
@@ -659,7 +799,7 @@ TEST(SrsPduParser, Validation_UnsupportedRepScopeAndUsage)
         scf_5g_fapi::SrsPduParser<MockUlModuleView> parser{view};
 
         const auto req = make_ul_tti_req(22u, 13u, 1u, 1u, 1u);
-        parser.setup_cell(req, 0u);
+        parser.setup_cell(req, 0u, nullptr, 1);
 
         const auto pdu = make_srs_pdu_with_v4_params(tc.rep_scope, tc.usage);
 
@@ -686,7 +826,7 @@ TEST(SrsPduParser, OrderPrbs_PublishedToOrderScratch_DirectCplaneDisabled)
     scf_5g_fapi::SrsPduParser<MockUlModuleView> parser{view};
 
     const auto req = make_ul_tti_req(23u, 4u, 1u, 1u, 1u);
-    parser.setup_cell(req, 0u);
+    parser.setup_cell(req, 0u, nullptr, 1);
 
     scf_fapi_srs_pdu_t pdu{};
 #ifdef SCF_FAPI_10_04_SRS
@@ -723,7 +863,7 @@ TEST(SrsPduParser, OrderPrbs_PublishedToOrderScratch_DirectCplaneEnabled)
     scf_5g_fapi::SrsPduParser<MockUlModuleView> parser{view};
 
     const auto req = make_ul_tti_req(23u, 4u, 1u, 1u, 1u);
-    parser.setup_cell(req, 0u);
+    parser.setup_cell(req, 0u, nullptr, 1);
 
     scf_fapi_srs_pdu_t pdu{};
 #ifdef SCF_FAPI_10_04_SRS
@@ -821,7 +961,7 @@ TEST(SrsPduParser, OrderPrbs_CapacityOverflowPreservesPrbsSize)
     scf_5g_fapi::SrsPduParser<MockUlModuleView> parser{view};
 
     const auto req = make_ul_tti_req(24u, 5u, 1u, 1u, 1u);
-    parser.setup_cell(req, 0u);
+    parser.setup_cell(req, 0u, nullptr, 1);
 
     // Pre-seed prbs_size to MAX_PRB_INFO so any additional entry would overflow.
     // The finalize step must early-return without writing partial entries.
@@ -852,7 +992,14 @@ TEST(ULSlotProcessor, Process_SrsAbsentMessageSkipsParser)
     auto result = processor.process<UL_TTI_PDU_TYPE_SRS>(std::span{&msg.desc, 1u});
 
     ASSERT_TRUE(result.has_value());
+#ifdef SCF_FAPI_10_04
+    // 10.04 skips the message when nPDUsOfEachType[SRS]==0, so setup_cell never runs.
     EXPECT_EQ(view.srs_enabled_calls_, 0u);
+#else
+    // 10.02 has no per-type wire count; process<SRS> always runs setup_cell,
+    // which queries enable_srs even when the message has no SRS PDUs.
+    EXPECT_EQ(view.srs_enabled_calls_, 1u);
+#endif
 
     expect_no_srs_state_mutation(view);
 }
@@ -877,7 +1024,143 @@ TEST(ULSlotProcessor, Process_SrsFilterSkipsNonSrsPdu)
     auto result = processor.process<UL_TTI_PDU_TYPE_SRS>(std::span{&msg.desc, 1u});
 
     ASSERT_TRUE(result.has_value());
+#ifdef SCF_FAPI_10_04
     EXPECT_EQ(view.srs_enabled_calls_, 0u);
+#else
+    EXPECT_EQ(view.srs_enabled_calls_, 1u);
+#endif
     EXPECT_EQ(view.error_indication_calls_, 0u);
     expect_no_srs_state_mutation(view);
 }
+
+#ifdef ENABLE_L2_SLT_RSP
+// ---------------------------------------------------------------------------
+// L1-limit admission
+//
+// Under the slot's admission, a message admits its first SRS PDUs up to its
+// quota (FAPI 10.04) or the cell capacity (10.02), and the cell's UL_TTI
+// report counts the rest. The parser sends no ERROR.indication of its own and
+// still decides every later PDU of the message. A disabled slot keeps the
+// per-cell SRS limit check.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct SrsAdmissionCase final
+{
+    const char*                               name{};             //!< Test case name.
+    bool                                      enabled{true};      //!< Whether the slot is under L1-limit admission.
+    uint16_t                                  planned{};          //!< SRS PDUs the message's counts declare.
+    uint16_t                                  pdus{};             //!< SRS PDUs the message carries.
+    uint16_t                                  ues{};              //!< SRS UEs expected in the slot command.
+    std::vector<std::pair<int32_t, uint16_t>> drops;              //!< (cell, dropped) of each report.
+    uint16_t                                  own_check_parsed{}; //!< PDUs counted by the per-cell limit check.
+    uint16_t discarded{}; //!< PDUs sent first that pass validation but have no SRS hop, so parse drops them.
+};
+
+/**
+ * Table of SRS L1-limit admission cases.
+ *
+ * @return The SRS admission cases of this FAPI version.
+ */
+std::vector<SrsAdmissionCase> srs_admission_cases()
+{
+    return {
+#ifdef SCF_FAPI_10_04
+        {.name    = "OverTheMessageQuotaIsReported",
+         .planned = 1U,
+         .pdus    = 3U,
+         .ues     = 1U,
+         .drops   = {{0, 2U}}},
+#else
+        // A running count against the cell capacity: the declared count is no quota.
+        {.name    = "DeclaredCountIsNotAQuota",
+         .planned = 1U,
+         .pdus    = 3U,
+         .ues     = 3U},
+#endif
+        {.name    = "QuotaCoversEveryPdu",
+         .planned = 2U,
+         .pdus    = 2U,
+         .ues     = 2U},
+        {.name             = "DisabledSlotKeepsTheCellLimitCheck",
+         .enabled          = false,
+         .planned          = 1U,
+         .pdus             = 2U,
+         .ues              = 2U,
+         .own_check_parsed = 2U},
+        // PDUs that parse drops after validation take no admission place:
+        // neither a quota place (FAPI 10.04) nor the cell's running count (10.02).
+        {.name      = "DiscardedPdusTakeNoPlace",
+         .planned   = 1U,
+         .pdus      = 1U,
+         .ues       = 1U,
+         .discarded = static_cast<uint16_t>(slot_command_api::MAX_SRS_PDU_PER_SLOT)},
+    };
+}
+
+class SrsL1AdmissionTest : public ::testing::TestWithParam<SrsAdmissionCase> {};
+
+} // namespace
+
+TEST_P(SrsL1AdmissionTest, AdmitsTheMessageQuotaAndReportsTheRest)
+{
+    suppress_fmtlog_output();
+    const auto& c = GetParam();
+    MockUlModuleView view{};
+    view.srs_enabled_ = true;
+    scf_5g_fapi::SrsPduParser<MockUlModuleView> parser{view};
+
+    constexpr int32_t CELL = 0;
+    auto slot = std::make_unique<scf_5g_fapi::SlotL1Admission>();
+    slot->begin_slot(c.enabled);
+    nv::NvUlTtiPduCounts counts{};
+    counts.by_type[UL_TTI_NPDUS_IDX_SRS] = c.planned;
+    slot->add_ul_tti(/*msg_idx=*/0U, nv::PhyCellId{CELL}, counts, /*prach_capacity=*/0U);
+
+    const auto total = static_cast<uint16_t>(c.discarded + c.pdus);
+    const auto req   = make_ul_tti_req(25U, 6U, static_cast<uint8_t>(total), total);
+    parser.setup_cell(req, static_cast<uint32_t>(CELL), nullptr, total);
+    parser.set_l1_admission(slot->admission<scf_5g_fapi::SrsL1Limit>(nv::PhyCellId{CELL}, /*msg_idx=*/0U));
+
+    scf_fapi_srs_pdu_t pdu{};
+#ifdef SCF_FAPI_10_04_SRS
+    SrsPduWithPayload pdu_with_payload{};
+    const auto& srs_pdu = make_valid_srs_pdu_for_parse(pdu, pdu_with_payload);
+    SrsPduWithPayload discarded_with_payload = pdu_with_payload;
+    auto& discarded_pdu = *aerial::casts::assume_cast<scf_fapi_srs_pdu_t>(discarded_with_payload.bytes.data());
+#else
+    const auto& srs_pdu       = make_valid_srs_pdu_for_parse(pdu);
+    scf_fapi_srs_pdu_t discarded_pdu = srs_pdu;
+#endif
+    // One symbol repeated twice: no SRS hop fits in the slot.
+    discarded_pdu.num_symbols     = 0U;
+    discarded_pdu.num_repetitions = 1U;
+    for (uint16_t k = 0U; k < c.discarded; ++k)
+    {
+        EXPECT_TRUE(parser.parse(req.sfn, req.slot, discarded_pdu)) << "discarded PDU " << k;
+    }
+    for (uint16_t k = 0U; k < c.pdus; ++k)
+    {
+        EXPECT_TRUE(parser.parse(req.sfn, req.slot, srs_pdu)) << "PDU " << k;
+    }
+
+    const auto* const srs = view.slot_cmd_.cell_groups.srs.get();
+    ASSERT_NE(srs, nullptr);
+    EXPECT_EQ(srs->cell_grp_info.nSrsUes, c.ues);
+    EXPECT_EQ(view.error_indication_calls_, 0U);
+    EXPECT_EQ(view.limit_errors_.srs_errors.parsed, c.own_check_parsed);
+    std::vector<std::pair<int32_t, uint16_t>> drops;
+    slot->for_each_report([&drops](const scf_5g_fapi::L1LimitReport& report) {
+        EXPECT_EQ(report.message_id(), SCF_FAPI_UL_TTI_REQUEST);
+        EXPECT_EQ(report.error_code(), static_cast<uint8_t>(SCF_FAPI_SRS_L1_LIMIT_EXCEEDED));
+        drops.emplace_back(report.cell().get(), report.dropped());
+    });
+    EXPECT_EQ(drops, c.drops);
+}
+
+INSTANTIATE_TEST_SUITE_P(Admission, SrsL1AdmissionTest, ::testing::ValuesIn(srs_admission_cases()),
+                         [](const ::testing::TestParamInfo<SrsAdmissionCase>& param_info) {
+                             return std::string{param_info.param.name};
+                         });
+#endif // ENABLE_L2_SLT_RSP

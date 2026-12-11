@@ -142,8 +142,11 @@ struct __align__(32) compBlockDescr_t{
 };
 
 struct ueGroupDescr_t{
-    uint16_t nUes;
-    uint8_t  nAntPorts;
+    uint16_t nUes;        // UEs reported by the group's blocks
+    uint16_t nInterfUes;  // UEs of other groups that share some of the group's symbols; stored after the
+                          // reported UEs, estimated and subtracted jointly but not reported
+    uint8_t  nAntPorts;   // ports of the reported and the interfering UEs
+    uint8_t  ueRepMasks[MAX_N_ANT_PORTS_PER_COMB]; // bit r set: the UE transmits on the group's repetition r
     uint16_t ueIdxs[MAX_N_ANT_PORTS_PER_COMB];
     uint8_t  ueCombIdxs[MAX_N_ANT_PORTS_PER_COMB];
     uint8_t  ueHopIdxs[MAX_N_ANT_PORTS_PER_COMB];

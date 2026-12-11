@@ -277,37 +277,6 @@ struct LDPC_decoder_deleter final
 // unique_LDPC_decoder_ptr
 using unique_LDPC_decoder_ptr = std::unique_ptr<cuphyLDPCDecoder, LDPC_decoder_deleter>;
 
-////////////////////////////////////////////////////////////////////////////
-// LDPC_decode_tensor_params
-// Collection of API parameters for the LDPC decoder, using the tensor
-// decoder interface
-struct LDPC_decode_tensor_params final
-{
-    LDPC_decode_tensor_params(const cuphyLDPCDecodeConfigDesc_t& cfg,
-                              cuphyTensorDescriptor_t            dst_desc_,
-                              void*                              dst_addr_,
-                              cuphyTensorDescriptor_t            LLR_desc_,
-                              const void*                        LLR_addr_,
-                              cuphyTensorDescriptor_t            softOut_desc_ = nullptr,
-                              void*                              softOut_addr_ = nullptr) :
-      config(cfg),
-      dst_desc(dst_desc_),
-      dst_addr(dst_addr_),
-      LLR_desc(LLR_desc_),
-      LLR_addr(LLR_addr_),
-      softOutputs_desc(softOut_desc_),
-      softOutputs_addr(softOut_addr_)
-    {
-    }
-    cuphyLDPCDecodeConfigDesc_t   config{};
-    cuphyTensorDescriptor_t       dst_desc{};
-    void*                         dst_addr{};
-    cuphyTensorDescriptor_t       LLR_desc{};
-    const void*                   LLR_addr{};
-    cuphyTensorDescriptor_t       softOutputs_desc{};
-    void*                         softOutputs_addr{};
-};
-
 class LDPC_decoder final
 {
 public:
@@ -318,10 +287,6 @@ public:
     // get_workspace_size()
     [[nodiscard]] size_t get_workspace_size(const cuphyLDPCDecodeConfigDesc_t& cfg,
                                             int                                numCodeWords) const;
-    //----------------------------------------------------------------------
-    // decode()
-    void decode(const LDPC_decode_tensor_params& params,
-                cudaStream_t                     strm = nullptr) const;
     //----------------------------------------------------------------------
     // decode() (transport block interface)
     void decode(const cuphyLDPCDecodeDesc_t& desc,

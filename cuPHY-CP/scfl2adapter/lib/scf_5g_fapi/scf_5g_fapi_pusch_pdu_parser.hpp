@@ -30,6 +30,7 @@
 #include <exception>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <tuple>
@@ -37,12 +38,16 @@
 #include <gsl-lite/gsl-lite.hpp>
 
 #include "aerial/casts/casts.hpp"  // aerial::casts::assume_cast
+#include "scf_5g_fapi_l1_limits.hpp"
 #include "scf_5g_fapi_slot_concepts.hpp"
 #include "scf_5g_fapi_pusch_ue_grouping.hpp"
 #include "scf_5g_fapi_lbrm.hpp"
+#include "scf_5g_fapi_pdu_validate_state.hpp"
+#include "scf_5g_fapi_pusch_validate.hpp"
 #include "scf_5g_fapi_tags.hpp"
 #include "scf_5g_fapi.h"
 #include "slot_command/slot_command.hpp"
+#include "ulpi_profile.hpp"
 #include "nv_phy_utils.hpp"     // FAPI_SFN_MAX, nv::mu_to_slot_in_sf
 #include "nvlog.h"
 #include "nvlog_fmt.hpp"
@@ -289,6 +294,12 @@ inline void copy_beam_list(slot_command_api::prb_info_t&    prb,
 
 } // namespace pusch_fh
 
+// PUSCH admission has no per-PDU bound, so it admits the first PUSCH PDUs of
+// each message: a rejected PDU is never followed by an admitted one in its
+// message, and every admitted PDU keeps the ULPI-A ordinal the C-plane gives it.
+static_assert(!detail::HasPerPduBound<PuschL1Limit>,
+              "PUSCH admission must admit a prefix of each message's PUSCH PDUs");
+
 /**
  * Parses a single PUSCH PDU from a UL_TTI.request message.
  *
@@ -343,6 +354,21 @@ public:
     void setup_cell(const scf_fapi_ul_tti_req_t& req, uint32_t msg_cell_id) noexcept;
 
     /**
+     * Sets the L1-limit admission of the next message's PUSCH PDUs. A rejected
+     * PDU is dropped before any slot-command write.
+     *
+     * @param[in] admission  Admission for the message's PUSCH PDUs.
+     */
+    void set_l1_admission(const L1Admission<PuschL1Limit>& admission) noexcept { l1_admission_ = admission; }
+
+    /**
+     * @return False when the L1-limit admission would reject every further
+     *         PUSCH PDU of the message; true otherwise, and while admission is
+     *         disabled. A message that admits none needs no setup_cell().
+     */
+    [[nodiscard]] bool may_admit() const noexcept { return !l1_admission_.enabled() || l1_admission_.has_room(); }
+
+    /**
      * Process one PUSCH PDU for the given sfn/slot.
      *
      * @param[in] sfn   System Frame Number.
@@ -368,7 +394,42 @@ public:
      */
     [[nodiscard]] bool parse(uint16_t sfn, uint16_t slot, const pdu_t& pdu) noexcept;
 
+    /**
+     * @return true when the PUSCH fapi_config_check_mask bit rejected a PDU in this UL_TTI.
+     * @return false otherwise. The return value must be checked.
+     */
+    [[nodiscard]] bool fapi_config_check_rejected() const noexcept
+    {
+        return validate_state_.rejection_seen();
+    }
+
+    /**
+     * Arm the FAPI field-check latch for the next UL_TTI message.
+     *
+     * Clears any rejection from the previous message and caches the PUSCH mask bit.
+     * setup_cell() calls this; a caller that skips setup_cell() for a message must
+     * call it directly so parse() does not see the previous message's latch.
+     *
+     * @param[in] msg_cell_id Logical cell id of the UL_TTI message (ERROR.ind target).
+     */
+    void arm_validate_state(const uint32_t msg_cell_id) noexcept
+    {
+        validate_state_.reset(
+            view_->fapi_channel_check_enabled(slot_command_api::channel_type::PUSCH)
+                ? FapiFieldCheck::On
+                : FapiFieldCheck::Off,
+            msg_cell_id);
+    }
+
 private:
+    /**
+     * @param[in] sfn System frame number of the UL_TTI.
+     * @param[in] slot Slot number of the UL_TTI.
+     * @param[in] pdu PUSCH PDU to validate.
+     * @return true when the PDU passes the field check.
+     * @return false when the field check rejects the PDU. The return value must be checked.
+     */
+    [[nodiscard]] bool accept_validated_pdu(uint16_t sfn, uint16_t slot, const pdu_t& pdu) noexcept;
     gsl_lite::not_null<V*> view_; //!< Non-owning; must outlive this parser.
 
     /// False in fapi_to_cplane_direct mode: the framework builds the O-RAN C-plane
@@ -376,6 +437,23 @@ private:
     /// Direct mode still fills order_sym_prb_info() for the UL Order kernel.
     /// Cached once per UL_TTI in setup_cell (mirrors PdschPduParser::fh_enabled_for_msg_).
     bool fh_enabled_for_msg_{true};
+
+    /// Armed in setup_cell. When the PUSCH mask bit is clear, parse() takes one
+    /// cached-bool branch and does not call validate_pusch_pdu.
+    FapiPduValidateState validate_state_{};
+
+    /// Running ULPI-A PUSCH PDU ordinal within the current UL_TTI, used as the ULPI-A base
+    /// ueId index. Advanced only for cells with ULPI-A enabled, so cells running normal
+    /// PUSCH are unaffected. Reset in setup_cell, which runs once per UL_TTI, hence per cell.
+    /// This must NOT be pusch_params::cell_grp_info.nUes: that counter spans every cell in
+    /// the aggregated cell group, so cell N's UEs would be numbered from N*nUes upward. The
+    /// C-plane side assigns the same ueIds from a counter reset per UL_TTI
+    /// (fapi_to_cplane_ul.cpp, `pusch_ordinal = 0`), and max_num_ues is per-cell config, so
+    /// a group-wide index both disagrees with the wire and exhausts the per-cell limit once
+    /// more than max_num_ues UEs are scheduled across the group.
+    uint16_t ulpi_ue_ordinal_for_msg_{0};
+
+    L1Admission<PuschL1Limit> l1_admission_; //!< Disabled until set for a message.
 
     // ------------------------------------------------------------------
     // Compile-time constants
@@ -423,6 +501,20 @@ private:
      */
     void setup_ue_fields(slot_command_api::pusch_params& params,
                          const pdu_t&                    pdu) noexcept;
+
+    /**
+     * Check that the current UE can be given a ULPI-A base ueId (C14 / C15 / D1 / D2).
+     *
+     * The C-plane derives the ST5/SE10 ueIds itself; this check keeps the PUSCH PDU in step
+     * with it by dropping a UE the C-plane could not address. Must run after
+     * @c setup_ue_fields and before @c setup_ue_group so a rejected UE leaves group state
+     * and @c nUes untouched. Always passes on ULPI-off cells.
+     *
+     * @return true if the UE is accepted; false if ULPI-A is on and no base id can be
+     *         allocated. Return value must be checked.
+     */
+    [[nodiscard]] bool check_ulpi_ue_id(slot_command_api::pusch_params& params,
+                                         const pdu_t&                    pdu) noexcept;
 
     /**
      * Match or create a UE group for this PDU using policy G, link the current
@@ -567,8 +659,77 @@ private:
 // ---------------------------------------------------------------------------
 
 template<PuschModuleView V, PuschUeGroupingPolicy G>
+bool PuschPduParser<V, G>::accept_validated_pdu(uint16_t sfn, uint16_t slot, const pdu_t& pdu) noexcept
+{
+    if (validate_pusch_pdu(pdu) == VALID_FAPI_PDU)
+    {
+        return true;
+    }
+    if (validate_state_.note_rejection_seen())
+    {
+        try
+        {
+            view_->send_fapi_error_indication(validate_state_.cell_id(),
+                                              SCF_FAPI_UL_TTI_REQUEST,
+                                              SCF_ERROR_CODE_MSG_SLOT_ERR,
+                                              sfn,
+                                              slot);
+        }
+        catch (const std::exception& ex)
+        {
+            NVLOGW_FMT(detail::k_tag,
+                       "PuschPduParser::accept_validated_pdu sfn={} slot={} ERROR.ind failed: {}",
+                       sfn, slot, ex.what());
+        }
+        catch (...)
+        {
+            NVLOGW_FMT(detail::k_tag,
+                       "PuschPduParser::accept_validated_pdu sfn={} slot={} ERROR.ind failed",
+                       sfn, slot);
+        }
+    }
+    return false;
+}
+
+template<PuschModuleView V, PuschUeGroupingPolicy G>
 bool PuschPduParser<V, G>::parse(uint16_t sfn, uint16_t slot, const pdu_t& pdu) noexcept
 {
+    // A message that can admit no further PUSCH PDU rejects it here, before any
+    // check that reads per-cell state: setup_cell() is skipped for a message
+    // that may admit none, so that state can belong to an earlier message.
+    if (!may_admit() && l1_admission_.admit(pdu) == Admission::Rejected) [[unlikely]]
+    {
+        return true;
+    }
+
+    // Otherwise L1-limit admission runs after every check that can still
+    // discard the PDU without committing it, so a discarded PDU takes no place
+    // from the cell group's running count.
+
+    // The first fapi_config_check_mask rejection ends this UL_TTI. Later PUSCH
+    // PDUs are not checked and are not committed.
+    if (validate_state_.rejection_seen()) [[unlikely]]
+    {
+        const uint16_t rnti = pdu.rnti;
+        NVLOGW_FMT(detail::k_tag,
+                   "PuschPduParser::parse: sfn={} slot={} cell={} rnti={} dropped; "
+                   "an earlier PUSCH PDU in this UL_TTI failed the FAPI field check",
+                   sfn, slot, validate_state_.cell_id(), rnti);
+        return false;
+    }
+    if (validate_state_.enabled()) [[unlikely]]
+    {
+        if (!accept_validated_pdu(sfn, slot, pdu))
+        {
+            const uint16_t rnti = pdu.rnti;
+            NVLOGW_FMT(detail::k_tag,
+                       "PuschPduParser::parse: sfn={} slot={} cell={} rnti={} failed the "
+                       "FAPI field check; rejecting the remaining PUSCH PDUs in this UL_TTI",
+                       sfn, slot, validate_state_.cell_id(), rnti);
+            return false;
+        }
+    }
+
     // view_->slot_command() indexes slot_command_array via at() and may throw;
     // catch here so the dispatch infrastructure's noexcept contract holds.
     try
@@ -585,6 +746,13 @@ bool PuschPduParser<V, G>::parse(uint16_t sfn, uint16_t slot, const pdu_t& pdu) 
         if (params->cell_grp_info.nUes
                 >= static_cast<uint16_t>(slot_command_api::MAX_PUSCH_UE_PER_TTI)) [[unlikely]]
         {
+            // Under admission every UE was admitted, and the cell group's PUSCH
+            // capacity is at most MAX_PUSCH_UE_PER_TTI, so admission rejects
+            // the PDU and reports it.
+            if (l1_admission_.enabled() && l1_admission_.admit(pdu) == Admission::Rejected)
+            {
+                return true;
+            }
             NVLOGE_FMT(detail::k_tag, AERIAL_L2ADAPTER_EVENT,
                        "PuschPduParser: sfn={} slot={} nUes={} >= MAX_PUSCH_UE_PER_TTI={}; dropping PDU",
                        sfn, slot, params->cell_grp_info.nUes, slot_command_api::MAX_PUSCH_UE_PER_TTI);
@@ -592,6 +760,12 @@ bool PuschPduParser<V, G>::parse(uint16_t sfn, uint16_t slot, const pdu_t& pdu) 
         }
 
         setup_ue_fields(*params, pdu);
+        if (!check_ulpi_ue_id(*params, pdu)) [[unlikely]] { return false; }
+        // Last point before the PDU starts to commit (setup_ue_group()).
+        if (l1_admission_.enabled() && l1_admission_.admit(pdu) == Admission::Rejected) [[unlikely]]
+        {
+            return true;
+        }
         if (!setup_ue_group(*params, pdu)) [[unlikely]] { return false; }
 
         // Exception-safety / commit invariant: setup_ue_group() has already
@@ -619,6 +793,7 @@ bool PuschPduParser<V, G>::parse(uint16_t sfn, uint16_t slot, const pdu_t& pdu) 
         // are unevaluated — zero runtime cost.
         static_assert(
             noexcept(setup_ue_fields(*params, pdu)) &&
+            noexcept(check_ulpi_ue_id(*params, pdu)) &&
             noexcept(setup_ue_group(*params, pdu)) &&
             noexcept(setup_dmrs(*params, pdu)) &&
             noexcept(setup_payload(*params, pdu)) &&
@@ -699,6 +874,41 @@ void PuschPduParser<V, G>::setup_ue_fields(slot_command_api::pusch_params& param
 }
 
 template<PuschModuleView V, PuschUeGroupingPolicy G>
+bool PuschPduParser<V, G>::check_ulpi_ue_id(slot_command_api::pusch_params& params,
+                                             const pdu_t&                    pdu) noexcept
+{
+    if (params.cell_index_list.empty()) {
+        return true;
+    }
+
+    const auto cell_idx = static_cast<uint32_t>(params.cell_index_list.back());
+    const auto cfg      = view_->pusch_ulpi_ueid_config(cell_idx);
+    if (!cfg.enabled) {
+        return true;
+    }
+
+    // Only consumed on ULPI-A-enabled cells, so a cell running normal PUSCH never touches
+    // this counter. Within such a cell every PUSCH PDU is ULPI-A, so the sequence still
+    // matches the C-plane's per-request `pusch_ordinal++`.
+    const auto ue_ordinal = ulpi_ue_ordinal_for_msg_++;
+
+    const auto allocated = try_allocate_ulpi_base_ue_id(
+            ue_ordinal, cfg.layer_bits, cfg.max_num_ues);
+    if (!allocated.has_value()) {
+        const auto rnti       = pdu.rnti;
+        const auto ue_index   = ue_ordinal;
+        const auto layer_bits = cfg.layer_bits;
+        const auto max_ues    = cfg.max_num_ues;
+        NVLOGE_FMT(detail::k_tag, AERIAL_L2ADAPTER_EVENT,
+                   "PuschPduParser: rnti=0x{:04X} ULPI-A base ueId allocation failed "
+                   "(ue_index={} layer_bits={} max_num_ues={}); dropping PDU",
+                   rnti, ue_index, layer_bits, max_ues);
+        return false;
+    }
+    return true;
+}
+
+template<PuschModuleView V, PuschUeGroupingPolicy G>
 bool PuschPduParser<V, G>::setup_ue_group(slot_command_api::pusch_params& params,
                                           const pdu_t&                    pdu) noexcept
 {
@@ -743,13 +953,13 @@ bool PuschPduParser<V, G>::setup_ue_group(slot_command_api::pusch_params& params
 
     auto& ue_grp = params.ue_grp_info[grp_idx];
 
-    // pUePrmIdxs is sized MAX_PUSCH_UE_PER_TTI per group (see pusch_params ctor);
+    // pUePrmIdxs is sized MAX_PUSCH_UES_PER_GROUP per group (see pusch_params ctor);
     // guard against overrunning that backing storage.
-    if (ue_grp.nUes >= static_cast<uint16_t>(slot_command_api::MAX_PUSCH_UE_PER_TTI)) [[unlikely]]
+    if (ue_grp.nUes >= static_cast<uint16_t>(slot_command_api::MAX_PUSCH_UES_PER_GROUP)) [[unlikely]]
     {
         NVLOGE_FMT(detail::k_tag, AERIAL_L2ADAPTER_EVENT,
-                   "PuschPduParser: rnti=0x{:04X} grp_idx={} group nUes={} >= MAX_PUSCH_UE_PER_TTI={}; dropping UE",
-                   pdu.rnti, grp_idx, ue_grp.nUes, slot_command_api::MAX_PUSCH_UE_PER_TTI);
+                   "PuschPduParser: rnti=0x{:04X} grp_idx={} group nUes={} >= MAX_PUSCH_UES_PER_GROUP={}; dropping UE",
+                   pdu.rnti, grp_idx, ue_grp.nUes, slot_command_api::MAX_PUSCH_UES_PER_GROUP);
         return false;
     }
 
@@ -848,13 +1058,12 @@ PuschPduParser<V, G>::setup_payload(slot_command_api::pusch_params& params,
         // constants and decode mirror the legacy serial path in
         // scf_5g_slot_commands.cpp -- unchanged 10.02 production behaviour.
         constexpr uint16_t k_csi_part2_disabled    = 255u;   // sentinel: rank decode off
-        constexpr uint16_t k_csi_part2_bit_len_max = 1707u;  // exclusive upper bound
-        constexpr uint8_t  k_rank_bits_max         = 4u;     // max valid rank-bit count
+        constexpr uint8_t  k_rank_bits_max        = 4u;     // max valid rank-bit count
         constexpr uint8_t  k_rank_bit_offset_max   = 47u;    // max valid rank-bit offset
         up->nRanksBits = std::numeric_limits<uint8_t>::max();
         if (const uint16_t csi2_bits = uci->csi_part_2_bit_length;
             csi2_bits > 0u && csi2_bits != k_csi_part2_disabled &&
-            csi2_bits < k_csi_part2_bit_len_max)
+            csi2_bits < UCI_BIT_LEN_LIMIT)
         {
             up->rankBitOffset = static_cast<uint8_t>(csi2_bits & 0xFFu);
             up->nRanksBits    = static_cast<uint8_t>((csi2_bits >> 8u) & 0xFFu);
@@ -1341,6 +1550,11 @@ void PuschPduParser<V, G>::setup_cell(const scf_fapi_ul_tti_req_t& req,
         // skip the sym_prb_info FH-metadata fill.  Set before any early return so it
         // is always fresh for the parse() calls that follow.
         fh_enabled_for_msg_ = !view_->fapi_to_cplane_direct_enabled();
+        arm_validate_state(msg_cell_id);
+
+        // Restart the ULPI-A base ueId ordinal for this cell's UL_TTI, matching the reset
+        // the C-plane does per request.  Also before any early return, for the same reason.
+        ulpi_ue_ordinal_for_msg_ = 0;
 
         auto* params = view_->slot_command().cell_groups.get_pusch_params();
         if (!params) [[unlikely]] { return; }

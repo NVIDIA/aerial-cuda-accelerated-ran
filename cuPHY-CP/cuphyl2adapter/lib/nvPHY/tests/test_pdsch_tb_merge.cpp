@@ -31,6 +31,8 @@
  *   Group Overflow               — PDSCH ordinals > MAX_PDSCH_UE_PER_TTI: overflow_count correct, no OOB write
  *   Group PBufferType            — pBufferType set unconditionally after merge, before patch
  *   Group NoStagedMsgBufs_NoPatch — staged_msg_bufs span empty → tb_offsets_applied == 0, no crash
+ *   Group Quota                  — PDSCH quotas select the messages and bound the TX_DATA mapping
+ *                                  (table-driven)
  */
 
 #include <gtest/gtest.h>
@@ -39,6 +41,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -117,7 +120,7 @@ struct MockSlotStorage
 constexpr std::size_t kTlvSlot = sizeof(scf_fapi_tl_t) + sizeof(uint32_t);
 
 /**
- * @brief Build a TX_DATA.req byte buffer carrying one PDU per supplied offset.
+ * Build a TX_DATA.req byte buffer carrying one PDU per supplied offset.
  *
  * Each PDU holds a single SCF_TX_DATA_OFFSET TLV whose value is the matching
  * entry in @p offsets. @c msg_hdr.length is set to the SCF body length counted
@@ -130,7 +133,7 @@ constexpr std::size_t kTlvSlot = sizeof(scf_fapi_tl_t) + sizeof(uint32_t);
  * @return Byte buffer sized exactly to hold the header, body header, fixed
  *         prefix, and @c offsets.size() PDUs. Return value must be checked.
  */
-std::vector<uint8_t> build_tx_data_pdus(std::initializer_list<uint32_t> offsets)
+std::vector<uint8_t> build_tx_data_pdus(const std::vector<uint32_t>& offsets)
 {
     const std::size_t n        = offsets.size();
     const std::size_t pdu_span = n * (sizeof(scf_fapi_tx_data_pdu_info_t) + kTlvSlot);
@@ -439,3 +442,93 @@ TEST(PdschTbMerge_NoStagedMsgBufs_NoPatch, NonPdschCells_ZeroOffsets)
         EXPECT_EQ(pdsch.ue_cw_info[i].tbStartOffset, kSentinel) << "cw=" << i;
     }
 }
+
+// ===========================================================================
+// Group Quota — parameterized
+// ===========================================================================
+
+struct QuotaMergeCase
+{
+    const char*                         name{};           //!< Test case name.
+    std::vector<MockSlotStorage::Entry> entries;          //!< One per DL_TTI message.
+    std::vector<uint16_t>               quotas;           //!< PDSCH quota per DL_TTI message.
+    std::vector<std::vector<uint32_t>>  tx_data_offsets;  //!< TX_DATA PDU offsets per cell; empty: none staged.
+    std::vector<uint16_t>               expected_rows;    //!< Cell whose TB pointer each ue_tb_ptr row receives.
+    std::vector<uint32_t>               expected_offsets; //!< tbStartOffset of the first codewords.
+    uint32_t                            expected_applied{};
+};
+
+class PdschTbMergeQuotaTest : public testing::TestWithParam<QuotaMergeCase> {};
+
+TEST_P(PdschTbMergeQuotaTest, QuotasSelectMessagesAndBoundTheMapping)
+{
+    constexpr std::size_t CELLS = 20U;
+
+    const auto&     c = GetParam();
+    MockSlotStorage storage;
+    storage.entries = c.entries;
+
+    alignas(8) std::array<std::array<uint8_t, 4>, CELLS> gpu_bufs{};
+    std::array<uint8_t*, CELLS>                          staged_gpu{};
+    std::array<const void*, CELLS>                       staged_msg{};
+    std::vector<std::vector<uint8_t>>                    tx_data(c.tx_data_offsets.size());
+    for(std::size_t cell = 0; cell < c.tx_data_offsets.size(); ++cell)
+    {
+        staged_gpu[cell] = gpu_bufs[cell].data();
+        if(!c.tx_data_offsets[cell].empty())
+        {
+            tx_data[cell]    = build_tx_data_pdus(c.tx_data_offsets[cell]);
+            staged_msg[cell] = tx_data[cell].data();
+        }
+    }
+
+    TestPdschParams pdsch{};
+    const auto      stats = nv::pdsch_merge::merge_and_patch(
+        storage,
+        std::span<uint8_t* const>{staged_gpu.data(), CELLS},
+        std::span<const void* const>{staged_msg.data(), CELLS},
+        pdsch,
+        kSlotU32,
+        std::span<const uint16_t>{c.quotas});
+
+    EXPECT_EQ(stats.ue_tb_assigned, c.expected_rows.size());
+    for(std::size_t row = 0; row < c.expected_rows.size(); ++row)
+    {
+        EXPECT_EQ(pdsch.ue_tb_ptr[row], gpu_bufs[c.expected_rows[row]].data()) << "row=" << row;
+    }
+    EXPECT_EQ(pdsch.ue_tb_ptr[c.expected_rows.size()], nullptr) << "no extra row";
+    EXPECT_EQ(stats.tb_offsets_applied, c.expected_applied);
+    for(std::size_t cw = 0; cw < c.expected_offsets.size(); ++cw)
+    {
+        EXPECT_EQ(pdsch.ue_cw_info[cw].tbStartOffset, c.expected_offsets[cw]) << "cw=" << cw;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Quota, PdschTbMergeQuotaTest,
+    testing::Values(
+        // Message 0 admits no PDSCH: no TB row, and message 1's TX_DATA maps from codeword 0.
+        QuotaMergeCase{"ZeroQuotaMessageIsSkipped",
+                       {{true, 0U}, {true, 1U}}, {0U, 2U}, {{100U}, {200U, 300U}},
+                       {1U}, {200U, 300U, kSentinel}, 2U},
+        // Only the admitted prefix of each message's TX_DATA PDUs maps to codewords.
+        QuotaMergeCase{"PartialAdmissionMapsThePrefix",
+                       {{true, 0U}, {true, 1U}}, {1U, 1U}, {{100U, 150U}, {200U}},
+                       {0U, 1U}, {100U, 200U, kSentinel}, 2U},
+        // A message without staged TX_DATA still holds its codewords.
+        QuotaMergeCase{"MissingTxDataKeepsLaterCodewords",
+                       {{true, 0U}, {true, 1U}}, {2U, 1U}, {{}, {200U}},
+                       {0U, 1U}, {kSentinel, kSentinel, 200U}, 1U},
+        // A quota above the TX_DATA PDU count maps what exists and still reserves the quota.
+        QuotaMergeCase{"QuotaAboveTxDataPdusKeepsLaterCodewords",
+                       {{true, 0U}, {true, 1U}}, {3U, 1U}, {{100U}, {200U}},
+                       {0U, 1U}, {100U, kSentinel, kSentinel, 200U}, 2U},
+        // Messages past the end of the quota span admit no PDSCH.
+        QuotaMergeCase{"ShortQuotaSpanMeansNoPdsch",
+                       {{true, 0U}, {true, 1U}}, {1U}, {{100U}, {200U}},
+                       {0U}, {100U, kSentinel}, 1U},
+        // Two DL_TTI messages for one cell share its TX_DATA, each up to its own quota.
+        QuotaMergeCase{"DuplicateMessagesShareTxData",
+                       {{true, 0U}, {true, 0U}}, {2U, 1U}, {{100U, 150U}},
+                       {0U, 0U}, {100U, 150U, 100U, kSentinel}, 3U}),
+    [](const testing::TestParamInfo<QuotaMergeCase>& param_info) { return std::string{param_info.param.name}; });

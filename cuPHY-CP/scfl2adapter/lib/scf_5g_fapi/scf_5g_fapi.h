@@ -588,7 +588,11 @@ typedef struct
 {
     uint16_t  pdu_type;
     uint16_t  rnti;
+#ifdef SCF_FAPI_10_04
+    uint16_t  pdu_index;
+#else
     uint8_t   pdu_index;
+#endif
     uint8_t   discard_factor_pdu;
 } __attribute__ ((__packed__)) scf_fapi_error_pdu_info_t;
 
@@ -1150,10 +1154,10 @@ typedef struct
 typedef struct
 {
     uint16_t rnti;
-    /* handle is a 32-bit field, 
+    /* handle is a 32-bit field,
         0 to 7 bits => For future use
         8 to 23 bits => SRS Chest Buffer Index
-        24 to 31 bits => For future use  
+        24 to 31 bits => For future use
     */
     uint32_t handle;
     scf_fapi_bwp_ts38_213_sec_12_t bwp;
@@ -1641,12 +1645,15 @@ typedef struct {
 
 typedef struct {
     uint16_t rnti;
-    /* handle is a 32-bit field, 
-        0 to 7 bits => For future use
-        8 to 23 bits => SRS Chest Buffer Index
-        24 to 31 bits => For future use  
-    */
-    uint32_t handle;
+    uint32_t handle; //!< 32-bit BFW handle.
+                     /*!< Bit 0 is the DL ML-BFW target-SNR presence flag. */
+                     /*!< Bit 0 clear preserves legacy zero-initialized handles as not provided. */
+                     /*!< Bit 0 set enables decoding of the target-SNR code in bits 24..31. */
+                     /*!< Bits 1..7 are reserved for future use. */
+                     /*!< Bits 8..23 contain the SRS ChEst buffer index. */
+                     /*!< Bits 24..31 contain the DL ML-BFW target-SNR code. */
+                     /*!< Codes 0..254 map to -64.0..+63.0 dB in 0.5 dB steps. */
+                     /*!< Code 255 means not provided; the target SNR is ML-BFW-only and ignored by rZF. */
     uint16_t pduIndex;
     uint8_t  gnb_ant_index_start;
     uint8_t  gnb_ant_index_end;

@@ -17,7 +17,7 @@
 
 import argparse
 from aerial_postproc.logparse import TrafficType, TestCaseType, getReceptionWindow, getTCType, get_num_dlc_tasks, get_num_ulc_tasks, get_num_gpu_comms_prepare_tasks
-from aerial_postproc.logplot import whisker_comparison, ccdf_comparison, comparison_legend
+from aerial_postproc.logplot import whisker_comparison, ccdf_comparison, comparison_legend, add_html_titles
 from bokeh.plotting import show, save
 from bokeh.io import output_file
 from bokeh.layouts import row, column
@@ -83,6 +83,7 @@ def main(args):
         out_filename = "result.html"
     # Get base name without extension
     html_title = os.path.splitext(os.path.basename(out_filename))[0]
+    fig = add_html_titles(fig)
     output_file(filename=out_filename, title=html_title)
     print("Writing output to %s"%out_filename)
     if(args.out_filename):
@@ -103,6 +104,7 @@ def get_compare_logs_fig(args, df_ti_list,df_testmac_list,df_l2_list,df_gpu_list
     HAS_TICK_TIMES = all([len(aa)>0 for aa in df_tick_list])
 
     df_order_complete_list = []
+    df_ulpia_order_complete_list = []
     df_srs_order_complete_list = []
     df_pusch_complete_list = []
     df_pusch_started_list = []
@@ -153,6 +155,7 @@ def get_compare_logs_fig(args, df_ti_list,df_testmac_list,df_l2_list,df_gpu_list
         # Add several deadline times based on df_ti
         if(len(df_ti) > 0):
             df_order_complete_list.append(df_ti[(df_ti.task=='UL Task UL AGGR 3') & (df_ti.subtask=='Wait Order')][['slot','end_deadline']].copy())
+            df_ulpia_order_complete_list.append(df_ti[(df_ti.task=='UL Task UL AGGR 3') & (df_ti.subtask=='Wait ULPI-A Order')][['slot','end_deadline']].copy())
 
             df_pusch_complete_list.append(df_ti[(df_ti.task=='UL Task UL AGGR 3') & (df_ti.subtask=='Callback PUSCH')][['slot','end_deadline']].copy())
             df_pusch_started_list.append(df_ti[(df_ti.task=='UL Task UL AGGR 3') & (df_ti.subtask=='Started PUSCH')][['slot','start_deadline']].rename(columns={'start_deadline':'end_deadline'}).copy())
@@ -215,9 +218,9 @@ def get_compare_logs_fig(args, df_ti_list,df_testmac_list,df_l2_list,df_gpu_list
             df_l2a_start_list.append(temp_df)
             df_l2a_complete_list.append(df_l2[['slot','end_deadline']].copy())
 
-        # Add CPU start/end/durations
-        if(len(df_ti) > 0):
-            tasks = list(set(df_ti.task))
+        # Add CPU start/end/durations (read only by the -a subtask breakdown plots)
+        if(enable_subtask_breakdown and len(df_ti) > 0):
+            tasks = df_ti.task.unique()
             for tt in tasks:
                 data = df_ti[(df_ti.task==tt) & (df_ti.subtask=='Full Task')][['slot','start_deadline','end_deadline','duration']].copy()
                 if tt not in df_ti_full_task_dict.keys():
@@ -328,6 +331,7 @@ def get_compare_logs_fig(args, df_ti_list,df_testmac_list,df_l2_list,df_gpu_list
         # Define timeline data with associated titles and deadlines
         timeline_configs = [
             (df_order_complete_list, "Order Kernel Completion Times", SAMPLES_READY_DEADLINE),
+            (df_ulpia_order_complete_list, "ULPI-A Order Kernel Completion Times (PUSCH)", SAMPLES_READY_DEADLINE),
             (df_srs_order_complete_list, "SRS Order Kernel Completion Times", SAMPLES_READY_DEADLINE_SRS),
             (df_pusch_complete_list, "PUSCH Completion Times", PUSCH_DEADLINE),
             (df_pusch_started_list, "PUSCH Started Times", PUSCH_DEADLINE),
@@ -479,11 +483,12 @@ def get_compare_logs_fig(args, df_ti_list,df_testmac_list,df_l2_list,df_gpu_list
                 if len(bfw_subtasks) > 0:
                     # Calculate first start time across all dlc bfw subtasks
                     temp_df1 = df_ti[df_ti.task.isin(dlc_tasks) & df_ti.subtask.isin(bfw_subtasks)][['t0_timestamp','slot','task','start_deadline']].copy()
-                    temp_df1 = temp_df1.groupby('t0_timestamp').min().reset_index()
+                    # Aggregate only the numeric columns
+                    temp_df1 = temp_df1.groupby('t0_timestamp')[['slot','start_deadline']].min().reset_index()
 
                     # Calculate last end time across all dlc bfw subtasks
                     temp_df2 = df_ti[df_ti.task.isin(dlc_tasks) & df_ti.subtask.isin(bfw_subtasks)][['t0_timestamp','slot','task','end_deadline']].copy()
-                    temp_df2 = temp_df2.groupby('t0_timestamp').max().reset_index()
+                    temp_df2 = temp_df2.groupby('t0_timestamp')[['slot','end_deadline']].max().reset_index()
 
                     # Calculate duration by subtracting start_deadline from end_deadline between temp_df1 and temp_df2
                     temp_df3 = temp_df2.merge(temp_df1, on=['t0_timestamp','slot'], validate='one_to_one')
@@ -503,11 +508,11 @@ def get_compare_logs_fig(args, df_ti_list,df_testmac_list,df_l2_list,df_gpu_list
                 if len(nonbfw_subtasks) > 0:
                     # Calculate first start time across all dlc non-bfw subtasks
                     temp_df1 = df_ti[df_ti.task.isin(dlc_tasks) & df_ti.subtask.isin(nonbfw_subtasks)][['t0_timestamp','slot','task','start_deadline']].copy()
-                    temp_df1 = temp_df1.groupby('t0_timestamp').min().reset_index()
+                    temp_df1 = temp_df1.groupby('t0_timestamp')[['slot','start_deadline']].min().reset_index()
 
                     # Calculate last end time across all dlc non-bfw subtasks
                     temp_df2 = df_ti[df_ti.task.isin(dlc_tasks) & df_ti.subtask.isin(nonbfw_subtasks)][['t0_timestamp','slot','task','end_deadline']].copy()
-                    temp_df2 = temp_df2.groupby('t0_timestamp').max().reset_index()
+                    temp_df2 = temp_df2.groupby('t0_timestamp')[['slot','end_deadline']].max().reset_index()
 
                     # Calculate duration by subtracting start_deadline from end_deadline between temp_df1 and temp_df2
                     temp_df3 = temp_df2.merge(temp_df1, on=['t0_timestamp','slot'], validate='one_to_one')
@@ -528,11 +533,11 @@ def get_compare_logs_fig(args, df_ti_list,df_testmac_list,df_l2_list,df_gpu_list
 
                 #Calculate first start time across all dlc tasks
                 temp_df1 = df_ti[df_ti.task.isin(dlc_tasks) & (df_ti.subtask==dlc_subtask)][['t0_timestamp','slot','task','start_deadline']].copy()
-                temp_df1 = temp_df1.groupby('t0_timestamp').min().reset_index()
+                temp_df1 = temp_df1.groupby('t0_timestamp')[['slot','start_deadline']].min().reset_index()
 
                 #Calculate last end time across all dlc tasks
                 temp_df2 = df_ti[df_ti.task.isin(dlc_tasks) & (df_ti.subtask==dlc_subtask)][['t0_timestamp','slot','task','end_deadline']].copy()
-                temp_df2 = temp_df2.groupby('t0_timestamp').max().reset_index()
+                temp_df2 = temp_df2.groupby('t0_timestamp')[['slot','end_deadline']].max().reset_index()
 
                 # Calculate duration by subtracting start_deadline from end_deadline between temp_df1 and temp_df2
                 temp_df3 = temp_df2.merge(temp_df1, on=['t0_timestamp','slot'], validate='one_to_one')
@@ -715,11 +720,12 @@ def get_compare_logs_fig(args, df_ti_list,df_testmac_list,df_l2_list,df_gpu_list
                 if len(bfw_subtasks) > 0:
                     # Calculate first start time across all ulc bfw subtasks
                     temp_df1 = df_ti[df_ti.task.isin(ulc_tasks) & df_ti.subtask.isin(bfw_subtasks)][['t0_timestamp','slot','task','start_deadline']].copy()
-                    temp_df1 = temp_df1.groupby('t0_timestamp').min().reset_index()
+                    # Aggregate only the numeric columns
+                    temp_df1 = temp_df1.groupby('t0_timestamp')[['slot','start_deadline']].min().reset_index()
 
                     # Calculate last end time across all ulc bfw subtasks
                     temp_df2 = df_ti[df_ti.task.isin(ulc_tasks) & df_ti.subtask.isin(bfw_subtasks)][['t0_timestamp','slot','task','end_deadline']].copy()
-                    temp_df2 = temp_df2.groupby('t0_timestamp').max().reset_index()
+                    temp_df2 = temp_df2.groupby('t0_timestamp')[['slot','end_deadline']].max().reset_index()
 
                     # Calculate duration by subtracting start_deadline from end_deadline between temp_df1 and temp_df2
                     temp_df3 = temp_df2.merge(temp_df1, on=['t0_timestamp','slot'], validate='one_to_one')
@@ -739,11 +745,11 @@ def get_compare_logs_fig(args, df_ti_list,df_testmac_list,df_l2_list,df_gpu_list
                 if len(nonbfw_subtasks) > 0:
                     # Calculate first start time across all ulc non-bfw subtasks
                     temp_df1 = df_ti[df_ti.task.isin(ulc_tasks) & df_ti.subtask.isin(nonbfw_subtasks)][['t0_timestamp','slot','task','start_deadline']].copy()
-                    temp_df1 = temp_df1.groupby('t0_timestamp').min().reset_index()
+                    temp_df1 = temp_df1.groupby('t0_timestamp')[['slot','start_deadline']].min().reset_index()
 
                     # Calculate last end time across all ulc non-bfw subtasks
                     temp_df2 = df_ti[df_ti.task.isin(ulc_tasks) & df_ti.subtask.isin(nonbfw_subtasks)][['t0_timestamp','slot','task','end_deadline']].copy()
-                    temp_df2 = temp_df2.groupby('t0_timestamp').max().reset_index()
+                    temp_df2 = temp_df2.groupby('t0_timestamp')[['slot','end_deadline']].max().reset_index()
 
                     # Calculate duration by subtracting start_deadline from end_deadline between temp_df1 and temp_df2
                     temp_df3 = temp_df2.merge(temp_df1, on=['t0_timestamp','slot'], validate='one_to_one')
@@ -766,11 +772,11 @@ def get_compare_logs_fig(args, df_ti_list,df_testmac_list,df_l2_list,df_gpu_list
 
                 #Calculate first start time across all ulc tasks
                 temp_df1 = df_ti[df_ti.task.isin(ulc_tasks) & (df_ti.subtask==ulc_subtask)][['t0_timestamp','slot','task','start_deadline']].copy()
-                temp_df1 = temp_df1.groupby('t0_timestamp').min().reset_index()
+                temp_df1 = temp_df1.groupby('t0_timestamp')[['slot','start_deadline']].min().reset_index()
 
                 #Calculate last end time across all ulc tasks
                 temp_df2 = df_ti[df_ti.task.isin(ulc_tasks) & (df_ti.subtask==ulc_subtask)][['t0_timestamp','slot','task','end_deadline']].copy()
-                temp_df2 = temp_df2.groupby('t0_timestamp').max().reset_index()
+                temp_df2 = temp_df2.groupby('t0_timestamp')[['slot','end_deadline']].max().reset_index()
 
                 # Calculate duration by subtracting start_deadline from end_deadline between temp_df1 and temp_df2
                 temp_df3 = temp_df2.merge(temp_df1, on=['t0_timestamp','slot'], validate='one_to_one')

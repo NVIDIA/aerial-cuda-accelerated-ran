@@ -27,23 +27,34 @@
  *   Group D2— DL aggr staged-pointer propagation & guard logic
  *   Group E — UL EOM channel aggr task dispatch (pusch/prach/pucch/srs/ulbfw)
  *   Group F — store_eom_bitmap accumulation and EOM-trigger logic
- *   Group G — Deferred TX_DATA release (release_lane / tx_data_deferred_ lifecycle)
+ *   Group G — TX_DATA survives the per-slot release (released when the ring entry is reused)
+ *   Group H — process_fapi_messages() pure FCIS cores (eom_bitmap_complete,
+ *             stale_direct_cplane_decision, ring_rebound_to_other_slot,
+ *             release_ul_bfw_for_ulpi_a_cell)
+ *   Group I — production UL channel-mask policy (enable_srs and RU gates)
  *
  * All tests are independent of PHY_module instantiation — they use local
  * SlotTaskPool instances and lambda-backed dispatch tables.
  */
 
 #include <gtest/gtest.h>
+#include <fmt/format.h>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <atomic>
 #include <thread>
+#include <type_traits>
 
 #include "nv_slot_task_pool.hpp"      // slot_index_from_u32, SlotTaskPool, SLOT_STORAGE_DEPTH, SFN_SLOT_INVALID
 #include "nv_cplane_batch_tasks.hpp" // CplaneBatchTaskArg, CplaneBatchAccum, task_work_fn_cplane_batch
 #include "nv_dl_aggr_tasks.hpp"      // DlAggrTaskArg, DlChannelDispatch, task_work_fn_aggr_*
 #include "nv_ul_aggr_tasks.hpp"      // UlAggrTaskArg, UlChannelDispatch, task_work_fn_aggr_*
+#include "nv_fapi_rx_dispatch.hpp"   // eom_bitmap_complete, stale_direct_cplane_decision, StaleCplaneOutcome
+#include "nv_fapi_tti_pdu_counts.hpp"
+#include "scf_5g_fapi.h"
 
 using namespace nv;
 
@@ -66,14 +77,32 @@ TracingMode l2a_cpu_tracing_mode() noexcept { return TracingMode::DISABLED; }
 
 namespace {
 
-/// Pack sfn and slot into slot_u32 format (sfn in upper 16, slot in lower 16).
-constexpr uint32_t make_slot_u32(uint16_t sfn, uint16_t slot)
+/// Pack sfn and slot as sfn_slot_t does on little-endian: sfn low, slot high.
+constexpr uint32_t make_slot_u32(const uint16_t sfn, const uint16_t slot)
 {
-    return (static_cast<uint32_t>(sfn) << 16U) | static_cast<uint32_t>(slot);
+    return (static_cast<uint32_t>(slot) << 16U) | static_cast<uint32_t>(sfn);
 }
 
 /// Numerology µ=1 → 20 slots/frame — used throughout as the standard test value.
 constexpr uint32_t SPF_MU1 = 20;
+
+TEST(NvPhyCplaneTypes, ZeroCostRepresentationAndLayout)
+{
+    // NamedType sizeof/standard_layout/trivially_copyable asserts live in
+    // slot_command/cplane_types.hpp (compile-time guarantees for every TU).
+    static_assert(std::is_standard_layout_v<nv::CplaneBatchTaskArg>);
+    static_assert(std::is_standard_layout_v<nv::DlAggrTaskArg>);
+    static_assert(std::is_standard_layout_v<nv::UlAggrTaskArg>);
+
+    const nv::RingIdx ring_idx{2U};
+    const nv::PackedSlot packed_slot{make_slot_u32(3, 7)};
+    const nv::SlotCommandIdx slot_cmd_idx{5U};
+
+    EXPECT_EQ(ring_idx, nv::RingIdx{2U});
+    EXPECT_EQ(packed_slot, nv::PackedSlot{make_slot_u32(3, 7)});
+    EXPECT_EQ(slot_cmd_idx, nv::SlotCommandIdx{5U});
+    EXPECT_EQ(fmt::format("slot=0x{:08X} ring_idx={}", packed_slot, ring_idx), "slot=0x00070003 ring_idx=2");
+}
 
 } // namespace
 
@@ -116,7 +145,8 @@ TEST(SlotIndex, RingIdxModDepth)
         TestCase{"slot0_ring0",       0, 0, 0U},
         TestCase{"slot1_ring1",       0, 1, 1U},
         TestCase{"slot2_ring2",       0, 2, 2U},
-        TestCase{"slot3_wraps_ring0", 0, 3, 0U},
+        TestCase{"slot3_ring3",       0, 3, 3U},
+        TestCase{"slot4_wraps_ring0", 0, 4, 0U},
     };
     for (const auto& tc : CASES)
     {
@@ -124,6 +154,46 @@ TEST(SlotIndex, RingIdxModDepth)
         const uint32_t idx = static_cast<uint32_t>(
             slot_index_from_u32(make_slot_u32(tc.sfn, tc.slot), SPF_MU1) % SLOT_STORAGE_DEPTH);
         EXPECT_EQ(idx, tc.expected_ring_idx);
+    }
+}
+
+// Ring reuse must stay >= SLOT_STORAGE_DEPTH slots apart across the SFN 1023 -> 0
+// wrap, for every numerology (slot_per_frame = 10 << mu).
+TEST(SlotIndex, RingSpacingHoldsAcrossSfnWrap)
+{
+    constexpr uint32_t kSfnMax = 1024U;
+    // Four ring periods centred on the wrap, so reuse pairs exist at any depth.
+    constexpr uint32_t kWindow = 4U * static_cast<uint32_t>(SLOT_STORAGE_DEPTH);
+
+    static constexpr std::array<uint32_t, 5> SPF_ALL = {10U, 20U, 40U, 80U, 160U};
+    for (const uint32_t spf : SPF_ALL)
+    {
+        SCOPED_TRACE(spf);
+        const uint32_t hyperframe = kSfnMax * spf;
+
+        std::array<uint32_t, kWindow> rings{};
+        for (uint32_t i = 0; i < kWindow; ++i)
+        {
+            const uint32_t abs_slot = (hyperframe - kWindow / 2 + i) % hyperframe;
+            rings[i] = slot_index_from_u32(
+                           make_slot_u32(static_cast<uint16_t>(abs_slot / spf),
+                                         static_cast<uint16_t>(abs_slot % spf)),
+                           spf)
+                       % SLOT_STORAGE_DEPTH;
+        }
+
+        for (std::size_t i = 0; i < rings.size(); ++i)
+        {
+            for (std::size_t j = i + 1; j < rings.size(); ++j)
+            {
+                if (rings[i] == rings[j])
+                {
+                    EXPECT_GE(j - i, SLOT_STORAGE_DEPTH)
+                        << "ring " << rings[i] << " reused after " << (j - i)
+                        << " slots (spf=" << spf << ")";
+                }
+            }
+        }
     }
 }
 
@@ -147,14 +217,26 @@ TEST(SlotTaskPool, DefaultInitAllZero)
     }
 }
 
+TEST(SlotTaskPool, SnapshotActiveCellsKeepsBitmapAndCountCoupled)
+{
+    nv::SlotTaskPool pool{};
+    constexpr uint32_t RING_IDX = 1U;
+    constexpr uint64_t ACTIVE_CELLS = 0b1011'0010ULL;
+
+    pool.snapshot_active_cells(RING_IDX, ACTIVE_CELLS);
+
+    EXPECT_EQ(pool.active_cell_bitmap_snapshot[RING_IDX], ACTIVE_CELLS);
+    EXPECT_EQ(pool.active_cell_count_snapshot[RING_IDX], 4U);
+}
+
 TEST(SlotTaskPool, SentinelValue)
 {
     EXPECT_EQ(nv::SlotTaskPool::SLOT_TASK_SENTINEL, 0x4000'0000);
 }
 
-TEST(SlotTaskPool, StorageDepthIs3)
+TEST(SlotTaskPool, StorageDepthIs4)
 {
-    EXPECT_EQ(SLOT_STORAGE_DEPTH, std::size_t{3});
+    EXPECT_EQ(SLOT_STORAGE_DEPTH, std::size_t{4});
 }
 
 TEST(CplaneBatchAccum, DefaultZero)
@@ -210,8 +292,8 @@ nv::CplaneBatchTaskArg make_cplane_arg(
 {
     nv::CplaneBatchTaskArg arg{};
     arg.phy_module   = nullptr;  // never dereferenced; callbacks own all logic
-    arg.ring_idx     = ring_idx;
-    arg.slot_u32     = slot_u32;
+    arg.ring_idx     = nv::RingIdx{ring_idx};
+    arg.packed_slot  = nv::PackedSlot{slot_u32};
     arg.n_cells      = n_cells;
     arg.process_cell = process_cell;
     arg.on_complete  = on_complete;
@@ -289,8 +371,8 @@ TEST_F(CplaneBatchTask, DispatchCountsAndReturn)
         return a;
     }();
 
-    auto process  = [](nv::PHY_module*, uint32_t, uint32_t, std::size_t) -> int { ++s_current->process_count; return 0; };
-    auto complete = [](nv::PHY_module*, uint32_t, uint32_t) { ++s_current->complete_count; };
+    auto process  = [](nv::PHY_module*, const nv::RingIdx, uint32_t, std::size_t) -> int { ++s_current->process_count; return 0; };
+    auto complete = [](nv::PHY_module*, const nv::RingIdx, const nv::PackedSlot) { ++s_current->complete_count; };
 
     for (const auto& tc : CASES)
     {
@@ -310,12 +392,12 @@ TEST_F(CplaneBatchTask, DispatchCountsAndReturn)
 TEST_F(CplaneBatchTask, ProcessCellOrderAndRingIdx)
 {
     const uint8_t cells[] = {5, 12, 23};
-    auto process = [](nv::PHY_module*, uint32_t ring_idx, uint32_t cell_id, std::size_t) -> int {
-        s_current->seen_ring_idx = ring_idx;
+    auto process = [](nv::PHY_module*, const nv::RingIdx ring_idx, uint32_t cell_id, std::size_t) -> int {
+        s_current->seen_ring_idx = ring_idx.get();
         s_current->seen_cells.push_back(cell_id);
         return 0;
     };
-    auto complete = [](nv::PHY_module*, uint32_t, uint32_t) {};
+    auto complete = [](nv::PHY_module*, const nv::RingIdx, const nv::PackedSlot) {};
 
     auto arg = make_cplane_arg(2, make_slot_u32(1, 4), cells, 3, process, complete);
     EXPECT_EQ(task_work_fn_cplane_batch(nullptr, &arg, 0, 0, 0), 0);
@@ -332,11 +414,11 @@ TEST_F(CplaneBatchTask, ProcessCellOrderAndRingIdx)
 TEST_F(CplaneBatchTask, CompleteCallbackReceivesCorrectArgs)
 {
     const uint8_t cells[] = {1, 2};
-    auto process  = [](nv::PHY_module*, uint32_t, uint32_t, std::size_t) -> int { return 0; };
-    auto complete = [](nv::PHY_module*, uint32_t ring_idx, uint32_t slot_u32) {
+    auto process  = [](nv::PHY_module*, const nv::RingIdx, uint32_t, std::size_t) -> int { return 0; };
+    auto complete = [](nv::PHY_module*, const nv::RingIdx ring_idx, const nv::PackedSlot packed_slot) {
         ++s_current->complete_count;
-        s_current->complete_ring_idx = ring_idx;
-        s_current->complete_slot_u32 = slot_u32;
+        s_current->complete_ring_idx = ring_idx.get();
+        s_current->complete_slot_u32 = packed_slot.get();
     };
 
     const uint32_t expected_slot = make_slot_u32(3, 7);
@@ -353,8 +435,8 @@ TEST_F(CplaneBatchTask, PostBatchCallbackReceivesMetadata)
     const uint8_t cells[] = {1, 5, 9};
     int slot_map_marker = 0x1234;
 
-    auto process = [](nv::PHY_module*, uint32_t, uint32_t, std::size_t) -> int { return 0; };
-    auto complete = [](nv::PHY_module*, uint32_t, uint32_t) {};
+    auto process = [](nv::PHY_module*, const nv::RingIdx, uint32_t, std::size_t) -> int { return 0; };
+    auto complete = [](nv::PHY_module*, const nv::RingIdx, const nv::PackedSlot) {};
     auto post_batch = [](void* slot_map, uint8_t batch_id, uint8_t total_batches, uint8_t n_cells_in_batch, nv::CplaneBatchDirection direction) {
         ++s_current->post_batch_count;
         s_current->seen_slot_map = slot_map;
@@ -383,8 +465,8 @@ TEST_F(CplaneBatchTask, OnBatchErrorNotCalledOnAllSuccess)
     const uint8_t cells[] = {7, 11, 19};
     int slot_map_marker = 0x4242;
 
-    auto process = [](nv::PHY_module*, uint32_t, uint32_t, std::size_t) -> int { return 0; };
-    auto complete = [](nv::PHY_module*, uint32_t, uint32_t) {};
+    auto process = [](nv::PHY_module*, const nv::RingIdx, uint32_t, std::size_t) -> int { return 0; };
+    auto complete = [](nv::PHY_module*, const nv::RingIdx, const nv::PackedSlot) {};
     auto on_batch_error = [](void*, std::span<const uint32_t>) {
         ++s_current->on_batch_error_count;
     };
@@ -406,10 +488,10 @@ TEST_F(CplaneBatchTask, OnBatchErrorCalledWithFailingCellIds)
     int slot_map_marker = 0xABCD;
 
     // Fail cells 8 and 21 (indices 1 and 3); succeed for 3 and 14.
-    auto process = [](nv::PHY_module*, uint32_t, uint32_t cell_id, std::size_t) -> int {
+    auto process = [](nv::PHY_module*, const nv::RingIdx, uint32_t cell_id, std::size_t) -> int {
         return (cell_id == 8u || cell_id == 21u) ? 2 /* SEND_*_CPLANE_TIMING_ERROR */ : 0;
     };
-    auto complete = [](nv::PHY_module*, uint32_t, uint32_t) {};
+    auto complete = [](nv::PHY_module*, const nv::RingIdx, const nv::PackedSlot) {};
     auto on_batch_error = [](void* slot_map, std::span<const uint32_t> err_cell_ids) {
         ++s_current->on_batch_error_count;
         s_current->seen_err_slot_map = slot_map;
@@ -450,10 +532,10 @@ nv::DlAggrTaskArg make_dl_aggr_arg(const nv::DlChannelDispatch& dispatch,
     nv::DlAggrTaskArg arg{};
     arg.phy_module    = nullptr;
     arg.dispatch      = &dispatch;
-    arg.slot_u32      = slot_u32;
-    arg.ring_idx      = ring_idx;
+    arg.packed_slot   = nv::PackedSlot{slot_u32};
+    arg.ring_idx      = nv::RingIdx{ring_idx};
     arg.active_ch_mask = 0;
-    arg.slot_cmd_idx  = 0;
+    arg.slot_cmd_idx  = nv::SlotCommandIdx{0U};
     arg.slot_type_mask = nv::SlotTypeMask::DL;
     return arg;
 }
@@ -488,7 +570,8 @@ TEST(DlAggrTask, TableDriven)
     };
 
     static CallTracker tracker;
-    static constexpr auto noop_dl = [](nv::PHY_module*, const nv::DlAggrTaskArg&) {};
+    static constexpr auto noop_dl =
+        [](nv::PHY_module*, const nv::DlAggrTaskArg&, TaskInstrumentation&) {};
 
     for (const auto& tc : CASES)
     {
@@ -500,8 +583,8 @@ TEST(DlAggrTask, TableDriven)
         dispatch.process_pdcch = noop_dl;
         dispatch.process_ssb   = noop_dl;
         dispatch.process_dlbfw = noop_dl;
-        dispatch.on_complete   = [](nv::PHY_module*, uint32_t, uint32_t) { tracker.complete_called++; };
-        dispatch.*tc.active_field = [](nv::PHY_module*, const nv::DlAggrTaskArg&) { tracker.process_called++; };
+        dispatch.on_complete   = [](nv::PHY_module*, const nv::RingIdx, const nv::PackedSlot) { tracker.complete_called++; };
+        dispatch.*tc.active_field = [](nv::PHY_module*, const nv::DlAggrTaskArg&, TaskInstrumentation&) { tracker.process_called++; };
 
         auto arg = make_dl_aggr_arg(dispatch);
         EXPECT_EQ(tc.work_fn(nullptr, &arg, 0, 0, 0), 0);
@@ -517,12 +600,11 @@ TEST(DlAggrTask, TableDriven)
 // fields through the dispatch path.
 // ===========================================================================
 
-TEST(DlAggrTask, StagedFieldsDefaultToNull)
+TEST(DlAggrTask, StagedFieldsDefaultToEmpty)
 {
     nv::DlAggrTaskArg arg{};
-    EXPECT_EQ(arg.staged_tb_ptrs, nullptr);
-    EXPECT_EQ(arg.n_staged_tb_ptrs, 0U);
-    EXPECT_EQ(arg.staged_tx_msg_bufs, nullptr);
+    EXPECT_TRUE(arg.staged_tb_ptrs.empty());
+    EXPECT_TRUE(arg.staged_tx_msg_bufs.empty());
 }
 
 TEST(DlAggrTask, StagedPointersPropagatedToPdschDispatch)
@@ -530,29 +612,29 @@ TEST(DlAggrTask, StagedPointersPropagatedToPdschDispatch)
     static const nv::DlAggrTaskArg* captured = nullptr;
 
     nv::DlChannelDispatch dispatch{};
-    constexpr auto noop_dl = [](nv::PHY_module*, const nv::DlAggrTaskArg&) {};
-    dispatch.process_pdsch = [](nv::PHY_module*, const nv::DlAggrTaskArg& a) { captured = &a; };
+    constexpr auto noop_dl = [](nv::PHY_module*, const nv::DlAggrTaskArg&, TaskInstrumentation&) {};
+    dispatch.process_pdsch = [](nv::PHY_module*, const nv::DlAggrTaskArg& a, TaskInstrumentation&) { captured = &a; };
     dispatch.process_csirs = noop_dl;
     dispatch.process_pdcch = noop_dl;
     dispatch.process_ssb   = noop_dl;
     dispatch.process_dlbfw = noop_dl;
-    dispatch.on_complete   = [](nv::PHY_module*, uint32_t, uint32_t) {};
+    dispatch.on_complete   = [](nv::PHY_module*, const nv::RingIdx, const nv::PackedSlot) {};
 
     alignas(8) uint8_t dummy_buf[4]{};
     uint8_t* staged_ptrs[2] = {dummy_buf, nullptr};
     const void* msg_bufs[2] = {dummy_buf, nullptr};
 
     auto arg = make_dl_aggr_arg(dispatch);
-    arg.staged_tb_ptrs     = staged_ptrs;
-    arg.n_staged_tb_ptrs   = 2;
-    arg.staged_tx_msg_bufs = msg_bufs;
+    arg.staged_tb_ptrs     = std::span<uint8_t* const>{staged_ptrs, 2};
+    arg.staged_tx_msg_bufs = std::span<const void* const>{msg_bufs, 2};
 
     captured = nullptr;
     EXPECT_EQ(task_work_fn_aggr_pdsch(nullptr, &arg, 0, 0, 0), 0);
     ASSERT_NE(captured, nullptr);
-    EXPECT_EQ(captured->staged_tb_ptrs, staged_ptrs);
-    EXPECT_EQ(captured->n_staged_tb_ptrs, 2U);
-    EXPECT_EQ(captured->staged_tx_msg_bufs, msg_bufs);
+    EXPECT_EQ(captured->staged_tb_ptrs.data(), staged_ptrs);
+    EXPECT_EQ(captured->staged_tb_ptrs.size(), 2U);
+    EXPECT_EQ(captured->staged_tx_msg_bufs.data(), msg_bufs);
+    EXPECT_EQ(captured->staged_tx_msg_bufs.size(), 2U);
 }
 
 TEST(DlAggrTask, NullStagedPtrs_StillDispatches)
@@ -561,20 +643,20 @@ TEST(DlAggrTask, NullStagedPtrs_StillDispatches)
     pdsch_calls = 0;
 
     nv::DlChannelDispatch dispatch{};
-    constexpr auto noop_dl = [](nv::PHY_module*, const nv::DlAggrTaskArg&) {};
-    dispatch.process_pdsch = [](nv::PHY_module*, const nv::DlAggrTaskArg& a) {
+    constexpr auto noop_dl = [](nv::PHY_module*, const nv::DlAggrTaskArg&, TaskInstrumentation&) {};
+    dispatch.process_pdsch = [](nv::PHY_module*, const nv::DlAggrTaskArg& a, TaskInstrumentation&) {
         ++pdsch_calls;
-        EXPECT_EQ(a.staged_tb_ptrs, nullptr);
-        EXPECT_EQ(a.staged_tx_msg_bufs, nullptr);
+        EXPECT_TRUE(a.staged_tb_ptrs.empty());
+        EXPECT_TRUE(a.staged_tx_msg_bufs.empty());
     };
     dispatch.process_csirs = noop_dl;
     dispatch.process_pdcch = noop_dl;
     dispatch.process_ssb   = noop_dl;
     dispatch.process_dlbfw = noop_dl;
-    dispatch.on_complete   = [](nv::PHY_module*, uint32_t, uint32_t) {};
+    dispatch.on_complete   = [](nv::PHY_module*, const nv::RingIdx, const nv::PackedSlot) {};
 
     auto arg = make_dl_aggr_arg(dispatch);
-    // staged_tb_ptrs and staged_tx_msg_bufs default to nullptr
+    // staged_tb_ptrs and staged_tx_msg_bufs default to empty
     EXPECT_EQ(task_work_fn_aggr_pdsch(nullptr, &arg, 0, 0, 0), 0);
     EXPECT_EQ(pdsch_calls, 1);
 }
@@ -584,27 +666,26 @@ TEST(DlAggrTask, StagedMsgBufsNullWhileTbPtrsSet_ValidCombination)
     static const nv::DlAggrTaskArg* captured = nullptr;
 
     nv::DlChannelDispatch dispatch{};
-    constexpr auto noop_dl = [](nv::PHY_module*, const nv::DlAggrTaskArg&) {};
-    dispatch.process_pdsch = [](nv::PHY_module*, const nv::DlAggrTaskArg& a) { captured = &a; };
+    constexpr auto noop_dl = [](nv::PHY_module*, const nv::DlAggrTaskArg&, TaskInstrumentation&) {};
+    dispatch.process_pdsch = [](nv::PHY_module*, const nv::DlAggrTaskArg& a, TaskInstrumentation&) { captured = &a; };
     dispatch.process_csirs = noop_dl;
     dispatch.process_pdcch = noop_dl;
     dispatch.process_ssb   = noop_dl;
     dispatch.process_dlbfw = noop_dl;
-    dispatch.on_complete   = [](nv::PHY_module*, uint32_t, uint32_t) {};
+    dispatch.on_complete   = [](nv::PHY_module*, const nv::RingIdx, const nv::PackedSlot) {};
 
     alignas(8) uint8_t dummy_buf[4]{};
     uint8_t* staged_ptrs[1] = {dummy_buf};
 
     auto arg = make_dl_aggr_arg(dispatch);
-    arg.staged_tb_ptrs     = staged_ptrs;
-    arg.n_staged_tb_ptrs   = 1;
-    arg.staged_tx_msg_bufs = nullptr; // tbStartOffset override skipped
+    arg.staged_tb_ptrs     = std::span<uint8_t* const>{staged_ptrs, 1};
+    arg.staged_tx_msg_bufs = {}; // tbStartOffset override skipped
 
     captured = nullptr;
     EXPECT_EQ(task_work_fn_aggr_pdsch(nullptr, &arg, 0, 0, 0), 0);
     ASSERT_NE(captured, nullptr);
-    EXPECT_NE(captured->staged_tb_ptrs, nullptr);
-    EXPECT_EQ(captured->staged_tx_msg_bufs, nullptr);
+    EXPECT_FALSE(captured->staged_tb_ptrs.empty());
+    EXPECT_TRUE(captured->staged_tx_msg_bufs.empty());
 }
 
 // ===========================================================================
@@ -625,10 +706,10 @@ nv::UlAggrTaskArg make_ul_aggr_arg(const nv::UlChannelDispatch& dispatch,
     nv::UlAggrTaskArg arg{};
     arg.phy_module        = nullptr;
     arg.dispatch          = &dispatch;
-    arg.slot_u32          = slot_u32;
-    arg.ring_idx          = ring_idx;
+    arg.packed_slot       = nv::PackedSlot{slot_u32};
+    arg.ring_idx          = nv::RingIdx{ring_idx};
     arg.active_ul_ch_mask = 0;
-    arg.slot_cmd_idx      = 0;
+    arg.slot_cmd_idx      = nv::SlotCommandIdx{0U};
     arg.slot_type_mask    = nv::SlotTypeMask::UL;
     return arg;
 }
@@ -666,7 +747,7 @@ TEST(UlAggrTask, TableDriven)
         dispatch.process_pucch = noop_ul;
         dispatch.process_srs   = noop_ul;
         dispatch.process_ulbfw = noop_ul;
-        dispatch.on_complete   = [](nv::PHY_module*, uint32_t, uint32_t) { tracker.complete_called++; };
+        dispatch.on_complete   = [](nv::PHY_module*, const nv::RingIdx, const nv::PackedSlot) { tracker.complete_called++; };
         dispatch.*tc.active_field = [](nv::PHY_module*, const nv::UlAggrTaskArg&) { tracker.process_called++; };
 
         auto arg = make_ul_aggr_arg(dispatch);
@@ -707,19 +788,19 @@ TEST(UlAggrTask, SrsDispatchCarriesSlotMetadata)
     dispatch.process_ulbfw = noop_ul;
     dispatch.process_srs = [](nv::PHY_module*, const nv::UlAggrTaskArg& arg) {
         ++tracker.process_called;
-        tracker.seen_ring_idx = arg.ring_idx;
-        tracker.seen_slot_u32 = arg.slot_u32;
-        tracker.seen_slot_cmd_idx = arg.slot_cmd_idx;
+        tracker.seen_ring_idx = arg.ring_idx.get();
+        tracker.seen_slot_u32 = arg.packed_slot.get();
+        tracker.seen_slot_cmd_idx = arg.slot_cmd_idx.get();
         tracker.seen_slot_type_mask = arg.slot_type_mask;
     };
-    dispatch.on_complete = [](nv::PHY_module*, uint32_t ring_idx, uint32_t slot_u32) {
+    dispatch.on_complete = [](nv::PHY_module*, const nv::RingIdx ring_idx, const nv::PackedSlot packed_slot) {
         ++tracker.complete_called;
-        tracker.complete_ring_idx = ring_idx;
-        tracker.complete_slot_u32 = slot_u32;
+        tracker.complete_ring_idx = ring_idx.get();
+        tracker.complete_slot_u32 = packed_slot.get();
     };
 
     auto arg = make_ul_aggr_arg(dispatch, 2u, make_slot_u32(9u, 13u));
-    arg.slot_cmd_idx = 17u;
+    arg.slot_cmd_idx = nv::SlotCommandIdx{17u};
     arg.slot_type_mask = nv::SlotTypeMask::UL;
 
     EXPECT_EQ(task_work_fn_aggr_srs(nullptr, &arg, 0, 0, 0), 0);
@@ -819,21 +900,16 @@ TEST(StoreEomBitmap, ResetClearsBitmap)
 }
 
 // ===========================================================================
-// Group G — Deferred TX_DATA release (release_lane / tx_data_deferred_ lifecycle)
+// Group G — TX_DATA survives the per-slot release (released when the ring entry is reused)
 // ===========================================================================
 
 #include "nv_fapi_message_storage.hpp"
 #include "nv_phy_mac_transport.hpp"
-#include "nv_tx_data_ring_buffer.hpp"
+#include "release_counting_transports.hpp"
 #include "scf_5g_fapi.h"
-#include "tx_data_ownership_tracker.hpp"
 
 namespace {
 
-// CountingReleaseTransport / DeletingReleaseTransport are shared with
-// test_tx_data_ownership.cpp; they live in tx_data_ownership_tracker.hpp to avoid
-// duplicate definitions drifting out of sync.
-using nv::test::CountingReleaseTransport;
 using nv::test::DeletingReleaseTransport;
 
 nv::phy_mac_msg_desc make_task_msg(uint8_t msg_id, uint16_t cell_id)
@@ -846,9 +922,9 @@ nv::phy_mac_msg_desc make_task_msg(uint8_t msg_id, uint16_t cell_id)
 
 } // namespace
 
-// G1. release_stored_slot_messages skips TX_DATA when deferred flag is true
-// (simulated via per-lane release pattern).
-TEST(DeferredTxDataRelease, PerLaneReleaseSkipsTxDataWhenDeferred)
+// G1. The per-slot release (release_stored_slot_messages) frees every lane but TX_DATA,
+// which stays owned by the slot until a later slot reuses the ring entry.
+TEST(TxDataLane, PerSlotReleaseKeepsTxDataForReuseRetire)
 {
     nv::FapiSlotMessageStorage store(16);
     store.reset_for_slot(0x000A'0005u);
@@ -863,46 +939,28 @@ TEST(DeferredTxDataRelease, PerLaneReleaseSkipsTxDataWhenDeferred)
     using MT = nv::FapiSlotMessageStorage::MsgType;
     nv::NullFapiTransport tw;
 
-    // Simulate release_stored_slot_messages with tx_data_deferred_ = true:
-    // release all lanes except TX_DATA
     store.release_lane(MT::DL_TTI,  tw);
     store.release_lane(MT::UL_TTI,  tw);
     store.release_lane(MT::UL_DCI,  tw);
     store.release_lane(MT::DL_BFW,  tw);
     store.release_lane(MT::UL_BFW,  tw);
+    store.unbind();
 
     EXPECT_EQ(store.dl_tti_count(),  0u);
     EXPECT_EQ(store.ul_tti_count(),  0u);
     EXPECT_EQ(store.ul_dci_count(),  0u);
     EXPECT_EQ(store.dl_bfw_count(),  0u);
     EXPECT_EQ(store.ul_bfw_count(),  0u);
-    EXPECT_EQ(store.tx_data_count(), 1u);  // TX_DATA still intact
+    EXPECT_EQ(store.tx_data_count(), 1u);
+    EXPECT_EQ(store.tx_data_owner(), std::optional<uint32_t>{0x000A'0005u});
 
-    // Simulate cuphydriver callback: release_deferred_tx_data
-    store.release_lane(MT::TX_DATA, tw);
+    EXPECT_EQ(store.retire_tx_data(0x000A'0009u, nv::OwnerTasksDrained{true}, tw),
+              nv::TxDataRetireAction::Release);
     EXPECT_EQ(store.tx_data_count(), 0u);
 }
 
-// G2. tx_data_deferred_ flag lifecycle: set, skip, callback clears.
-TEST(DeferredTxDataRelease, DeferredFlagLifecycle)
-{
-    std::array<bool, SLOT_STORAGE_DEPTH> tx_data_deferred{};
-    const uint32_t ring_idx = 1;
-
-    // Initially false
-    EXPECT_FALSE(tx_data_deferred[ring_idx]);
-
-    // PDSCH + split-phase active -> set
-    tx_data_deferred[ring_idx] = true;
-    EXPECT_TRUE(tx_data_deferred[ring_idx]);
-
-    // Callback fires -> clear
-    tx_data_deferred[ring_idx] = false;
-    EXPECT_FALSE(tx_data_deferred[ring_idx]);
-}
-
-// G3. Strict callback gate: second release_lane after atomic claim is a no-op.
-TEST(DeferredTxDataRelease, DuplicateReleaseLaneIsNoOpAfterFirstClaim)
+// G2. Releasing a lane twice frees its buffers once (release_lane claims the count atomically).
+TEST(TxDataLane, DuplicateReleaseLaneIsNoOpAfterFirstClaim)
 {
     nv::FapiSlotMessageStorage store(16);
     store.reset_for_slot(0x000B'0003u);
@@ -921,49 +979,340 @@ TEST(DeferredTxDataRelease, DuplicateReleaseLaneIsNoOpAfterFirstClaim)
     EXPECT_EQ(tw.delete_count.load(), 1);
 }
 
-// G4. Deferred + inline race using CountingReleaseTransport (TSan-friendly).
-TEST(DeferredTxDataRelease, ConcurrentInlineAndCallbackReleaseOnce)
+// ===========================================================================
+// Group H — process_fapi_messages() pure FCIS cores
+//
+// eom_bitmap_complete(), stale_direct_cplane_decision(),
+// ring_rebound_to_other_slot(), and release_ul_bfw_for_ulpi_a_cell() are fully self-contained pure functions
+// (nv_fapi_rx_dispatch.hpp) with no transport, GPU, or PHY_module dependency.
+// classify_fapi_rx_lane() is deliberately not covered here: it has internal
+// linkage (anonymous namespace in nv_phy_slot_dispatch.cpp, its only caller)
+// and depends on is_nonslot_lp_message() (nv_phy_non_slot_dispatch.cpp), which
+// would pull in the nvphy static library and risk a duplicate-symbol conflict
+// with this file's l2a_cpu_tracing_mode() stub above.
+// ===========================================================================
+
+TEST(FapiRxDispatch, EomBitmapComplete_TableDriven)
 {
-    nv::FapiSlotMessageStorage store(16);
-    store.reset_for_slot(0x000C'0004u);
-    EXPECT_EQ(store.store_message(make_task_msg(SCF_FAPI_TX_DATA_REQUEST, 0)), nv::StoreResult::Stored);
+    struct TestCase final {
+        std::string_view description;
+        uint64_t         store_eom_bitmap;
+        uint64_t         active_snapshot;
+        bool             expected;
+    };
+    static constexpr std::array CASES = {
+        TestCase{"zero_active_snapshot_never_complete", 0xFFU, 0x0U,  false},
+        TestCase{"empty_bitmap_nonzero_active_incomplete", 0x0U, 0x1U, false},
+        TestCase{"exact_match_complete",                 0b011U, 0b011U, true},
+        TestCase{"missing_one_active_bit_incomplete",     0b001U, 0b011U, false},
+        TestCase{"extra_inactive_bits_still_complete",    0b111U, 0b011U, true},
+        TestCase{"single_cell_complete",                  0b1U,   0b1U,   true},
+    };
+    for (const auto& tc : CASES)
+    {
+        SCOPED_TRACE(tc.description);
+        EXPECT_EQ(nv::eom_bitmap_complete(tc.store_eom_bitmap, tc.active_snapshot), tc.expected);
+    }
+}
 
-    nv::TxDataRingBuffer ring{};
-    ring.set_deferred(0U, true);
+TEST(FapiRxDispatch, StaleDirectCplaneDecision_TableDriven)
+{
+    // Same rule as the legacy phy::check_sfn_slot(): drop only when latency > allowed_fapi_latency.
+    // There is no fatal outcome: a late payload never ends L1.
+    struct TestCase final {
+        std::string_view       description;
+        uint32_t               slot_interval;
+        uint32_t               allowed_fapi_latency;
+        nv::StaleCplaneOutcome expected;
+    };
+    static constexpr std::array CASES = {
+        TestCase{"on_time_allowed_0_keep",       /*slot_interval=*/0, /*allowed=*/0, nv::StaleCplaneOutcome::Keep},
+        TestCase{"one_late_allowed_0_dropped",   /*slot_interval=*/1, /*allowed=*/0, nv::StaleCplaneOutcome::Dropped},
+        TestCase{"one_late_allowed_1_keep",      /*slot_interval=*/1, /*allowed=*/1, nv::StaleCplaneOutcome::Keep},
+        TestCase{"two_late_allowed_1_dropped",   /*slot_interval=*/2, /*allowed=*/1, nv::StaleCplaneOutcome::Dropped},
+        TestCase{"far_late_allowed_1_dropped",   /*slot_interval=*/500, /*allowed=*/1, nv::StaleCplaneOutcome::Dropped},
+    };
+    for (const auto& tc : CASES)
+    {
+        SCOPED_TRACE(tc.description);
+        EXPECT_EQ(nv::stale_direct_cplane_decision(tc.slot_interval, tc.allowed_fapi_latency), tc.expected);
+    }
+}
 
-    CountingReleaseTransport tw{};
-    std::atomic_bool          callback_done{false};
+TEST(FapiRxDispatch, DirectCplaneMaxLatency_CappedAtEomLimit)
+{
+    constexpr uint32_t EOM_LIMIT = 1;
+    EXPECT_EQ(nv::direct_cplane_max_latency(/*allowed=*/0, EOM_LIMIT), 0U);
+    EXPECT_EQ(nv::direct_cplane_max_latency(/*allowed=*/1, EOM_LIMIT), 1U);
+    // A larger allowance must not keep payloads that EOM drops without ERROR.indication.
+    EXPECT_EQ(nv::direct_cplane_max_latency(/*allowed=*/4, EOM_LIMIT), 1U);
+}
 
-    std::jthread callback_thread([&ring, &store, &tw, &callback_done] {
-        if(ring.is_deferred(0U))
-        {
-            store.release_lane(nv::FapiSlotMessageStorage::MsgType::TX_DATA, tw);
-            ring.set_deferred(0U, false);
-            ring.reset(0U);
-        }
-        callback_done.store(true, std::memory_order_release);
-    });
+TEST(FapiRxDispatch, LateFapiErrorCode_TableDriven)
+{
+    // Same mapping as the legacy phy::check_sfn_slot().
+    struct TestCase final {
+        std::string_view                      description;
+        uint8_t                               msg_id;
+        std::optional<scf_fapi_error_codes_t> expected;
+    };
+    static constexpr std::array CASES = {
+        TestCase{"dl_tti_sfn_out_of_sync",  SCF_FAPI_DL_TTI_REQUEST,  SCF_ERROR_CODE_SFN_OUT_OF_SYNC},
+        TestCase{"ul_tti_sfn_out_of_sync",  SCF_FAPI_UL_TTI_REQUEST,  SCF_ERROR_CODE_SFN_OUT_OF_SYNC},
+        TestCase{"ul_dci_msg_invalid_sfn",  SCF_FAPI_UL_DCI_REQUEST,  SCF_ERROR_CODE_MSG_INVALID_SFN},
+        TestCase{"tx_data_msg_invalid_sfn", SCF_FAPI_TX_DATA_REQUEST, SCF_ERROR_CODE_MSG_INVALID_SFN},
+        TestCase{"dl_bfw_cvi_no_error_ind", SCF_FAPI_DL_BFW_CVI_REQUEST, std::nullopt},
+    };
+    for (const auto& tc : CASES)
+    {
+        SCOPED_TRACE(tc.description);
+        EXPECT_EQ(nv::late_fapi_error_code(tc.msg_id), tc.expected);
+    }
+}
 
-    std::jthread inline_thread([&ring, &store, &tw, &callback_done] {
-        while(!callback_done.load(std::memory_order_acquire))
-        {
-            if(!ring.is_deferred(0U))
-            {
-                store.release_lane(nv::FapiSlotMessageStorage::MsgType::TX_DATA, tw);
-                break;
-            }
-        }
-    });
+TEST(FapiRxDispatch, RingReboundToOtherSlot_TableDriven)
+{
+    struct TestCase final {
+        std::string_view description;
+        bool              has_slot;
+        uint32_t          tracked_slot;
+        uint32_t          ss_msg_u32;
+        bool              expected;
+    };
+    static constexpr std::array CASES = {
+        TestCase{"empty_ring_not_rebound",       false, 0x0U,      0x1234U, false},
+        TestCase{"bound_to_same_slot_not_rebound", true, 0x1234U,  0x1234U, false},
+        TestCase{"bound_to_different_slot_rebound", true, 0x5678U, 0x1234U, true},
+    };
+    for (const auto& tc : CASES)
+    {
+        SCOPED_TRACE(tc.description);
+        EXPECT_EQ(nv::ring_rebound_to_other_slot(tc.has_slot, tc.tracked_slot, tc.ss_msg_u32), tc.expected);
+    }
+}
 
-    // Join before asserting so release_count reflects the completed race, not a
-    // premature read. release_lane claims the lane atomically, so exactly one of the
-    // two threads frees the buffers; the deferred callback always wins the claim
-    // (deferred starts true, only the callback clears it), so the release count is
-    // exactly 1 — EXPECT_EQ, not EXPECT_LE, which would also pass on a silently-
-    // missing release.
-    callback_thread.join();
-    inline_thread.join();
+TEST(FapiRxDispatch, ReleaseUlBfwForUlpiACell_TableDriven)
+{
+    struct TestCase final {
+        std::string_view description;
+        bool              is_ul_bfw_cvi_req;
+        int32_t           cell_id;
+        uint64_t          ulpi_a_cell_bitmap;
+        bool              expected;
+    };
+    static constexpr std::array CASES = {
+        TestCase{"ul_bfw_on_ulpi_a_cell_released",      true,  2,  0x4ULL,                true},
+        TestCase{"ul_bfw_on_legacy_cell_kept",          true,  1,  0x4ULL,                false},
+        TestCase{"other_msg_on_ulpi_a_cell_kept",       false, 2,  0x4ULL,                false},
+        TestCase{"no_ulpi_a_cells_kept",                true,  0,  0x0ULL,                false},
+        TestCase{"negative_cell_id_kept",               true,  -1, ~0ULL,                 false},
+        TestCase{"cell_id_out_of_bitmap_range_kept",    true,  64, ~0ULL,                 false},
+        TestCase{"highest_cell_id_released",            true,  63, 0x8000000000000000ULL, true},
+    };
+    for (const auto& tc : CASES)
+    {
+        SCOPED_TRACE(tc.description);
+        EXPECT_EQ(nv::release_ul_bfw_for_ulpi_a_cell(tc.is_ul_bfw_cvi_req, tc.cell_id, tc.ulpi_a_cell_bitmap), tc.expected);
+    }
+}
 
-    EXPECT_EQ(tw.release_count.load(), 1);
-    EXPECT_EQ(store.tx_data_count(), 0u);
+// ===========================================================================
+// Group I — production UL channel-mask policy (enable_srs and RU gates).
+// These tests cover the channel-mask helpers used by scan_and_prime_slot_channels,
+// not a parallel Boolean implementation.
+// ===========================================================================
+
+namespace {
+
+struct UlPduCounts final
+{
+    uint16_t pusch{};
+    uint16_t prach{};
+    uint16_t pucch_f01{};
+    uint16_t pucch_f234{};
+    uint16_t srs{};
+};
+
+[[nodiscard]] nv::NvUlTtiPduCounts make_ul_counts(const UlPduCounts& pdu_counts)
+{
+    nv::NvUlTtiPduCounts counts{};
+    counts.by_type[UL_TTI_NPDUS_IDX_PUSCH]      = pdu_counts.pusch;
+    counts.by_type[UL_TTI_NPDUS_IDX_PRACH]      = pdu_counts.prach;
+    counts.by_type[UL_TTI_NPDUS_IDX_PUCCH_F01]  = pdu_counts.pucch_f01;
+    counts.by_type[UL_TTI_NPDUS_IDX_PUCCH_F234] = pdu_counts.pucch_f234;
+    counts.by_type[UL_TTI_NPDUS_IDX_SRS]        = pdu_counts.srs;
+    return counts;
+}
+
+} // namespace
+
+TEST(UlChMaskPolicy, DisabledSrsDoesNotSetSrsBit)
+{
+    const auto counts = make_ul_counts({.srs = 1});
+    const auto mask = nv::ul_ch_mask_from_counts(
+        counts, nv::SrsEnabled{false}, nv::SingleSection{false});
+    EXPECT_EQ(mask & static_cast<uint32_t>(nv::UlChMask::SRS), 0U);
+    EXPECT_EQ(mask, 0U);
+}
+
+TEST(UlChMaskPolicy, EnabledSrsSetsSrsBit)
+{
+    const auto counts = make_ul_counts({.srs = 2});
+    const auto mask = nv::ul_ch_mask_from_counts(
+        counts, nv::SrsEnabled{true}, nv::SingleSection{false});
+    EXPECT_EQ(mask, static_cast<uint32_t>(nv::UlChMask::SRS));
+}
+
+TEST(UlChMaskPolicy, MixedPucchSrsDisabledRetainsPucchDropsSrs)
+{
+    const auto counts = make_ul_counts({.pucch_f01 = 1, .srs = 1});
+    const auto mask = nv::ul_ch_mask_from_counts(
+        counts, nv::SrsEnabled{false}, nv::SingleSection{false});
+    EXPECT_NE(mask & static_cast<uint32_t>(nv::UlChMask::PUCCH), 0U);
+    EXPECT_EQ(mask & static_cast<uint32_t>(nv::UlChMask::SRS), 0U);
+    EXPECT_EQ(mask, static_cast<uint32_t>(nv::UlChMask::PUCCH));
+}
+
+TEST(UlChMaskPolicy, SrsOnlyDisabledProducesEmptyMask)
+{
+    nv::UlChMaskScan scan{};
+    nv::accumulate_ul_ch_mask(
+        scan, make_ul_counts({.srs = 1}), nv::SrsEnabled{false},
+        nv::SingleSection{false});
+    EXPECT_EQ(scan.mask, 0U);
+    EXPECT_TRUE(scan.disabled_srs_present);
+}
+
+TEST(UlChMaskPolicy, AcrossMessagesSetsDisabledSrsPresentOnce)
+{
+    const std::array msgs{
+        make_ul_counts({.pucch_f01 = 1}),
+        make_ul_counts({.srs = 3}),
+    };
+    nv::UlChMaskScan scan{};
+    for (const auto& counts : msgs)
+    {
+        nv::accumulate_ul_ch_mask(
+            scan, counts, nv::SrsEnabled{false}, nv::SingleSection{false});
+    }
+    EXPECT_EQ(scan.mask, static_cast<uint32_t>(nv::UlChMask::PUCCH));
+    EXPECT_TRUE(scan.disabled_srs_present);
+}
+
+TEST(UlChMaskPolicy, AllUlChannelBitsTableDriven)
+{
+    struct TestCase final
+    {
+        std::string_view description;
+        nv::NvUlTtiPduCounts counts;
+        nv::SrsEnabled srs_enabled;
+        uint32_t expected_mask;
+    };
+
+    using nv::UlChMask;
+    static const std::array CASES{
+        TestCase{"pusch", make_ul_counts({.pusch = 1}), nv::SrsEnabled{false},
+                 static_cast<uint32_t>(UlChMask::PUSCH)},
+        TestCase{"prach", make_ul_counts({.prach = 1}), nv::SrsEnabled{false},
+                 static_cast<uint32_t>(UlChMask::PRACH)},
+        TestCase{"pucch_f01", make_ul_counts({.pucch_f01 = 1}), nv::SrsEnabled{false},
+                 static_cast<uint32_t>(UlChMask::PUCCH)},
+        TestCase{"pucch_f234", make_ul_counts({.pucch_f234 = 1}), nv::SrsEnabled{false},
+                 static_cast<uint32_t>(UlChMask::PUCCH)},
+        TestCase{"enabled_srs", make_ul_counts({.srs = 1}), nv::SrsEnabled{true},
+                 static_cast<uint32_t>(UlChMask::SRS)},
+    };
+
+    for (const auto& tc : CASES)
+    {
+        SCOPED_TRACE(tc.description);
+        EXPECT_EQ(
+            nv::ul_ch_mask_from_counts(
+                tc.counts, tc.srs_enabled, nv::SingleSection{false}),
+            tc.expected_mask);
+    }
+}
+
+TEST(UlChMaskPolicy, EnabledSrsDoesNotReportDisabledPresence)
+{
+    const std::array msgs{
+        make_ul_counts({.pucch_f01 = 1}),
+        make_ul_counts({.srs = 1}),
+    };
+    nv::UlChMaskScan scan{};
+    for (const auto& counts : msgs)
+    {
+        nv::accumulate_ul_ch_mask(
+            scan, counts, nv::SrsEnabled{true}, nv::SingleSection{false});
+    }
+    const uint32_t expected = static_cast<uint32_t>(nv::UlChMask::PUCCH) |
+                              static_cast<uint32_t>(nv::UlChMask::SRS);
+    EXPECT_EQ(scan.mask, expected);
+    EXPECT_FALSE(scan.disabled_srs_present);
+}
+
+TEST(UlChMaskPolicy, SingleSectionSrsUsesCompiledFeaturePolicy)
+{
+    nv::UlChMaskScan scan{};
+    nv::accumulate_ul_ch_mask(
+        scan, make_ul_counts({.srs = 1}), nv::SrsEnabled{true}, nv::SingleSection{true});
+
+#ifdef SCF_FAPI_10_04_SRS
+    EXPECT_NE(scan.mask & static_cast<uint32_t>(nv::UlChMask::SRS), 0U);
+#else
+    EXPECT_EQ(scan.mask & static_cast<uint32_t>(nv::UlChMask::SRS), 0U);
+#endif
+    EXPECT_FALSE(scan.disabled_srs_present);
+}
+
+TEST(UlChMaskPolicy, MixedRuMessagesKeepSrsChannelActive)
+{
+    nv::UlChMaskScan scan{};
+    nv::accumulate_ul_ch_mask(
+        scan, make_ul_counts({.srs = 1}), nv::SrsEnabled{true}, nv::SingleSection{true});
+    nv::accumulate_ul_ch_mask(
+        scan, make_ul_counts({.srs = 1}), nv::SrsEnabled{true}, nv::SingleSection{false});
+
+    EXPECT_NE(scan.mask & static_cast<uint32_t>(nv::UlChMask::SRS), 0U);
+}
+
+TEST(UlChMaskPolicy, DisabledSrsRemainsDisabledForSingleSection)
+{
+    nv::UlChMaskScan scan{};
+    nv::accumulate_ul_ch_mask(
+        scan, make_ul_counts({.srs = 1}), nv::SrsEnabled{false}, nv::SingleSection{true});
+
+    EXPECT_EQ(scan.mask & static_cast<uint32_t>(nv::UlChMask::SRS), 0U);
+    EXPECT_TRUE(scan.disabled_srs_present);
+}
+
+TEST(UlOrderScratchMergePolicy, HandlesSharedAndIndependentChannels)
+{
+    struct TestCase final
+    {
+        std::string_view description;
+        nv::UlOrderScratchChannel channel;
+        bool shared_pusch_pucch_merged;
+        bool single_section;
+        bool expected;
+    };
+
+    using Channel = nv::UlOrderScratchChannel;
+    static constexpr std::array CASES{
+        TestCase{"first_pusch", Channel::Pusch, false, true, true},
+        TestCase{"single_section_pucch_after_pusch", Channel::Pucch, true, true, false},
+        TestCase{"multi_section_pucch_after_pusch", Channel::Pucch, true, false, true},
+        TestCase{"prach_remains_independent", Channel::Prach, true, true, true},
+        TestCase{"srs_remains_independent", Channel::Srs, true, true, true},
+    };
+
+    for (const auto& tc : CASES)
+    {
+        SCOPED_TRACE(tc.description);
+        EXPECT_EQ(
+            nv::should_merge_ul_order_scratch(
+                tc.channel, tc.shared_pusch_pucch_merged,
+                nv::SingleSection{tc.single_section}),
+            tc.expected);
+    }
 }

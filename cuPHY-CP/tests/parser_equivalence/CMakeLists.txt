@@ -71,6 +71,7 @@ target_link_libraries(test_parser_equivalence PRIVATE
     # nvphy also exposes cuphydriver/include (the nv_phy_module.hpp chain).
     "$<LINK_GROUP:RESCAN,scf_5g_fapi,nvphy>"
     slot_command
+    slot_command_test_support
     nvlog
     CUDA::cuda_driver  # harness calls the CUDA driver API directly (cuInit / primary context)
     # New target: inherit C++20 + active sanitizer flags. sdk::warnings is
@@ -103,6 +104,7 @@ target_link_libraries(bench_parser_equivalence PRIVATE
     # nvphy also exposes cuphydriver/include (the nv_phy_module.hpp chain).
     "$<LINK_GROUP:RESCAN,scf_5g_fapi,nvphy>"
     slot_command
+    slot_command_test_support
     nvlog
     CUDA::cuda_driver  # harness calls the CUDA driver API directly (cuInit / primary context)
     # New target: inherit C++20 + active sanitizer flags. sdk::warnings is

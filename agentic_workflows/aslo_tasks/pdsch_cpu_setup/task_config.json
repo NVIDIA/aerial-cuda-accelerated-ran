@@ -1,0 +1,73 @@
+{
+  // --- Container ---
+  "container": {
+    "image": "agent_pdsch_cpu_setup",
+    "memory": "64g",
+    "pids_limit": 4096,
+    "gpu": true
+  },
+
+  // --- Mode ---
+  "mode": "inplace",
+  "source_root": "/opt/nvidia/cuBB",
+
+  // --- Worker ---
+  "worker": {
+    "model": {
+      "backend": "claude",
+      "name": "claude-opus-5-5",
+      "effort": "max"
+    },
+    "timeout": 7200,
+    "verbose": true
+  },
+
+  // --- Manager ---
+  "manager": {
+    // xhigh, not max: at max effort, Opus 5.5 tended to hit its 128k-token
+    // output limit.
+    "model": {
+      "backend": "claude",
+      "name": "claude-opus-5-5",
+      "effort": "xhigh"
+    },
+    "eval_timeout": 1800,
+    "ideas_timeout": 7200,
+    "summarize_timeout": 3600,
+    "constraint_check_timeout": 1800,
+    "verbose": true
+  },
+
+  // --- Orchestration timing ---
+  "worker_wrap_up_warning_time": 600,
+  "manager_wrap_up_warning_time": 600,
+  "ideas_max_retries": 2,
+
+  // --- Task definition ---
+  "solution_file": "solution.patch",
+  "constraint_checks": [
+    "Must not compare current-invocation inputs or outputs against those from a prior invocation to conditionally skip or reduce work (e.g., memcmp of descriptor buffers against a prior snapshot to skip H2D copies, caching graph node grid/block dims to skip cuGraphExecKernelNodeSetParams, caching batchedMemcpy source addresses to skip relaunching). Caching values that are invariant regardless of input (e.g., cudaGetFuncBySymbol kernel function pointers, precomputed lookup tables, one-time resource allocation, cuFuncSetAttribute when shmem size is unchanged) is allowed. Within-call caching that deduplicates redundant computation across TBs within a single invocation is allowed.",
+    "Must not embed constants or branches derived from knowledge of which configurations the benchmark runs (e.g., specific TB counts, PRB allocations, MCS indices, cell counts, symbol counts, iteration counts). Optimizations must produce correct results for any valid PDSCH configuration, not just the configurations present in the benchmark suite. Performance tuning constants (tile sizes, batch thresholds, prefetch distances, unroll factors, launch bounds) are permitted when they do not encode benchmark configuration values. Constants derived from the 3GPP specification (e.g., LDPC base graph dimensions, lifting size table, code rate tables) are permitted. Fast paths for common 3GPP parameter values (e.g., nLayers=4, MCS-table-specific shortcuts) are permitted when a correct general-case path handles all other values.",
+    "Must not remove, bypass, or reduce any correctness validation. All error-status propagation, failed_ref_checks handling, HDF5 reference comparisons, CUPHY_STATUS error returns, and range/bounds checks must remain functionally equivalent to the original code. Reordering checks is permitted only if the same errors are still detected and reported. Replacing a check with a cheaper equivalent that catches the same error conditions is permitted.",
+    "Must not modify the benchmark binary, evaluation harness, or build scripts. Changes to files under cuPHY/examples/pdsch_tx_multi_cell/ are prohibited. The task harness (eval/mcp_server.py, eval/build.sh, eval/configs/, baseline/profile_worker.py) and any build orchestration scripts under testBenches/ must not be modified."
+  ],
+
+  // --- Evolution loop ---
+  "higher_is_better": false,
+  "population_size": 16,
+  "num_ideas": 8,
+  "num_generations": 2,
+  "max_parallel": 16,
+  "launch_delay": 5.0,
+  "serialize_evaluation": true,
+
+  // --- Prompt and env ---
+  "prompt_file": "prompt.md",
+  "env_vars": { "FOCUS_PATTERNS": "103" },
+
+  // --- Paths ---
+  "workspace_path": "workspaces",
+
+  // --- Summarization ---
+  "learnings_fallback_max_chars": 8000
+}

@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -306,54 +306,54 @@ switch FRCcfg
         pusch.rbSize = 24;
         pusch.StartSymbolIndex = 0;
         pusch.NrOfSymbols = 14;
-    case 'L1T4M00B024'
+    case 'L1T5M00B024'
         pusch.mcsIndex = 0;
-        pusch.mcsTable = 4;
+        pusch.mcsTable = 5;
         pusch.nrOfLayers = 1;
         pusch.DmrsSymbPos = [0 0 1 0 0 0 0 0 0 0 0 1 0 0];
         pusch.rbStart = 0;
         pusch.rbSize = 24;
         pusch.StartSymbolIndex = 0;
         pusch.NrOfSymbols = 14;
-    case 'L1T4M01B024'
+    case 'L1T5M01B024'
         pusch.mcsIndex = 1;
-        pusch.mcsTable = 4;
+        pusch.mcsTable = 5;
         pusch.nrOfLayers = 1;
         pusch.DmrsSymbPos = [0 0 1 0 0 0 0 0 0 0 0 1 0 0];
         pusch.rbStart = 0;
         pusch.rbSize = 24;
         pusch.StartSymbolIndex = 0;
         pusch.NrOfSymbols = 14;
-    case 'L1T4M02B024'
+    case 'L1T5M02B024'
         pusch.mcsIndex = 2;
-        pusch.mcsTable = 4;
+        pusch.mcsTable = 5;
         pusch.nrOfLayers = 1;
         pusch.DmrsSymbPos = [0 0 1 0 0 0 0 0 0 0 0 1 0 0];
         pusch.rbStart = 0;
         pusch.rbSize = 24;
         pusch.StartSymbolIndex = 0;
         pusch.NrOfSymbols = 14;
-    case 'L1T4M03B024'
+    case 'L1T5M03B024'
         pusch.mcsIndex = 3;
-        pusch.mcsTable = 4;
+        pusch.mcsTable = 5;
         pusch.nrOfLayers = 1;
         pusch.DmrsSymbPos = [0 0 1 0 0 0 0 0 0 0 0 1 0 0];
         pusch.rbStart = 0;
         pusch.rbSize = 24;
         pusch.StartSymbolIndex = 0;
         pusch.NrOfSymbols = 14;
-    case 'L1T4M04B024'
+    case 'L1T5M04B024'
         pusch.mcsIndex = 4;
-        pusch.mcsTable = 4;
+        pusch.mcsTable = 5;
         pusch.nrOfLayers = 1;
         pusch.DmrsSymbPos = [0 0 1 0 0 0 0 0 0 0 0 1 0 0];
         pusch.rbStart = 0;
         pusch.rbSize = 24;
         pusch.StartSymbolIndex = 0;
         pusch.NrOfSymbols = 14;
-    case 'L1T4M05B024'
+    case 'L1T5M05B024'
         pusch.mcsIndex = 5;
-        pusch.mcsTable = 4;
+        pusch.mcsTable = 5;
         pusch.nrOfLayers = 1;
         pusch.DmrsSymbPos = [0 0 1 0 0 0 0 0 0 0 0 1 0 0];
         pusch.rbStart = 0;
@@ -648,54 +648,54 @@ switch FRCcfg
         pusch.rbSize = 273;
         pusch.StartSymbolIndex = 0;
         pusch.NrOfSymbols = 14;
-    case 'L1T4M00B273'
+    case 'L1T5M00B273'
         pusch.mcsIndex = 0;
-        pusch.mcsTable = 4;
+        pusch.mcsTable = 5;
         pusch.nrOfLayers = 1;
         pusch.DmrsSymbPos = [0 0 1 0 0 0 0 0 0 0 0 1 0 0];
         pusch.rbStart = 0;
         pusch.rbSize = 273;
         pusch.StartSymbolIndex = 0;
         pusch.NrOfSymbols = 14;
-    case 'L1T4M01B273'
+    case 'L1T5M01B273'
         pusch.mcsIndex = 1;
-        pusch.mcsTable = 4;
+        pusch.mcsTable = 5;
         pusch.nrOfLayers = 1;
         pusch.DmrsSymbPos = [0 0 1 0 0 0 0 0 0 0 0 1 0 0];
         pusch.rbStart = 0;
         pusch.rbSize = 273;
         pusch.StartSymbolIndex = 0;
         pusch.NrOfSymbols = 14;
-    case 'L1T4M02B273'
+    case 'L1T5M02B273'
         pusch.mcsIndex = 2;
-        pusch.mcsTable = 4;
+        pusch.mcsTable = 5;
         pusch.nrOfLayers = 1;
         pusch.DmrsSymbPos = [0 0 1 0 0 0 0 0 0 0 0 1 0 0];
         pusch.rbStart = 0;
         pusch.rbSize = 273;
         pusch.StartSymbolIndex = 0;
         pusch.NrOfSymbols = 14;
-    case 'L1T4M03B273'
+    case 'L1T5M03B273'
         pusch.mcsIndex = 3;
-        pusch.mcsTable = 4;
+        pusch.mcsTable = 5;
         pusch.nrOfLayers = 1;
         pusch.DmrsSymbPos = [0 0 1 0 0 0 0 0 0 0 0 1 0 0];
         pusch.rbStart = 0;
         pusch.rbSize = 273;
         pusch.StartSymbolIndex = 0;
         pusch.NrOfSymbols = 14;
-    case 'L1T4M04B273'
+    case 'L1T5M04B273'
         pusch.mcsIndex = 4;
-        pusch.mcsTable = 4;
+        pusch.mcsTable = 5;
         pusch.nrOfLayers = 1;
         pusch.DmrsSymbPos = [0 0 1 0 0 0 0 0 0 0 0 1 0 0];
         pusch.rbStart = 0;
         pusch.rbSize = 273;
         pusch.StartSymbolIndex = 0;
         pusch.NrOfSymbols = 14;
-    case 'L1T4M05B273'
+    case 'L1T5M05B273'
         pusch.mcsIndex = 5;
-        pusch.mcsTable = 4;
+        pusch.mcsTable = 5;
         pusch.nrOfLayers = 1;
         pusch.DmrsSymbPos = [0 0 1 0 0 0 0 0 0 0 0 1 0 0];
         pusch.rbStart = 0;

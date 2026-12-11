@@ -15,13 +15,14 @@
  * limitations under the License.
  */
 
-#pragma once
+#ifndef CUMAC_ML_AIRAN_TV_UTIL_H_
+#define CUMAC_ML_AIRAN_TV_UTIL_H_
 
 // Test-vector (TV) creation/loading helpers for the cuMAC AI-RAN inference
 // subcontext (cumac_ml::cumacAiranSubcontext).
 //
-// An AI-RAN TV is a small HDF5 file that fully describes one trtEngine
-// inference workload so that the subcontext can be (re)built and driven without
+// An AI-RAN TV is a small HDF5 file that fully describes one model-inference
+// workload so that the subcontext can be (re)built and driven without
 // any out-of-band configuration. It mirrors the way the cuMAC scheduler
 // subcontext is driven by an H5 TV (see cumac/src/cumacSubcontext + the
 // h5TvCreate/h5TvLoad tools): a compound parameter dataset plus the numeric
@@ -34,6 +35,10 @@
 //   "outputName"          : scalar variable-length string (graph output tensor name)
 //   "ptToOnnxScript"      : scalar variable-length string (optional .pt->ONNX exporter)
 //   "obs"                 : float[maxBatchSize * obsDim] inference input observations
+//   "modelKind"           : scalar variable-length string, optional: the workload kind (absent = the trtEngine
+//                           workload). A kind registered with registerAiranWorkload() may add datasets of its own.
+//   "inferenceBackend"    : scalar variable-length string, optional: the engine of model kind "airan_inference"
+//                           ("cuda" or "tensorrt"; absent = "tensorrt")
 //
 // These helpers intentionally avoid pulling in the TensorRT headers so the TV
 // can be created by tools (e.g. the test bench) that do not link TensorRT.
@@ -79,6 +84,12 @@ struct airanTvParams {
     // Explicit input observations (size maxBatchSize * obsDim). When empty the
     // data is generated from 'seed'.
     std::vector<float> obs;
+
+    // Workload kind, stored as "modelKind" when not empty; empty = the trtEngine workload.
+    std::string modelKind;
+
+    // Engine of model kind "airan_inference" ("cuda" or "tensorrt"), stored as "inferenceBackend" when not empty.
+    std::string inferenceBackend;
 };
 
 // Scalar configuration recovered from an AI-RAN TV (loadAiranTv()).
@@ -97,6 +108,12 @@ struct airanTvConfig {
     uint8_t useCudaGraph      = 0;
     int32_t builderOptLevel   = 5;
     uint8_t copyOutputEachRun = 0;
+
+    // The TV's "modelKind"; empty = the trtEngine workload.
+    std::string modelKind;
+
+    // The TV's "inferenceBackend"; empty when absent.
+    std::string inferenceBackend;
 };
 
 // Fill a vector with deterministic N(0,1) observations of length 'count'.
@@ -117,3 +134,5 @@ void loadAiranTv(const std::string& filename, airanTvConfig& cfg, std::vector<fl
 airanTvParams airanTvParamsFromInfConfig(const std::string& infConfigPath);
 
 }  // namespace cumac_ml
+
+#endif  // CUMAC_ML_AIRAN_TV_UTIL_H_

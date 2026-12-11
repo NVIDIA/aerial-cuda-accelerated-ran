@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <array>
 #include <functional>
 #include "cuphy.h"
 
@@ -26,7 +27,14 @@ struct puschRxCrcDecodeDescr
     uint32_t*          pOutputTBCRCs;
     const PerTbParams* pTbPrmsArray;
     bool               reverseBytes;
+    bool               usePrecomputedOffsets; //!< Use stored offsets/counts; false computes them by scanning earlier entries in schUserIdxs.
+    // TB byte offsets and preceding CB counts follow schUserIdxs order.
+    // TB byte offsets are aligned to sizeof(uint32_t).
+    // For current MAX_N_TBS_PER_CELL_GROUP_SUPPORTED values, the by-value descriptor approaches kernel descriptor size constraints.
+    // Consider using device memory for offsets/counts if larger TB counts are needed.
     uint16_t           schUserIdxs[MAX_N_TBS_PER_CELL_GROUP_SUPPORTED];
+    std::array<uint32_t, MAX_N_TBS_PER_CELL_GROUP_SUPPORTED> tbOutputByteOffsets{}; //!< Aligned byte offset of each TB in pOutputTBs.
+    std::array<uint32_t, MAX_N_TBS_PER_CELL_GROUP_SUPPORTED> precedingCodeBlocks{}; //!< Number of CBs in earlier schUserIdxs entries.
 };
 typedef struct puschRxCrcDecodeDescr puschRxCrcDecodeDescr_t;
 

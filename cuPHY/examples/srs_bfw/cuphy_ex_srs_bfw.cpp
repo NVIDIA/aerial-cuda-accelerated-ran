@@ -16,12 +16,16 @@
  */
 
 #include "cuphy.h"
+#include "cuphy_api.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdexcept>
 #include <string>
 #include "hdf5hpp.hpp"
 #include "cuphy.hpp"
 #include "datasets.hpp"
+#include "dl_bfw_config.hpp"
+#include "bfc/bfw_fallback_policy.h"
 #include "srs_rx.hpp"
 #include "cuphy_channels.hpp"  // Add this include for bfw_tx
 #include "bfw_tx.hpp"  // for bfw_tx pipeline
@@ -34,6 +38,11 @@ using Clock = std::chrono::high_resolution_clock;
 using TimePoint = std::chrono::time_point<Clock>;
 template <typename T, typename unit>
 using duration = std::chrono::duration<T, unit>;
+
+using cuphy::examples::DlBfwConfig;
+using cuphy::examples::loadDlBfwConfig;
+
+constexpr float BFW_REF_CHECK_SNR_THRESHOLD_DB = 30.0F;
 
 int main(int argc, char* argv[]) {
     int returnValue = 0;
@@ -58,11 +67,13 @@ int main(int argc, char* argv[]) {
                    "Examples:\n"
                    "    Single SRS:     --srs file1.h5\n" 
                    "    Multiple SRS:   --srs file1.h5 file2.h5\n"
-                   "    Multiple SRS:   --srs file1.h5 --srs file2.h5");
+                   "    Multiple SRS:   --srs file1.h5 --srs file2.h5\n"
+                   "    MLBF:           --srs file1.h5 --bfw bfw.h5 --ml-config ml_bfw_config.yaml");
         
         // Command line arguments
         std::vector<std::string> srs_input_filenames{};
         std::string bfw_input_filename{};
+        std::string ml_config_filename{};
         std::string output_filename{};
         uint64_t procModeBmsk{SRS_PROC_MODE_FULL_SLOT}; // default stream mode
         int32_t totalIters{1};
@@ -76,6 +87,10 @@ int main(int argc, char* argv[]) {
             ->expected(1, -1);  // Accept 1 or more values
         
         app.add_option("--bfw", bfw_input_filename, "BFW Input HDF5 filename")
+            ->check(CLI::ExistingFile);
+
+        app.add_option("-f,--ml-config", ml_config_filename,
+                       "DL BFW YAML configuration; omitted means unchanged rZF")
             ->check(CLI::ExistingFile);
         
         app.add_option("-m,--mode", procModeBmsk, "SRS proc mode: streams(0x0), graphs (0x1)")
@@ -99,6 +114,9 @@ int main(int argc, char* argv[]) {
             if (srs_input_filenames.empty() && bfw_input_filename.empty()) {
                 throw CLI::ValidationError("At least one of --srs or --bfw must be specified");
             }
+            if (!ml_config_filename.empty() && bfw_input_filename.empty()) {
+                throw CLI::ValidationError("--ml-config/-f requires --bfw");
+            }
         });
 
         // Parse command line arguments
@@ -113,6 +131,7 @@ int main(int argc, char* argv[]) {
         // Determine which pipelines to run
         bool runSrs = !srs_input_filenames.empty();
         bool runBfw = !bfw_input_filename.empty();
+        const DlBfwConfig dlBfwConfig = loadDlBfwConfig(ml_config_filename);
 
         if (runSrs) {
             srsInputFilenameVec = srs_input_filenames;  // Use all SRS input files
@@ -232,6 +251,7 @@ int main(int argc, char* argv[]) {
         // Initialize BFW if needed
         if (runBfw) {
             bfwStaticApiDataset.reset(new class bfwStaticApiDataset(bfwInputFilenameVec, cuStrm, bfw_debug_filename));
+            dlBfwConfig.apply(bfwStaticApiDataset->bfwStatPrms, procModeBmsk);
             bfwDynApiDataset.reset(new class bfwDynApiDataset(bfwInputFilenameVec, cuStrm, procModeBmsk));
             bfwEvalDataset.reset(new class bfwEvalDataset(bfwInputFilenameVec, cuStrm));
             bfwTxPipeline.reset(new cuphy::bfw_tx(bfwStaticApiDataset->bfwStatPrms, cuStrm));
@@ -278,21 +298,28 @@ int main(int argc, char* argv[]) {
                         }
                         processedBfwIdx.insert(bfwIdx);
 
-                        uint16_t srsIdx;  // SRS UE idx
-                        if (srsRntiUeIdxMap.find(bfwIdx + 1) != srsRntiUeIdxMap.end()) {
-                            srsIdx = srsRntiUeIdxMap[bfwIdx + 1];  // Get SRS index using RNTI=chEstInfoBufIdx+1
+                        // Legacy TVs store SRS RNTI == chEstInfoBufIdx + 1. That lookup is
+                        // required when the SRS UE is not at file index bfwIdx
+                        // (TVnr_9364: buffer 6, RNTI 7, file index 0).
+                        // SRS 0763 shifts RNTIs to 9..16 after assigning chest
+                        // buffers 0..7, so RNTI 1 is absent. 9284's
+                        // chEstInfoBufIdx is still that SRS UE index.
+                        uint16_t srsIdx;
+                        const auto rntiIt = srsRntiUeIdxMap.find(static_cast<uint16_t>(bfwIdx + 1));
+                        if (rntiIt != srsRntiUeIdxMap.end()) {
+                            srsIdx = rntiIt->second;
+                        } else if (bfwIdx < nSrsUes) {
+                            srsIdx = bfwIdx;
+                        } else if (rnti_not_found_as_warning) {
+                            NVLOGW_FMT(NVLOG_BFW, "RNTI {} not found in srsRntiUeIdxMap", bfwIdx + 1);
+                            continue;
                         } else {
-                            if (rnti_not_found_as_warning) {
-                                NVLOGW_FMT(NVLOG_BFW, "RNTI {} not found in srsRntiUeIdxMap", bfwIdx + 1);
-                                continue;
-                            } else {
-                                NVLOGE_FMT(NVLOG_BFW, AERIAL_CUPHY_EVENT, "RNTI {} not found in srsRntiUeIdxMap", bfwIdx + 1);
-                                throw std::runtime_error(fmt::format("RNTI {} not found in srsRntiUeIdxMap", bfwIdx + 1));
-                            }
+                            NVLOGE_FMT(NVLOG_BFW, AERIAL_CUPHY_EVENT, "RNTI {} not found in srsRntiUeIdxMap", bfwIdx + 1);
+                            throw std::runtime_error(fmt::format("RNTI {} not found in srsRntiUeIdxMap", bfwIdx + 1));
                         }
 
-                        NVLOGC_FMT(NVLOG_BFW, "Processing BFW UE[{}] for layer[{}], RNTI={}, using SRS UE idx={}", 
-                            bfwIdx, layerIdx, bfwIdx + 1, srsIdx);
+                        NVLOGC_FMT(NVLOG_BFW, "Processing BFW UE[{}] for layer[{}], RNTI={}, using SRS UE idx={}",
+                            bfwIdx, layerIdx, srsDynApiDataset->ueSrsPrmVec[srsIdx].RNTI, srsIdx);
 
                         // get SRS and BFW channel estimates buffer
                         auto& srsChEst = srsDynApiDataset->tSrsChEstVec[srsIdx];
@@ -396,8 +423,30 @@ int main(int argc, char* argv[]) {
                     bfwTxPipeline->writeDbgSynch(cuStrm);
                 }
 
-                // Evaluate BFW results
-                bfwEvalDataset->bfwEvalCoefs(*bfwStaticApiDataset, *bfwDynApiDataset, cuStrm, 30.0f, true);
+                // Existing BFW TVs contain rZF reference coefficients. Compare
+                // them whenever this invocation actually used rZF, including the
+                // narrow whole-invocation fallback selected from an MLBF config.
+                const cuphy::bfw::RzfFallbackDecision fallback =
+                    cuphy::bfw::decideWholeInvocationRzfFallback(
+                        bfwDynApiDataset->bfwDynPrm.nUeGrps,
+                        bfwDynApiDataset->bfwDynPrm.pUeGrpPrms);
+                if(!dlBfwConfig.usesMlbf() || fallback.useRzf)
+                {
+                    bfwEvalDataset->bfwEvalCoefs(*bfwStaticApiDataset, *bfwDynApiDataset,
+                                                 cuStrm, BFW_REF_CHECK_SNR_THRESHOLD_DB, true);
+                }
+                else if(fallback.suGroupCount != 0)
+                {
+                    // Mixed output: only the SU groups have rZF reference coefficients.
+                    bfwEvalDataset->bfwEvalCoefs(*bfwStaticApiDataset, *bfwDynApiDataset,
+                                                 cuStrm, BFW_REF_CHECK_SNR_THRESHOLD_DB, true,
+                                                 fallback.groupIndex);
+                }
+                else
+                {
+                    NVLOGC_FMT(NVLOG_BFW,
+                               "Skipping legacy rZF coefficient comparison for MLBF output");
+                }
             }
         }
 
@@ -435,4 +484,4 @@ int main(int argc, char* argv[]) {
     
     nvlog_fmtlog_close(log_thread_id);
     return returnValue;
-} 
+}

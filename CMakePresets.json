@@ -64,6 +64,34 @@
       "toolchainFile": "${sourceDir}/cuPHY/cmake/toolchains/grace-cross"
     },
     {
+      "name": "format-check",
+      "inherits": "minimal-auto",
+      "displayName": "Format Check (clang-format + cmake-format)",
+      "description": "Configure-only preset for the format targets. Tests are ON so per-target opt-ins in test directories are registered. Nothing is compiled. Inherits minimal-auto: the auto toolchain selects x86-64 or grace-cross from the host arch, so it configures on any host arch.",
+      "binaryDir": "${sourceDir}/build-format-check",
+      "cacheVariables": {
+        "ENABLE_TESTS": {"type": "BOOL", "value": "ON"},
+        "ACAR_BUILD_ORAN_TESTS": {"type": "BOOL", "value": "ON"},
+        "ENABLE_CLANG_FORMAT": {"type": "BOOL", "value": "ON"},
+        "ENABLE_CMAKE_FORMAT": {"type": "BOOL", "value": "ON"},
+        "ENABLE_CLANG_TIDY": {"type": "BOOL", "value": "OFF"},
+        "ENABLE_CPPCHECK": {"type": "BOOL", "value": "OFF"}
+      }
+    },
+    {
+      "name": "static-check",
+      "inherits": "minimal-auto",
+      "binaryDir": "${sourceDir}/build-static-check",
+      "cacheVariables": {
+        "ENABLE_TESTS": {"type": "BOOL", "value": "ON"},
+        "ACAR_BUILD_ORAN_TESTS": {"type": "BOOL", "value": "ON"},
+        "ENABLE_CLANG_TIDY": {"type": "BOOL", "value": "ON"},
+        "ENABLE_CPPCHECK": {"type": "BOOL", "value": "ON"},
+        "ENABLE_CLANG_FORMAT": {"type": "BOOL", "value": "OFF"},
+        "ENABLE_CMAKE_FORMAT": {"type": "BOOL", "value": "OFF"}
+      }
+    },
+    {
       "name": "sanitizer-common",
       "hidden": true,
       "description": "Common settings for all sanitizer builds",
@@ -155,6 +183,9 @@
       "description": "AddressSanitizer + LeakSanitizer + UBSan + pointer-compare/subtract for ARM/Grace, Debug build",
       "binaryDir": "${sourceDir}/build-asan-arm-debug",
       "cacheVariables": {
+        "ACAR_BUILD_ORAN_TESTS": { "type": "BOOL", "value": "ON" },
+        "ACAR_TEST_BUILD_LABEL": "sanitizer-oran",
+        "CMAKE_CUDA_ARCHITECTURES": "90",
         "CMAKE_BUILD_TYPE": "Debug",
         "ACAR_ENABLE_SANITIZER_ADDRESS": { "type": "BOOL", "value": "ON" },
         "ACAR_ENABLE_SANITIZER_LEAK": { "type": "BOOL", "value": "ON" },
@@ -183,6 +214,9 @@
       "description": "ThreadSanitizer for ARM/Grace, Debug build (mutually exclusive with ASan/LSan)",
       "binaryDir": "${sourceDir}/build-tsan-arm-debug",
       "cacheVariables": {
+        "ACAR_BUILD_ORAN_TESTS": { "type": "BOOL", "value": "ON" },
+        "ACAR_TEST_BUILD_LABEL": "sanitizer-oran",
+        "CMAKE_CUDA_ARCHITECTURES": "90",
         "CMAKE_BUILD_TYPE": "Debug",
         "ACAR_ENABLE_SANITIZER_THREAD": { "type": "BOOL", "value": "ON" }
       }
@@ -281,6 +315,7 @@
       "binaryDir": "${sourceDir}/build-cicd-test-arm",
       "cacheVariables": {
         "ENABLE_TESTS": {"type": "BOOL", "value": "ON"},
+        "ACAR_BUILD_ORAN_TESTS": {"type": "BOOL", "value": "ON"},
         "AERIAL_METRICS": {"type": "BOOL", "value": "ON"},
         "GTEST_POPULATE_CMAKE_TESTS": {"type": "BOOL", "value": "ON"},
         "ENABLE_CUMAC": {"type": "BOOL", "value": "ON"},
@@ -294,22 +329,28 @@
       "name": "pyaerial-x86",
       "inherits": "cicd-test-x86",
       "displayName": "pyAerial Build (x86_64)",
-      "description": "pyAerial build for x86_64. Inherits cicd-test-x86; sets NVIPC_FMTLOG_ENABLE=OFF and ASIM_CUPHY_SRS_OUTPUT_FP32=ON.",
+      "description": "pyAerial build for x86_64. Inherits cicd-test-x86; sets NVIPC_FMTLOG_ENABLE=OFF, ASIM_CUPHY_SRS_OUTPUT_FP32=ON, and CUDA architectures 80;90-real;100-real;120-real (SM80 PTX fallback).",
       "binaryDir": "${sourceDir}/build-pyaerial-x86",
       "cacheVariables": {
         "NVIPC_FMTLOG_ENABLE": {"type": "BOOL", "value": "OFF"},
-        "ASIM_CUPHY_SRS_OUTPUT_FP32": {"type": "BOOL", "value": "ON"}
+        "ASIM_CUPHY_SRS_OUTPUT_FP32": {"type": "BOOL", "value": "ON"},
+        "CMAKE_CUDA_ARCHITECTURES": "80;90-real;100-real;120-real",
+        "ACAR_PYAERIAL_STABLE_ABI": {"type": "BOOL", "value": "ON"},
+        "ACAR_GPU3GPPCHAN_STABLE_ABI": {"type": "BOOL", "value": "ON"}
       }
     },
     {
       "name": "pyaerial-arm",
       "inherits": "cicd-test-arm",
       "displayName": "pyAerial Build (aarch64)",
-      "description": "pyAerial build for aarch64. Inherits cicd-test-arm; sets NVIPC_FMTLOG_ENABLE=OFF and ASIM_CUPHY_SRS_OUTPUT_FP32=ON.",
+      "description": "pyAerial build for aarch64. Inherits cicd-test-arm; sets NVIPC_FMTLOG_ENABLE=OFF, ASIM_CUPHY_SRS_OUTPUT_FP32=ON, and CUDA architectures 80;90-real;100-real;120-real (SM80 PTX fallback).",
       "binaryDir": "${sourceDir}/build-pyaerial-arm",
       "cacheVariables": {
         "NVIPC_FMTLOG_ENABLE": {"type": "BOOL", "value": "OFF"},
-        "ASIM_CUPHY_SRS_OUTPUT_FP32": {"type": "BOOL", "value": "ON"}
+        "ASIM_CUPHY_SRS_OUTPUT_FP32": {"type": "BOOL", "value": "ON"},
+        "CMAKE_CUDA_ARCHITECTURES": "80;90-real;100-real;120-real",
+        "ACAR_PYAERIAL_STABLE_ABI": {"type": "BOOL", "value": "ON"},
+        "ACAR_GPU3GPPCHAN_STABLE_ABI": {"type": "BOOL", "value": "ON"}
       }
     },
     {
@@ -319,6 +360,8 @@
       "description": "Build the gpu3gppchan Python wheel and component-local test environment without pyAerial.",
       "binaryDir": "${sourceDir}/build-gpu3gppchan-x86",
       "cacheVariables": {
+        "ENABLE_TESTS": {"type": "BOOL", "value": "OFF"},
+        "ACAR_GPU3GPPCHAN_BUILD_TESTS": {"type": "BOOL", "value": "ON"},
         "ENABLE_GPU3GPPCHAN_PYTHON": {"type": "BOOL", "value": "ON"}
       }
     },
@@ -329,6 +372,8 @@
       "description": "Build the gpu3gppchan Python wheel and component-local test environment without pyAerial.",
       "binaryDir": "${sourceDir}/build-gpu3gppchan-arm",
       "cacheVariables": {
+        "ENABLE_TESTS": {"type": "BOOL", "value": "OFF"},
+        "ACAR_GPU3GPPCHAN_BUILD_TESTS": {"type": "BOOL", "value": "ON"},
         "ENABLE_GPU3GPPCHAN_PYTHON": {"type": "BOOL", "value": "ON"}
       }
     },
@@ -343,8 +388,233 @@
         "ENABLE_CONFORMANCE_TM_PDSCH_PDCCH": { "type": "BOOL", "value": "ON" },
         "ENABLE_20C":                        { "type": "BOOL", "value": "ON" },
         "CMAKE_BUILD_RPATH_USE_ORIGIN":      { "type": "BOOL", "value": "ON" },
-        "CMAKE_CUDA_ARCHITECTURES":          "80;90;100;120;121"
+        "CMAKE_CUDA_ARCHITECTURES":          "90"
       }
+    },
+    {
+      "name": "phase4-common",
+      "hidden": true,
+      "generator": "Ninja",
+      "description": "Common phase4 test script build settings",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_BUILD_RPATH_USE_ORIGIN": { "type": "BOOL", "value": "ON" },
+        "ACAR_ENABLE_ML_CHEST": { "type": "BOOL", "value": "OFF" },
+        "ACAR_ENABLE_ML_BFW": { "type": "BOOL", "value": "OFF" },
+        "ACAR_ML_BFW_FULL_RANK": { "type": "BOOL", "value": "OFF" },
+        "CMAKE_CUDA_ARCHITECTURES": "80;90;100;120;121"
+      }
+    },
+    {
+      "name": "phase4-feature-ml_chest",
+      "hidden": true,
+      "description": "Enable the in-tree ML-based ChEst runtime",
+      "cacheVariables": {
+        "ACAR_ENABLE_ML_CHEST": { "type": "BOOL", "value": "ON" }
+      }
+    },
+    {
+      "name": "phase4-feature-ml_bfw",
+      "hidden": true,
+      "description": "Enable the ML-based DL BFW runtime with full-rank coverage",
+      "cacheVariables": {
+        "ACAR_ENABLE_ML_BFW": { "type": "BOOL", "value": "ON" },
+        "ACAR_ML_BFW_FULL_RANK": { "type": "BOOL", "value": "ON" }
+      }
+    },
+    {
+      "name": "phase4-toolchain-x86_64",
+      "hidden": true,
+      "inherits": "phase4-common",
+      "description": "Phase4 x86_64 toolchain defaults matching build_aerial_sdk.sh",
+      "toolchainFile": "${sourceDir}/cuPHY/cmake/toolchains/devkit"
+    },
+    {
+      "name": "phase4-toolchain-aarch64",
+      "hidden": true,
+      "inherits": "phase4-common",
+      "description": "Phase4 aarch64 toolchain defaults matching build_aerial_sdk.sh",
+      "toolchainFile": "${sourceDir}/cuPHY/cmake/toolchains/grace-cross"
+    },
+    {
+      "name": "phase4-profile-perf",
+      "hidden": true,
+      "description": "Phase4 performance profile: FAPI 10.04 + conformance + 20C",
+      "cacheVariables": {
+        "SCF_FAPI_10_04": { "type": "BOOL", "value": "ON" },
+        "ENABLE_CONFORMANCE_TM_PDSCH_PDCCH": { "type": "BOOL", "value": "ON" },
+        "ENABLE_20C": { "type": "BOOL", "value": "ON" }
+      }
+    },
+    {
+      "name": "phase4-profile-10_02",
+      "hidden": true,
+      "description": "Phase4 FAPI 10.02 profile",
+      "cacheVariables": {
+        "SCF_FAPI_10_04": { "type": "BOOL", "value": "OFF" }
+      }
+    },
+    {
+      "name": "phase4-profile-10_04",
+      "hidden": true,
+      "description": "Phase4 FAPI 10.04 profile",
+      "cacheVariables": {
+        "SCF_FAPI_10_04": { "type": "BOOL", "value": "ON" }
+      }
+    },
+    {
+      "name": "phase4-profile-10_04_TM",
+      "hidden": true,
+      "description": "Phase4 FAPI 10.04 conformance test-mode profile",
+      "cacheVariables": {
+        "SCF_FAPI_10_04": { "type": "BOOL", "value": "ON" },
+        "ENABLE_CONFORMANCE_TM_PDSCH_PDCCH": { "type": "BOOL", "value": "ON" }
+      }
+    },
+    {
+      "name": "phase4-profile-10_02_SRS_10_04",
+      "hidden": true,
+      "description": "Phase4 FAPI 10.02 profile with SRS FAPI 10.04",
+      "cacheVariables": {
+        "SCF_FAPI_10_04": { "type": "BOOL", "value": "OFF" },
+        "SCF_FAPI_10_04_SRS": { "type": "BOOL", "value": "ON" }
+      }
+    },
+    {
+      "name": "phase4-profile-10_04_low_memory",
+      "hidden": true,
+      "description": "Phase4 FAPI 10.04 profile with 20C disabled",
+      "cacheVariables": {
+        "SCF_FAPI_10_04": { "type": "BOOL", "value": "ON" },
+        "ENABLE_CONFORMANCE_TM_PDSCH_PDCCH": { "type": "BOOL", "value": "ON" },
+        "ENABLE_20C": { "type": "BOOL", "value": "OFF" }
+      }
+    },
+    {
+      "name": "phase4-perf-x86_64",
+      "inherits": ["phase4-toolchain-x86_64", "phase4-profile-perf"],
+      "displayName": "Phase4 perf (x86_64)",
+      "description": "Phase4 performance build for x86_64 using the devkit toolchain",
+      "binaryDir": "${sourceDir}/build.perf.x86_64"
+    },
+    {
+      "name": "phase4-perf-aarch64",
+      "inherits": ["phase4-toolchain-aarch64", "phase4-profile-perf"],
+      "displayName": "Phase4 perf (aarch64)",
+      "description": "Phase4 performance build for aarch64 using the grace-cross toolchain",
+      "binaryDir": "${sourceDir}/build.perf.aarch64"
+    },
+    {
+      "name": "phase4-perf_mlchest-x86_64",
+      "inherits": ["phase4-feature-ml_chest", "phase4-toolchain-x86_64", "phase4-profile-perf"],
+      "displayName": "Phase4 perf with ML-based ChEst (x86_64)",
+      "description": "Phase4 ML-based ChEst performance build using the devkit toolchain",
+      "binaryDir": "${sourceDir}/build.perf_mlchest.x86_64"
+    },
+    {
+      "name": "phase4-perf_mlchest-aarch64",
+      "inherits": ["phase4-feature-ml_chest", "phase4-toolchain-aarch64", "phase4-profile-perf"],
+      "displayName": "Phase4 perf with ML-based ChEst (aarch64)",
+      "description": "Phase4 ML-based ChEst performance build using the grace-cross toolchain",
+      "binaryDir": "${sourceDir}/build.perf_mlchest.aarch64"
+    },
+    {
+      "name": "phase4-perf_mlbfw-x86_64",
+      "inherits": ["phase4-feature-ml_bfw", "phase4-toolchain-x86_64", "phase4-profile-perf"],
+      "displayName": "Phase4 perf with ML BFW (x86_64)",
+      "description": "Phase4 ML-based DL BFW performance build using the devkit toolchain",
+      "binaryDir": "${sourceDir}/build.perf_mlbfw.x86_64"
+    },
+    {
+      "name": "phase4-perf_mlbfw-aarch64",
+      "inherits": ["phase4-feature-ml_bfw", "phase4-toolchain-aarch64", "phase4-profile-perf"],
+      "displayName": "Phase4 perf with ML BFW (aarch64)",
+      "description": "Phase4 ML-based DL BFW performance build using the grace-cross toolchain",
+      "binaryDir": "${sourceDir}/build.perf_mlbfw.aarch64"
+    },
+    {
+      "name": "phase4-10_04_MLBFW-x86_64",
+      "inherits": ["phase4-feature-ml_bfw", "phase4-toolchain-x86_64", "phase4-profile-10_04"],
+      "displayName": "Phase4 FAPI 10.04 with ML BFW (x86_64)",
+      "description": "Phase4 FAPI 10.04 ML-based DL BFW build for x86_64 using the devkit toolchain",
+      "binaryDir": "${sourceDir}/build.10_04_MLBFW.x86_64"
+    },
+    {
+      "name": "phase4-10_04_MLBFW-aarch64",
+      "inherits": ["phase4-feature-ml_bfw", "phase4-toolchain-aarch64", "phase4-profile-10_04"],
+      "displayName": "Phase4 FAPI 10.04 with ML BFW (aarch64)",
+      "description": "Phase4 FAPI 10.04 ML-based DL BFW build for aarch64 using the grace-cross toolchain",
+      "binaryDir": "${sourceDir}/build.10_04_MLBFW.aarch64"
+    },
+    {
+      "name": "phase4-10_02-x86_64",
+      "inherits": ["phase4-toolchain-x86_64", "phase4-profile-10_02"],
+      "displayName": "Phase4 FAPI 10.02 (x86_64)",
+      "description": "Phase4 FAPI 10.02 build for x86_64 using the devkit toolchain",
+      "binaryDir": "${sourceDir}/build.10_02.x86_64"
+    },
+    {
+      "name": "phase4-10_02-aarch64",
+      "inherits": ["phase4-toolchain-aarch64", "phase4-profile-10_02"],
+      "displayName": "Phase4 FAPI 10.02 (aarch64)",
+      "description": "Phase4 FAPI 10.02 build for aarch64 using the grace-cross toolchain",
+      "binaryDir": "${sourceDir}/build.10_02.aarch64"
+    },
+    {
+      "name": "phase4-10_04-x86_64",
+      "inherits": ["phase4-toolchain-x86_64", "phase4-profile-10_04"],
+      "displayName": "Phase4 FAPI 10.04 (x86_64)",
+      "description": "Phase4 FAPI 10.04 build for x86_64 using the devkit toolchain",
+      "binaryDir": "${sourceDir}/build.10_04.x86_64"
+    },
+    {
+      "name": "phase4-10_04-aarch64",
+      "inherits": ["phase4-toolchain-aarch64", "phase4-profile-10_04"],
+      "displayName": "Phase4 FAPI 10.04 (aarch64)",
+      "description": "Phase4 FAPI 10.04 build for aarch64 using the grace-cross toolchain",
+      "binaryDir": "${sourceDir}/build.10_04.aarch64"
+    },
+    {
+      "name": "phase4-10_04_TM-x86_64",
+      "inherits": ["phase4-toolchain-x86_64", "phase4-profile-10_04_TM"],
+      "displayName": "Phase4 FAPI 10.04 test mode (x86_64)",
+      "description": "Phase4 FAPI 10.04 conformance test-mode build for x86_64 using the devkit toolchain",
+      "binaryDir": "${sourceDir}/build.10_04_TM.x86_64"
+    },
+    {
+      "name": "phase4-10_04_TM-aarch64",
+      "inherits": ["phase4-toolchain-aarch64", "phase4-profile-10_04_TM"],
+      "displayName": "Phase4 FAPI 10.04 test mode (aarch64)",
+      "description": "Phase4 FAPI 10.04 conformance test-mode build for aarch64 using the grace-cross toolchain",
+      "binaryDir": "${sourceDir}/build.10_04_TM.aarch64"
+    },
+    {
+      "name": "phase4-10_02_SRS_10_04-x86_64",
+      "inherits": ["phase4-toolchain-x86_64", "phase4-profile-10_02_SRS_10_04"],
+      "displayName": "Phase4 FAPI 10.02 with SRS 10.04 (x86_64)",
+      "description": "Phase4 FAPI 10.02 with SRS FAPI 10.04 build for x86_64 using the devkit toolchain",
+      "binaryDir": "${sourceDir}/build.10_02_SRS_10_04.x86_64"
+    },
+    {
+      "name": "phase4-10_02_SRS_10_04-aarch64",
+      "inherits": ["phase4-toolchain-aarch64", "phase4-profile-10_02_SRS_10_04"],
+      "displayName": "Phase4 FAPI 10.02 with SRS 10.04 (aarch64)",
+      "description": "Phase4 FAPI 10.02 with SRS FAPI 10.04 build for aarch64 using the grace-cross toolchain",
+      "binaryDir": "${sourceDir}/build.10_02_SRS_10_04.aarch64"
+    },
+    {
+      "name": "phase4-10_04_low_memory-x86_64",
+      "inherits": ["phase4-toolchain-x86_64", "phase4-profile-10_04_low_memory"],
+      "displayName": "Phase4 FAPI 10.04 low memory (x86_64)",
+      "description": "Phase4 FAPI 10.04 low-memory build for x86_64 using the devkit toolchain",
+      "binaryDir": "${sourceDir}/build.10_04_low_memory.x86_64"
+    },
+    {
+      "name": "phase4-10_04_low_memory-aarch64",
+      "inherits": ["phase4-toolchain-aarch64", "phase4-profile-10_04_low_memory"],
+      "displayName": "Phase4 FAPI 10.04 low memory (aarch64)",
+      "description": "Phase4 FAPI 10.04 low-memory build for aarch64 using the grace-cross toolchain",
+      "binaryDir": "${sourceDir}/build.10_04_low_memory.aarch64"
     }
   ],
   "buildPresets": [
@@ -357,6 +627,21 @@
       "name": "minimal-arm",
       "configurePreset": "minimal-arm",
       "jobs": 0
+    },
+    {
+      "name": "format-check",
+      "configurePreset": "format-check",
+      "targets": ["cmake-format-all", "clang-format-all"]
+    },
+    {
+      "name": "static-check",
+      "configurePreset": "static-check",
+      "targets": ["static_check_targets"]
+    },
+    {
+      "name": "format-fix",
+      "configurePreset": "format-check",
+      "targets": ["cmake-format-fix-all", "clang-format-fix-all"]
     },
     {
       "name": "asan-x86-debug",
@@ -381,6 +666,7 @@
     {
       "name": "asan-arm-debug",
       "configurePreset": "asan-arm-debug",
+      "targets": ["sdk_selected_tests"],
       "jobs": 0
     },
     {
@@ -391,6 +677,7 @@
     {
       "name": "tsan-arm-debug",
       "configurePreset": "tsan-arm-debug",
+      "targets": ["sdk_selected_tests"],
       "jobs": 0
     },
     {
@@ -446,11 +733,13 @@
     {
       "name": "gpu3gppchan-x86",
       "configurePreset": "gpu3gppchan-x86",
+      "targets": ["gpu3gppchan_python_setup", "gpu3gppchan_native_tests"],
       "jobs": 0
     },
     {
       "name": "gpu3gppchan-arm",
       "configurePreset": "gpu3gppchan-arm",
+      "targets": ["gpu3gppchan_python_setup", "gpu3gppchan_native_tests"],
       "jobs": 0
     },
     {
@@ -458,9 +747,115 @@
       "configurePreset": "cicd-test-arm-perf",
       "targets": ["cplane_test_bench"],
       "jobs": 0
+    },
+    {
+      "name": "phase4-perf-x86_64",
+      "configurePreset": "phase4-perf-x86_64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-perf-aarch64",
+      "configurePreset": "phase4-perf-aarch64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-perf_mlchest-x86_64",
+      "configurePreset": "phase4-perf_mlchest-x86_64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-perf_mlchest-aarch64",
+      "configurePreset": "phase4-perf_mlchest-aarch64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-perf_mlbfw-x86_64",
+      "configurePreset": "phase4-perf_mlbfw-x86_64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-perf_mlbfw-aarch64",
+      "configurePreset": "phase4-perf_mlbfw-aarch64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-10_04_MLBFW-x86_64",
+      "configurePreset": "phase4-10_04_MLBFW-x86_64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-10_04_MLBFW-aarch64",
+      "configurePreset": "phase4-10_04_MLBFW-aarch64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-10_02-x86_64",
+      "configurePreset": "phase4-10_02-x86_64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-10_02-aarch64",
+      "configurePreset": "phase4-10_02-aarch64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-10_04-x86_64",
+      "configurePreset": "phase4-10_04-x86_64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-10_04-aarch64",
+      "configurePreset": "phase4-10_04-aarch64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-10_04_TM-x86_64",
+      "configurePreset": "phase4-10_04_TM-x86_64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-10_04_TM-aarch64",
+      "configurePreset": "phase4-10_04_TM-aarch64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-10_02_SRS_10_04-x86_64",
+      "configurePreset": "phase4-10_02_SRS_10_04-x86_64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-10_02_SRS_10_04-aarch64",
+      "configurePreset": "phase4-10_02_SRS_10_04-aarch64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-10_04_low_memory-x86_64",
+      "configurePreset": "phase4-10_04_low_memory-x86_64",
+      "jobs": 0
+    },
+    {
+      "name": "phase4-10_04_low_memory-aarch64",
+      "configurePreset": "phase4-10_04_low_memory-aarch64",
+      "jobs": 0
     }
   ],
   "testPresets": [
+    {
+      "name": "gpu3gppchan-x86",
+      "configurePreset": "gpu3gppchan-x86",
+      "inheritConfigureEnvironment": true,
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" },
+      "filter": {"include": {"label": "gpu3gppchan"}}
+    },
+    {
+      "name": "gpu3gppchan-arm",
+      "configurePreset": "gpu3gppchan-arm",
+      "inheritConfigureEnvironment": true,
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" },
+      "filter": {"include": {"label": "gpu3gppchan"}}
+    },
     {
       "name": "asan-x86-debug",
       "configurePreset": "asan-x86-debug",
@@ -497,7 +892,7 @@
       "inheritConfigureEnvironment": true,
       "output": { "outputOnFailure": true },
       "execution": { "stopOnFailure": false },
-      "filter": {"include": {"label": "cuphy-cp"}, "exclude": {"label": "requires-tvs"}}
+      "filter": {"include": {"label": "^sanitizer-oran$"}, "exclude": {"label": "requires-tvs"}}
     },
     {
       "name": "asan-arm-release",
@@ -512,7 +907,7 @@
       "inheritConfigureEnvironment": true,
       "output": { "outputOnFailure": true },
       "execution": { "stopOnFailure": false },
-      "filter": {"include": {"label": "cuphy-cp"}, "exclude": {"label": "requires-tvs"}}
+      "filter": {"include": {"label": "^sanitizer-oran$"}, "exclude": {"label": "requires-tvs"}}
     },
     {
       "name": "tsan-arm-release",
@@ -593,13 +988,33 @@
             },
       "execution": {"stopOnFailure": false},
       "filter": {"include": {"name": "^cplane_tb_"}}
+    },
+    {
+      "name": "cplane-test-bench-arm-perf-4t4r",
+      "configurePreset": "cicd-test-arm-perf",
+      "output": {
+                "outputOnFailure": true,
+                "verbosity": "verbose"
+            },
+      "execution": {"stopOnFailure": false},
+      "filter": {"include": {"name": "^cplane_tb_4t4r$"}}
+    },
+    {
+      "name": "cplane-test-bench-arm-perf-mmimo",
+      "configurePreset": "cicd-test-arm-perf",
+      "output": {
+                "outputOnFailure": true,
+                "verbosity": "verbose"
+            },
+      "execution": {"stopOnFailure": false},
+      "filter": {"include": {"name": "^cplane_tb_mmimo$"}}
     }
   ],
   "workflowPresets": [
     {
       "name": "cplane-test-bench-arm-perf",
       "displayName": "C-Plane Test Bench (ARM/Grace, perf preset)",
-      "description": "Configure and build with cicd-test-arm-perf, then run only the cplane_test_bench CTest registrations.",
+      "description": "Configure and build with cicd-test-arm-perf, then run only the cplane_test_bench CTest registrations. TV copy is skipped with CPLANE_TB_SKIP_COPY=1 (not a separate workflow).",
       "steps": [
         {
           "type": "configure",
@@ -612,6 +1027,44 @@
         {
           "type": "test",
           "name": "cplane-test-bench-arm-perf"
+        }
+      ]
+    },
+    {
+      "name": "cplane-test-bench-arm-perf-4t4r",
+      "displayName": "C-Plane Test Bench 4T4R (ARM/Grace, perf preset)",
+      "description": "Configure and build with cicd-test-arm-perf, then run only the cplane_tb_4t4r CTest registration.",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "cicd-test-arm-perf"
+        },
+        {
+          "type": "build",
+          "name": "cplane-test-bench-arm-perf"
+        },
+        {
+          "type": "test",
+          "name": "cplane-test-bench-arm-perf-4t4r"
+        }
+      ]
+    },
+    {
+      "name": "cplane-test-bench-arm-perf-mmimo",
+      "displayName": "C-Plane Test Bench mMIMO (ARM/Grace, perf preset)",
+      "description": "Configure and build with cicd-test-arm-perf, then run only the cplane_tb_mmimo CTest registration.",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "cicd-test-arm-perf"
+        },
+        {
+          "type": "build",
+          "name": "cplane-test-bench-arm-perf"
+        },
+        {
+          "type": "test",
+          "name": "cplane-test-bench-arm-perf-mmimo"
         }
       ]
     }

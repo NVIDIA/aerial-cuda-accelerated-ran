@@ -411,7 +411,9 @@ int main(int argc, char* argv[])
         auto dynGpuDescrStartAddrs = m_kernelDynDescr.getGpuStartAddrs();
         gsl_lite::span<cuphyPuschRxUeGrpPrms_t> m_drvdUeGrpPrmsCpu = gsl_lite::span(reinterpret_cast<cuphyPuschRxUeGrpPrms_t*>(dynCpuDescrStartAddrs[PUSCH_FRONT_END_PARAMS_EQ_TEST]), MAX_N_USER_GROUPS_SUPPORTED);
         gsl_lite::span<cuphyPuschRxUeGrpPrms_t> m_drvdUeGrpPrmsGpu = gsl_lite::span(reinterpret_cast<cuphyPuschRxUeGrpPrms_t*>(dynGpuDescrStartAddrs[PUSCH_FRONT_END_PARAMS_EQ_TEST]), MAX_N_USER_GROUPS_SUPPORTED);
-        uint32_t m_nMaxPrb = PuschRx::expandFrontEndParameters(&dynApiDataset.puschDynPrm, &staticApiDataset.puschStatPrms, m_drvdUeGrpPrmsCpu.data(), subSlotProcessingFrontLoadedDmrsEnabled, maxDmrsMaxLen, enableRssiMeasurement, maxNPrbAlloc);
+        uint32_t m_nMaxPrb = 0;
+        status = PuschRx::expandFrontEndParameters(&dynApiDataset.puschDynPrm, &staticApiDataset.puschStatPrms, m_drvdUeGrpPrmsCpu.data(), subSlotProcessingFrontLoadedDmrsEnabled, maxDmrsMaxLen, enableRssiMeasurement, maxNPrbAlloc, m_nMaxPrb);
+        if(CUPHY_STATUS_SUCCESS != status) throw cuphy::cuphy_exception(status);
         
         ///////////////////////////////////////////
         cuphyPuschUePrm_t*        uePrmsArray   = dynApiDataset.puschDynPrm.pCellGrpDynPrm->pUePrms;

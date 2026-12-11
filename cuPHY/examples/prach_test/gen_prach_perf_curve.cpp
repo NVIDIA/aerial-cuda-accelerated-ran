@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -127,7 +127,7 @@ void gen_prach_perf_curve(std::string prachInputFilename, std::string perfOutFil
     hdf5hpp::hdf5_file inputFile            = hdf5hpp::hdf5_file::open(prachInputFilename.c_str());
     
     // load parameters from H5 TV
-    float TTIlen = 0.0005f; // length of each TTI, assuming numerology 1
+    const double TTIlen = 0.0005; // length of each TTI, assuming numerology 1
     hdf5hpp::hdf5_dataset dset_carrier              = inputFile.open_dataset("carrier_pars");
     hdf5hpp::hdf5_dataset_elem dset_carrier_elem    = dset_carrier[0];
     uint16_t N_bsAnt                                = dset_carrier_elem["N_bsAnt"].as<uint16_t>();

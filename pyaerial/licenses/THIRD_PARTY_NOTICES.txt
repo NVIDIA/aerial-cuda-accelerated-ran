@@ -1,0 +1,38 @@
+Native PyAerial wheel notices
+License reference: LicenseRef-PyAerial-Distribution
+
+Aerial source and its cuPHY, cuPHY LDPC, aerial_utils and nvlog libraries:
+pyaerial-LICENSE.txt reproduces the repository license and acknowledgement link.
+
+The compiled extension incorporates nanobind (BSD-3-Clause) and robin-map (MIT).
+The corresponding full notices are nanobind-LICENSE.txt and robin-map-LICENSE.txt.
+The CUDA/CCCL, MathDx and CUTLASS notices cover SDK/header code incorporated into
+the native binaries; those components retain their own distribution terms.
+These texts are copied from the repository's gpu3gppchan notice collection.
+Refresh the texts when the build's SDK providers change.
+
+The binding and cuPHY builds also include gsl-lite (MIT), NamedType (MIT),
+and NVTX headers (Apache-2.0 WITH LLVM-exception). Their full notices are
+gsl-lite-LICENSE.txt, NamedType-LICENSE.txt, NVTX-NOTICES.txt, and NVTX-LICENSE.txt.
+The gsl-lite and NamedType texts are copied verbatim from the build providers
+under /usr/local/share/licenses/; the NVTX attribution matches the selected
+CUDA headers and the license text is from upstream release-v3.
+
+fmt (10.2.1, MIT): fmt-LICENSE.txt
+https://github.com/fmtlib/fmt/blob/10.2.1/LICENSE
+fmtlog (MIT): fmtlog-LICENSE.txt
+https://github.com/MengRao/fmtlog/blob/master/LICENSE
+yaml-cpp (0.8.0, MIT): yaml-cpp-LICENSE.txt
+https://github.com/jbeder/yaml-cpp/blob/0.8.0/LICENSE
+
+Wheel repair adds the complete installed-package copyright notices for the
+actual bundled Debian or RPM library closure under licenses/bundled/, including any
+referenced common license texts. This includes HDF5 and any compression,
+networking or cryptography libraries brought in by that provider. Unknown
+providers require an explicit full SONAME.txt notice; repair fails if missing.
+The repaired wheel's METADATA and RECORD register the resulting license files.
+
+The NVIDIA driver and separately installed CUDA, CUPTI, TensorRT and gpu3gppchan
+packages are not copied by this notice step; their distributions carry their
+own notices. Reconcile the actual repaired native closure and SDK versions
+before distribution. Notice collection does not grant redistribution rights.

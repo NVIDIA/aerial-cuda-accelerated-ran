@@ -123,6 +123,7 @@ VALID_HOST_CONFIGS: list[str] = [
     "SPRK_R750",
     "SPRK_CG1",
     "MGX1_MGX1",
+    "MGX1_CG1",
 ]
 
 # Required number of carrier aggregation groups for each pattern.
@@ -232,9 +233,13 @@ def parse_f08_test_case_string(test_case, du_host, ru_host):
         'log_nic_timings': False,
         'ru_worker_tracing': False,  # Default disabled
         'reduced_logging': False,  # Default disabled
+        'ulpia': False,  # ULPI-A (DMRS-BF-EQ) split PUSCH, default disabled
         'mumimo': 1 if pattern in MIMO_PATTERNS else 0,
         'cupti': False,  # Default disabled
         'perf_trace': False,  # Default disabled
+        'gpu_tb': 0,  # Default disabled (TestMAC GPU_DATA TB path)
+        'mlchest': False,
+        'mlbfw': False,
         'preset': lookup_preset(test_case, du_host, ru_host)
     }
 
@@ -245,7 +250,9 @@ def parse_f08_test_case_string(test_case, du_host, ru_host):
         while i < len(modifier_parts):
             mod = modifier_parts[i]
 
-            if mod == "MODCOMP":
+            if mod == "MIG1G16GB":
+                params['mig_profile'] = '1g.16gb'
+            elif mod == "MODCOMP":
                 params['compression'] = 4
             elif mod == "BFP9":
                 params['compression'] = 1
@@ -287,10 +294,18 @@ def parse_f08_test_case_string(test_case, du_host, ru_host):
                 params['ru_worker_tracing'] = True
             elif mod == "NOPOST":
                 params['reduced_logging'] = True
+            elif mod == "ULPIA":
+                params['ulpia'] = True
             elif mod == "CUPTI":
                 params['cupti'] = True
             elif mod == "PERF":
                 params['perf_trace'] = True
+            elif mod == "GPUTB":
+                params['gpu_tb'] = 1
+            elif mod == "MLCHEST":
+                params['mlchest'] = True
+            elif mod == "MLBFW":
+                params['mlbfw'] = True
             elif mod.startswith("RUN") and len(mod) > 3 and mod[3:].isdigit():
                 # Run/instance identifier for CI/CD parallelization - informational only
                 params['run_instance'] = int(mod[3:])
@@ -300,11 +315,18 @@ def parse_f08_test_case_string(test_case, du_host, ru_host):
             else:
                 # Unknown modifier, fail with error
                 print(f"Error: Unknown modifier '{mod}' in test case string", file=sys.stderr)
-                print("Valid modifiers: BFP9, BFP14, MODCOMP, STT<number>, [1-24]P, EH, GC, WC<number>, PMU<number>, NS<number>, NICD, RUWT, NOPOST, CUPTI, PERF, RUN<number>", file=sys.stderr)
+                print("Valid modifiers: MIG1G16GB, BFP9, BFP14, MODCOMP, STT<number>, [1-24]P, EH, GC, GPUTB, MLCHEST, MLBFW, ULPIA, WC<number>, PMU<number>, NS<number>, NICD, RUWT, NOPOST, CUPTI, PERF, RUN<number>", file=sys.stderr)
                 sys.exit(1)
 
             i += 1
 
+    if params['mlchest']:
+        params['preset'] = "perf_mlchest"
+    if params['mlbfw'] and not params['mumimo']:
+        print("Error: MLBFW requires a MUMIMO pattern with dynamic DL BFW", file=sys.stderr)
+        sys.exit(1)
+    if params['mlbfw']:
+        params['preset'] = "perf_mlbfw"
     return params
 
 def lookup_preset(test_case, du_host, ru_host):
@@ -376,6 +398,13 @@ def lookup_nrsim_channel(test_case_number):
     return None
 
 
+def build_dir_for_preset(args: argparse.Namespace, preset: str) -> str:
+    """Return the profile-specific build directory."""
+    if args.custom_build_dir:
+        return f"{args.custom_build_dir}.$(uname -m)"
+    return f"build.{preset}.$(uname -m)"
+
+
 def parse_host_config(host_config):
     """Parse and validate host configuration."""
     if host_config not in VALID_HOST_CONFIGS:
@@ -408,10 +437,7 @@ def generate_nrsim_script_params(args, params, du_host, ru_host):
     # 2. build_aerial_sdk.sh parameters
     build_params = []
     build_params.append(f"--preset {params['preset']}")
-    if args.custom_build_dir:
-        build_params.append(f"--build_dir {args.custom_build_dir}.$(uname -m)")
-    else:
-        build_params.append(f"--build_dir build.{params['preset']}.$(uname -m)")
+    build_params.append(f"--build_dir {build_dir_for_preset(args, params['preset'])}")
     script_params['build_aerial'] = " ".join(build_params) if build_params else ""
 
     # 3. setup1_DU.sh parameters
@@ -432,33 +458,35 @@ def generate_nrsim_script_params(args, params, du_host, ru_host):
     if params['channel'] == "mSlot_mCell":
         config_params.append(f"--channels 0x1ff")
 
+    # PDSCH TVs with fhMsgMode=2 in 5GModel (MODCOMP, comp_meth 4).
+    # 3263/3281/3291/3356-3360 are 256QAM; 3367-3370 are 1024QAM.
+    # 3899/3900 are 24DL/32DL MODCOMP.
+    if int(params['pattern']) in (
+        3263, 3281, 3291,
+        3356, 3357, 3358, 3359, 3360,
+        3367, 3368, 3369, 3370,
+        3899, 3900,
+    ):
+        config_params.append("--compression=4")
+
     script_params['test_config'] = " ".join(config_params) if config_params else ""
 
     # 6. run1_RU.sh parameters
     # Typically uses parameters set by test_config.sh
     run1_ru_params = []
-    if args.custom_build_dir:
-        run1_ru_params.append(f"--build_dir {args.custom_build_dir}.$(uname -m)")
-    else:
-        run1_ru_params.append(f"--build_dir build.{params['preset']}.$(uname -m)")
+    run1_ru_params.append(f"--build_dir {build_dir_for_preset(args, params['preset'])}")
     script_params['run1_ru'] = " ".join(run1_ru_params) if run1_ru_params else ""
 
     # 7. run2_cuPHYcontroller.sh parameters
     # Typically uses parameters set by test_config.sh
     run2_cuphycontroller_params = []
-    if args.custom_build_dir:
-        run2_cuphycontroller_params.append(f"--build_dir {args.custom_build_dir}.$(uname -m)")
-    else:
-        run2_cuphycontroller_params.append(f"--build_dir build.{params['preset']}.$(uname -m)")
+    run2_cuphycontroller_params.append(f"--build_dir {build_dir_for_preset(args, params['preset'])}")
     script_params['run2_cuphycontroller'] = " ".join(run2_cuphycontroller_params) if run2_cuphycontroller_params else ""
 
     # 8. run3_testMAC.sh parameters
     # Typically uses parameters set by test_config.sh
     run3_testmac_params = []
-    if args.custom_build_dir:
-        run3_testmac_params.append(f"--build_dir {args.custom_build_dir}.$(uname -m)")
-    else:
-        run3_testmac_params.append(f"--build_dir build.{params['preset']}.$(uname -m)")
+    run3_testmac_params.append(f"--build_dir {build_dir_for_preset(args, params['preset'])}")
     script_params['run3_testmac'] = " ".join(run3_testmac_params) if run3_testmac_params else ""
 
     return script_params
@@ -479,10 +507,7 @@ def generate_f08_script_params(args, params, du_host, ru_host):
     build_params = []
     preset = params['preset']
     build_params.append(f"--preset {preset}")
-    if args.custom_build_dir:
-        build_params.append(f"--build_dir {args.custom_build_dir}.$(uname -m)")
-    else:
-        build_params.append(f"--build_dir build.{preset}.$(uname -m)")
+    build_params.append(f"--build_dir {build_dir_for_preset(args, preset)}")
     script_params['build_aerial'] = " ".join(build_params) if build_params else ""
 
     # 3. setup1_DU.sh parameters
@@ -514,32 +539,37 @@ def generate_f08_script_params(args, params, du_host, ru_host):
     config_params.append(f"--work-cancel={params['work_cancel']}")
     config_params.append(f"--pmu={params['pmu']}")
     config_params.append(f"--STT={params['stt']}")
+    config_params.append(f"--gpu-tb={params['gpu_tb']}")
+    if params.get('mlchest'):
+        config_params.append("--mlchest")
+    if params.get('mlbfw'):
+        config_params.append("--mlbfw")
     if params['log_nic_timings']:
         config_params.append("--log-nic-timings")
     if params['ru_worker_tracing']:
         config_params.append("--ru-worker-tracing")
     if params['reduced_logging']:
         config_params.append("--reduced-logging")
+    if params.get('ulpia'):
+        config_params.append("--ulpia")
     if params['cupti']:
         config_params.append("--cupti")
+    if params.get('mig_profile'):
+        config_params.append(f"--mig-profile={params['mig_profile']}")
     script_params['test_config'] = " ".join(config_params)
 
     # 6. run1_RU.sh parameters
     # Typically uses parameters set by test_config.sh
     run1_ru_params = []
-    if args.custom_build_dir:
-        run1_ru_params.append(f"--build_dir {args.custom_build_dir}.$(uname -m)")
-    else:
-        run1_ru_params.append(f"--build_dir build.{preset}.$(uname -m)")
+    run1_ru_params.append(f"--build_dir {build_dir_for_preset(args, preset)}")
     script_params['run1_ru'] = " ".join(run1_ru_params) if run1_ru_params else ""
 
     # 7. run2_cuPHYcontroller.sh parameters
     # Typically uses parameters set by test_config.sh
     run2_cuphycontroller_params = []
-    if args.custom_build_dir:
-        run2_cuphycontroller_params.append(f"--build_dir {args.custom_build_dir}.$(uname -m)")
-    else:
-        run2_cuphycontroller_params.append(f"--build_dir build.{preset}.$(uname -m)")
+    run2_cuphycontroller_params.append(f"--build_dir {build_dir_for_preset(args, preset)}")
+    if params.get('mig_profile'):
+        run2_cuphycontroller_params.append(f"--mig-profile {params['mig_profile']}")
     if params['perf_trace']:
         run2_cuphycontroller_params.append("--perf_trace")
         run2_cuphycontroller_params.append("--perf_trace_dir $cuBB_SDK/perf")
@@ -567,28 +597,32 @@ def generate_f08_script_params(args, params, du_host, ru_host):
     # 8. run3_testMAC.sh parameters
     # Typically uses parameters set by test_config.sh
     run3_testmac_params = []
-    if args.custom_build_dir:
-        run3_testmac_params.append(f"--build_dir {args.custom_build_dir}.$(uname -m)")
-    else:
-        run3_testmac_params.append(f"--build_dir build.{preset}.$(uname -m)")
+    run3_testmac_params.append(f"--build_dir {build_dir_for_preset(args, preset)}")
+    if params.get('mig_profile'):
+        run3_testmac_params.append(f"--mig-profile {params['mig_profile']}")
     script_params['run3_testmac'] = " ".join(run3_testmac_params) if run3_testmac_params else ""
 
     return script_params
 
 
 def find_threshold_file(script_dir: Path, threshold_type: str, pattern: str, compression: int,
-                        bfp: int, ehq: int, green_ctx: int, num_cells: str) -> str:
+                        bfp: int, ehq: int, green_ctx: int, num_cells: str,
+                        ulpia: bool = False, mig_profile: str = "") -> str:
     """
     Find a gating/warning perf_requirements file matching the test case parameters.
 
     Searches in perf_requirements/warning_gating/ for files matching:
-    {threshold_type}_gh_F08_{pattern}_{compression_str}_{eh_str}_{gc_str}_{cells}C.csv
+    {threshold_type}_{mig_str}gh_F08_{pattern}_{compression_str}_{eh_str}_{gc_str}_{ulpia_str}_{cells}C.csv
 
     Where:
     - threshold_type: 'gating_perf_requirements' or 'warning_perf_requirements'
+    - mig_str: the test-name MIG token and '_' (e.g. 'MIG1G16GB_' for profile
+      1g.16gb), or omitted. A MIG test uses only files for its own profile, and
+      any other test never uses MIG files.
     - compression_str: 'MODCOMP' or 'BFP{bfp}'
     - eh_str: 'EH' if EH enabled, or omitted
     - gc_str: 'GC' if green context enabled, or omitted
+    - ulpia_str: 'ULPIA' if ULPI-A enabled, or omitted
 
     Returns:
         Full path to the file if found, empty string otherwise
@@ -608,10 +642,14 @@ def find_threshold_file(script_dir: Path, threshold_type: str, pattern: str, com
         components.append("EH")
     if green_ctx:
         components.append("GC")
+    if ulpia:
+        components.append("ULPIA")
 
     cells_str = f"{int(num_cells):02d}C"
 
-    exact_pattern = f"{threshold_type}_gh_F08_{pattern}_{'_'.join(components)}_{cells_str}.csv"
+    mig_token = f"MIG{mig_profile.replace('.', '').upper()}" if mig_profile else ""
+    mig_str = f"{mig_token}_" if mig_token else ""
+    exact_pattern = f"{threshold_type}_{mig_str}gh_F08_{pattern}_{'_'.join(components)}_{cells_str}.csv"
     exact_path = req_dir / exact_pattern
     if exact_path.exists():
         return str(exact_path)
@@ -639,6 +677,14 @@ def find_threshold_file(script_dir: Path, threshold_type: str, pattern: str, com
         if green_ctx and not has_gc:
             continue
         if not green_ctx and has_gc:
+            continue
+
+        has_ulpia = "_ULPIA_" in filename
+        if ulpia != has_ulpia:
+            continue
+
+        file_mig = re.search(r"_(MIG[0-9A-Z]+)_", filename)
+        if (file_mig.group(1) if file_mig else "") != mig_token:
             continue
 
         return str(match)
@@ -682,6 +728,10 @@ def find_absolute_threshold_file(
 IGNORE_CHANNEL_PATTERNS = {
     "101":  {"ul": ["PUCCH"], "dl": ["PDCCH", "CSIRS", "PBCH"]},
     "101a": {"ul": ["PUCCH"], "dl": ["PDCCH", "CSIRS", "PBCH"]},
+    "103":  {"dl": ["PBCH"]},
+    "203":  {"dl": ["PBCH"]},
+    "109":  {"dl": ["PBCH"]},
+    "110":  {"dl": ["PBCH"]},
 }
 
 
@@ -733,7 +783,9 @@ def generate_post_processing_params(args, params) -> dict:
 
     # Check for NOPOST modifier (reduced_logging)
     if params.get('reduced_logging', False):
-        pp_params['post_processing_cicd_params'] = ""
+        pp_params['post_processing_cicd_params'] = (
+            f"--skip-log-analysis --label {args.test_case}" if params.get('mlchest') or params.get('mlbfw') else ""
+        )
         pp_params['parse_logs_params'] = ""
         pp_params['post_processing_perf_params'] = ""
         pp_params['post_processing_compare_params'] = ""
@@ -765,6 +817,7 @@ def generate_post_processing_params(args, params) -> dict:
             # post_processing_cicd.sh Step 14 fails the run if it is empty.
             " --bpftrace-dir $cuBB_SDK/bpftrace"
             + ("" if params['cupti'] else f" --futex-cuda-threshold {futex_cuda_threshold}")
+            + (f" --label {args.test_case}" if params.get('mlchest') or params.get('mlbfw') else "")
         )
         pp_params['parse_logs_params'] = ""
         pp_params['post_processing_perf_params'] = ""
@@ -785,6 +838,8 @@ def generate_post_processing_params(args, params) -> dict:
     bfp = params.get('bfp', 9)
     ehq = params.get('ehq', 0)
     green_ctx = params.get('green_ctx', 0)
+    ulpia = bool(params.get('ulpia', False))
+    mig_profile = params.get('mig_profile', '')
     is_mimo = params.get('mumimo', 0) == 1
     is_nicd = params.get('log_nic_timings', False)
 
@@ -794,10 +849,20 @@ def generate_post_processing_params(args, params) -> dict:
 
     # Find perf_requirements files
     gating_file = find_threshold_file(script_dir, "gating_perf_requirements", pattern, compression,
-                                       bfp, ehq, green_ctx, num_cells)
+                                      bfp, ehq, green_ctx, num_cells, ulpia, mig_profile)
     warning_file = find_threshold_file(script_dir, "warning_perf_requirements", pattern, compression,
-                                        bfp, ehq, green_ctx, num_cells)
+                                       bfp, ehq, green_ctx, num_cells, ulpia, mig_profile)
     absolute_file = find_absolute_threshold_file(script_dir, is_mimo, ehq, pattern)
+    if params.get('ulpia') and not is_mimo:
+        # ULPI-A runs without early HARQ; use the pattern's 4T4R non-EH variant
+        # budget when one exists (e.g. pat103), else the non-EH variant-A budget.
+        abs_dir = script_dir / "aerial_postproc" / "scripts" / "cicd" / "perf_requirements" / "absolute"
+        ulpia_names = absolute_template_candidates("4tr", "noneh", pattern)[:-1]
+        ulpia_names.append("perf_requirements_4tr_noneh_variantA.csv")
+        for name in ulpia_names:
+            if (abs_dir / name).exists():
+                absolute_file = str(abs_dir / name)
+                break
 
     # Determine inactive channels based on traffic pattern
     ignore_ul, ignore_dl = get_ignore_channels(pattern)
@@ -951,7 +1016,7 @@ def main():
 
     # Build directory options
     parser.add_argument('--custom-build-dir', dest='custom_build_dir',
-                        help='Custom build directory. Use $CUSTOM.$(uname -m) instead of using build.$PRESET.$(uname -m)')
+                        help='Custom build directory. Use $CUSTOM.$(uname -m) instead of using build.$PHASE4_PROFILE.$(uname -m)')
 
     # Output options
     parser.add_argument('--output-file', '-o', dest='output_file',

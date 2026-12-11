@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Complete translation of ``pxsch/derive_lower_filter.m``."""
+
+import numpy as np
+
+from aerial_lls.pdsch._filter_common import _delay_spread, _sinc_tbf
+
+
+def derive_lower_filter(N0, df, win_size=None):
+    delay_spread = _delay_spread(win_size)
+    channel_energy = 1
+    dmrs_energy = 2
+    nfc = 24
+    nfc_dmrs = 24
+
+    f = df * np.arange(nfc + 1, dtype=float)[:, None]
+    f_dmrs = df * (2 * np.arange(nfc_dmrs, dtype=float) + 1)[:, None]
+    f_occ = np.ones((nfc_dmrs, 1))
+    f_occ[1::2] = -1
+
+    f1, f2 = np.meshgrid(f_dmrs[:, 0], f_dmrs[:, 0])
+    ryy = _sinc_tbf(delay_spread * (f1 - f2))
+    ryy = (f_occ @ f_occ.T + np.ones((nfc_dmrs, nfc_dmrs))) * ryy
+    ryy = dmrs_energy * channel_energy * ryy + N0 * np.eye(nfc_dmrs)
+
+    f1, f2 = np.meshgrid(f_dmrs[:, 0], f[:, 0])
+    rxy = np.sqrt(dmrs_energy) * _sinc_tbf(delay_spread * (f1 - f2))
+    rxy = channel_energy * rxy
+    return rxy @ np.linalg.pinv(ryy)

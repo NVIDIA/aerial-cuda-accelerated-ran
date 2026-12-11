@@ -1628,8 +1628,9 @@ namespace ldpc2
 
 """)
 
-# Skip half2 for small Z for now
-Z_temp = Z_ge_32
+# Every lifting, not just Z >= 32: the 210-series decoders are x2 (__half2,
+# 4-byte elements) below Z=32, and the small-Z tables were previously omitted.
+Z_temp: list[int] = Z_all
 Z_temp.sort()
 for BG_idx in [1, 2]:
     for Z in Z_temp:

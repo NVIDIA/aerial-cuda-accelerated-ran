@@ -23,6 +23,7 @@
 
 // The main "everybody quit" switch. Can be triggered by any core.
 static std::atomic_bool force_quit{0};
+static std::atomic_bool force_quit_error{0};
 static std::atomic_bool timer_start{0};
 
 static std::atomic_uint64_t glob_slot_counter{0};
@@ -460,6 +461,17 @@ bool check_force_quit()
 void set_force_quit()
 {
     force_quit.store(true);
+}
+
+void set_force_quit_error()
+{
+    force_quit_error.store(true);
+    force_quit.store(true);
+}
+
+bool check_force_quit_error()
+{
+    return force_quit_error.load();
 }
 
 bool check_timer_start()

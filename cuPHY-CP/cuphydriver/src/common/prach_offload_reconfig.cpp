@@ -112,6 +112,22 @@ bool PrachOffloadReconfig::armable() const noexcept
     return aggrs_.size() <= MAX_PRACH_AGGREGATORS;
 }
 
+bool PrachOffloadReconfig::finishPendingHandover()
+{
+    if(!handover_.armed())
+    {
+        return true;
+    }
+    tryCommit();
+    if(handover_.armed())
+    {
+        NVLOGW_FMT(TAG, "PrachOffloadReconfig: prior PRACH handover still pending (aggregator in use), rejecting reconfig");
+        return false;
+    }
+    NVLOGC_FMT(TAG, "PrachOffloadReconfig: completed pending PRACH handover before staging the next reconfig");
+    return true;
+}
+
 void PrachOffloadReconfig::arm()
 {
     const auto n_aggr = aggrs_.size();

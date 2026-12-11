@@ -25,6 +25,7 @@
 ABSOLUTE_THRESHOLD_VARIANT_MAP: dict[str, str] = {
     "101":  "variantA",
     "101a": "variantA",
+    "103":  "pat103",
 }
 
 

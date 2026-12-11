@@ -1,0 +1,142 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1352 858" role="img" aria-labelledby="title desc">
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+  <title id="title">Link-level vs system-level simulation</title>
+  <desc id="desc">Link-level simulation follows one detailed connection through physical, MAC, RLC, and PDCP layers. System-level simulation models serving links and interference among three cells and many users.</desc>
+  <style>
+    :root { --ink:#e5e9ec; --muted:#a9b5bd; --green:#76b900; --amber:#ffb800; --physical:#76b900; --layer:#4f6877; }
+    text { fill:var(--ink); font-family:Arial,Helvetica,sans-serif; text-anchor:middle; }
+    .heading { fill:var(--green); font-size:38px; font-weight:700; }
+    .subtitle { font-size:22px; }
+    .legend { font-size:18px; text-anchor:start; }
+    .device { fill:none; stroke:var(--ink); stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+    .phone { stroke-width:3; }
+    .coverage { fill:none; stroke:var(--muted); stroke-width:1.5; stroke-dasharray:7 8; }
+    .divider { stroke:var(--muted); stroke-width:1; }
+    .link { fill:none; stroke-width:2; marker-start:url(#serving); marker-end:url(#serving); stroke:var(--green); }
+    .interference { fill:none; stroke:var(--amber); stroke-width:2; stroke-dasharray:8 6; marker-start:url(#interference); marker-end:url(#interference); }
+    .stack-link { fill:none; stroke:var(--muted); stroke-width:1.7; marker-start:url(#stack); marker-end:url(#stack); }
+    .stack-radio { stroke-dasharray:5 6; }
+    .layer { fill:var(--layer); }
+    .physical { fill:var(--physical); }
+    .layer-label { fill:#ffffff; font-size:20px; font-weight:700; }
+    .physical-label { fill:#203000; }
+  </style>
+  <defs>
+    <marker id="serving" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L8 4L0 8Z" fill="var(--green)"/></marker>
+    <marker id="interference" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L8 4L0 8Z" fill="var(--amber)"/></marker>
+    <marker id="stack" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0L8 4L0 8Z" fill="var(--muted)"/></marker>
+    <symbol id="tower" viewBox="0 0 72 142">
+      <g class="device">
+        <rect x="5" y="8" width="7" height="32" rx="1"/>
+        <rect x="16" y="4" width="7" height="40" rx="1"/>
+        <rect x="48" y="4" width="7" height="40" rx="1"/>
+        <rect x="59" y="8" width="7" height="32" rx="1"/>
+        <path d="M20 122L36 23L52 122M28 70H44M25 94L44 71M28 71L48 95M23 111L47 90M25 91L49 111M2 125L36 139L70 125"/>
+      </g>
+    </symbol>
+    <symbol id="phone" viewBox="0 0 40 72">
+      <g class="device phone">
+        <rect x="1" y="1" width="38" height="70" rx="6"/>
+        <path d="M12 9H28M15 61H25"/>
+      </g>
+    </symbol>
+  </defs>
+
+  <text class="heading" x="224" y="64">LINK LEVEL</text>
+  <text class="subtitle" x="215" y="106">one detailed connection</text>
+  <text class="heading" x="945" y="64">SYSTEM LEVEL</text>
+  <text class="subtitle" x="945" y="106">many cells · many users</text>
+  <path class="divider" d="M503 44V814"/>
+
+  <use href="#tower" x="70" y="164" width="70" height="139"/>
+  <use href="#phone" x="343" y="194" width="38" height="72"/>
+  <path class="link" d="M168 230H298"/>
+  <path class="stack-link stack-radio" d="M105 307V369"/>
+  <path class="stack-link stack-radio" d="M362 274V369"/>
+  <path class="stack-link" d="M187 417H281"/>
+  <path class="stack-link" d="M187 510H281"/>
+  <path class="stack-link" d="M187 604H281"/>
+  <path class="stack-link" d="M187 698H281"/>
+
+  <g>
+    <rect class="physical" x="37" y="379" width="138" height="76" rx="5"/>
+    <rect class="physical" x="293" y="379" width="138" height="76" rx="5"/>
+    <text class="layer-label physical-label" x="106" y="411">PHYSICAL<tspan x="106" dy="24">LAYER</tspan></text>
+    <text class="layer-label physical-label" x="362" y="411">PHYSICAL<tspan x="362" dy="24">LAYER</tspan></text>
+    <rect class="layer" x="37" y="468" width="138" height="84" rx="5"/>
+    <rect class="layer" x="293" y="468" width="138" height="84" rx="5"/>
+    <text class="layer-label" x="106" y="517">MAC</text>
+    <text class="layer-label" x="362" y="517">MAC</text>
+    <rect class="layer" x="37" y="562" width="138" height="84" rx="5"/>
+    <rect class="layer" x="293" y="562" width="138" height="84" rx="5"/>
+    <text class="layer-label" x="106" y="611">RLC</text>
+    <text class="layer-label" x="362" y="611">RLC</text>
+    <rect class="layer" x="37" y="656" width="138" height="84" rx="5"/>
+    <rect class="layer" x="293" y="656" width="138" height="84" rx="5"/>
+    <text class="layer-label" x="106" y="705">PDCP</text>
+    <text class="layer-label" x="362" y="705">PDCP</text>
+  </g>
+
+  <ellipse class="coverage" cx="951" cy="292" rx="246" ry="154"/>
+  <ellipse class="coverage" cx="775" cy="590" rx="200" ry="150"/>
+  <ellipse class="coverage" cx="1135" cy="590" rx="200" ry="150"/>
+
+  <path class="link" d="M825 230L922 218"/>
+  <path class="link" d="M982 218L1070 228"/>
+  <path class="link" d="M873 282L928 247"/>
+  <path class="link" d="M982 247L1042 292"/>
+  <path class="link" d="M666 526L753 497"/>
+  <path class="link" d="M666 611L753 521"/>
+  <path class="link" d="M699 655L760 540"/>
+  <path class="link" d="M808 507L902 632"/>
+  <path class="link" d="M1166 500L1233 524"/>
+  <path class="link" d="M1164 530L1240 610"/>
+  <path class="link" d="M1142 559L1197 653"/>
+  <path class="link" d="M1097 563L1033 655"/>
+
+  <path class="interference" d="M851 319L800 451"/>
+  <path class="interference" d="M866 319L1080 480"/>
+  <path class="interference" d="M1069 334L1111 467"/>
+  <path class="interference" d="M772 345L1079 508"/>
+  <path class="interference" d="M710 655L1073 543"/>
+  <path class="interference" d="M949 637L1083 557"/>
+
+  <use href="#tower" x="916" y="162" width="72" height="132"/>
+  <use href="#tower" x="744" y="464" width="72" height="124"/>
+  <use href="#tower" x="1090" y="464" width="72" height="124"/>
+  <use href="#phone" x="792" y="210" width="22" height="42"/>
+  <use href="#phone" x="1081" y="206" width="22" height="42"/>
+  <use href="#phone" x="841" y="275" width="22" height="42"/>
+  <use href="#phone" x="1050" y="288" width="22" height="42"/>
+  <use href="#phone" x="747" y="310" width="22" height="42"/>
+  <use href="#phone" x="634" y="505" width="22" height="42"/>
+  <use href="#phone" x="634" y="601" width="22" height="42"/>
+  <use href="#phone" x="679" y="650" width="22" height="42"/>
+  <use href="#phone" x="915" y="626" width="22" height="42"/>
+  <use href="#phone" x="1242" y="505" width="22" height="42"/>
+  <use href="#phone" x="1251" y="600" width="22" height="42"/>
+  <use href="#phone" x="1187" y="650" width="22" height="42"/>
+  <use href="#phone" x="1003" y="650" width="22" height="42"/>
+
+  <path class="link" d="M706 806H772"/>
+  <text class="legend" x="799" y="813">serving link</text>
+  <path class="interference" d="M981 806H1048"/>
+  <text class="legend" x="1073" y="813">interference</text>
+</svg>

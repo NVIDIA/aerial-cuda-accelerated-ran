@@ -22,6 +22,8 @@ from bokeh.plotting import figure, show, output_file
 from bokeh.models import ColumnDataSource
 from bokeh.layouts import column, row
 
+from aerial_postproc.logplot import add_html_titles
+
 def find_gaps(first_packet_rx_log,last_packet_rx_log):
     df1 = pd.read_csv(first_packet_rx_log)
     df2 = pd.read_csv(last_packet_rx_log)
@@ -36,14 +38,14 @@ def find_gaps(first_packet_rx_log,last_packet_rx_log):
     fig = figure(height=400,width=1000,title='Gap Locations')
     source1 = ColumnDataSource(df1_gaps)
     source2 = ColumnDataSource(df2_gaps)
-    fig.circle(x='tir',y='txq',source=source1, color='green',legend_label='First Packet Gap')
-    fig.circle(x='tir',y='txq',source=source2, color='red', legend_label='Last Packet Gap')
+    fig.scatter(x='tir',y='txq',source=source1, color='green',legend_label='First Packet Gap')
+    fig.scatter(x='tir',y='txq',source=source2, color='red', legend_label='Last Packet Gap')
 
     fig.xaxis.axis_label = 'Time In Run (sec)'
     fig.yaxis.axis_label = 'TXQ'
     
     output_file(filename="result.html", title="Find Gaps Results")
-    show(fig)
+    show(add_html_titles(fig))
 
 
 

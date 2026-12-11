@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -102,37 +102,7 @@ struct c2v_cache_shared_strided
         return ((NUM_SMEM_VNODES - max_info_nodes<BG>::value) * Z * sizeof(word_t));
     }
     //------------------------------------------------------------------
-    template <int CHECK_IDX>
-    __device__
-    void process_row_init(const LDPC_kernel_params& params,
-                          word_t                    (&app)[app_num_words<app_t, BG, CHECK_IDX>::value],
-                          int                       (&app_addr)[row_degree<BG, CHECK_IDX>::value])
-    {
-        // Assuming all APP data in shared memory, so use max_parity_nodes<> here
-        c2v_.process_row_init<CHECK_IDX, max_parity_nodes<BG>::value>(params, app, app_addr);
-        c2v_.store_shared_strided(params,
-                                  CHECK_IDX,
-                                  shared_byte_offset() + (CHECK_IDX * Z * sizeof(word_t)) + (threadIdx.x * sizeof(word_t)),
-                                  shared_byte_stride());
-    }
     //------------------------------------------------------------------
-    template <int CHECK_IDX>
-    __device__
-    void process_row(const LDPC_kernel_params& params,
-                     word_t                   (&app)[app_num_words<app_t, BG, CHECK_IDX>::value],
-                     int                      (&app_addr)[row_degree<BG, CHECK_IDX>::value])
-    {
-        c2v_.load_shared_strided(params,
-                                 CHECK_IDX,
-                                 shared_byte_offset() + (CHECK_IDX * Z * sizeof(word_t)) + (threadIdx.x * sizeof(word_t)),
-                                 shared_byte_stride());
-        // Assuming all APP data in shared memory, so use max_parity_nodes<> here
-        c2v_.process_row<CHECK_IDX, max_parity_nodes<BG>::value>(params, app, app_addr);
-        c2v_.store_shared_strided(params,
-                                  CHECK_IDX,
-                                  shared_byte_offset() + (CHECK_IDX * Z * sizeof(word_t)) + (threadIdx.x * sizeof(word_t)),
-                                  shared_byte_stride());
-    }
     //------------------------------------------------------------------
     // get_c2v_size_bytes()
     // Return the size, in bytes, required to store the given number of

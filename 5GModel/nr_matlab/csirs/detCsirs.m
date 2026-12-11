@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -278,17 +278,6 @@ if NZPexist % at least one NZP CSI-RS or TRS exists
         hdf5_write_nv(h5File, dataSetName, single(csirsOutputList{idxPdu}.Hest));
     end
     hdf5_write_nv(h5File, 'X_tf', single(Xtf));
-    hdf5_write_nv(h5File, 'X_tf_remap', uint32(Xtf_remap));
-
-    global SimCtrl
-    bypassComp = SimCtrl.genTV.bypassComp;
-    if ~bypassComp
-        [cSamples_uint8, X_tf_fp16] = oranCompress(Xtf, 0); % generate ORAN compressed samples
-        hdf5_write_nv(h5File, 'X_tf_fp16', X_tf_fp16, 'fp16');
-        for k=1:length(SimCtrl.oranComp.iqWidth)
-            hdf5_write_nv(h5File, ['X_tf_cSamples_bfp',num2str(SimCtrl.oranComp.iqWidth(k))], uint8(cSamples_uint8{k}));
-        end
-    end
 
     H5F.close(h5File);
 end

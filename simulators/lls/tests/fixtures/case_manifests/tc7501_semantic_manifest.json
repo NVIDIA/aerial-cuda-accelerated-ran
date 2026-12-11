@@ -1,0 +1,47 @@
+{
+  "source_revision": "1a26deb20912426e54fdc8609f6808eabc72c711",
+  "configuration": {
+    "case_table_row": {
+      "caseNum": 7501, "mcsTable": 1, "mcs": 1, "nl": 1,
+      "rb0": 0, "Nrb": 273, "sym0": 0, "Nsym": 14, "SCID": 0,
+      "BWP0": 0, "nBWP": 273, "RNTI": 0, "rvIdx": 0,
+      "dataScId": 0, "dmrs0": 2, "maxLen": 1, "addPos": 0,
+      "dmrsScId": 0, "nCdm": 2, "port0": 0, "nAnt": 4,
+      "slotIdx": 0
+    },
+    "carrier": {
+      "N_ID_CELL": 0, "N_grid_size_mu": 273, "Nant_UE": 4,
+      "Nant_gNB": 4, "mu": 1
+    },
+    "channel": {"type": "AWGN", "SNR": 40, "gain": 1},
+    "pusch": {
+      "BWPSize": 273, "BWPStart": 0, "DmrsScramblingId": 0,
+      "DmrsSymbPos": [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      "NrOfSymbols": 14, "RNTI": 0, "SCID": 0,
+      "StartSymbolIndex": 0, "TransformPrecoding": 1,
+      "alphaScaling": 3, "betaOffsetCsi1": 13, "betaOffsetCsi2": 13,
+      "betaOffsetHarqAck": 11, "dataScramblingId": 0,
+      "dmrsConfigType": 0, "groupOrSequenceHopping": 0, "idxUE": 0,
+      "idxUeg": 0, "maxLayers": 4, "maxQm": 8, "mcsIndex": 1,
+      "mcsTable": 1, "n_PRB_LBRM": 273, "nrOfLayers": 1,
+      "numDmrsCdmGrpsNoData": 2, "pduBitmap": 3, "portIdx": 0,
+      "prcdBf": 0, "puschIdentity": 0, "rbSize": 273, "rbStart": 0,
+      "rvIndex": 0, "harqAckBitLength": 10, "csiPart1BitLength": 0,
+      "csiPart2BitLength": 0
+    },
+    "rng": {"family": "threefry", "seed": 7501},
+    "simulation": {
+      "N_frame": 1, "N_slot_run": 1, "UL_Rx_power_scaling_dB": 0,
+      "fp16AlgoSel": 2, "normalize_pusch_tx_power_over_layers": 0,
+      "alg": {
+        "ChEst_MMSE_w_delay_and_spread_est_opt": 2,
+        "ChEst_alg_selector": 1, "LDPC_enableEarlyTerm": 0,
+        "LDPC_flags": 2, "LDPC_maxItr": 10, "TdiMode": 0,
+        "enableCfoCorrection": 0, "enableCfoEstimation": 0,
+        "enableIrc": 1, "enableRssiMeas": 1, "enableSinrMeas": 1,
+        "enableToCorrection": 0, "enableToEstimation": 0,
+        "pusch_sinr_selector": 2
+      }
+    }
+  }
+}

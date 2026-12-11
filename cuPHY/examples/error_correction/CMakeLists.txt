@@ -61,6 +61,20 @@ set(CB_SOURCES cuphy_ex_ldpc_cb.cpp
 add_executable(cuphy_ex_ldpc_cb ${CB_SOURCES})
 target_link_libraries(cuphy_ex_ldpc_cb cuphy_hdf5 cuphy curand CLI11::CLI11)
 
+add_executable(cuphy_ex_ldpc_mixed
+               cuphy_ex_ldpc_mixed.cpp
+               ldpc_decode_test_vec.cpp
+               ldpc_decode_test_vec_gen.cpp
+               ldpc_decode_test_vec_gen_kernels.cu
+               ldpc_mixed_parent.cu)
+target_link_libraries(cuphy_ex_ldpc_mixed PRIVATE
+                      cuphy_hdf5 cuphy curand CLI11::CLI11 sdk::options sdk::warnings)
+# Keep warning exceptions confined to reused sources in the mixed benchmark.
+set_property(SOURCE ldpc_decode_test_vec.cpp APPEND PROPERTY COMPILE_OPTIONS
+             "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,cuphy_ex_ldpc_mixed>:-Wno-sign-compare;-Wno-sign-conversion;-Wno-double-promotion>")
+set_property(SOURCE ldpc_decode_test_vec_gen.cpp APPEND PROPERTY COMPILE_OPTIONS
+             "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,cuphy_ex_ldpc_mixed>:-Wno-unused-variable;-Wno-conversion>")
+
 add_executable(cuphy_ldpc_find_dispatch cuphy_ldpc_find_dispatch.cpp)
 # Driver API (cuInit/cuFuncGetName/...) is called directly; the Runtime API
 # (cudaMalloc/cudaFree/...) comes in via header-inlined cuphy::tensor_device.

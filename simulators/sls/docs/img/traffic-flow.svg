@@ -1,0 +1,91 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 380" role="img" aria-labelledby="title desc">
+  <title id="title">Traffic model and queue-state flow</title>
+  <desc id="desc">Full-buffer and non-full-buffer traffic feed active-user detection. The scheduler consumes finite backlog when it commits new data, while receiver and HARQ outcomes separately drive delivery accounting and the completed-file state check.</desc>
+  <style>
+    :root { --fg:#24323a; --muted:#5b6870; --line:#73818a; --blue:#e5edff; --blue-stroke:#728bcc; --green:#def4ec; --green-stroke:#4f9a85; --orange:#fff0d8; --orange-stroke:#c98635; --gray:#eef1f3; }
+    @media (prefers-color-scheme: dark) { :root { --fg:#f2f5f6; --muted:#c0c9ce; --line:#9dabb3; --blue:#263650; --blue-stroke:#9eb6ff; --green:#173f37; --green-stroke:#80d1ba; --orange:#49351e; --orange-stroke:#efb76d; --gray:#293238; } }
+    text { fill:var(--fg); font-family:system-ui,sans-serif; font-size:15px; }
+    .small { fill:var(--muted); font-size:12px; }
+    .label { font-weight:700; }
+    .box { stroke-width:1.5; rx:9; }
+    .full { fill:var(--blue); stroke:var(--blue-stroke); }
+    .nfb { fill:var(--green); stroke:var(--green-stroke); }
+    .state { fill:var(--gray); stroke:var(--line); }
+    .outcome { fill:var(--orange); stroke:var(--orange-stroke); }
+    .arrow { fill:none; marker-end:url(#arrow); stroke:var(--line); stroke-width:1.7; }
+    .return { stroke-dasharray:6 5; }
+  </style>
+  <defs><marker id="arrow" markerHeight="7" markerWidth="7" orient="auto" refX="6" refY="3.5"><path d="M0 0L7 3.5 0 7Z" fill="var(--line)"/></marker></defs>
+
+  <rect class="box full" x="30" y="45" width="220" height="90"/>
+  <text class="label" x="140" y="78" text-anchor="middle">full buffer</text>
+  <text class="small" x="140" y="104" text-anchor="middle">all UEs active · infinite backlog</text>
+
+  <rect id="active-ue-detector" class="box nfb" x="470" y="45" width="220" height="90"/>
+  <text class="label" x="580" y="78" text-anchor="middle">detect active UEs</text>
+  <text class="small" x="580" y="104" text-anchor="middle">once per payload slot</text>
+
+  <rect class="box outcome" x="750" y="45" width="170" height="90"/>
+  <text class="label" x="835" y="78" text-anchor="middle">scheduler</text>
+  <text class="small" x="835" y="104" text-anchor="middle">active-UE mask</text>
+
+  <g id="receiver-outcome">
+    <rect class="box outcome" x="950" y="45" width="200" height="90"/>
+    <text class="label" x="1050" y="78" text-anchor="middle">receiver + HARQ</text>
+    <text class="small" x="1050" y="104" text-anchor="middle">ACK/NACK · delivered TBS</text>
+  </g>
+
+  <rect id="non-full-buffer" class="box nfb" x="30" y="270" width="220" height="90"/>
+  <text class="label" x="140" y="303" text-anchor="middle">non-full buffer</text>
+  <text class="small" x="140" y="329" text-anchor="middle">finite files · Poisson process</text>
+
+  <g id="arrival-input">
+    <rect class="box nfb" x="280" y="270" width="170" height="90"/>
+    <text class="label" x="365" y="303" text-anchor="middle">arrival generator</text>
+    <text class="small" x="365" y="329" text-anchor="middle">queued_ues[slot, cell]</text>
+  </g>
+
+  <g id="traffic-state">
+    <rect class="box state" x="470" y="240" width="220" height="120"/>
+    <text class="label" x="580" y="272" text-anchor="middle">TrafficState</text>
+    <text class="small" x="580" y="298" text-anchor="middle">active mask · remaining bits</text>
+    <text class="small" x="580" y="324" text-anchor="middle">arrival slot of current file</text>
+  </g>
+
+  <g id="delivery-accounting">
+    <rect class="box outcome" x="940" y="270" width="220" height="90"/>
+    <text class="label" x="1050" y="303" text-anchor="middle">delivery accounting</text>
+    <text class="small" x="1050" y="329" text-anchor="middle">KPIs · NFB completion check</text>
+  </g>
+
+  <path id="full-to-detect" class="arrow" d="M250 90H468"/>
+  <path class="arrow" d="M250 315H278"/>
+  <path id="arrival-to-detect" class="arrow" d="M365 270V115H468"/>
+  <path id="state-to-detect" class="arrow" d="M580 240V137"/>
+  <path id="detect-to-scheduler" class="arrow" d="M690 90H748"/>
+  <path id="scheduler-to-receiver" class="arrow" d="M920 90H948"/>
+  <path id="scheduler-to-state" class="arrow" d="M750 120H720V290H692"/>
+  <text id="scheduler-state-caption" class="small" x="735" y="190" text-anchor="start">new-data TBS consumes finite backlog</text>
+  <path id="receiver-to-delivery" class="arrow" d="M1050 135V268"/>
+  <path id="completion-to-state" class="arrow return" d="M940 320H692"/>
+  <text id="completion-state-caption" class="small" x="815" y="292" text-anchor="middle">
+    <tspan x="815" y="292">completion check clears</tspan><tspan x="815" y="306">exhausted NFB files</tspan>
+  </text>
+</svg>

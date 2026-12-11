@@ -1,0 +1,1896 @@
+{
+  "case_identity": "pusch:7201",
+  "configuration": {
+    "carrier": {
+      "CpType": 0,
+      "N_FhPort_DL": 4,
+      "N_FhPort_UL": 4,
+      "N_ID_CELL": 0,
+      "N_grid_size_mu": 273,
+      "N_grid_start_mu": 0,
+      "Nant_UE": 4,
+      "Nant_gNB": 4,
+      "Nant_gNB_srs": 4,
+      "SFN_start": 0,
+      "SlotConfig": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        -1,
+        -1,
+        -1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "TddPeriod": 2.5,
+      "carrierFreq": 3.5,
+      "dmrsTypeAPos": 2,
+      "duplex": 1,
+      "freqShift7p5KHz": 0,
+      "mu": 1
+    },
+    "case_table_row": {
+      "BWP0": 0,
+      "Nrb": 273,
+      "Nsym": 14,
+      "RNTI": 0,
+      "SCID": 0,
+      "addPos": 0,
+      "caseNum": 7201,
+      "dataScId": 0,
+      "dmrs0": 2,
+      "dmrsScId": 0,
+      "maxLen": 1,
+      "mcs": 1,
+      "mcsTable": 1,
+      "nAnt": 4,
+      "nBWP": 273,
+      "nCdm": 2,
+      "nl": 1,
+      "port0": 0,
+      "rb0": 0,
+      "rvIdx": 0,
+      "slotIdx": 0,
+      "sym0": 0
+    },
+    "channel": {
+      "CDL_DPA": [],
+      "CDL_PCP": [],
+      "CDL_updateRateType": "perSample",
+      "CFO": 0,
+      "DelayProfile": "CDL-A",
+      "DelaySpread": 3e-08,
+      "MIMOCorrelation": "Low",
+      "MaximumDopplerShift": 10,
+      "SNR": 40,
+      "UE_AntArraySize": [
+        1,
+        1,
+        2
+      ],
+      "UE_AntPattern": "isotropic",
+      "UE_AntPolarizationAngles": [
+        45,
+        -45
+      ],
+      "UE_AntSpacing": [
+        0.5,
+        0.5
+      ],
+      "delay": 0.0,
+      "gNB_AntArraySize": [
+        1,
+        2,
+        2
+      ],
+      "gNB_AntPattern": "38.901",
+      "gNB_AntPolarizationAngles": [
+        45,
+        -45
+      ],
+      "gNB_AntSpacing": [
+        0.5,
+        0.5
+      ],
+      "gain": 1,
+      "model_source": "custom",
+      "simplifiedDelayProfile": 1,
+      "type": "AWGN"
+    },
+    "pusch": {
+      "BWPSize": 273,
+      "BWPStart": 0,
+      "DTXthreshold": 1,
+      "DmrsMappingType": 0,
+      "DmrsScramblingId": 0,
+      "DmrsSymbPos": [
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "FrequencyHopping": 0,
+      "I_LBRM": 0,
+      "NrOfCodewords": 1,
+      "NrOfSymbols": 14,
+      "RNTI": 0,
+      "SCID": 0,
+      "StartSymbolIndex": 0,
+      "TBSize": 0,
+      "TransformPrecoding": 1,
+      "VRBtoPRBMapping": 0,
+      "alphaScaling": 3,
+      "beamIdx": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "betaOffsetCsi1": 0,
+      "betaOffsetCsi2": 0,
+      "betaOffsetHarqAck": 0,
+      "calcCsi2Size_csi2MapIdx": [
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ]
+      ],
+      "calcCsi2Size_nPart1Prms": [
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ]
+      ],
+      "calcCsi2Size_prmOffsets": [
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ]
+      ],
+      "calcCsi2Size_prmSizes": [
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ]
+      ],
+      "calcCsi2Size_prmValues": [
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ],
+        [
+          0
+        ]
+      ],
+      "csiPart1BitLength": 0,
+      "csiPart1Payload": [],
+      "csiPart2BitLength": 255,
+      "csiPart2Payload": [],
+      "dataScramblingId": 0,
+      "digBFInterfaces": 4,
+      "dmrsConfigType": 0,
+      "enable_prg_chest": 0,
+      "flagCsiPart2": 0,
+      "foCompensationBuffer": 1.0,
+      "foForgetCoeff": 0.0,
+      "groupOrSequenceHopping": 0,
+      "harqAckBitLength": 0,
+      "harqPayload": [],
+      "harqProcessID": 0,
+      "idxUE": 0,
+      "idxUeg": 0,
+      "ldpcEarlyTerminationPerUe": 0,
+      "ldpcMaxNumItrPerUe": 10,
+      "maxLayers": 4,
+      "maxQm": 8,
+      "mcsIndex": 1,
+      "mcsTable": 1,
+      "nCsi2Reports": 0,
+      "n_PRB_LBRM": 273,
+      "newDataIndicator": 1,
+      "nrOfLayers": 1,
+      "numDmrsCdmGrpsNoData": 2,
+      "part2SizeMapping": [
+        5,
+        5,
+        4,
+        4
+      ],
+      "payload": [],
+      "pduBitmap": 1,
+      "pi2BPSK": 0,
+      "portIdx": 0,
+      "prcdBf": 0,
+      "prgSize": 273,
+      "puschIdentity": 0,
+      "qamModOrder": 0,
+      "rank": 1,
+      "rankBitOffset": 0,
+      "rankBitSize": 2,
+      "rbSize": 273,
+      "rbStart": 0,
+      "resourceAlloc": 1,
+      "rvIndex": 0,
+      "seed": 7201,
+      "targetCodeRate": 0,
+      "txDirectCurrentLocation": 0,
+      "uplinkFrequencyShift7p5khz": 0
+    },
+    "rng": {
+      "family": "threefry",
+      "ownership": "LLS buildSysParForPuschRow and nrSimulator stage order",
+      "seed": 7201
+    },
+    "simulation": {
+      "BFPforCuphy": 14,
+      "FixedPointforCuphy": 0,
+      "N_UE": 1,
+      "N_frame": 1,
+      "N_slot_run": 1,
+      "alg": {
+        "ChEst_MMSE_w_delay_and_spread_est_opt": 2,
+        "ChEst_alg_selector": 1,
+        "ChEst_enable_quantize_delay_spread_est": 1,
+        "ChEst_enable_update_W": 0,
+        "ChEst_quantize_levels_delay_spread_est": [
+          7.22e-08,
+          1.4430000000000001e-07,
+          2.887e-07,
+          5.774e-07
+        ],
+        "ChEst_use_vPRBs": 0,
+        "LDPC_DMI_LUT_SNRmargin_dB": 0,
+        "LDPC_DMI_LUT_numItr_vec": [
+          10,
+          7
+        ],
+        "LDPC_DMI_ML_confidence_thres": 0,
+        "LDPC_DMI_ML_model_path": "",
+        "LDPC_DMI_method": "LUT_spef",
+        "LDPC_earlyTermAlg": "SAFEET",
+        "LDPC_earlyTerm_NBF_num_consecutive_itr": 2,
+        "LDPC_earlyTerm_SAFEET_badItrThres": 2,
+        "LDPC_enableEarlyTerm": 0,
+        "LDPC_flags": 2,
+        "LDPC_maxItr": 10,
+        "LDPC_use_5Gtoolbox_flag": 0,
+        "Rww_regularizer_val": 1e-08,
+        "TdiMode": 0,
+        "TdiModePf3": 1,
+        "bfwPowerNormAlg_selector": 1,
+        "dft_s_ofdm_bluestein_fft_size_lut_row1": [
+          5,
+          10,
+          21,
+          42,
+          85,
+          170,
+          270
+        ],
+        "dft_s_ofdm_bluestein_fft_size_lut_row2": [
+          128,
+          256,
+          512,
+          1024,
+          2048,
+          4096,
+          8192
+        ],
+        "dft_s_ofdm_enable_bluestein_fft": 1,
+        "dtxModePf2": 1,
+        "dtxModePf3": 1,
+        "dtxModeUciOnPusch": 1,
+        "enableCfoCorrection": 0,
+        "enableCfoEstimation": 0,
+        "enableDftSOfdm": 0,
+        "enableEarlyHarq": 1,
+        "enableIrc": 1,
+        "enableNoiseEstForZf": 1,
+        "enablePrcdBf": 0,
+        "enableRssiMeas": 1,
+        "enableSinrMeas": 1,
+        "enableToCorrection": 0,
+        "enableToEstimation": 0,
+        "enableWeightedAverageCfo": 0,
+        "enable_avg_nCov_prbs_fd": 0,
+        "enable_get_genie_meas": 0,
+        "enable_instant_equ_coef_cfo_corr": 1,
+        "enable_nCov_shrinkage": 1,
+        "enable_sphere_decoder": 0,
+        "enable_use_genie_channel_for_equalizer": 0,
+        "enable_use_genie_nCov": 0,
+        "fakeSNRdBForZf": 36,
+        "genie_nCov_method": "genie_interfNoise_based",
+        "lastEarlyHarqSymZeroIndexed": 3,
+        "listLength": 8,
+        "nCov_shrinkage_method": 0,
+        "pusch_equalizer_bias_corr_limit": 10,
+        "pusch_sinr_selector": 1,
+        "srs_chEst_alg_selector": 0,
+        "srs_chEst_toL2_constant_scaler": 32768,
+        "srs_chEst_toL2_normalization_algo_selector": 1,
+        "tdi1_alg": "linInterp",
+        "threshold_avg_nCov_prbs_fd_dB": 3,
+        "useNrUCIDecode": 0,
+        "win_size_avg_nCov_prbs_fd": 3
+      },
+      "enableGnbRx": 1,
+      "genTV": {
+        "FAPI": 1,
+        "FAPIyaml": 0,
+        "TVname": "TVnr_7201",
+        "add_LS_chEst": 0,
+        "bypassComp": 0,
+        "cuPHY": 1,
+        "enable": 1,
+        "enableUE": 1,
+        "enable_logging_carrier_and_channel_info": 0,
+        "enable_logging_dbg_pusch_chest": 1,
+        "enable_logging_tx_Xtf": 0,
+        "fhMsgMode": 0,
+        "forceSlotIdxFlag": 0,
+        "genYamlCfg": 1,
+        "idx": 0,
+        "launchPattern": 0,
+        "polDbg": 0,
+        "slotIdx": 0,
+        "tvDirName": "GPU_test_input"
+      },
+      "normalize_pusch_tx_power_over_layers": 0,
+      "relNum": 10000,
+      "timeDomainSim": 0,
+      "useCuphySoftDemapper": 2
+    },
+    "test_allocation": {
+      "bfw": 0,
+      "csirs": 0,
+      "dl": 0,
+      "pdcch": 0,
+      "pdsch": 0,
+      "prach": 0,
+      "pucch": 0,
+      "pusch": 1,
+      "srs": 0,
+      "ssb": 0,
+      "ul": 1
+    }
+  },
+  "metadata": {
+    "coverage": "resolved configuration, exact transmit intermediates, OFDM boundaries, and artifact-backed receiver/writer intermediates",
+    "gate": "TC 7201 transmit intermediates are frozen; eager channel implementation may proceed under first-divergence comparison.",
+    "oracle_inventory_path": "simulators/lls/tests/fixtures/tc7201/tc7201_oracle_h5_inventory.json",
+    "oracle_inventory_sha256": "eccb9c539accaa1a62145f9e7fe5f1a90e9198cf56c24631d84bbdaaace6c7cb",
+    "source_path": "lls/test/testCompGenTV_pusch.py",
+    "source_sha256": "4b933b86bb4d63b5128c1dd7e7db2a73e5e10fe3b7d50a2f610e9c74ce2ed603",
+    "tx_trace_archive_path": "tests/fixtures/tc7201/tc7201_lls_tx_trace.npz",
+    "tx_trace_archive_sha256": "db634135909146d907215da0f6a7f4917d71fe07060ae7f46c3706fbc6a9d480",
+    "tx_trace_manifest_path": "simulators/lls/tests/fixtures/tc7201/tc7201_lls_tx_trace_manifest.json",
+    "tx_trace_manifest_sha256": "c1e91df27c13b82530d0dd136e2f9a75209c39ce54175ece8b321c84c5f622dc",
+    "unfrozen_required_trace_points": []
+  },
+  "schema": "lls.semantic_manifest.v1",
+  "source_revision": "1a26deb20912426e54fdc8609f6808eabc72c711",
+  "tensors": [
+    {
+      "axes": [
+        "transport_block_byte",
+        "transport_block"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "PUSCH transmitter",
+        "cuPHY writer"
+      ],
+      "content_sha256": "a11dd995ad89be15f36aa45798142d8f7792c7a53d4c07047e768261d97d4863",
+      "device": "artifact:h5",
+      "dtype": "uint8",
+      "identity": "pusch.rng:transport_block_payload:v1",
+      "producer": "LLS payload RNG",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_PUSCH_gNB_CUPHY_s0p0.h5#tb_payload",
+      "shape": [
+        2020,
+        1
+      ]
+    },
+    {
+      "axes": [
+        "transport_block_byte",
+        "transport_block"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "PUSCH coding",
+        "cuPHY writer"
+      ],
+      "content_sha256": "46ec15dd95b05d4fcc4317225e17d064f1afa0944a7b553329bc1d6920147d29",
+      "device": "artifact:h5",
+      "dtype": "uint8",
+      "identity": "pusch.tx:transport_block_data:v1",
+      "producer": "LLS PUSCH transmitter",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_PUSCH_gNB_CUPHY_s0p0.h5#tb_data",
+      "shape": [
+        2020,
+        1
+      ]
+    },
+    {
+      "axes": [
+        "gnb_antenna",
+        "ofdm_symbol",
+        "subcarrier"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "channel",
+        "cuPHY writer",
+        "FAPI writer"
+      ],
+      "content_sha256": "ce3b35444d704e18bd86e04bb43fda3631ed3cd8e76bd029b8ad0d27d0471298",
+      "device": "artifact:h5",
+      "dtype": "[('re', '<f4'), ('im', '<f4')]",
+      "identity": "pusch.tx:resource_grid:v1",
+      "producer": "LLS PUSCH transmitter",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_PUSCH_gNB_CUPHY_s0p0.h5#X_tf",
+      "shape": [
+        4,
+        14,
+        3276
+      ]
+    },
+    {
+      "axes": [
+        "gnb_antenna",
+        "ofdm_symbol",
+        "subcarrier"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "PUSCH receiver"
+      ],
+      "content_sha256": "8c1515dc75ec0e2b5b484e768ec804e6a7c034cb2122870abb1aedc1162a8f9a",
+      "device": "artifact:h5",
+      "dtype": "[('re', '<f2'), ('im', '<f2')]",
+      "identity": "pusch.channel:received_grid:v1",
+      "producer": "LLS channel and quantization boundary",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_PUSCH_gNB_CUPHY_s0p0.h5#DataRx",
+      "shape": [
+        4,
+        14,
+        3276
+      ]
+    },
+    {
+      "axes": [
+        "subcarrier",
+        "layer",
+        "gnb_antenna"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "PUSCH equalizer",
+        "measurement reporting"
+      ],
+      "content_sha256": "75c0752674221ccc42bd93e25bb7cc6960416fbbf98095bb9deb92ad71baa554",
+      "device": "artifact:h5",
+      "dtype": "[('re', '<f4'), ('im', '<f4')]",
+      "identity": "pusch.rx:channel_estimate:v1",
+      "producer": "LLS PUSCH channel estimator",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_PUSCH_gNB_CUPHY_s0p0.h5#reference_H_est0",
+      "shape": [
+        3276,
+        1,
+        4
+      ]
+    },
+    {
+      "axes": [
+        "pusch_data_symbol",
+        "subcarrier"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "soft demapper"
+      ],
+      "content_sha256": "24c371df4815dd3a363d2d07f0a2009f65688c06fdc1a898e28060237881ef23",
+      "device": "artifact:h5",
+      "dtype": "[('re', '<f4'), ('im', '<f4')]",
+      "identity": "pusch.rx:equalized_symbols:v1",
+      "producer": "LLS PUSCH equalizer",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_PUSCH_gNB_CUPHY_s0p0.h5#reference_X_est0",
+      "shape": [
+        13,
+        3276
+      ]
+    },
+    {
+      "axes": [
+        "pusch_data_symbol",
+        "subcarrier",
+        "layer",
+        "bit_metric"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "rate recovery",
+        "LDPC decoder"
+      ],
+      "content_sha256": "ef0e9cfc4a4a7310c23cf032812ba9d631230f9fdf6a5236edf872bda3671a86",
+      "device": "artifact:h5",
+      "dtype": "float32",
+      "identity": "pusch.rx:equalizer_llrs:v1",
+      "producer": "LLS PUSCH soft demapper",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_PUSCH_gNB_CUPHY_s0p0.h5#reference_eqOutLLRs0",
+      "shape": [
+        13,
+        3276,
+        1,
+        8
+      ]
+    },
+    {
+      "axes": [
+        "code_block",
+        "code_block_bit"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "transport-block assembly",
+        "CRC decision"
+      ],
+      "content_sha256": "e57ec6fdae52b24a82a43142db84e49dcfee6c007f34100a0cec18d7a36e0d0e",
+      "device": "artifact:h5",
+      "dtype": "uint8",
+      "identity": "pusch.rx:decoded_code_blocks:v1",
+      "producer": "LLS LDPC decoder",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_PUSCH_gNB_CUPHY_s0p0.h5#reference_TbCbs_est0",
+      "shape": [
+        5,
+        3520
+      ]
+    },
+    {
+      "axes": [
+        "code_block",
+        "transport_block"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "cuPHY writer",
+        "performance reporting"
+      ],
+      "content_sha256": "aebb3169f7becc09d68d08e86f8eea4b7de17e53d69b1ab9d2d3e8c3f374422e",
+      "device": "artifact:h5",
+      "dtype": "float64",
+      "identity": "pusch.metrics:ldpc_iterations:v1",
+      "producer": "LLS LDPC decoder",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_PUSCH_gNB_CUPHY_s0p0.h5#reference_ldpcNumItr",
+      "shape": [
+        5,
+        1
+      ]
+    },
+    {
+      "axes": [
+        "transport_block",
+        "code_block"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "cuPHY writer",
+        "FAPI writer",
+        "performance reporting"
+      ],
+      "content_sha256": "de47c9b27eb8d300dbb5f2c353e632c393262cf06340c4fa7f1b40c4cbd36f90",
+      "device": "artifact:h5",
+      "dtype": "uint32",
+      "identity": "pusch.metrics:code_block_errors:v1",
+      "producer": "LLS CRC decision",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_PUSCH_gNB_CUPHY_s0p0.h5#cbErr0",
+      "shape": [
+        1,
+        5
+      ]
+    },
+    {
+      "axes": [
+        "transport_block",
+        "error_value"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "cuPHY writer",
+        "FAPI writer",
+        "performance reporting"
+      ],
+      "content_sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+      "device": "artifact:h5",
+      "dtype": "uint32",
+      "identity": "pusch.metrics:transport_block_errors:v1",
+      "producer": "LLS CRC decision",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_PUSCH_gNB_CUPHY_s0p0.h5#tbErr",
+      "shape": [
+        1,
+        1
+      ]
+    },
+    {
+      "axes": [
+        "gnb_antenna",
+        "ofdm_symbol",
+        "subcarrier"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "cuPHY H5 artifact"
+      ],
+      "content_sha256": "ce3b35444d704e18bd86e04bb43fda3631ed3cd8e76bd029b8ad0d27d0471298",
+      "device": "artifact:h5",
+      "dtype": "[('re', '<f4'), ('im', '<f4')]",
+      "identity": "pusch.writer.cuphy:resource_grid:v1",
+      "producer": "LLS cuPHY writer boundary",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_PUSCH_gNB_CUPHY_s0p0.h5#X_tf",
+      "shape": [
+        4,
+        14,
+        3276
+      ]
+    },
+    {
+      "axes": [
+        "pdu"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "FAPI H5 artifact"
+      ],
+      "content_sha256": "0e93ed44d588f87f4d8075fa8e10e34c1176f3a9fcd21fa5ee890815d4894062",
+      "device": "artifact:h5",
+      "dtype": "[('type', '<u4'), ('pduBitmap', '<u4'), ('RNTI', '<u4'), ('pduIndex', '<u4'), ('BWPSize', '<u4'), ('BWPStart', '<u4'), ('SubcarrierSpacing', '<u4'), ('CyclicPrefix', '<u4'), ('NrOfCodewords', '<u4'), ('targetCodeRate', '<u4'), ('qamModOrder', '<u4'), ('mcsIndex', '<u4'), ('mcsTable', '<u4'), ('TransformPrecoding', '<u4'), ('TBSize', '<u4'), ('dataScramblingId', '<u4'), ('nrOfLayers', '<u4'), ('DmrsSymbPos', '<u4'), ('DmrsMappingType', '<u4'), ('dmrsConfigType', '<u4'), ('DmrsScramblingId', '<u4'), ('puschIdentity', '<u4'), ('groupOrSequenceHopping', '<u4'), ('SCID', '<u4'), ('numDmrsCdmGrpsNoData', '<u4'), ('dmrsPorts', '<u4'), ('resourceAlloc', '<u4'), ('rbStart', '<u4'), ('rbSize', '<u4'), ('VRBtoPRBMapping', '<u4'), ('FrequencyHopping', '<u4'), ('txDirectCurrentLocation', '<u4'), ('uplinkFrequencyShift7p5khz', '<u4'), ('StartSymbolIndex', '<u4'), ('NrOfSymbols', '<u4'), ('prcdBf', '<u4'), ('rvIndex', '<u4'), ('harqProcessID', '<u4'), ('newDataIndicator', '<u4'), ('numCb', '<u4'), ('cbPresentAndPosition', '<u4'), ('I_LBRM', '<u4'), ('maxLayers', '<u4'), ('maxQm', '<u4'), ('n_PRB_LBRM', '<u4'), ('idxUeg', '<u4'), ('idxUE', '<u4'), ('alphaScaling', '<u4'), ('betaOffsetHarqAck', '<u4'), ('betaOffsetCsi1', '<u4'), ('betaOffsetCsi2', '<u4'), ('harqAckBitLength', '<u4'), ('csiPart1BitLength', '<u4'), ('nCsi2Reports', '<u4'), ('calcCsi2Size_csi2MapIdx', '<u4', (16,)), ('calcCsi2Size_nPart1Prms', '<u4', (16,)), ('calcCsi2Size_prmOffsets', '<u4', (64,)), ('calcCsi2Size_prmSizes', '<u4', (64,)), ('flagCsiPart2', '<u4'), ('rankBitOffset', '<u4'), ('rankBitSize', '<u4'), ('DTXthreshold', '<u4'), ('numPRGs', '<u4'), ('prgSize', '<u4'), ('enable_prg_chest', '<u4'), ('digBFInterfaces', '<u4'), ('beamIdx', '<u4', (4,)), ('foForgetCoeff', '<f4'), ('ldpcEarlyTerminationPerUe', '<f4'), ('ldpcMaxNumItrPerUe', '<f4'), ('puschPduIdx', '<u4'), ('lastPuschPdu', '<u4'), ('tbErr', '<u4'), ('toEstMicroSec', '<f4'), ('cfoEstHz', '<f4'), ('dmrsRssiReportedDb', '<f4'), ('dmrsRssiReportedDb_ehq', '<f4'), ('postEqNoiseVardB', '<f4'), ('noiseVardB', '<f4'), ('rsrpdB', '<f4'), ('rsrpdB_ehq', '<f4'), ('sinrdB', '<f4'), ('sinrdB_ehq', '<f4'), ('postEqSinrdB', '<f4'), ('isEarlyHarq', '<u4'), ('harqDetStatus', '<u4'), ('harqDetStatus_earlyHarq', '<u4'), ('csi1DetStatus', '<u4'), ('csi2DetStatus', '<u4'), ('lowPaprGroupNumber', '<u4'), ('lowPaprSequenceNumber', '<u4'), ('idxInd', '<u4'), ('nInd', '<u4')]",
+      "identity": "pusch.writer.fapi:pdu:v1",
+      "producer": "LLS FAPI writer boundary",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_gNB_FAPI_s0.h5#PDU1",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "axes": [
+        "pdu",
+        "payload_byte"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "FAPI H5 artifact"
+      ],
+      "content_sha256": "f78e2864b6bebe8fcde2dc12382ec8a5cb86cf9417d65395d720a20212270520",
+      "device": "artifact:h5",
+      "dtype": "uint8",
+      "identity": "pusch.writer.fapi:payload:v1",
+      "producer": "LLS FAPI writer boundary",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_gNB_FAPI_s0.h5#PDU1_payload",
+      "shape": [
+        1,
+        2017
+      ]
+    },
+    {
+      "axes": [
+        "indication"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "FAPI H5 artifact"
+      ],
+      "content_sha256": "f75ffad63fc61a972574656232ca5537cfa0fda4e2467220ae7e333999db833c",
+      "device": "artifact:h5",
+      "dtype": "[('idxPdu', '<u4'), ('type', '<u4'), ('TbCrcStatus', '<u4'), ('NumCb', '<u4'), ('UL_CQI', '<u4'), ('UL_CQI_POSTEQ', '<u4'), ('TimingAdvance', '<u4'), ('TimingAdvanceNano', '<i2'), ('RSSI', '<u4'), ('RSSI_ehq', '<u4'), ('RSRP', '<u4'), ('RSRP_ehq', '<u4'), ('sinrdB', '<i2'), ('sinrdB_ehq', '<i2'), ('postEqSinrdB', '<i2'), ('noiseVardB', '<i2'), ('postEqNoiseVardB', '<i2')]",
+      "identity": "pusch.writer.fapi:indication:v1",
+      "producer": "LLS FAPI writer boundary",
+      "provenance": "LLS:${ORACLE_ROOT}/GPU_test_input/TVnr_7201_gNB_FAPI_s0.h5#IND1",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "axes": [
+        "code_block_bit",
+        "code_block"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "2c50bd71f4d4125529f73b7e22469ab257723698b2428abd7f462db930e08db1",
+      "device": "oracle:npz",
+      "dtype": "int16",
+      "identity": "pusch.tx:code_block_segments:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#code_block_segments",
+      "shape": [
+        3520,
+        5
+      ]
+    },
+    {
+      "axes": [
+        "subcarrier",
+        "ofdm_symbol",
+        "antenna"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "fd3a6620cbb0caf6eb0fea33dee469b6b85388fc351228f15ac1f209db278946",
+      "device": "oracle:npz",
+      "dtype": "complex128",
+      "identity": "pusch.tx:data_mapped_grid:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#data_mapped_grid",
+      "shape": [
+        3276,
+        14,
+        4
+      ]
+    },
+    {
+      "axes": [
+        "resource_element",
+        "index_component"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "27a8673e99c39a4349a28b8cbc0404a38d192b6824cea758bfcd5e24b65781be",
+      "device": "oracle:npz",
+      "dtype": "int64",
+      "identity": "pusch.tx:data_resource_indices:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#data_resource_indices",
+      "shape": [
+        42588,
+        3
+      ]
+    },
+    {
+      "axes": [
+        "resource_element",
+        "index_component"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "88ad195c457f4c8c128a7720bcd203b30ca95fbd1f286babfa9499dfae247da0",
+      "device": "oracle:npz",
+      "dtype": "int64",
+      "identity": "pusch.tx:dmrs_mapped_indices:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#dmrs_mapped_indices",
+      "shape": [
+        1638,
+        3
+      ]
+    },
+    {
+      "axes": [
+        "dmrs_subcarrier",
+        "dmrs_symbol"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "881060bd6e002a3f6c6a827fc8ab502e829ccaf1f103ce007d0e4a892468e8d2",
+      "device": "oracle:npz",
+      "dtype": "complex128",
+      "identity": "pusch.tx:dmrs_sequence:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#dmrs_sequence",
+      "shape": [
+        1638,
+        1
+      ]
+    },
+    {
+      "axes": [
+        "coded_bit",
+        "layer"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "683a7627f728114d61784f6a704224f1b4d0cb2e1ec04922d0ec8cc5b14a4c34",
+      "device": "oracle:npz",
+      "dtype": "uint8",
+      "identity": "pusch.tx:layer_mapped_bits:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#layer_mapped_bits",
+      "shape": [
+        85176,
+        1
+      ]
+    },
+    {
+      "axes": [
+        "encoded_bit",
+        "code_block"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "419b20b3d2093edf5b2f53771052d4c2dfa89da73bed66bb8d587eed2a586858",
+      "device": "oracle:npz",
+      "dtype": "int16",
+      "identity": "pusch.tx:ldpc_encoded_blocks:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#ldpc_encoded_blocks",
+      "shape": [
+        17600,
+        5
+      ]
+    },
+    {
+      "axes": [
+        "modulated_symbol",
+        "layer"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "91e1052ce5ee18704b73fa7a7871a678b2e0449240e51ffea5521927c853c3ba",
+      "device": "oracle:npz",
+      "dtype": "complex128",
+      "identity": "pusch.tx:modulated_symbols:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#modulated_symbols",
+      "shape": [
+        42588,
+        1
+      ]
+    },
+    {
+      "axes": [
+        "subcarrier",
+        "ofdm_symbol",
+        "antenna"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "af875a22e9469262e20ed831df75d98792d5d6b732068662f0f512a5c2638b2f",
+      "device": "oracle:npz",
+      "dtype": "complex128",
+      "identity": "pusch.tx:ofdm_frequency_input:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#ofdm_frequency_input",
+      "shape": [
+        3276,
+        14,
+        4
+      ]
+    },
+    {
+      "axes": [
+        "time_sample",
+        "antenna"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "d830c35b1175fdfbdc11e0357d5596948a4de9269a71c6e19975217be03fe2e9",
+      "device": "oracle:npz",
+      "dtype": "complex128",
+      "identity": "pusch.tx:ofdm_time_waveform:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#ofdm_time_waveform",
+      "shape": [
+        61440,
+        4
+      ]
+    },
+    {
+      "axes": [
+        "modulated_symbol",
+        "antenna"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "91e1052ce5ee18704b73fa7a7871a678b2e0449240e51ffea5521927c853c3ba",
+      "device": "oracle:npz",
+      "dtype": "complex128",
+      "identity": "pusch.tx:precoded_symbols:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#precoded_symbols",
+      "shape": [
+        42588,
+        1
+      ]
+    },
+    {
+      "axes": [
+        "rate_matched_bit",
+        "code_block"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "c043affc87b977f878a2deaac254bc391d744702711ac5e4f0bf0fea58a8319c",
+      "device": "oracle:npz",
+      "dtype": "int16",
+      "identity": "pusch.tx:rate_matched_bits:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#rate_matched_bits",
+      "shape": [
+        85176,
+        1
+      ]
+    },
+    {
+      "axes": [
+        "coded_bit",
+        "codeword"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "683a7627f728114d61784f6a704224f1b4d0cb2e1ec04922d0ec8cc5b14a4c34",
+      "device": "oracle:npz",
+      "dtype": "uint8",
+      "identity": "pusch.tx:scrambled_bits:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#scrambled_bits",
+      "shape": [
+        85176,
+        1
+      ]
+    },
+    {
+      "axes": [
+        "flag"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+      "device": "oracle:npz",
+      "dtype": "uint8",
+      "identity": "pusch.tx:transform_precoding_enabled:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#transform_precoding_enabled",
+      "shape": [
+        1
+      ]
+    },
+    {
+      "axes": [
+        "transport_block_bit"
+      ],
+      "comparison": {
+        "atol": 0.0,
+        "equal_nan": true,
+        "kind": "exact",
+        "require_same_device": false,
+        "rtol": 0.0
+      },
+      "consumers": [
+        "lls TC 7201 first-divergence validation"
+      ],
+      "content_sha256": "7d95c9da98c378065980737dc6ac900194d3fa27a836cc67852647779cc8e619",
+      "device": "oracle:npz",
+      "dtype": "uint8",
+      "identity": "pusch.tx:transport_block_crc:v1",
+      "producer": "LLS TC 7201 instrumented semantic boundary",
+      "provenance": "LLS:tests/fixtures/tc7201/tc7201_lls_tx_trace.npz#transport_block_crc",
+      "shape": [
+        16160
+      ]
+    }
+  ]
+}

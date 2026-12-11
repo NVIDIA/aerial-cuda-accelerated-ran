@@ -20,6 +20,8 @@
 # This script installs and configures:
 #   - linuxptp package (ptp4l, phc2sys)
 #   - PTP configuration and services
+#   - phc2sys_2nd.service, which synchronizes the clock of a second NIC to the clock of the PTP port's NIC
+#     (only when the server has a second NIC)
 #   - nvidia.service for GPU and system optimizations
 #   - cpu-latency.service for low-latency operation (DGX-Spark only)
 #   - ethtool TX timestamping optimizations
@@ -284,6 +286,8 @@ pi_integral_const 0.1
 announceReceiptTimeout 3
 delay_mechanism E2E
 network_transport L2
+# Workaround: shorten recovery after TX timestamp faults
+fault_reset_interval ASAP
 EOF
 
     echo_and_log "[INFO] Created /etc/ptp.conf"
@@ -352,17 +356,59 @@ EOF
     echo "[INFO] Created ptp4l.service"
 }
 
-# Create phc2sys systemd service
-create_phc2sys_service() {
-    echo_and_log "[INFO] Creating /etc/systemd/system/phc2sys.service for ${PTP_INTERFACE}..."
+# Index of the PTP hardware clock (PHC) of a network interface. Prints nothing if the interface has none.
+# Parameters:
+#   $1 - interface name
+phc_index() {
+    local index
+    index=$(ethtool -T "$1" 2>/dev/null | awk '/PTP Hardware Clock:/ {print $4}')
+    [[ "$index" =~ ^[0-9]+$ ]] && printf '%s\n' "$index"
+    return 0
+}
 
-    local phc2sys_command="/usr/sbin/phc2sys -s ${PTP_INTERFACE} -c CLOCK_REALTIME -n 24 -O 0 -R 256 -u 256"
+# Find a port on a NIC other than the one with the PTP port and set PHC2_INTERFACE to it. A server with one
+# NIC has no such port and PHC2_INTERFACE stays empty. Ports of the same NIC share a PHC. PHC2_SEARCH_COMPLETE is 1
+# only when every clock was read, so an empty PHC2_INTERFACE then means that there is no second NIC.
+find_second_phc_interface() {
+    PHC2_INTERFACE=""
+    PHC2_SEARCH_COMPLETE=0
+    local ptp_phc iface iface_phc candidates complete=1
+    ptp_phc=$(phc_index "$PTP_INTERFACE")
+    [[ -n $ptp_phc ]] || return 0
+
+    candidates="${AERIAL_FH_INTERFACES:-$(ip -o link show | grep -oE 'aerial0[0-9]+' | sort -u | tr '\n' ' ')}"
+    [[ -n ${candidates// /} ]] || return 0
+    for iface in $candidates; do
+        [[ "$iface" == "$PTP_INTERFACE" ]] && continue
+        iface_phc=$(phc_index "$iface")
+        if [[ -z $iface_phc ]]; then
+            complete=0
+        elif [[ "$iface_phc" != "$ptp_phc" ]]; then
+            PHC2_INTERFACE="$iface"
+            return 0
+        fi
+    done
+    PHC2_SEARCH_COMPLETE=$complete
+}
+
+# Whether phc2sys_2nd.service has been installed
+phc2sys_2nd_installed() {
+    [[ -f /etc/systemd/system/phc2sys_2nd.service ]]
+}
+
+# Write a phc2sys systemd service
+# Parameters:
+#   $1 - service name
+#   $2 - description
+#   $3 - phc2sys command
+write_phc2sys_unit() {
+    local name="$1" description="$2" phc2sys_command="$3"
 
     local ptp_cpu_affinity_line=""
     [[ -n "${PTP_CPU_AFFINITY:-}" ]] && ptp_cpu_affinity_line="CPUAffinity=${PTP_CPU_AFFINITY}"
-    write_file /etc/systemd/system/phc2sys.service << EOF
+    write_file "/etc/systemd/system/${name}.service" << EOF
 [Unit]
-Description=Synchronize system clock or PTP hardware clock (PHC)
+Description=${description}
 Documentation=man:phc2sys
 Requires=ptp4l.service
 After=ptp4l.service
@@ -379,13 +425,31 @@ ${ptp_cpu_affinity_line}
 [Install]
 WantedBy=multi-user.target
 EOF
+}
 
+# Create the phc2sys systemd services: the PTP port's clock to the system clock and, when the server has a
+# second NIC, the PTP port's clock to the clock of that NIC
+create_phc2sys_service() {
+    echo_and_log "[INFO] Creating /etc/systemd/system/phc2sys.service for ${PTP_INTERFACE}..."
+    write_phc2sys_unit phc2sys "Synchronize system clock or PTP hardware clock (PHC)" \
+        "/usr/sbin/phc2sys -s ${PTP_INTERFACE} -c CLOCK_REALTIME -n 24 -O 0 -R 256 -u 256"
     echo_and_log "[INFO] Created phc2sys.service"
+
+    if [[ -n "${PHC2_INTERFACE:-}" ]]; then
+        echo_and_log "[INFO] Creating /etc/systemd/system/phc2sys_2nd.service for ${PHC2_INTERFACE}..."
+        write_phc2sys_unit phc2sys_2nd "Synchronize the PHC of the 2nd NIC to the PHC of the 1st NIC" \
+            "/usr/sbin/phc2sys -s ${PTP_INTERFACE} -c ${PHC2_INTERFACE} -n 24 -O 0 -R 256 -u 256"
+        echo_and_log "[INFO] Created phc2sys_2nd.service"
+    elif [[ "${PHC2_SEARCH_COMPLETE:-0}" == 1 ]] && phc2sys_2nd_installed; then
+        echo_and_log "[INFO] No second NIC clock found, removing /etc/systemd/system/phc2sys_2nd.service..."
+        execute sudo systemctl disable --now phc2sys_2nd.service
+        execute sudo rm -f /etc/systemd/system/phc2sys_2nd.service
+        execute sudo systemctl daemon-reload
+    fi
 }
 
 # Install nvidia.sh script for GPU and system optimizations.
-# nvidia.sh is a template; @GPU_CLOCK_CMD@ and @GPU_MIG_CMD@ are substituted with
-# platform-specific commands before writing to /usr/local/bin/nvidia.sh.
+# Substitute @GPU_MIG_CMD@ before writing to /usr/local/bin/nvidia.sh.
 install_nvidia_script() {
     echo_and_log "[INFO] Installing /usr/local/bin/nvidia.sh..."
 
@@ -395,37 +459,18 @@ install_nvidia_script() {
     local SRC_FILE="${SCRIPT_DIR}/nvidia.sh"
     local DST_FILE="/usr/local/bin/nvidia.sh"
 
-    local gpu_clock_cmd gpu_mig_cmd="true"
-    case "${PLATFORM:-}" in
-        SMC-GraceHopper|MGX-ARC-Pro)
-            # GH200 and MGX ARC Pro require --mode=1 to unlock the full clock range;
-            # query the hardware maximum dynamically. Validate it before calling -lgc.
-            gpu_clock_cmd='{ _max_clk=$(nvidia-smi -i 0 --query-gpu=clocks.max.graphics --format=csv,noheader,nounits 2>/dev/null) && [[ "$_max_clk" =~ ^[0-9]+$ ]] && nvidia-smi -i 0 -lgc "$_max_clk" --mode=1; }'
-            ;;
-        *)
-            if [[ "$INSTALL_GPU" == "1" ]]; then
-                gpu_clock_cmd='nvidia-smi -lgc 2000'
-            else
-                gpu_clock_cmd='true'
-            fi
-            ;;
-    esac
-
+    local gpu_mig_cmd="true"
     if [[ -n "${MIG_MODE:-}" ]]; then
         gpu_mig_cmd="nvidia-smi -mig ${MIG_MODE}"
     fi
 
-    echo_and_log "[INFO] GPU clock command: ${gpu_clock_cmd}"
     echo_and_log "[INFO] GPU MIG command: ${gpu_mig_cmd}"
     if [[ $DRYRUN -eq 1 ]]; then
-        echo_and_log "[DRY-RUN] Would install $DST_FILE with @GPU_CLOCK_CMD@ -> ${gpu_clock_cmd}"
         echo_and_log "[DRY-RUN] Would install $DST_FILE with @GPU_MIG_CMD@ -> ${gpu_mig_cmd}"
     else
         # Escape sed replacement metacharacters (& means "matched text" in sed replacement)
-        local escaped_clock_cmd="${gpu_clock_cmd//&/\\&}"
         local escaped_mig_cmd="${gpu_mig_cmd//&/\\&}"
-        sed -e "s#@GPU_CLOCK_CMD@#${escaped_clock_cmd}#" \
-            -e "s#@GPU_MIG_CMD@#${escaped_mig_cmd}#" "$SRC_FILE" | sudo tee "$DST_FILE" > /dev/null
+        sed -e "s#@GPU_MIG_CMD@#${escaped_mig_cmd}#" "$SRC_FILE" | sudo tee "$DST_FILE" > /dev/null
         sudo chmod +x "$DST_FILE"
         echo_and_log "  [install_nvidia_script] $DST_FILE"
     fi
@@ -451,6 +496,7 @@ ${rdma_dependencies}
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+Environment=INSTALL_GPU=${INSTALL_GPU}
 ExecStart=/usr/local/bin/nvidia.sh
 
 [Install]
@@ -550,6 +596,11 @@ enable_services() {
     sleep 2
     execute sudo systemctl restart phc2sys.service
 
+    if [[ -n "${PHC2_INTERFACE:-}" ]]; then
+        execute sudo systemctl enable phc2sys_2nd.service
+        execute sudo systemctl restart phc2sys_2nd.service
+    fi
+
     echo "[INFO] All services enabled and started"
 }
 
@@ -583,12 +634,19 @@ show_status() {
         FAILED=1
     }
 
-    echo ""
-    echo_and_log "[INFO] phc2sys service status:"
-    systemctl status phc2sys.service --no-pager --full || {
-        echo_and_log "[WARN] Could not get phc2sys status"
-        FAILED=1
-    }
+    local phc2sys_services=(phc2sys)
+    if phc2sys_2nd_installed; then
+        phc2sys_services+=(phc2sys_2nd)
+    fi
+    local phc2sys_service
+    for phc2sys_service in "${phc2sys_services[@]}"; do
+        echo ""
+        echo_and_log "[INFO] ${phc2sys_service} service status:"
+        systemctl status "${phc2sys_service}.service" --no-pager --full || {
+            echo_and_log "[WARN] Could not get ${phc2sys_service} status"
+            FAILED=1
+        }
+    done
 
     echo ""
     echo_and_log "[INFO] PTP configuration file:"
@@ -622,12 +680,14 @@ extract_delay_value() {
     echo "$log_line" | grep -oP 'delay\s+\K-?[0-9]+'
 }
 
-# Check if a service is running
+# Check if a service is running and, optionally, that its offset is low
 # Parameters:
 #   $1 - service name
+#   $2 - threshold value rms (ns); when given, the rms values in the service's logs are checked as well
 # Returns: 0 if running, 1 otherwise
 check_service_running() {
     local service="$1"
+    local threshold_rms="${2:-}"
 
     if ! systemctl is-active --quiet "$service" 2>/dev/null; then
         echo_and_log "[WARN] $service service is not running"
@@ -636,6 +696,17 @@ check_service_running() {
     fi
     service_start_time=$(systemctl show -p ActiveEnterTimestamp --value "$service.service" 2>/dev/null)
     echo_and_log "[INFO] $service service is running since $service_start_time, time now is $(date)"
+
+    if [[ -n $threshold_rms ]]; then
+        local logs
+        logs=$(get_service_logs "$service" 20 30)
+        if [[ -n $logs ]]; then
+            check_service_timing_values "$service" "$logs" "$threshold_rms" 1000
+        else
+            echo_and_log "[ERROR] Could not retrieve $service logs"
+            FAILED=1
+        fi
+    fi
     return 0
 }
 
@@ -786,30 +857,22 @@ check_ptp_sync() {
             FAILED=1
         fi
         check_service_running "phc2sys" || return
-        return
-    fi
-
-    ptp4l_logs=$(get_service_logs "ptp4l" 20 30)
-    if [[ -n $ptp4l_logs ]]; then
-        check_ptp4l_master_selection "$ptp4l_logs"
-        check_service_timing_values "ptp4l" "$ptp4l_logs" 100 150
     else
-        echo_and_log "[ERROR] Could not retrieve ptp4l logs"
-        FAILED=1
-    fi
+        ptp4l_logs=$(get_service_logs "ptp4l" 20 30)
+        if [[ -n $ptp4l_logs ]]; then
+            check_ptp4l_master_selection "$ptp4l_logs"
+            check_service_timing_values "ptp4l" "$ptp4l_logs" 100 150
+        else
+            echo_and_log "[ERROR] Could not retrieve ptp4l logs"
+            FAILED=1
+        fi
 
-    # Check phc2sys service
-    check_service_running "phc2sys" || return
-
-    local phc2sys_logs
-    phc2sys_logs=$(get_service_logs "phc2sys" 20 30)
-
-    if [[ -n $phc2sys_logs ]]; then
         #Allow a little leeway on startup
-        check_service_timing_values "phc2sys" "$phc2sys_logs" 50 1000
-    else
-        echo_and_log "[ERROR] Could not retrieve phc2sys logs"
-        FAILED=1
+        check_service_running "phc2sys" 50 || return
+    fi
+
+    if phc2sys_2nd_installed; then
+        check_service_running "phc2sys_2nd" 100
     fi
 }
 
@@ -852,6 +915,13 @@ main() {
         }
     fi
     echo_and_log "[INFO] Using PTP interface: ${PTP_INTERFACE}"
+
+    find_second_phc_interface
+    if [[ -n $PHC2_INTERFACE ]]; then
+        echo_and_log "[INFO] ${PHC2_INTERFACE} is on a second NIC; its clock will be synchronized to the clock of ${PTP_INTERFACE}"
+    else
+        echo_and_log "[INFO] No second NIC with its own clock found"
+    fi
     echo ""
 
     create_ptp_conf

@@ -20,7 +20,8 @@
 # Installs and configures the NVIDIA Aerial CUDA kernel with optimized settings
 #
 # Usage: ./install_aerial_kernel.sh [--dry-run] [--verbose] [--check] [--remove-other-kernels] [--isolcpus LIST]
-#   --isolcpus LIST   CPU list for isolation. Defaults in versions.sh. Overridable via ISOLCPUS env or --isolcpus
+#   --isolcpus LIST   CPU list for isolation. The default is the platform value in versions.sh (4-64 on the
+#                     Supermicro Grace Hopper); override it with --isolcpus (make ISOLCPUS=LIST passes it)
 #
 
 # Suppress interactive apt dialogs (e.g. "Pending kernel upgrade" whiptail prompt)
@@ -36,6 +37,7 @@ verify_secure_boot_disabled
 
 CHECK_ONLY=0
 REMOVE_OTHER_ONLY=0
+# versions.sh sets ISOLCPUS for each supported platform; 4-19 applies only when it left the variable unset
 ISOLCPUS="${ISOLCPUS:-4-19}"
 
 # Re-set positional parameters to REMAINING_ARGS for shift-based parsing for use with parse_common_args
@@ -199,7 +201,7 @@ case "$PLATFORM" in
     "DGX-Spark")
         GRUB_DEFAULT_VALUE="Advanced options for DGX OS GNU/Linux>DGX OS GNU/Linux, with Linux ${KERNEL_VERSION}"
         ;;
-    "SMC-GraceHopper"|"MGX-ARC-Pro")
+    "SMC-GraceHopper"|"MGX-ARC-Pro"|"MGX-ARC-Pro-CR")
         GRUB_DEFAULT_VALUE="Advanced options for Ubuntu>Ubuntu, with Linux ${KERNEL_VERSION}"
         ;;
     "Dell-R750")
@@ -224,7 +226,7 @@ done
 # Create kernel command-line configuration (ISOLCPUS used in isolcpus=, nohz_full=, rcu_nocbs=)
 AERIAL_GRUB_CMDLINE_PARAMS="$(build_aerial_grub_cmdline_params)"
 
-if [[ $PLATFORM == "MGX-ARC-Pro" ]]; then
+if [[ $PLATFORM == "MGX-ARC-Pro" || $PLATFORM == "MGX-ARC-Pro-CR" ]]; then
     execute_or_die "sudo mkdir -p /etc/default/grub.d"
     write_file /etc/default/grub.d/menu.cfg << 'MENU_EOF'
 GRUB_TIMEOUT_STYLE=menu

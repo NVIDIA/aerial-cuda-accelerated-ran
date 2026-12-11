@@ -17,17 +17,23 @@
 
 #include "scf_5g_fapi_phy.hpp"
 #include "scf_5g_fapi_config_decode.hpp"
+#include "scf_5g_fapi_rx_data_tb_pack.hpp"
+#include "scf_5g_fapi_ul_msg_ownership.hpp"
 #include "aerial/casts/casts.hpp"
 #include "scf_5g_fapi_rx_msg.hpp"
 #include "scf_5g_slot_commands.hpp"
 #include "scf_5g_fapi_msg_helpers.hpp"
 #include "scf_5g_fapi_uci_config_parser.hpp"
 #include "scf_5g_fapi_slot_config_tlv_parser.hpp"
+#include "scf_5g_fapi_message_context.hpp"
+#include "scf_5g_fapi_l1_limits.hpp"
+#include "scf_5g_fapi_prach_slot_builder.hpp"
 #include "hdf5hpp.hpp"
 #include "cuphy_hdf5.hpp"
 #include "nv_phy_utils.hpp"
 #include "nv_phy_fapi_msg_common.hpp"
 #include "nv_phy_limit_errors.hpp"
+#include "nv_scope_exit.hpp"
 #include "cuphydriver_api.hpp"
 #include "memfoot_global.h"
 #include "memtrace.h"
@@ -36,9 +42,11 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <span>
 #include <tuple>
+#include <utility>
 
 #define TAG (NVLOG_TAG_BASE_SCF_L2_ADAPTER + 3) // "SCF.PHY"
 namespace {
@@ -74,6 +82,25 @@ void append_dbt_payload_from_buffer(cell_phy_info& info, std::span<const uint8_t
     info.bfw_dbt_pdu_payloads.emplace_back(dbt_data.begin(), dbt_data.end());
 }
 
+// slot_count 0, or a count past the pattern array, leaves dst empty.
+void copy_parsed_tdd_pattern(cell_tdd_symbol_pattern& dst, const nv::tdd_table& table)
+{
+    dst = {};
+    const uint16_t count = table.slot_count;
+    if (count == 0 || count > cell_tdd_symbol_pattern::kMaxSlots) {
+        return;
+    }
+    dst.slot_count = count;
+    for (uint16_t i = 0; i < count; ++i) {
+        const auto& src = table.s_detail[i];
+        auto& row = dst.slots[i];
+        row.dl_start = src.start_sym_dl;
+        row.dl_symbols = src.max_dl_symbols;
+        row.ul_start = src.start_sym_ul;
+        row.ul_symbols = src.max_ul_symbols;
+    }
+}
+
 /**
  * Copy a DBT PDU delivered inline in a TLV into cell_phy_info.
  *
@@ -96,6 +123,15 @@ void append_dbt_payload_from_inline_tlv(cell_phy_info& info, const scf_fapi_tl_t
 }
 namespace scf_5g_fapi
 {
+
+void replace_dbt_payload(cell_phy_info& info, std::span<const uint8_t> dbt_data)
+{
+    info.bfw_dbt_pdu_payloads.clear();
+    if (dbt_data.data() == nullptr || dbt_data.empty()) {
+        return;
+    }
+    info.bfw_dbt_pdu_payloads.emplace_back(dbt_data.begin(), dbt_data.end());
+}
 
 uint32_t total_cell_num = 0;
 std::atomic<uint64_t> ul_thrput[MAX_CELLS_PER_SLOT];
@@ -253,7 +289,7 @@ int phy::reset()
     int32_t cell_id = phy_config.cell_config_.carrier_idx;
     nv::phy_mac_transport& transport = phy_module().transport(cell_id);
 
-    NVLOGC_FMT(TAG, "{}: PHY reset initiated: transport_id={} phy_cell_id={} mac_cell_id={} current_state={}", __FUNCTION__, transport.get_transport_id(), cell_id, transport.get_mac_cell_id(cell_id), static_cast<uint32_t>(state.load()));
+    NVLOGC_FMT(TAG, "{}: PHY reset initiated: transport_id={} phy_cell_id={} mac_cell_id={} current_state={}", __FUNCTION__, transport.get_transport_id(), cell_id, transport.get_mac_cell_id(nv::PhyCellId{cell_id}), static_cast<uint32_t>(state.load()));
 
     // Stop RUNNING state cell and move to CONFIGURED state. For other states, just keep the state as is.
     // Use atomic CAS operation to compare state and exchange if matches.
@@ -362,11 +398,14 @@ inline void update_l1_recovery_cnts(sfn_slot_t& ss_msg) {
 
     if(nv::PHYDriverProxy::getInstance().l1_get_aggr_obj_free_status())
     {
-        if(nv::PHYDriverProxy::getInstance().l1_incr_all_obj_free_slots())
+        // Compare-exchange: never overwrite an L1_EXIT that landed meanwhile.
+        if(nv::PHYDriverProxy::getInstance().l1_incr_all_obj_free_slots() &&
+           pExitHandler.try_transition_l1_state(exit_handler::l1_state::L1_RECOVERY, exit_handler::l1_state::L1_RUNNING))
         {
             NVLOGW_FMT(TAG, "{}: SFN {}.{} Transition L1 to running", __FUNCTION__, ss_msg.u16.sfn, ss_msg.u16.slot);
             nv::PHYDriverProxy::getInstance().l1_reset_recovery_slots();
-            pExitHandler.set_exit_handler_flag(exit_handler::l1_state::L1_RUNNING);
+            // Next episode needs the full free streak again, not one slot.
+            nv::PHYDriverProxy::getInstance().l1_reset_all_obj_free_slots();
         }
     }
     else
@@ -461,46 +500,12 @@ bool phy::on_msg(nv_ipc_msg_t& msg, const FapiSkip mask)
 
                 phy_module().transport_wrapper().set_cell_configured(msg.cell_id);
 
-                // Duplicate config for all other cells if duplicateConfigAllCells is true
-                auto& config = phy_module().config_options();
-                if (config.duplicateConfigAllCells && !first_config_req && phyDriver.driver_exist()) {
-                    first_config_req = true;
-                    auto& instances =  phy_module().PHY_instances();
-                    total_cell_num = phyDriver.l1_get_cell_group_num();
-                    for (auto i = 0; i < total_cell_num; i++) {
-                        auto& phy =  instances[i];
-                        if (i == msg.cell_id) {
-                            continue;
-                        } else {
-                            auto& instance = reinterpret_cast<scf_5g_fapi::phy&>(phy.get());
-                            instance.copy_phy_configs_from(phy_config);
-                            instance.copy_csi2_maps_from(nCsi2Maps, csi2MapCpuBuffer.get(), csi2MapParamsCpuBuffer.get());
-                            instance.phy_config.cell_config_.phy_cell_id = fake_phy_cell_id[i];
-                            instance.phy_config.cell_config_.carrier_idx = i;
-                            instance.create_cell_configs();
-                            instance.copy_precoding_configs_to(i);
-                            instance.update_dbt_pdu_table_ptr(instance.phy_config.cell_config_.carrier_idx , this->dbt_pdu_table_ptr); // Update the FH
-                            instance.update_dbt_pdu_table_ptr(instance.phy_config.cell_config_.carrier_idx, nullptr); // Clear the dbt_pdu_table_ptr for the instance cell - No FH storing
-                            instance.update_cell_state(fapi_state_t::FAPI_STATE_CONFIGURED);
-                            phy_module().transport_wrapper().set_cell_configured(i);
-                        }
-                    }
-                    update_dbt_pdu_table_ptr(phy_config.cell_config_.carrier_idx, nullptr);
+                if (!fan_out_duplicate_config(phyDriver, msg.cell_id)) {
+                    return ready_to_free;
                 }
 
                 if (phy_module().transport_wrapper().get_all_cells_configured()) {
                     memfoot_global_print_all();
-
-                    // Build CPlaneGenerator before enabling slot ticks: init blocks
-                    // msg_processing (~170ms for 6 mMIMO cells) while the timer
-                    // thread would otherwise advance SFN and expire TX windows.
-                    if (l1_init_cplane_generator(phyDriver.get_driver(),
-                                                 config.bf_enabled,
-                                                 config.precoding_enabled) != 0) {
-                        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                            "l1_init_cplane_generator failed");
-                        return false;
-                    }
                     phy_module().set_all_cells_configured(true);
                 }
             }
@@ -686,7 +691,7 @@ void phy::send_slot_error_indication(slot_command_api::slot_indication& slot_3gp
         if (!transport.is_started()) {
             continue;
         }
-        int32_t cell_id = transport.get_phy_cell_id(0);
+        const int32_t cell_id = transport.get_phy_cell_id(nv::MacCellId{0}).get();
         send_error_indication_l1(SCF_FAPI_SLOT_INDICATION, SCF_ERROR_CODE_MSG_LATE_SLOT_ERR, slot_3gpp.sfn_, slot_3gpp.slot_, cell_id);
     }
 #ifdef ENABLE_L2_SLT_RSP
@@ -769,7 +774,7 @@ void phy::send_slot_indication(slot_command_api::slot_indication& slot_3gpp)
         {
             return;
         }
-        int32_t cell_id = transport.get_phy_cell_id(0);
+        const int32_t cell_id = transport.get_phy_cell_id(nv::MacCellId{0}).get();
         auto fapi = add_scf_fapi_hdr<scf_fapi_slot_ind_t>(msg_desc, SCF_FAPI_SLOT_INDICATION, cell_id, false);
         auto& slot_ind = *reinterpret_cast<scf_fapi_slot_ind_t*>(fapi);
         slot_ind.sfn = slot_3gpp.sfn_;
@@ -1145,7 +1150,7 @@ void phy::on_dl_tti_request(scf_fapi_dl_tti_req_t &msg, nv_ipc_msg_t& ipc_msg, u
     NVLOGD_FMT(TAG, "{}: testMode = {}", __FUNCTION__,testMode);
 #endif
     bool has_ssb_pdu = false;
-    uint16_t msg_len = 0;
+    uint32_t msg_len = 0;
 
     if (state != fapi_state_t::FAPI_STATE_RUNNING) {
         NVLOGW_FMT(TAG, "{}: DL_TTI.req rejected - FAPI state not RUNNING (current={})", __FUNCTION__, static_cast<uint32_t>(state.load()));
@@ -1153,7 +1158,37 @@ void phy::on_dl_tti_request(scf_fapi_dl_tti_req_t &msg, nv_ipc_msg_t& ipc_msg, u
         return;
     }
 
-    
+    // Bound every PDU against the received bytes before any PDU is read; the PDU walks
+    // below and the PDU validators trust pdu_size.
+    constexpr std::size_t msg_fixed_bytes = sizeof(scf_fapi_dl_tti_req_t) + sizeof(scf_fapi_header_t);
+    if (ipc_msg.msg_len < 0 || static_cast<std::size_t>(ipc_msg.msg_len) < msg_fixed_bytes)
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: SFN {}.{} DL_TTI.req msg_len={} smaller than fixed header {}",
+                   __FUNCTION__, static_cast<unsigned>(msg.sfn), static_cast<unsigned>(msg.slot), ipc_msg.msg_len, msg_fixed_bytes);
+        send_error_indication(static_cast<scf_fapi_message_id_e>(msg.msg_hdr.type_id), SCF_ERROR_CODE_MSG_SLOT_ERR, msg.sfn, msg.slot);
+        pdsch_valid_flag[phy_config.cell_config_.carrier_idx] = 1;
+        return;
+    }
+    const std::size_t available_bytes = static_cast<std::size_t>(ipc_msg.msg_len) - msg_fixed_bytes;
+    std::size_t pdu_offset = 0;
+    for (uint16_t i = 0; i < msg.num_pdus; i++)
+    {
+        const auto* pdu = (available_bytes - pdu_offset < sizeof(scf_fapi_generic_pdu_info_t)) ? nullptr :
+            reinterpret_cast<const scf_fapi_generic_pdu_info_t*>(reinterpret_cast<const uint8_t*>(msg.payload) + pdu_offset);
+        const uint16_t pdu_size = (pdu != nullptr) ? pdu->pdu_size : 0;
+        // A pdu_size of at least the generic header implies pdu is non-null.
+        if (pdu_size < sizeof(scf_fapi_generic_pdu_info_t) || pdu_size > available_bytes - pdu_offset ||
+            validate_dl_tti_pdu_size(*pdu) == INVALID_FAPI_PDU)
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: SFN {}.{} DL_TTI.req pdu[{}] truncated or invalid: pdu_size={} offset={} remaining={}",
+                       __FUNCTION__, static_cast<unsigned>(msg.sfn), static_cast<unsigned>(msg.slot), i, pdu_size, pdu_offset, available_bytes - pdu_offset);
+            send_error_indication(static_cast<scf_fapi_message_id_e>(msg.msg_hdr.type_id), SCF_ERROR_CODE_MSG_SLOT_ERR, msg.sfn, msg.slot);
+            pdsch_valid_flag[phy_config.cell_config_.carrier_idx] = 1;
+            return;
+        }
+        pdu_offset += pdu_size;
+    }
+
     auto validate_mask = phy_module().fapi_config_check_mask();
 
     if(validate_mask)
@@ -1183,7 +1218,7 @@ void phy::on_dl_tti_request(scf_fapi_dl_tti_req_t &msg, nv_ipc_msg_t& ipc_msg, u
     uint16_t numPDU = msg.num_pdus;
     NVLOGD_FMT(TAG, "{}: DL_TTI.req received for SFN = {}, Slot ={} number of PDUs = {}", __FUNCTION__, slot_ind.sfn_, slot_ind.slot_, numPDU);
     uint8_t numGroup = msg.ngroup;
-    uint16_t offset = 0;
+    uint32_t offset = 0;
     uint8_t *data = reinterpret_cast<uint8_t*>(msg.payload);
 
     bool dci = false;
@@ -1243,7 +1278,7 @@ void phy::on_dl_tti_request(scf_fapi_dl_tti_req_t &msg, nv_ipc_msg_t& ipc_msg, u
                     pdsch_info->phy_cell_index_list.push_back(phy_cell_params.phyCellId);
                     pdsch = true;
                 }
-                if (!prepare_dl_slot_command(slot_ind, pdu_dat, testMode))
+                if (!prepare_dl_slot_command(slot_ind, pdu_dat, testMode, pdu.pdu_size))
                 {
                     NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PDSCH rejected (check_bf_pc_params etc) - skip entire cell for this slot SFN {}.{}", __FUNCTION__, static_cast<unsigned>(msg.sfn), static_cast<unsigned>(msg.slot));
                     /* Rollback all PDSCH added this slot so we don't send slot cmd with PDSCH but no TB data */
@@ -1381,7 +1416,7 @@ void phy::on_dl_tti_request(scf_fapi_dl_tti_req_t &msg, nv_ipc_msg_t& ipc_msg, u
         return;
     }
 
-    if(msg_len > ipc_msg.msg_len)
+    if(msg_len > static_cast<uint32_t>(ipc_msg.msg_len))
     {
         NVLOGW_FMT(TAG, "{}: DL_TTI.req message size mismatch: FAPI={} IPC={}", __FUNCTION__, msg_len, ipc_msg.msg_len);
         send_error_indication(static_cast<scf_fapi_message_id_e>(msg.msg_hdr.type_id), SCF_ERROR_CODE_MSG_SLOT_ERR, msg.sfn, msg.slot);
@@ -1416,7 +1451,12 @@ void phy::on_ul_tti_request(scf_fapi_ul_tti_req_t& msg, nv_ipc_msg_t& ipc_msg, c
     if(validate_mask)
     {
         /* Validate UL_TTI_REQ */
-        if(validate_ul_tti_req(msg, validate_mask) == INVALID_FAPI_PDU)
+        // Bytes after the UL_TTI.request header, counted the same way as the
+        // message size check at the end of this function.
+        constexpr std::size_t UL_TTI_HEADER_BYTES = sizeof(scf_fapi_ul_tti_req_t) + sizeof(scf_fapi_header_t);
+        const std::size_t ipc_bytes = (ipc_msg.msg_len > 0) ? static_cast<std::size_t>(ipc_msg.msg_len) : 0u;
+        const std::size_t payload_bytes = (ipc_bytes > UL_TTI_HEADER_BYTES) ? ipc_bytes - UL_TTI_HEADER_BYTES : 0u;
+        if(validate_ul_tti_req(msg, validate_mask, payload_bytes) == INVALID_FAPI_PDU)
         {
             send_error_indication(static_cast<scf_fapi_message_id_e> (msg.msg_hdr.type_id), scf_fapi_error_codes_t::SCF_ERROR_CODE_MSG_SLOT_ERR, msg.sfn, msg.slot);
             return;
@@ -1437,12 +1477,13 @@ void phy::on_ul_tti_request(scf_fapi_ul_tti_req_t& msg, nv_ipc_msg_t& ipc_msg, c
     uint offset = 0;
     bool first_srs = false;
     bool last_srs = false;
-    uint8_t num_errors = 0;
     uint8_t num_srs_pdus = 0;
     uint8_t srs_pdu_ctr = 0;
     uint8_t last_puxch_pdu_idx = 0;
     bool last_non_prach_pdu = false;
     const uint8_t enable_srs_flag = get_enable_srs_info();
+    bool srs_pdu_accepted = false;   // update_cell_command accepted at least one SRS PDU of this cell
+    bool srs_slot_finalized = false; // this cell's SRS PRB/symbol info was published for the slot
 
     int *p_srs_ind_index = NULL;
 
@@ -1495,6 +1536,44 @@ void phy::on_ul_tti_request(scf_fapi_ul_tti_req_t& msg, nv_ipc_msg_t& ipc_msg, c
     ::cell_mplane_info& mplane = phyDriver.getMPlaneConfig(cell_id);
     ru_type ru = mplane.ru;
 
+    // Publish the SRS PRB/symbol info of the PDUs this cell accepted. update_cell_command does this
+    // itself when it accepts the slot's last SRS PDU; this covers slots where that PDU was dropped or
+    // rejected, or where an error stopped SRS processing before reaching it.
+    const auto finalize_accepted_srs = [&]() {
+        try
+        {
+            srs_params* srs_params_ptr = phy_module().group_command()->get_srs_params();
+            if (srs_params_ptr == nullptr)
+            {
+                NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: SFN {}.{} cell_id={} no SRS params; accepted SRS PDUs not finalized",
+                           __FUNCTION__, slot_ind.sfn_, slot_ind.slot_, ipc_msg.cell_id);
+                return;
+            }
+            const auto& cells = srs_params_ptr->cell_index_list;
+            const auto cell_it = std::find(cells.begin(), cells.end(), static_cast<int32_t>(get_carrier_id()));
+            if (cell_it == cells.end())
+            {
+                NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: SFN {}.{} cell_id={} carrier {} not in SRS cell list; accepted SRS PDUs not finalized",
+                           __FUNCTION__, slot_ind.sfn_, slot_ind.slot_, ipc_msg.cell_id, get_carrier_id());
+                return;
+            }
+            const auto& cell_info = srs_params_ptr->cell_dyn_info[cell_it - cells.begin()];
+            auto& slot_cmd = phy_module().cell_sub_command(get_carrier_id());
+            // finalize_srs_slot does not read the Rx beamforming PDU or bf_enabled. Every PDU of the
+            // slot has been processed at this point, so it is past the last non-PRACH PDU.
+            const scf_fapi_rx_beamforming_t no_rx_bf{};
+            finalize_srs_slot(slot_cmd, no_rx_bf, cell_info.nSrsSym, cell_info.srsStartSym, srs_params_ptr,
+                              false, ru, get_slot_detail(slot_ind), get_carrier_id(), true);
+            srs_slot_finalized = true;
+            NVLOGW_FMT(TAG, "{}: SFN {}.{} cell_id={} last SRS PDU not accepted; finalized {} accepted SRS PDUs",
+                       __FUNCTION__, slot_ind.sfn_, slot_ind.slot_, ipc_msg.cell_id, srs_params_ptr->srs_ue_per_cell[cell_it - cells.begin()].num_srs_ues);
+        }
+        catch (const std::exception& e)
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: Exception during SRS slot finalization: {}", __FUNCTION__, e.what());
+        }
+    };
+
 #ifdef SCF_FAPI_10_04_SRS
     // SRS without PUSCH in SINGLE_SECT_MODE: send error indication once, then skip only SRS PDUs in the loop below (other PDUs still processed).
 #ifdef SCF_FAPI_10_04
@@ -1525,11 +1604,9 @@ void phy::on_ul_tti_request(scf_fapi_ul_tti_req_t& msg, nv_ipc_msg_t& ipc_msg, c
             {
                 if (mask & FapiSkip::PUSCH) { break; }
                 auto &pdu_dat = *reinterpret_cast<scf_fapi_pusch_pdu_t*>(&pdu.pdu_config[0]);
-                if (on_pusch_pdu_info(pdu_dat)) {
-                    prepare_ul_slot_command(slot_ind, pdu_dat);
-                } else {
-                   num_errors++;
-                }
+                // validate_ul_tti_req has already rejected the message when the
+                // PUSCH mask bit is set and this PDU fails its checks.
+                prepare_ul_slot_command(slot_ind, pdu_dat);
                 break;
             }
             case UL_TTI_PDU_TYPE_PUCCH:
@@ -1579,94 +1656,9 @@ void phy::on_ul_tti_request(scf_fapi_ul_tti_req_t& msg, nv_ipc_msg_t& ipc_msg, c
                         NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: SRS PDU dropped as buffer state is SRS_CHEST_BUFF_REQUESTED cell_id={}, rnti={}, srsChestBufferIndex={}", __FUNCTION__, ipc_msg.cell_id, rnti, srsChestBufferIndex);
                         send_error_indication(static_cast<scf_fapi_message_id_e>(msg.msg_hdr.type_id), SCF_ERROR_CODE_SRS_CHEST_BUFF_BAD_STATE, msg.sfn, msg.slot);
                         
-                        /* Increment srs_pdu_ctr before dropping to maintain counter consistency.
-                         * 
-                         * Case 1 - Non-last PDU dropped: Incrementing the counter ensures that when subsequent 
-                         * PDUs are processed, the actual last PDU will correctly trigger finalization 
-                         * (last_srs = true) and update_fh_params_srs will be called with accumulated state.
-                         * 
-                         * Case 2 - Last PDU dropped: If this is the last PDU and previous PDUs were successfully 
-                         * processed, those PDUs have accumulated state in srs_params->rb_info_per_sym[] but 
-                         * update_fh_params_srs won't be called because no PDU will have last_srs=true.
-                         * We handle this by manually triggering slot finalization when the last PDU is dropped.
-                         */
+                        /* Count the dropped PDU so a later PDU is still recognized as the slot's last SRS PDU.
+                         * If this was the last one, the PDUs accepted before it are finalized after the PDU loop. */
                         srs_pdu_ctr++;
-                        
-                        /* Check if this was the last PDU and we need to finalize.
-                         * Three conditions must be met:
-                         * 1. srs_pdu_ctr == num_srs_pdus: This is the last PDU in the slot
-                         * 2. srs_pdu_ctr > 1: At least one previous PDU exists (not the only PDU)
-                         * 3. first_srs: At least one PDU was successfully processed
-                         * 
-                         * IMPORTANT: first_srs (NOT !first_srs) is the correct check
-                         * - first_srs starts as false (line 1299)
-                         * - first_srs becomes true when first SUCCESSFUL PDU allocates buffer (line 1528)
-                         * - first_srs=true means: buffer allocated, p_srs_ind_index valid, nCells > 0
-                         * - first_srs=false means: all PDUs dropped, no buffer, nothing to finalize
-                         * 
-                         * The first_srs check is CRITICAL for safety:
-                         * - Prevents accessing cell_dyn_info[nCells-1] when nCells=0 (all PDUs dropped)
-                         * - Prevents dereferencing NULL p_srs_ind_index
-                         * - Ensures finalization only occurs when there's accumulated state to finalize
-                         * 
-                         * Scenario matrix:
-                         * - PDU1 processed, PDU2 dropped: first_srs=true  → MUST finalize PDU1's state ✓
-                         * - PDU1 dropped, PDU2 processed: first_srs=true  → normal path handles it ✓
-                         * - PDU1 dropped, PDU2 dropped:   first_srs=false → nothing to finalize, skip ✓
-                         */
-                        if (srs_pdu_ctr == num_srs_pdus && srs_pdu_ctr > 1 && first_srs)
-                        {
-                            // Last SRS PDU dropped, but previous PDUs were successfully processed
-                            // Need to trigger finalization to populate PRB parameters for those PDUs
-                            NVLOGW_FMT(TAG, "{}: Last SRS PDU dropped after {} previous PDUs processed. Triggering slot finalization. "
-                                      "SFN {}.{} cell_id={}", 
-                                      __FUNCTION__, srs_pdu_ctr - 1, slot_ind.sfn_, slot_ind.slot_, ipc_msg.cell_id);
-                            
-                            try {
-                                // Get necessary objects for finalization
-                                auto cell_grp_cmd = phy_module().group_command();
-                                srs_params* srs_params_ptr = cell_grp_cmd->get_srs_params();
-                                if (srs_params_ptr != nullptr && srs_params_ptr->cell_grp_info.nCells > 0)
-                                {
-                                    auto& slot_cmd = phy_module().cell_sub_command(get_carrier_id());
-                                    auto& cell_info = srs_params_ptr->cell_dyn_info[srs_params_ptr->cell_grp_info.nCells-1];
-                                    
-                                    // Get slot detail for the cell
-                                    nv::slot_detail_t* slot_detail = get_slot_detail(slot_ind);
-                                    
-                                    // Determine if this is the last non-PRACH PDU
-                                    bool is_last_non_prach = i >= last_puxch_pdu_idx;
-                                    
-                                    // Get beamforming configuration from PDU payload
-                                    #ifdef SCF_FAPI_10_04_SRS
-                                    scf_fapi_rx_beamforming_t* srs_rx_bf = reinterpret_cast<scf_fapi_rx_beamforming_t*>(&pdu_dat.payload[0]);
-                                    bool bf_enabled = (srs_rx_bf->trp_scheme == 0 && srs_rx_bf->num_prgs > 0);
-                                    #else
-                                    scf_fapi_rx_beamforming_t dummy_bf = {0};
-                                    scf_fapi_rx_beamforming_t* srs_rx_bf = &dummy_bf;
-                                    bool bf_enabled = false;
-                                    #endif
-                                    
-                                    // Call finalization to populate PRB parameters based on accumulated state
-                                    finalize_srs_slot(slot_cmd, *srs_rx_bf, 
-                                                     cell_info.nSrsSym, cell_info.srsStartSym, srs_params_ptr, 
-                                                     bf_enabled, ru, slot_detail, get_carrier_id(), is_last_non_prach);
-                                    
-                                    NVLOGD_FMT(TAG, "{}: Slot finalization completed for {} successfully processed SRS PDUs", 
-                                              __FUNCTION__, srs_pdu_ctr - 1);
-                                }
-                            }
-                            catch (const std::exception& e)
-                            {
-                                NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: Exception during slot finalization after last PDU drop: {}", 
-                                          __FUNCTION__, e.what());
-                            }
-                        }
-                        else
-                        {
-                            NVLOGD_FMT(TAG, "{}: SRS PDU dropped, srs_pdu_ctr incremented to {} of {} total", 
-                                      __FUNCTION__, srs_pdu_ctr, num_srs_pdus);
-                        }
                         break;
                     }
 #endif
@@ -1732,6 +1724,8 @@ void phy::on_ul_tti_request(scf_fapi_ul_tti_req_t& msg, nv_ipc_msg_t& ipc_msg, c
                     {
                         case SRS_PDU_SUCCESS:
                             NVLOGD_FMT(TAG, "{}: Final SRS IND index={}", __FUNCTION__, *p_srs_ind_index);
+                            srs_pdu_accepted = true;
+                            srs_slot_finalized = srs_slot_finalized || last_srs;
                             break;
                         case SRS_PDU_OVERFLOW_NVIPC_BUFF:
                             {
@@ -1765,6 +1759,10 @@ void phy::on_ul_tti_request(scf_fapi_ul_tti_req_t& msg, nv_ipc_msg_t& ipc_msg, c
     }
     offset += pdu.pdu_size;
     }
+    if (srs_pdu_accepted && !srs_slot_finalized)
+    {
+        finalize_accepted_srs();
+    }
     msg_len += offset;
     if(msg_len > ipc_msg.msg_len)
     {
@@ -1772,10 +1770,6 @@ void phy::on_ul_tti_request(scf_fapi_ul_tti_req_t& msg, nv_ipc_msg_t& ipc_msg, c
         send_error_indication(static_cast<scf_fapi_message_id_e>(msg.msg_hdr.type_id), SCF_ERROR_CODE_MSG_SLOT_ERR, msg.sfn, msg.slot);
         return;
     }
-    if (num_errors > 0) {
-        send_error_indication(static_cast<scf_fapi_message_id_e> (msg.msg_hdr.type_id), scf_fapi_error_codes_t::SCF_ERROR_CODE_MSG_SLOT_ERR, msg.sfn, msg.slot);
-    }
-
 }
 
 #ifdef SCF_FAPI_10_04
@@ -1972,8 +1966,8 @@ void phy::prepare_ul_slot_command(slot_command_api::slot_indication& slot_ind, s
     auto& slot_cmd = phy_module().cell_sub_command(get_carrier_id());
     auto grp_cmd = phy_module().group_command();
 #ifdef ENABLE_L2_SLT_RSP
-    auto& group_limit_errors = phy_module().get_group_limit_errors();  
-    auto ret = validate_pucch_pdu_l1_limits(pdu, group_limit_errors.pucch_errors);
+    auto& group_limit_errors = phy_module().get_group_limit_errors();
+    auto ret = validate_pucch_pdu_l1_limits(pdu, grp_cmd->pucch->capacity, group_limit_errors.pucch_errors);
 #else
     auto ret = VALID_FAPI_PDU;
 #endif
@@ -1981,278 +1975,6 @@ void phy::prepare_ul_slot_command(slot_command_api::slot_indication& slot_ind, s
     {
         update_cell_command(grp_cmd, slot_cmd, slot_ind, pdu, get_carrier_id(), phy_module().dtx_thresholds(),(uint16_t) cell_stat_prm_idx, phy_module().config_options(), get_slot_detail(slot_ind), get_mMIMO_enable_info(), phy_cell_params.nPrbUlBwp, pucch_hopping_id);
     }
-}
-
-bool phy::on_pusch_pdu_info(scf_fapi_pusch_pdu_t& pdu_info)
-{
-    bool value = true;
-    auto validate_mask = phy_module().fapi_config_check_mask();
-    uint64_t pusch_mask = 1 << channel_type::PUSCH;
-    if (!validate_mask || ((validate_mask & pusch_mask) != pusch_mask)) {
-        return value;
-    } else {
-        value = false;
-        if (pdu_info.rnti == 0) { value = true; }
-        else {
-            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid RNTI={}", __FUNCTION__, static_cast<int>(pdu_info.rnti));  
-            value = false;
-            return value;
-        }
-        if (pdu_info.bwp.bwp_size > 0  && pdu_info.bwp.bwp_size < 276 ) {value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid BWP size={}", __FUNCTION__, static_cast<int>(pdu_info.bwp.bwp_size));
-            value = false;
-            return value;
-        }
-        if (pdu_info.bwp.bwp_start < 275) {value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid BWP start={}", __FUNCTION__, static_cast<int>(pdu_info.bwp.bwp_start));
-            value = false;
-            return value;
-        }
-        if (pdu_info.bwp.scs < 4) {value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid BWP SCS ={}", __FUNCTION__, static_cast<int>(pdu_info.bwp.scs));
-            value = false;
-            return value;
-        }
-        if (pdu_info.mcs_index < 32){value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid MCS Index={}", __FUNCTION__, static_cast<int>(pdu_info.mcs_index));
-            value = false;
-            return value;
-        }
-        if (pdu_info.mcs_table < 5) { value = true; }
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid MCS Table={}", __FUNCTION__, static_cast<int>(pdu_info.mcs_table));
-            value = false;
-            return value;
-        }
-        if (pdu_info.transform_precoding < 2 ) { value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Transform Precoding={}", __FUNCTION__, static_cast<int>(pdu_info.transform_precoding));
-            value = false;
-            return value;
-        }
-        // data_scrambling_id ranges from 0 through 65535.
-        // if (pdu_info.data_scrambling_id )
-        if (pdu_info.num_of_layers > 0 && pdu_info.num_of_layers < 5) {value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Number of Layers={}", __FUNCTION__, static_cast<int>(pdu_info.num_of_layers));
-            value = false;
-            return value;
-        }
-        if (pdu_info.ul_dmrs_sym_pos !=0 && pdu_info.ul_dmrs_scrambling_id < (1 << (OFDM_SYMBOLS_PER_SLOT + 1)) ) { value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid UL DMRS Symbol Position={}", __FUNCTION__, static_cast<int>(pdu_info.ul_dmrs_sym_pos));
-            value = false;
-            return value;
-        }
-        if (pdu_info.dmrs_config_type < 2 ) {value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid DMRS Config Type={}", __FUNCTION__, static_cast<int>(pdu_info.dmrs_config_type));
-            value = false;
-            return value;
-        }
-        // ul_dmrs_scrambling_id  ranges from 0 through 65535.
-        // if (pdu_info.ul_dmrs_scrambling_id)
-        if (pdu_info.pusch_identity < 1008) { value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid PUSCH Identity={}", __FUNCTION__, static_cast<int>(pdu_info.pusch_identity));
-            value = false;
-            return value;
-        }
-        if (pdu_info.scid < 2) { value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid SCID={}", __FUNCTION__, static_cast<int>(pdu_info.scid));
-            value = false;
-            return value;
-        }
-        if (pdu_info.num_dmrs_cdm_groups_no_data > 0 && pdu_info.num_dmrs_cdm_groups_no_data < 4) {value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid numDmrsCdmGrpsNoData={}", __FUNCTION__, static_cast<int>(pdu_info.num_dmrs_cdm_groups_no_data));
-            value = false;
-            return value;
-        }
-        if (pdu_info.dmrs_ports > 0 && pdu_info.dmrs_ports < (1 << 12)) {value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid DMRS Ports={}", __FUNCTION__, static_cast<int>(pdu_info.dmrs_ports));
-            value = false;
-            return value;
-        }
-        if (pdu_info.resource_alloc != 1) {value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid RA-Type={}", __FUNCTION__, static_cast<int>(pdu_info.resource_alloc));
-            value = false;
-            return value;
-        }
-        // pdu_info.rb_bitmap pending
-        if (pdu_info.resource_alloc == 1) {
-            if (pdu_info.rb_start < 275) {value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid RBStart={}", __FUNCTION__, static_cast<int>(pdu_info.rb_start));
-                value = false;
-                return value;
-            }
-            if (pdu_info.rb_size > 0 && pdu_info.rb_size < 276) {value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid RB Size={}", __FUNCTION__, static_cast<int>(pdu_info.rb_size));
-                value = false;
-                return value;
-            }
-        }
-
-        // if (pdu_info.vrb_to_prb_mapping < 2) {value = true;}
-        // else {
-         NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH VRB To PRB mapping={}", __FUNCTION__, static_cast<int>(pdu_info.vrb_to_prb_mapping));
-        //     value = false;
-        //     return value;
-        // }
-        // if (pdu_info.frequency_hopping <  2) {value = true;}
-        // else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Frequency Hopping={}", __FUNCTION__, static_cast<int>(pdu_info.frequency_hopping));
-        //     value = false;
-        //     return value;
-        // }
-        // if (pdu_info.tx_direct_current_location < (1<<12)) {value = true;}
-        // else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Tx Direct current location={}", __FUNCTION__, static_cast<int>(pdu_info.tx_direct_current_location));
-        //     value = false;
-        //     return value;
-        // }
-        // if (pdu_info.ul_frequency_shift_7p5_khz < 2 ) {value = true;}
-        // else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Uplink Frequency Shift 7.5Khz={}", __FUNCTION__, static_cast<int>(pdu_info.ul_frequency_shift_7p5_khz));
-        //     value = false;
-        //     return value;
-        // }
-        if (pdu_info.start_symbol_index < OFDM_SYMBOLS_PER_SLOT) {value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Start Symbol={}", __FUNCTION__, static_cast<int>(pdu_info.start_symbol_index));
-            value = false;
-            return value;
-        }
-        if (pdu_info.num_of_symbols > 0 && pdu_info.num_of_symbols < OFDM_SYMBOLS_PER_SLOT) {value = true;}
-        else {
-             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Num of Symbols={}", __FUNCTION__, static_cast<int>(pdu_info.num_of_symbols));
-            value = false;
-            return value;
-        }
-        //puschData
-        uint8_t* next = &pdu_info.payload[0];
-
-        if (pdu_info.pdu_bitmap & 0x01) {
-            auto data = reinterpret_cast<scf_fapi_pusch_data_t*>(next);
-            if (data->rv_index < 4) {value = true;}
-                else {
-                     NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid RV Index={}", __FUNCTION__, static_cast<int>(data->rv_index));
-                    value = false;
-                    return value;
-                }
-            if (data->harq_process_id < 16) {value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid HARQ Process Id={}", __FUNCTION__, static_cast<int>(data->harq_process_id));
-                value = false;
-                return value;
-            }
-            if (data->new_data_indicator < 2 ) { value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid New Data Indicator={}", __FUNCTION__, static_cast<int>(data->new_data_indicator));
-                value = false;
-                return value;
-            }
-            if (data->tb_size < MAX_BYTES_PER_TRANSPORT_BLOCK ) {value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid TB Size={}", __FUNCTION__, static_cast<int>(data->tb_size));
-                value = false;
-                return value;
-            }
-            next += sizeof(scf_fapi_pusch_data_t);
-        }
-        if (pdu_info.pdu_bitmap & 0x02) {
-            auto data = reinterpret_cast<scf_fapi_pusch_uci_t*>(next);
-            if (data->harq_ack_bit_length < 13) { value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid HARQ Ack Bit length={}", __FUNCTION__, static_cast<int>(data->harq_ack_bit_length));
-                value = false;
-                return value;
-            }
-            if (data->csi_part_1_bit_length < 13 ) { value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid CSI Part 1 Bit Length={}", __FUNCTION__, static_cast<int>(data->csi_part_1_bit_length));
-                value = false;
-                return value;
-            }
-#ifdef SCF_FAPI_10_04
-            if (data->flag_csi_part2 == 0 || data->flag_csi_part2 == std::numeric_limits<uint16_t>::max()) {value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid flag_csi_part2 Length={}", __FUNCTION__, static_cast<int>(data->flag_csi_part2));
-                value = false;
-                return value;
-            }
-#else
-            if (data->csi_part_2_bit_length < 13 ) {value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid CSI Part 2 Bit Length={}", __FUNCTION__, static_cast<int>(data->csi_part_2_bit_length));
-                value = false;
-                return value;
-            }
-#endif
-            if (data->alpha_scaling < 4) { value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid alpha Scaling={}", __FUNCTION__, static_cast<int>(data->alpha_scaling));
-                value = false;
-                return value;
-            }
-            if (data->beta_offset_harq_ack < 16) {value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Beta Offset HARQ Ack={}", __FUNCTION__, static_cast<int>(data->beta_offset_harq_ack));
-                value = false;
-                return value;
-            }
-            if (data->beta_offset_csi_1 < 16) { value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Beta offset CSI Part 1={}", __FUNCTION__, static_cast<int>(data->beta_offset_csi_1));
-                value = false;
-                return value;
-            }
-            if (data->beta_offset_csi_2 < 16) {value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Beta Offset CSI Part 2={}", __FUNCTION__, static_cast<int>(data->beta_offset_csi_2));
-                value = false;
-                return value;
-            }
-
-            next += sizeof(scf_fapi_pusch_uci_t);
-        }
-        if (!pdu_info.transform_precoding && (pdu_info.pdu_bitmap & 0x08)) {
-            auto data = reinterpret_cast<scf_fapi_pusch_dftsofdm_t*>(next);
-            if (data->lowPaprGroupNumber < 30) {value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid Low PAPR Group Number={}", __FUNCTION__, static_cast<int>(data->lowPaprGroupNumber));
-                value = false;
-                return value;
-            }
-            // No range specified in FAPI
-            // if (data->lowPaprSequenceNumber < )
-            if (data->ulPtrsSampleDensity < 9) {value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid UL PTRS Sample Density={}", __FUNCTION__, static_cast<int>(data->ulPtrsSampleDensity));
-                value = false;
-                return value;
-            }
-            if (data->ulPtrsTimeDensityTransformPrecoding < 5) { value = true;}
-            else {
-                 NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: PUSCH Invalid UL PTRS Time Density Transform Precoding={}", __FUNCTION__, static_cast<int>(data->ulPtrsTimeDensityTransformPrecoding));
-                value = false;
-                return value;
-            }
-            next += sizeof(scf_fapi_pusch_dftsofdm_t);
-        }
-
-        return value;
-    }
-    return value;
 }
 
 
@@ -2331,12 +2053,17 @@ void phy::prepare_dl_slot_command(slot_command_api::slot_indication& slot_ind, s
 
 }
 
-bool phy::prepare_dl_slot_command(slot_command_api::slot_indication& slot_ind, scf_fapi_pdsch_pdu_t& pdu, uint8_t testMode)
+bool phy::prepare_dl_slot_command(slot_command_api::slot_indication& slot_ind, scf_fapi_pdsch_pdu_t& pdu, uint8_t testMode, std::uint16_t pdu_size)
 {
     auto& slot_cmd = phy_module().cell_sub_command(get_carrier_id());
     auto grp_cmd = phy_module().group_command();
 
     uint8_t prv_slot_idx = get_prev_slotIdx(slot_ind.slot_);
+
+    // Always on, independent of fapi_config_check_mask: the FH builders index fixed PRB buffers with this range.
+    if (validate_pdsch_pdu_prb_range(pdu, pdu_size, phy_cell_params.nPrbDlBwp) == INVALID_FAPI_PDU) {
+        return false;
+    }
 
     bfw_coeff_mem_info_t* bfwCoeff_mem_info = nullptr;
 #ifdef ENABLE_L2_SLT_RSP
@@ -2387,6 +2114,11 @@ void phy::prepare_dl_slot_command(slot_command_api::slot_indication& slot_ind, s
     auto& phy_mod = phy_module();
     auto& slot_cmd = phy_mod.cell_sub_command(get_carrier_id());
     auto grp_cmd = phy_mod.group_command();
+    // Always on, independent of fapi_config_check_mask: the CSI-RS RE-map and FH builders index fixed PRB buffers with this range.
+    if (validate_csirs_pdu_prb_range(pdu, phy_cell_params.nPrbDlBwp) == INVALID_FAPI_PDU) {
+        send_error_indication(SCF_FAPI_DL_TTI_REQUEST, SCF_ERROR_CODE_MSG_SLOT_ERR, slot_ind.sfn_, slot_ind.slot_);
+        return;
+    }
 #ifdef ENABLE_L2_SLT_RSP    
     auto& cell_l1_limit = phy_module().get_cell_limit_errors(get_carrier_id());
     auto ret = validate_csirs_pdu_l1_limits(pdu, cell_l1_limit.csirs_errors);
@@ -2399,6 +2131,15 @@ void phy::prepare_dl_slot_command(slot_command_api::slot_indication& slot_ind, s
 
 void phy::prepare_ul_slot_command(slot_command_api::slot_indication& slot_ind, scf_fapi_prach_pdu_t& req)
 {
+    const uint32_t occasion = req.num_ra;
+    const uint32_t configuredOccasions = phy_config.prach_config_.num_prach_fd_occasions;
+    if(!prach::is_valid_fd_occasion(occasion, configuredOccasions))
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                   "{}: PRACH num_ra {} outside configured FD occasion count {} for cell {}",
+                   __FUNCTION__, occasion, configuredOccasions, get_carrier_id());
+        return;
+    }
     auto& slot_cmd = phy_module().cell_sub_command(get_carrier_id());
     auto grp_cmd = phy_module().group_command();
 #ifdef ENABLE_L2_SLT_RSP
@@ -2541,6 +2282,9 @@ uint8_t phy::decode_config_tlvs(scf_fapi_config_request_msg_t& config_request, i
     // maps, precoding weights, etc.) must not trip the hot-path tripwire.
     MemtraceDisableScope md;
 
+    // A DBT view left by an earlier CONFIG.request that failed points into a released nvIPC buffer.
+    clear_dbt_pdu_table();
+
     uint8_t *body_ptr = &config_request.msg_body.tlvs[0];
     auto tlvs = config_request.msg_body.num_tlvs;
     nv::PHYDriverProxy& phyDriver = nv::PHYDriverProxy::getInstance();
@@ -2548,6 +2292,9 @@ uint8_t phy::decode_config_tlvs(scf_fapi_config_request_msg_t& config_request, i
     uint8_t enable_srs_flag = get_enable_srs_info();
     uint32_t srsChest_buff_size = 0;
     uint8_t error_code = SCF_ERROR_CODE_MSG_OK;
+    // This request is the whole pattern. A retry that omits SLOT_CONFIG must not
+    // keep a count written by an earlier failed decode.
+    phy_config.tdd_table_.slot_count = 0;
     phy_config.cell_config_.carrier_idx = cell_id;
     update_cells_stats(cell_id);
     // All starting points for TLVs that are part of a loop
@@ -2795,6 +2542,7 @@ uint8_t phy::decode_config_tlvs(scf_fapi_config_request_msg_t& config_request, i
                         error_code = SCF_ERROR_CODE_MSG_INVALID_CONFIG;
                         return error_code; // stop walking peer TLVs once the config is known-invalid
                     }
+                    phy_config.tdd_table_.slot_count = parse_result.value();
                     NVLOGD_FMT(TAG, "{} config request: parsed {} TDD slot entries from {}-byte SLOT_CONFIG TLV", __FUNCTION__, parse_result.value(), tlv_length);
                 }
             break;
@@ -2845,16 +2593,8 @@ uint8_t phy::decode_config_tlvs(scf_fapi_config_request_msg_t& config_request, i
                 {
                     if (phy_module().bf_enabled())
                     {
-                        // transferring the DBT info to FH
-                        // int ret = phyDriver.l1_storeDBTPdu(cell_id, dbt_data_buf);
-                        // if(ret == -1)
-                        // {
-                        //     error_code = SCF_ERROR_CODE_BEAM_ID_OUT_OF_RANGE;
-                        //     break;
-                        // }
-                        int ret = update_dbt_pdu_table_ptr(cell_id, dbt_data.data());
-                        if (ret != 0) {
-                            error_code = SCF_ERROR_CODE_BEAM_ID_OUT_OF_RANGE;
+                        if (const auto stored = store_dbt_pdu_table(cell_id, dbt_data); !stored) {
+                            error_code = dbt_store_error_code(stored.error().error);
                             break;
                         }
                     }
@@ -3300,8 +3040,10 @@ void phy::on_config_request(scf_fapi_config_request_msg_t& config_request, const
         }
 
         update_cells_stats(cell_id);
+        MemtraceDisableScope md;
         // Shared with the offload reconfig path; see scf_5g_fapi_config_decode.hpp.
-        const bool dbt_pdu_present = decode_reconfig_tlvs(config_request, cell_update_config);
+        std::vector<const scf_fapi_tl_t*> dbt_tlvs;
+        const bool dbt_pdu_present = decode_reconfig_tlvs(config_request, cell_update_config, &dbt_tlvs);
 
         // Check if phyCellId can be updated successfully first
         if (phyDriver.l1_phy_cell_id_mismatch(cell_id, cell_update_config.cell_config_.phy_cell_id))
@@ -3313,25 +3055,17 @@ void phy::on_config_request(scf_fapi_config_request_msg_t& config_request, const
             return;
         }
 
+        update_phy_driver_info_reconfig(phyDriver, cell_id);
         if (dbt_pdu_present)
         {
-            /* Handle DBT PDU during reconfiguration in CONFIGURED state */
-            if (ipc_msg.data_pool == NV_IPC_MEMPOOL_CPU_LARGE && ipc_msg.data_buf != nullptr &&  phy_module().bf_enabled())
-            {
-                int ret = update_dbt_pdu_table_ptr(cell_id, ipc_msg.data_buf);
-                if (ret != 0) {
-                    error_code = SCF_ERROR_CODE_BEAM_ID_OUT_OF_RANGE;
-                    NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: Failed to store DBT PDU for cell_id={} in CONFIGURED state", __FUNCTION__, cell_id);
-                }
-            }
-            else
-            {
-                NVLOGW_FMT(TAG, "{}: Beamforming not enabled or invalid buffer for DBT PDU in CONFIGURED state", __FUNCTION__);
+            const uint8_t dbt_error = capture_reconfig_dbt(
+                cell_id, ipc_msg.data_pool, ipc_msg.data_buf, ipc_msg.data_len, dbt_tlvs);
+            if (dbt_error != SCF_ERROR_CODE_MSG_OK) {
+                send_cell_config_response(cell_id, dbt_error);
+                phyDriver.l1_unlock_update_cell_config_mutex();
+                return;
             }
         }
-
-        update_phy_driver_info_reconfig(phyDriver, cell_id);
-        MemtraceDisableScope md;
         int32_t ret = phyDriver.l1_cell_update_cell_config(cell_reconfig_phy_driver_info, phy_module().cell_update_cb());
 
         if (ret == 0)
@@ -3374,6 +3108,18 @@ void phy::on_config_request(scf_fapi_config_request_msg_t& config_request, const
         error_code = create_cell_configs();
         // We should track how many TLVs were valid above, but for now, we just report that any CONFIG request is valid
         NVLOGC_FMT(TAG, "{}: create_cell_configs for cell_id={} phy_cell_id={} returned error_code={}", __FUNCTION__, cell_id, phy_config.cell_config_.phy_cell_id, error_code);
+    }
+    if(error_code == SCF_ERROR_CODE_MSG_OK)
+    {
+        auto& cfg = phy_module().config_options();
+        if(l1_install_cplane_cell(phyDriver.get_driver(),
+                                  static_cast<uint16_t>(cell_id),
+                                  cfg.bf_enabled,
+                                  cfg.precoding_enabled) != 0)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: l1_install_cplane_cell failed for cell_id={}", __FUNCTION__, cell_id);
+            error_code = SCF_ERROR_CODE_MSG_INVALID_CONFIG;
+        }
     }
     send_cell_config_response(cell_id, error_code);
 
@@ -3418,6 +3164,8 @@ void phy::on_cell_start_request(const int32_t cell_id)
     phy_module().transport(cell_id).set_started_cells_mask(cell_id, true);
 #ifdef ENABLE_L2_SLT_RSP
     phy_module().set_active_cell_bitmap(phy_config.cell_config_.carrier_idx);
+    phy_module().set_ulpi_a_cell(phy_config.cell_config_.carrier_idx,
+                                 phyDriver.getMPlaneConfig(phy_config.cell_config_.carrier_idx).ulpi_flags != ULPI_FLAGS_DISABLED);
 #endif
     if (get_mMIMO_enable_info())
     {
@@ -3540,6 +3288,21 @@ void phy::on_cell_stop_request(const int32_t cell_id)
 #endif
 }
 
+phy& phy::instance_for_cell(uint32_t cell_id)
+{
+    auto& instances = phy_module().PHY_instances();
+    if (cell_id >= instances.size()) [[unlikely]]
+    {
+        static std::atomic_flag warned{};
+        if (!warned.test_and_set(std::memory_order_relaxed))
+        {
+            NVLOGW_FMT(TAG, "{}: cell_id {} out of range ({}), using instance 0", __FUNCTION__, cell_id, instances.size());
+        }
+        return *this;
+    }
+    return static_cast<phy&>(instances[cell_id].get());
+}
+
 inline void ul_ind_ta(uint16_t& ta, float &rawTA, float& ta_offset_usec_, uint8_t mu, uint16_t ta_max, uint8_t ta_base_offset) {
     // Use signed arithmetic to avoid overflow
     int32_t tmp = std::round((rawTA - ta_offset_usec_) * TA_BASE_SCALE * (1 << mu)) + ta_base_offset;
@@ -3592,6 +3355,7 @@ void phy::send_rach_indication(slot_command_api::slot_indication& slot,
             return;
         }
         msg_desc.cell_id = params.cell_index_list[curr];
+        phy& phy_inst = instance_for_cell(static_cast<uint32_t>(params.cell_index_list[curr]));
         auto fapi = add_scf_fapi_hdr<scf_fapi_rach_ind_t>(msg_desc, SCF_FAPI_RACH_INDICATION, params.cell_index_list[curr], false);
 
         int8_t numPdus = 0;
@@ -3673,7 +3437,7 @@ void phy::send_rach_indication(slot_command_api::slot_indication& slot,
 
                 uint16_t ta = UINT16_MAX;
                 float rawTA = delay_time_est[prmb_idx]/TA_MICROSECOND_TO_SECOND;
-                ul_ind_ta(ta, rawTA, prach_ta_offset_usec_ , phy_module().get_mu_highest(), TA_MAX_PRACH, 0);
+                ul_ind_ta(ta, rawTA, phy_inst.prach_ta_offset_usec_, phy_module().get_mu_highest(), TA_MAX_PRACH, 0);
                 preamble.timing_advance = ta;
 
                 preamble.preamble_power = 1000 * (10 * std::log10(peak_dest[prmb_idx]) + 140 - ul_configured_gain) + 0.5; // Add 0.5 to round during float to int
@@ -3868,6 +3632,7 @@ void phy::send_uci_indication(slot_command_api::slot_indication& slot,
     bool uci_for_cell_found = false;
     for(int i = 0; i < params.grp_dyn_pars.nCells ; i++)
     {
+        phy& phy_inst = instance_for_cell(static_cast<uint32_t>(params.cell_index_list[i]));
         nv::phy_mac_transport& transport = phy_module().transport(params.cell_index_list[i]);
         nv::phy_mac_msg_desc msg_desc;
         if (transport.tx_alloc(msg_desc) < 0)
@@ -3949,7 +3714,7 @@ void phy::send_uci_indication(slot_command_api::slot_indication& slot,
                         float rawTA = uci.taEstMicroSec;
                         pdu_hdr.measurement.rssi = pucch_rssi_f01(getRssiMeasurement(), phy_module().rssi(), mplane.ul_gain_calibration,uci.RSSI);
                         uint16_t ta = INVALID_TA;
-                        ul_ind_ta(ta, rawTA, non_prach_ta_offset_usec_, phy_cell_params.mu, TA_MAX_NON_PRACH, TA_BASE_OFFSET);
+                        ul_ind_ta(ta, rawTA, phy_inst.non_prach_ta_offset_usec_, phy_inst.phy_cell_params.mu, TA_MAX_NON_PRACH, TA_BASE_OFFSET);
                         bool invalidTa = (f == 0 || uci.HarqValues[0] == 2); // report invalid TA for PF0 (not supported) or HARQ DTX
                         pdu_hdr.measurement.timing_advance = invalidTa ? INVALID_TA : ta;
                         pdu_hdr.measurement.timing_advance_ns = invalidTa ? INVALID_TA : static_cast<int16_t>(rawTA * 1000); // rawTA from cuPHY is usecs
@@ -3971,7 +3736,7 @@ void phy::send_uci_indication(slot_command_api::slot_indication& slot,
                         float rawTA = uci.taEstMicroSec;
                         uint16_t ta = INVALID_TA;
                         bool invalidTa = (f == 0 || uci.HarqValues[0] == 2); // report invalid TA for PF0 (not supported) or HARQ DTX
-                        ul_ind_ta(ta, rawTA, non_prach_ta_offset_usec_, phy_cell_params.mu, TA_MAX_NON_PRACH, TA_BASE_OFFSET);
+                        ul_ind_ta(ta, rawTA, phy_inst.non_prach_ta_offset_usec_, phy_inst.phy_cell_params.mu, TA_MAX_NON_PRACH, TA_BASE_OFFSET);
                         pdu_hdr.timing_advance = invalidTa ? INVALID_TA : ta; // PF0 not supported
 
                         pdu_hdr.rssi = pucch_rssi_f01(getRssiMeasurement(), phy_module().rssi(), mplane.ul_gain_calibration,uci.RSSI);
@@ -4060,7 +3825,7 @@ void phy::send_uci_indication(slot_command_api::slot_indication& slot,
                         //Field pucch_format has value 0,1,2 for PUCCH format 2,3,4
                         pdu_hdr.pucch_format = uciParam.formatType-2;
                         pucch_ul_cqi_f234(pdu_hdr, out, uci, mplane.ul_gain_calibration);
-                        pucch_ul_ta_f234(pdu_hdr, out, uci, non_prach_ta_offset_usec_, phy_cell_params.mu);
+                        pucch_ul_ta_f234(pdu_hdr, out, uci, phy_inst.non_prach_ta_offset_usec_, phy_inst.phy_cell_params.mu);
                         pucch_rssi_f234(getRssiMeasurement(), phy_module().rssi(), mplane.ul_gain_calibration, pdu_hdr, out, uci);
 #ifdef SCF_FAPI_10_04
                         NVLOGD_FMT(TAG, "{}: UCI PUCCH Format {} : ul_sinr={} ta={} ta-ns={} rssi={} rsrp={}", __FUNCTION__, uciParam.formatType,
@@ -4338,9 +4103,11 @@ inline void ul_ind_ul_cqi_fapi_10_04(int16_t& ul_cqi, const cuphyPuschDataOut_t&
     }
 }
 
+
 void phy::send_uci_indication(const slot_command_api::slot_indication& slot,
             const slot_command_api::pusch_params& params,
-            const cuphyPuschDataOut_t& out, ::cuphyPuschStatPrms_t const* puschStatPrms)
+            const cuphyPuschDataOut_t& out, ::cuphyPuschStatPrms_t const* puschStatPrms,
+            slot_command_api::ul_output_msg_buffer* prealloc)
 {
     uint16_t nUes = params.cell_grp_info.nUes;
     uint32_t ue_idx = 0;
@@ -4349,9 +4116,11 @@ void phy::send_uci_indication(const slot_command_api::slot_indication& slot,
     for(uint32_t cell_idx = 0; cell_idx < params.cell_grp_info.nCells; cell_idx++)
     {
         uint32_t cell_id = params.cell_index_list[cell_idx];
+        [[maybe_unused]] phy& phy_inst = instance_for_cell(cell_id);
         nv::phy_mac_transport& transport = phy_module().transport(cell_id);
         nv::phy_mac_msg_desc msg_desc;
-        if (transport.tx_alloc(msg_desc) < 0)
+        if (!scf_5g_fapi::ul_msg::take_prealloc_ind_msg(prealloc, &slot_command_api::ul_output_msg_buffer::uci_ipc_msgs, cell_idx, transport, msg_desc) &&
+            (transport.tx_alloc(msg_desc) < 0))
         {
             return;
         }
@@ -4436,7 +4205,7 @@ void phy::send_uci_indication(const slot_command_api::slot_indication& slot,
 #else
             ul_ind_ul_cqi<uint8_t, 2>(pdu_hdr.ul_cqi, out, ue_idx, *puschStatPrms);
             uint16_t ta = UINT16_MAX;
-            ul_ind_ta(ta, rawTA, non_prach_ta_offset_usec_, phy_cell_params.mu, TA_MAX_NON_PRACH, TA_BASE_OFFSET);
+            ul_ind_ta(ta, rawTA, phy_inst.non_prach_ta_offset_usec_, phy_inst.phy_cell_params.mu, TA_MAX_NON_PRACH, TA_BASE_OFFSET);
             pdu_hdr.timing_advance = ta;
             ul_ind_rssi(val, out, params, ue_idx, *puschStatPrms, getRssiMeasurement(), mplane.ul_gain_calibration, phy_module().rssi());
             pdu_hdr.rssi = val;
@@ -4762,26 +4531,34 @@ static void ul_slot_callback_wrapper(void* context,
 
     slot_command_api::ul_output_msg_buffer* ext_buf_ptr =
         (buffer.data_buf != nullptr || buffer.num_cells > 0) ? &buffer : nullptr;
+    // CRC, UCI and noise-variance indication messages pre-allocated in PUSCH setup.
+    slot_command_api::ul_output_msg_buffer* ind_buf_ptr = (buffer.num_ind_cells > 0) ? &buffer : nullptr;
 
     if (out != nullptr)
     {
-        std::ignore = phy_instance->send_crc_indication(slot, params, out, puschStatPrms);
+        std::ignore = phy_instance->send_crc_indication(slot, params, out, puschStatPrms, ind_buf_ptr);
         phy_instance->send_rx_data_indication(slot, params, out, puschStatPrms, ext_buf_ptr);
 
         if(out->totNumUciSegs > 0)
         {
-            phy_instance->send_uci_indication(slot, params, *out, puschStatPrms);
+            phy_instance->send_uci_indication(slot, params, *out, puschStatPrms, ind_buf_ptr);
         }
 
         if(phy_instance->getPnMeasurement())
-            phy_instance->send_rx_pe_noise_var_indication(slot, params, out, puschStatPrms);
+            phy_instance->send_rx_pe_noise_var_indication(slot, params, out, puschStatPrms, ind_buf_ptr);
+        // Return the pre-allocated indication messages that no sender took (for example no UCI in
+        // this slot, or a sender that stopped early).
+        if (buffer.num_ind_cells > 0)
+        {
+            phy_instance->release_ul_ind_msgs(buffer);
+        }
     }
     else
     {
         NVLOGD_FMT(TAG, "{}: No CRC or ULSCH indication", __FUNCTION__);
 
         // Release pre-allocated nvIPC message(s) that were never consumed (setup error path)
-        if (buffer.ipc_msg.msg_buf != nullptr || buffer.num_cells > 0)
+        if (buffer.ipc_msg.msg_buf != nullptr || buffer.num_cells > 0 || buffer.num_ind_cells > 0)
         {
             phy_instance->release_ul_tb_buffer(buffer, params);
         }
@@ -4882,11 +4659,10 @@ static void dl_slot_callback_wrapper(void* context, const slot_command_api::pdsc
 /**
  * No-op DL slot callback used when split-phase TX_DATA H2D is active.
  *
- * TX_DATA nvipc buffer lifetime is managed by tx_data_release_fn
- * (via FapiSlotMessageStorage::release_lane), not by dl_tbs_queue_.
+ * TX_DATA nvipc buffer lifetime is managed by FapiSlotMessageStorage (released
+ * when its ring entry is reused), not by dl_tbs_queue_.
  * This stub keeps getDlCb() returning true so that all other DL
- * callbacks (FH prepare, tx_data_release, dl_tx_error, l1_exit_error)
- * remain functional.
+ * callbacks (FH prepare, dl_tx_error, l1_exit_error) remain functional.
  *
  * @param[in] context  Unused callback context (must be nullptr).
  * @param[in] params   Unused PDSCH parameters for the completed DL slot.
@@ -5040,13 +4816,21 @@ static void ul_free_harq_buffer_wrapper(void* context,
 static void srs_callback_wrapper(void* context,
                                   ul_output_msg_buffer& buffer,
                                   const slot_command_api::slot_indication& slot,
-                                  const slot_command_api::srs_params& params,
+                                  slot_command_api::srs_params& params,
                                   ::cuphySrsDataOut_t const* out,
                                   ::cuphySrsStatPrms_t const* srsStatPrms,
                                   const std::array<bool,UL_MAX_CELLS_PER_SLOT>& srs_order_cell_timeout_list)
 {
     auto* phy_instance = static_cast<scf_5g_fapi::phy*>(context);
-    phy_instance->send_srs_indication(slot, params, out, srsStatPrms, srs_order_cell_timeout_list);
+    try
+    {
+        phy_instance->send_srs_indication(slot, params, out, srsStatPrms, srs_order_cell_timeout_list);
+    }
+    catch(const std::exception& ex)
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "SFN {}.{}: SRS.IND send failed: {}",
+                   slot.sfn_, slot.slot_, ex.what());
+    }
 }
 
 void phy::on_dl_tb_processed_callback(const slot_command_api::pdsch_params* params)
@@ -5123,11 +4907,6 @@ void phy::create_ul_dl_callbacks(slot_command_api::callbacks &cb)
     cb.dl_cb.dl_tx_error_fn = &dl_tx_error_wrapper;
     cb.dl_cb.dl_tx_error_fn_context = this;
 
-#ifdef ENABLE_FAPI_STORE_REPLAY
-    cb.dl_cb.tx_data_release_fn = &nv::PHY_module::s_tx_data_release;
-    cb.dl_cb.tx_data_release_fn_context = &phy_module();
-#endif
-
     cb.dl_cb.l1_exit_error_fn = [this] (uint16_t msg_id,uint16_t error_id,std::array<uint32_t,DL_MAX_CELLS_PER_SLOT>& cell_idx_list,uint8_t num_cells)
     {
             sfn_slot_t& ss_curr = phy_module().get_curr_sfn_slot();
@@ -5198,7 +4977,8 @@ inline void ul_ind_ul_pn(uint16_t& pn, const cuphyPuschDataOut_t& out, int ue_in
 
 uint16_t phy::send_crc_indication(const slot_command_api::slot_indication& slot,
     const slot_command_api::pusch_params& params,
-    ::cuphyPuschDataOut_t const* out, ::cuphyPuschStatPrms_t const* puschStatPrms)
+    ::cuphyPuschDataOut_t const* out, ::cuphyPuschStatPrms_t const* puschStatPrms,
+    slot_command_api::ul_output_msg_buffer* prealloc)
 {
     uint16_t nUes = params.cell_grp_info.nUes;
     uint16_t ue_index = 0;
@@ -5208,13 +4988,16 @@ uint16_t phy::send_crc_indication(const slot_command_api::slot_indication& slot,
     for(int i = 0; i < params.cell_grp_info.nCells; ++i)
     {
         int cell_index = params.cell_index_list[i];
+        [[maybe_unused]] phy& phy_inst = instance_for_cell(static_cast<uint32_t>(cell_index));
         nv::PHYDriverProxy& phyDriver = nv::PHYDriverProxy::getInstance();
         ::cell_mplane_info& mplane = phyDriver.getMPlaneConfig(cell_index);
 
         NVLOGD_FMT(TAG, "{}: Sending CRC indication for cell_id = {}...", __FUNCTION__, cell_index);
         nv::phy_mac_transport& transport = phy_module().transport(cell_index);
         nv::phy_mac_msg_desc msg_desc;
-        if (transport.tx_alloc(msg_desc) < 0)
+        if (!scf_5g_fapi::ul_msg::take_prealloc_ind_msg(prealloc, &slot_command_api::ul_output_msg_buffer::crc_ipc_msgs,
+                                   static_cast<uint32_t>(i), transport, msg_desc) &&
+            (transport.tx_alloc(msg_desc) < 0))
         {
             return 0;
         }
@@ -5310,7 +5093,7 @@ uint16_t phy::send_crc_indication(const slot_command_api::slot_indication& slot,
             end->rssi = val;
 
             uint16_t ta = UINT16_MAX;
-            ul_ind_ta(ta, rawTA, non_prach_ta_offset_usec_, phy_cell_params.mu, TA_MAX_NON_PRACH, TA_BASE_OFFSET);
+            ul_ind_ta(ta, rawTA, phy_inst.non_prach_ta_offset_usec_, phy_inst.phy_cell_params.mu, TA_MAX_NON_PRACH, TA_BASE_OFFSET);
             end->timing_advance = ta;
             //NVLOGI_FMT(TAG, "{} rawTA ={:5.6f} TA reported={}", __FUNCTION__, rawTA, end->timing_advance);
             ul_ind_ul_cqi<uint8_t, 2>(end->ul_cqi, *out, i, *puschStatPrms);
@@ -5346,30 +5129,16 @@ void phy::alloc_ul_tb_buffer(slot_command_api::ul_output_msg_buffer& buffer,
     const uint16_t nCells = params.cell_grp_info.nCells;
     if (nCells < 1)
     {
+        NVLOGW_FMT(TAG, "{}: UL TB zc alloc skipped nCells=0", __FUNCTION__);
         return;
     }
 
-    buffer.num_cells = 0;
-
-    for (uint16_t c = 0; c < nCells; c++)
+    if (!scf_5g_fapi::ul_msg::alloc_rx_data_msgs(buffer, nCells, params.cell_index_list, transport_for_cell()))
     {
-        nv::phy_mac_transport& transport = phy_module().transport(params.cell_index_list[c]);
-        nv::phy_mac_msg_desc desc;
-        desc.data_pool = NV_IPC_MEMPOOL_CPU_DATA;
-        if (transport.tx_alloc(desc) < 0)
-        {
-            NVLOGW_FMT(TAG, "{}: tx_alloc failed for cell {} (index {}), releasing {} already allocated",
-                       __FUNCTION__, c, params.cell_index_list[c], buffer.num_cells);
-            release_ul_tb_buffer(buffer, params);
-            return;
-        }
-
-        buffer.cell_ipc_msgs[c].msg_buf   = desc.msg_buf;
-        buffer.cell_ipc_msgs[c].msg_len   = desc.msg_len;
-        buffer.cell_ipc_msgs[c].data_buf  = desc.data_buf;
-        buffer.cell_ipc_msgs[c].data_len  = desc.data_len;
-        buffer.cell_ipc_msgs[c].data_pool = desc.data_pool;
-        buffer.num_cells = c + 1;
+        NVLOGW_FMT(TAG, "{}: tx_alloc failed for cell position {}, releasing the cells before it",
+                   __FUNCTION__, buffer.num_cells);
+        release_ul_tb_buffer(buffer, params);
+        return;
     }
 
     buffer.ipc_msg   = buffer.cell_ipc_msgs[0];
@@ -5379,41 +5148,59 @@ void phy::alloc_ul_tb_buffer(slot_command_api::ul_output_msg_buffer& buffer,
     nv::phy_mac_transport& transport0 = phy_module().transport(params.cell_index_list[0]);
     const nv_ipc_config_t* ipc_cfg = transport0.get_nv_ipc_config();
     buffer.total_bytes = nv_ipc_get_buf_size(ipc_cfg, NV_IPC_MEMPOOL_CPU_DATA);
+
+    prealloc_ul_ind_msgs(buffer, params);
 }
 
 void phy::release_ul_tb_buffer(slot_command_api::ul_output_msg_buffer& buffer,
-    const slot_command_api::pusch_params& params)
+    [[maybe_unused]] const slot_command_api::pusch_params& params)
 {
-    if (buffer.num_cells == 0 && buffer.ipc_msg.msg_buf == nullptr)
+    if (buffer.num_cells == 0 && buffer.ipc_msg.msg_buf == nullptr && buffer.num_ind_cells == 0)
     {
         return;
     }
+    // Pre-allocated indication messages go back first.
+    release_ul_ind_msgs(buffer);
 
-    for (uint32_t c = 0; c < buffer.num_cells; c++)
+    // The transport comes from the cell index recorded at allocation, not from params: the
+    // buffer can be left over from an earlier slot (a slot whose UL callback did not run).
+    const uint32_t dropped = scf_5g_fapi::ul_msg::release_rx_data_msgs(buffer, transport_for_cell());
+    if (dropped > 0)
     {
-        if (buffer.cell_ipc_msgs[c].msg_buf == nullptr)
-        {
-            continue;
-        }
-        if (c >= static_cast<uint32_t>(params.cell_grp_info.nCells))
-        {
-            break;
-        }
-        nv::phy_mac_transport& transport = phy_module().transport(params.cell_index_list[c]);
-        nv::phy_mac_msg_desc desc;
-        desc.msg_buf   = buffer.cell_ipc_msgs[c].msg_buf;
-        desc.msg_len   = buffer.cell_ipc_msgs[c].msg_len;
-        desc.data_buf  = buffer.cell_ipc_msgs[c].data_buf;
-        desc.data_len  = buffer.cell_ipc_msgs[c].data_len;
-        desc.data_pool = buffer.cell_ipc_msgs[c].data_pool;
-        transport.tx_release(desc);
-        buffer.cell_ipc_msgs[c].msg_buf  = nullptr;
-        buffer.cell_ipc_msgs[c].data_buf = nullptr;
+        NVLOGW_FMT(TAG, "{}: dropped {} RX_DATA handle(s) taken before an nvIPC reset", __FUNCTION__, dropped);
     }
 
     buffer.reset();
 
     NVLOGD_FMT(TAG, "{}: Released unconsumed pre-allocated nvIPC buffer(s)", __FUNCTION__);
+}
+
+void phy::prealloc_ul_ind_msgs(slot_command_api::ul_output_msg_buffer& buffer,
+    const slot_command_api::pusch_params& params)
+{
+    // The senders take these in the UL callback instead of allocating there, which takes the
+    // nvIPC allocations off the PUSCH completion path. On any failure, everything taken here goes
+    // back and the senders allocate as before.
+    // The UCI sender runs only for a slot with UCI, and then sends one UCI.indication per cell.
+    // Without UCI, pre-allocated UCI messages would only add releases to the callback path.
+    bool withUci = false;
+    for (uint32_t u = 0; (u < params.cell_grp_info.nUes) && !withUci; u++)
+    {
+        withUci = (params.ue_info[u].pUciPrms != nullptr);
+    }
+    if (!scf_5g_fapi::ul_msg::prealloc_ind_msgs(buffer, withUci, getPnMeasurement(), transport_for_cell()))
+    {
+        NVLOGW_FMT(TAG, "{}: indication pre-allocation failed, the UL callback allocates", __FUNCTION__);
+    }
+}
+
+void phy::release_ul_ind_msgs(slot_command_api::ul_output_msg_buffer& buffer)
+{
+    const uint32_t dropped = scf_5g_fapi::ul_msg::release_ind_msgs(buffer, transport_for_cell());
+    if (dropped > 0)
+    {
+        NVLOGW_FMT(TAG, "{}: dropped {} indication handle(s) taken before an nvIPC reset", __FUNCTION__, dropped);
+    }
 }
 
 void phy::send_rx_data_indication(const slot_command_api::slot_indication& slot,
@@ -5438,9 +5225,11 @@ void phy::send_rx_data_indication(const slot_command_api::slot_indication& slot,
     // Multi-cell (Phase 2): per-cell batched D2H into cell_ipc_msgs[c].data_buf.
     const bool zero_copy = (ext_buffer != nullptr && ext_buffer->zero_copy);
     const bool zero_copy_multi = (zero_copy && ext_buffer->num_cells > 1);
+    const uint8_t packTbToFapi = (out != nullptr) ? out->packTbPayloadsToFapi : uint8_t{0};
+    const bool pack_tb_to_fapi = (packTbToFapi != 0);
 
-    NVLOGD_FMT(TAG, "{}: params.cell_grp_info.nCells {} zero_copy={} multi={}",
-               __FUNCTION__, params.cell_grp_info.nCells, zero_copy, zero_copy_multi);
+    NVLOGD_FMT(TAG, "{}: params.cell_grp_info.nCells {} zero_copy={} multi={} pack_tb_to_fapi={}",
+               __FUNCTION__, params.cell_grp_info.nCells, zero_copy, zero_copy_multi, pack_tb_to_fapi);
     for(int cell_index = 0; cell_index < params.cell_grp_info.nCells; ++cell_index)
     {
         bool found_crc = false;
@@ -5512,6 +5301,7 @@ void phy::send_rx_data_indication(const slot_command_api::slot_indication& slot,
         }
 
         desc.cell_id = params.cell_index_list[cell_index];
+        [[maybe_unused]] phy& phy_inst = instance_for_cell(static_cast<uint32_t>(desc.cell_id));
 
         nv::PHYDriverProxy& phyDriver = nv::PHYDriverProxy::getInstance();
         ::cell_mplane_info& mplane = phyDriver.getMPlaneConfig(desc.cell_id);
@@ -5551,10 +5341,15 @@ void phy::send_rx_data_indication(const slot_command_api::slot_indication& slot,
         uint32_t offset = 0;
         ul_slot[desc.cell_id] ++;
 
-        // For multi-cell zero-copy, find this cell's base offset in the original
-        // contiguous layout. This is the offset of the first ULSCH UE in this cell.
+        // pack_tb_to_fapi=1: D2H already wrote payload-only TBs tightly in this
+        // cell's nvIPC buffer. PackCursor.src_off walks every ULSCH UE; dst_off
+        // walks CRC-pass UEs only. memmove runs only when a CRC fail left a gap.
+        // pack_tb_to_fapi=0: develop layout ([payload|CRC|pad]); memmove packs
+        // payload into the nvIPC buffer. Multi-cell zero-copy uses per-cell
+        // offsets relative to the first ULSCH UE in this cell.
+        scf_5g_fapi::rx_data_tb::PackCursor pack_cur{};
         uint32_t cell_base_offset = 0;
-        if (zero_copy_multi)
+        if (!pack_tb_to_fapi && zero_copy_multi && out != nullptr)
         {
             for (uint32_t u = start_ue_index; u < end_ue_index; u++)
             {
@@ -5573,9 +5368,20 @@ void phy::send_rx_data_indication(const slot_command_api::slot_indication& slot,
                 continue;
             }
             indication.num_pdus++;
-            uint8_t* const tb_src = zero_copy_multi
-                ? static_cast<uint8_t*>(desc.data_buf) + (out->pStartOffsetsTbPayload[i] - cell_base_offset)
-                : out->pTbPayloads + out->pStartOffsetsTbPayload[i];
+            uint8_t* tb_src = out->pTbPayloads + out->pStartOffsetsTbPayload[i];
+            if (zero_copy)
+            {
+                if (pack_tb_to_fapi)
+                {
+                    tb_src = scf_5g_fapi::rx_data_tb::take_src(
+                        static_cast<uint8_t*>(desc.data_buf), pack_cur, tbSize[i]);
+                }
+                else if (zero_copy_multi)
+                {
+                    tb_src = static_cast<uint8_t*>(desc.data_buf) +
+                             (out->pStartOffsetsTbPayload[i] - cell_base_offset);
+                }
+            }
             auto& ulschPdu = *(reinterpret_cast<scf_fapi_rx_data_pdu_t*>(next));
             ulschPdu.rnti = ue_prms[i].rnti;
             ulschPdu.handle = params.scf_ul_tti_handle_list[i];
@@ -5587,7 +5393,7 @@ void phy::send_rx_data_indication(const slot_command_api::slot_indication& slot,
             NVLOGD_FMT(TAG, "{}: UE Idx [{}] Raw TO in microseconds= {}", __FUNCTION__, i, rawTA);
 
             uint16_t ta = UINT16_MAX;
-            ul_ind_ta(ta, rawTA, non_prach_ta_offset_usec_, phy_cell_params.mu, TA_MAX_NON_PRACH, TA_BASE_OFFSET);
+            ul_ind_ta(ta, rawTA, phy_inst.non_prach_ta_offset_usec_, phy_inst.phy_cell_params.mu, TA_MAX_NON_PRACH, TA_BASE_OFFSET);
             ulschPdu.timing_advance = ta;
             uint16_t val = UINT16_MAX;
             ul_ind_rssi(val, *out, params, i, *puschStatPrms, getRssiMeasurement(), mplane.ul_gain_calibration, phy_module().rssi());
@@ -5626,18 +5432,29 @@ void phy::send_rx_data_indication(const slot_command_api::slot_indication& slot,
                 desc.data_len += tbSize[i];
                 if (zero_copy && static_cast<uint32_t>(cell_index) < ext_buffer->num_cells)
                 {
-                    // Data was D2H'd directly into desc.data_buf by L1.
-                    // Compact in-place only if CRC-failed UEs created gaps.
-                    if (tb_src != tb_dest)
+                    // pack_tb_to_fapi: payload is already tight; memmove only to
+                    // close CRC-fail gaps. Otherwise strip CRC/pad into tb_dest.
+                    if (pack_tb_to_fapi)
+                    {
+                        scf_5g_fapi::rx_data_tb::place_crc_pass(
+                            static_cast<uint8_t*>(desc.data_buf), pack_cur, tb_src, tbSize[i]);
+                        tb_dest_offset = static_cast<int>(pack_cur.dst_off);
+                    }
+                    else if (tb_src != tb_dest)
                     {
                         std::memmove(tb_dest, tb_src, tbSize[i]);
+                        tb_dest_offset += tbSize[i];
+                    }
+                    else
+                    {
+                        tb_dest_offset += tbSize[i];
                     }
                 }
                 else
                 {
                     std::copy(tb_src, tb_src + tbSize[i], tb_dest);
+                    tb_dest_offset += tbSize[i];
                 }
-                tb_dest_offset += tbSize[i];
                     }
                 }
             }
@@ -5659,13 +5476,13 @@ void phy::send_rx_data_indication(const slot_command_api::slot_indication& slot,
         hdr_ptr->length += offset;
         desc.msg_len = hdr_ptr->length + sizeof(scf_fapi_header_t) + sizeof(scf_fapi_body_header_t);
 
+        const int indSfn     = static_cast<int>(indication.sfn);
+        const int indSlot    = static_cast<int>(indication.slot);
+        const int indNumPdus = static_cast<int>(indication.num_pdus);
+        const bool indZc     = (zero_copy && ext_buffer != nullptr &&
+                                static_cast<uint32_t>(cell_index) < ext_buffer->num_cells);
         NVLOGI_FMT(TAG, "{}: RX data indication PHY cell_id={} SFN {}.{} numPDUs={} tb_size={} zero_copy={}",
-                __FUNCTION__, desc.cell_id,
-                static_cast<int>(indication.sfn),
-                static_cast<int>(indication.slot),
-                static_cast<int>(indication.num_pdus),
-                tb_size,
-                (zero_copy && ext_buffer != nullptr && static_cast<uint32_t>(cell_index) < ext_buffer->num_cells));
+                __FUNCTION__, desc.cell_id, indSfn, indSlot, indNumPdus, tb_size, indZc);
 
         transport.tx_send(desc);
         if (ext_buffer != nullptr && static_cast<uint32_t>(cell_index) < ext_buffer->num_cells)
@@ -5695,7 +5512,8 @@ void phy::send_rx_data_indication(const slot_command_api::slot_indication& slot,
 
 void phy::send_rx_pe_noise_var_indication(const slot_command_api::slot_indication& slot,
     const slot_command_api::pusch_params& params,
-    ::cuphyPuschDataOut_t const* out, ::cuphyPuschStatPrms_t const* puschStatPrms) {
+    ::cuphyPuschDataOut_t const* out, ::cuphyPuschStatPrms_t const* puschStatPrms,
+    slot_command_api::ul_output_msg_buffer* prealloc) {
     uint16_t nUes = params.cell_grp_info.nUes;
     uint16_t ue_index = 0;
     uint32_t start_ue_index = 0;
@@ -5704,7 +5522,9 @@ void phy::send_rx_pe_noise_var_indication(const slot_command_api::slot_indicatio
         int cell_index = params.cell_index_list[i];
         nv::phy_mac_transport& transport = phy_module().transport(cell_index);
         nv::phy_mac_msg_desc msg_desc;
-        if (transport.tx_alloc(msg_desc) < 0)
+        if (!scf_5g_fapi::ul_msg::take_prealloc_ind_msg(prealloc, &slot_command_api::ul_output_msg_buffer::pn_ipc_msgs,
+                                   static_cast<uint32_t>(i), transport, msg_desc) &&
+            (transport.tx_alloc(msg_desc) < 0))
         {
             return;
         }
@@ -5873,12 +5693,18 @@ void phy::on_slot_error_indication(scf_fapi_error_ind_t& error_msg, nv_ipc_msg_t
     }
     /* Cleanup slot command */
     phy_module().update_slot_cmds_indexes();
-    phy_module().group_command()->reset();
+    // Force the unconditional legacy reset here, not reset_active(): this recovers
+    // an already-anomalous (late/aborted) slot, so the occupancy counters
+    // reset_active() would trust may not reflect what was actually written -- some
+    // parsers commit a counter before every field of that entry is written, with no
+    // rollback on an unhandled exception. This path isn't hot, so the extra memset
+    // cost doesn't matter here.
+    phy_module().reset_group_command_legacy();
     uint32_t i = 0;
     for (auto& phy: phy_module().PHY_instances())
     {
         phy.get().reset_slot(false);
-        phy_module().cell_sub_command(i).reset();
+        phy_module().reset_cell_sub_command_legacy(i);
         i++;
     }
 }
@@ -5895,11 +5721,16 @@ inline uint8_t convertdBToFapi(float value)
 }
 
 void phy::send_srs_indication(const slot_command_api::slot_indication& slot,
-                                        const slot_command_api::srs_params& params,
+                                        slot_command_api::srs_params& params,
                                         ::cuphySrsDataOut_t const* out,
                                         ::cuphySrsStatPrms_t const* srsStatPrms,
                                         const std::array<bool,UL_MAX_CELLS_PER_SLOT>& srs_order_cell_timeout_list)
 {
+    // Null output denotes a drained abort, with no ChEst or reports to publish.
+    const bool aborted = out == nullptr;
+    auto release_unsent = nv::make_scope_exit([&] {
+        phy_module().release_srs_indication_buffers(params, slot);
+    });
     float rssi;
     nv::PHYDriverProxy& phyDriver = nv::PHYDriverProxy::getInstance();
     uint32_t start_ue_index = 0;
@@ -5907,7 +5738,7 @@ void phy::send_srs_indication(const slot_command_api::slot_indication& slot,
     {
         int cell_index = params.cell_index_list[i];
         uint16_t cellPrmDynIdx = params.cell_dyn_info[i].cellPrmDynIdx;
-        bool srsOrderTimeout = srs_order_cell_timeout_list[cellPrmDynIdx];
+        bool srsOrderTimeout = aborted || srs_order_cell_timeout_list[cellPrmDynIdx];
 
         for(int srs_ind_index = 0; srs_ind_index <= params.num_srs_ind_indexes[i]; srs_ind_index++)
         {
@@ -5916,19 +5747,33 @@ void phy::send_srs_indication(const slot_command_api::slot_indication& slot,
                         slot.sfn_, slot.slot_, cell_index, srs_ind_index, params.num_srs_pdus_per_srs_ind[i][srs_ind_index]);
             if(params.num_srs_pdus_per_srs_ind[i][srs_ind_index] == 0)
                 break;
+            auto& reserved = params.srs_indications[i][srs_ind_index];
 #ifndef SCF_FAPI_10_04_SRS
+            // 10.02 sends a message-only indication. Return the unused payload
+            // and message first so a full message pool can still service the send.
+            nv::phy_mac_msg_desc ori_msg_desc(std::exchange(reserved, {}));
+            transport.tx_release(ori_msg_desc);
+
             nv::phy_mac_msg_desc tx_msg_desc;
             if (transport.tx_alloc(tx_msg_desc) < 0)
             {
                 return;
             }
+            auto tx_release_guard = nv::make_scope_exit([&] {
+                try
+                {
+                    transport.tx_release(tx_msg_desc);
+                }
+                catch(const std::exception& ex)
+                {
+                    NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "SFN {}.{} cell {}: SRS.IND release failed: {}",
+                               slot.sfn_, slot.slot_, cell_index, ex.what());
+                }
+            });
 
             nv_ipc_msg_t desc = tx_msg_desc;
-            nv_ipc_msg_t ori_desc = params.srs_indications[i][srs_ind_index];
-            nv::phy_mac_msg_desc ori_msg_desc(ori_desc);
-            transport.tx_release(ori_msg_desc);
 #else
-            nv_ipc_msg_t desc = params.srs_indications[i][srs_ind_index];
+            nv_ipc_msg_t desc = reserved;
 #endif
             //function add_scf_fapi_hdr will set data_len = 0, so take a copy
             uint32_t cv_offset = desc.data_len;
@@ -5969,14 +5814,28 @@ void phy::send_srs_indication(const slot_command_api::slot_indication& slot,
 #endif
                     int j = start_ue_index;
                     float rawTA = 0.0f;
-                    rawTA = out->pSrsReports[j].toEstMicroSec;
-                    NVLOGD_FMT(TAG, "{}: UE Idx [{}] Raw TO in microseconds= {}", __FUNCTION__, j, rawTA);
+                    // Timeout / null-report path must not touch cuPHY output — IQ/reports may be
+                    // empty or unset after an unhealthy RU skip (NVBUG 7176433 SIGSEGV).
+                    if(!srsOrderTimeout)
+                    {
+                        if(out->pSrsReports == nullptr)
+                        {
+                            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                                       "{}: SFN {}.{} cell_index {} missing SRS reports, dropping SRS.IND",
+                                       __FUNCTION__, static_cast<unsigned>(slot.sfn_), static_cast<unsigned>(slot.slot_), cell_index);
+                            return;
+                        }
+                        rawTA = out->pSrsReports[j].toEstMicroSec;
+                        NVLOGD_FMT(TAG, "{}: UE Idx [{}] Raw TO in microseconds= {}", __FUNCTION__, j, rawTA);
+                    }
                     scf_fapi_srs_info_t& srsInfo = *(reinterpret_cast<scf_fapi_srs_info_t*>(next));
                     srsInfo.handle = params.ue_info[start_ue_index].handle;
                     srsInfo.rnti = params.ue_info[start_ue_index].rnti;
                     NVLOGD_FMT(TAG, "{}: cell_index {} SFN {}.{} SRS.IND  srsInfo.handle={} srsInfo.rnti={}", __FUNCTION__, cell_index,
                                     static_cast<unsigned>(slot.sfn_), static_cast<unsigned>(slot.slot_), static_cast<unsigned int>(srsInfo.handle), static_cast<unsigned int>(srsInfo.rnti ));
-                    if (!(phyDriver.l1_cv_mem_bank_get_buffer_state(cell_index, params.ue_info[start_ue_index].srsChestBufferIndexL2, &curr_srs_chest_buff_state)))
+                    const int buff_state_ret = aborted ? 0 : phyDriver.l1_cv_mem_bank_get_buffer_state(
+                        cell_index, params.ue_info[start_ue_index].srsChestBufferIndexL2, &curr_srs_chest_buff_state);
+                    if (!aborted && buff_state_ret == 0)
                     {
                         /* Validate the SRS Chest buffer state and return error if the state is not in REQUESTED state during SRS.IND preparation.
                          * SRS Chest buffer state is not in REQUESTED state means the GPU Setup stage has failed. */
@@ -5986,7 +5845,14 @@ void phy::send_srs_indication(const slot_command_api::slot_indication& slot,
                             return;
                         }
                     }
-                    else
+                    else if (buff_state_ret == -ENOENT)
+                    {
+                        // Cell stop released the SRS chest pool while this slot was in flight.
+                        NVLOGW_FMT(TAG, "{}: SFN {}.{} cell_index {} SRS chest pool released (cell stopped), dropping SRS.IND",
+                                   __FUNCTION__, static_cast<unsigned>(slot.sfn_), static_cast<unsigned>(slot.slot_), cell_index);
+                        return;
+                    }
+                    else if (!aborted)
                     {
                         NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: SRS chest buffer state fetching failed", __FUNCTION__);
                         return;
@@ -6255,12 +6121,17 @@ void phy::send_srs_indication(const slot_command_api::slot_indication& slot,
                         }
                     }
 #else
-                    //FAPI 10.02
+                    // FAPI 10.02. A timeout report is empty and must not touch cuPHY output.
                     srsInfo.numSymbols = params.ue_info[start_ue_index].nSyms;
+                    srsInfo.numReportedSymbols = 1; // all symbols are aggregated
+                    next = srsInfo.report;
                     if(srsOrderTimeout)
                     {
                         srsInfo.timing_advance = 0xFFFF; // Invalid TA
                         srsInfo.wideBandSNR = 0xFF; // Invalid SNR
+                        numRBs = 0;
+                        *reinterpret_cast<uint16_t*>(next) = numRBs;
+                        next += sizeof(uint16_t);
                     }
                     else
                     {
@@ -6269,28 +6140,25 @@ void phy::send_srs_indication(const slot_command_api::slot_indication& slot,
                         ul_ind_ta(ta, rawTA, non_prach_ta_offset_usec, phy_cell_params.mu, TA_MAX_NON_PRACH, TA_BASE_OFFSET);
                         srsInfo.timing_advance = ta;
                         srsInfo.wideBandSNR = convertdBToFapi(out->pSrsReports[start_ue_index].widebandSnr); //Note: refet to pucch or pusch, if any conversion to FAPI is needed or not?
-                    }
-                    srsInfo.numReportedSymbols = 1; // all symbols are aggregated
-                    NVLOGD_FMT(TAG, "{}: numSymbols={} fapi_wideBandSNR={} cuphy_WBandSnr={} numReportedSymbols={}", __FUNCTION__,srsInfo.numSymbols,srsInfo.wideBandSNR,out->pSrsReports[start_ue_index].widebandSnr,srsInfo.numReportedSymbols);
-                    uint32_t* pRbSnrBuffOffsets = out->pRbSnrBuffOffsets;
-                    next = srsInfo.report;
-                    if(srsOrderTimeout)
-                    {
-                        out->pSrsChEstToL2[start_ue_index].nPrbGrps = 0; // Reset numRB to '0' because of srs prder kernel timeout
-                    }
-                    for(int numRepSRSSymIndx = 0; numRepSRSSymIndx < srsInfo.numReportedSymbols; numRepSRSSymIndx++)
-                    {
-                        numRBs = out->pSrsChEstToL2[start_ue_index].prbGrpSize * out->pSrsChEstToL2[start_ue_index].nPrbGrps;
-                        NVLOGD_FMT(TAG, "{}: numRepSRSSymIndx ={} numRBs={} prbGrpSize {} nPrbGrps {}", __FUNCTION__,numRepSRSSymIndx,numRBs, out->pSrsChEstToL2[start_ue_index].prbGrpSize, out->pSrsChEstToL2[start_ue_index].nPrbGrps);
-                        *reinterpret_cast<uint16_t *>(next) = numRBs;
-                        next += sizeof(uint16_t);
-
-                        for(int prbIdx = 0; prbIdx < numRBs; prbIdx++)
+                        const uint8_t num_symbols_log = srsInfo.numSymbols;
+                        const uint8_t wideband_snr_log = srsInfo.wideBandSNR;
+                        const uint8_t num_reported_symbols_log = srsInfo.numReportedSymbols;
+                        NVLOGD_FMT(TAG, "{}: numSymbols={} fapi_wideBandSNR={} cuphy_WBandSnr={} numReportedSymbols={}", __FUNCTION__,num_symbols_log,wideband_snr_log,out->pSrsReports[start_ue_index].widebandSnr,num_reported_symbols_log);
+                        uint32_t* pRbSnrBuffOffsets = out->pRbSnrBuffOffsets;
+                        for(int numRepSRSSymIndx = 0; numRepSRSSymIndx < srsInfo.numReportedSymbols; numRepSRSSymIndx++)
                         {
-                            float rbSnrCuphy = out->pRbSnrBuffer[pRbSnrBuffOffsets[start_ue_index] + prbIdx];
-                            *reinterpret_cast<uint8_t *>(next) = convertdBToFapi(rbSnrCuphy);
-                            NVLOGD_FMT(TAG, "{}: prbIdx={} rbSnrCuphy = {} fapiSnr={}", __FUNCTION__,prbIdx,rbSnrCuphy,(*reinterpret_cast<uint8_t *>(next)));
-                            next += sizeof(uint8_t);
+                            numRBs = out->pSrsChEstToL2[start_ue_index].prbGrpSize * out->pSrsChEstToL2[start_ue_index].nPrbGrps;
+                            NVLOGD_FMT(TAG, "{}: numRepSRSSymIndx ={} numRBs={} prbGrpSize {} nPrbGrps {}", __FUNCTION__,numRepSRSSymIndx,numRBs, out->pSrsChEstToL2[start_ue_index].prbGrpSize, out->pSrsChEstToL2[start_ue_index].nPrbGrps);
+                            *reinterpret_cast<uint16_t *>(next) = numRBs;
+                            next += sizeof(uint16_t);
+
+                            for(int prbIdx = 0; prbIdx < numRBs; prbIdx++)
+                            {
+                                float rbSnrCuphy = out->pRbSnrBuffer[pRbSnrBuffOffsets[start_ue_index] + prbIdx];
+                                *reinterpret_cast<uint8_t *>(next) = convertdBToFapi(rbSnrCuphy);
+                                NVLOGD_FMT(TAG, "{}: prbIdx={} rbSnrCuphy = {} fapiSnr={}", __FUNCTION__,prbIdx,rbSnrCuphy,(*reinterpret_cast<uint8_t *>(next)));
+                                next += sizeof(uint8_t);
+                            }
                         }
                     }
 #endif
@@ -6301,22 +6169,58 @@ void phy::send_srs_indication(const slot_command_api::slot_indication& slot,
 #else
                     srs_ind_msg_offset += sizeof(scf_fapi_srs_info_t) + sizeof(scf_fapi_srs_sym_report_t) + (numRBs * sizeof(uint8_t));
 #endif
+                // Always release the chest buffer to READY after SRS.IND (including null/timeout
+                // reports). Leaving it REQUESTED leaks L2 indices (testMAC queue empty) and blocks
+                // later DL BFW_CVI that requires READY ChEst.
                 curr_srs_chest_buff_state = slot_command_api::SRS_CHEST_BUFF_READY;
-                /* Update the SRS Chest buffer state to READY once the SRS_IND is prepared and ready to be sent */
-                if(phyDriver.l1_cv_mem_bank_update_buffer_state (cell_index, params.ue_info[start_ue_index].srsChestBufferIndexL2, curr_srs_chest_buff_state))
+                if(!aborted && phyDriver.l1_cv_mem_bank_update_buffer_state (cell_index, params.ue_info[start_ue_index].srsChestBufferIndexL2, curr_srs_chest_buff_state))
                 {
-                    NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: SRS chest buffer state update failed", __FUNCTION__);
-                    return;
+                    if(srsOrderTimeout)
+                    {
+                        // Pool may already be gone after cell stop; still emit the null IND.
+                        NVLOGW_FMT(TAG, "{}: SFN {}.{} cell_index {} SRS chest READY update failed on timeout IND (continuing)",
+                                   __FUNCTION__, static_cast<unsigned>(slot.sfn_), static_cast<unsigned>(slot.slot_), cell_index);
+                    }
+                    else
+                    {
+                        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: SRS chest buffer state update failed", __FUNCTION__);
+                        return;
+                    }
                 }
                 ++start_ue_index;
                 numSRSPdus++;
             }
             fapi->length += srs_ind_msg_offset;
             desc.msg_len = fapi->length + sizeof(scf_fapi_body_header_t) + sizeof(scf_fapi_header_t);
+#ifdef SCF_FAPI_10_04_SRS
+            // SHM transfers the allocation by buffer index even with a zero-length payload.
+            if(aborted && transport.get_nv_ipc_config()->ipc_transport == NV_IPC_TRANSPORT_SHM)
+                desc.data_len = 0;
+#endif
             // Send the message over the transport
             NVLOGD_FMT(TAG, ">>> cell_index {} SCF_FAPI_SRS_INDICATION: PHY SFN {}.{}", cell_index, static_cast<int>(indication.sfn), static_cast<int>(indication.slot));
             nv::phy_mac_msg_desc msg_desc(desc);
-            transport.tx_send(msg_desc);
+            const auto relinquish = [&] {
+#ifndef SCF_FAPI_10_04_SRS
+                tx_release_guard.release();
+#else
+                reserved = {};
+#endif
+            };
+            try
+            {
+                transport.tx_send(msg_desc);
+            }
+            catch(...)
+            {
+                const auto type = transport.get_nv_ipc_config()->ipc_transport;
+                // DPDK can transfer part of the message on error; UDP frees it even
+                // on a send failure. Only recycle buffers still owned by the sender.
+                if(type == NV_IPC_TRANSPORT_DPDK || type == NV_IPC_TRANSPORT_UDP)
+                    relinquish();
+                throw;
+            }
+            relinquish();
             transport.notify(IPC_NOTIFY_VALUE);
             metrics_.incr_tx_packet_count(SCF_FAPI_SRS_INDICATION);
         }
@@ -6361,8 +6265,10 @@ void phy::send_error_indication_l1(scf_fapi_message_id_e msg_id, scf_fapi_error_
                 auto extension = reinterpret_cast<scf_fapi_error_extension_t*>(&rsp->extension[0]);
                 extension->npdus_all = total_errors;
                 extension->discard_factor_all = error_code;
+                // Plain ERROR.ind (e.g. late message): no per-PDU extension, but
+                // still send it. Returning here would leak the allocated buffer.
                 if (total_errors == 0) {
-                    return;
+                    break;
                 }
                 auto offset = 0u;
                 auto& pdu_info = extension->pdu_info;
@@ -6372,7 +6278,11 @@ void phy::send_error_indication_l1(scf_fapi_message_id_e msg_id, scf_fapi_error_
                         pdu_info[offset].rnti = 0;
                         pdu_info[offset].pdu_index = 0;
                         pdu_info[offset].discard_factor_pdu = SCF_FAPI_SSB_PBCH_L1_LIMIT_EXCEEDED;
-                        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "Error extension SSB PBCH limit exceeded pdu_info[{}].pdu_type={} pdu_info[{}].rnti={} pdu_info[{}].pdu_index={} pdu_info[{}].discard_factor_pdu={} ssb_errors={}", offset, +pdu_info[offset].pdu_type, offset, +pdu_info[offset].rnti, offset, pdu_info[offset].pdu_index, offset, pdu_info[offset].discard_factor_pdu, cell_error->ssb_pbch_errors.errors);
+                        const auto pdu_type = pdu_info[offset].pdu_type;
+                        const auto rnti = pdu_info[offset].rnti;
+                        const auto pdu_index = pdu_info[offset].pdu_index;
+                        const auto discard_factor_pdu = pdu_info[offset].discard_factor_pdu;
+                        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "Error extension SSB PBCH limit exceeded pdu_info[{}].pdu_type={} pdu_info[{}].rnti={} pdu_info[{}].pdu_index={} pdu_info[{}].discard_factor_pdu={} ssb_errors={}", offset, pdu_type, offset, rnti, offset, pdu_index, offset, discard_factor_pdu, cell_error->ssb_pbch_errors.errors);
                         offset++;
                     }
                 }
@@ -6384,7 +6294,11 @@ void phy::send_error_indication_l1(scf_fapi_message_id_e msg_id, scf_fapi_error_
                         pdu_info[offset].rnti = 0;
                         pdu_info[offset].pdu_index = 0;
                         pdu_info[offset].discard_factor_pdu = SCF_FAPI_CSIRS_L1_LIMIT_EXCEEDED;
-                        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "Error extension CSIRS limit exceeded pdu_info[{}].pdu_type={} pdu_info[{}].rnti={} pdu_info[{}].pdu_index={} pdu_info[{}].discard_factor_pdu={}", offset, +pdu_info[offset].pdu_type, offset, +pdu_info[offset].rnti, offset, pdu_info[offset].pdu_index, offset, pdu_info[offset].discard_factor_pdu);
+                        const auto pdu_type = pdu_info[offset].pdu_type;
+                        const auto rnti = pdu_info[offset].rnti;
+                        const auto pdu_index = pdu_info[offset].pdu_index;
+                        const auto discard_factor_pdu = pdu_info[offset].discard_factor_pdu;
+                        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "Error extension CSIRS limit exceeded pdu_info[{}].pdu_type={} pdu_info[{}].rnti={} pdu_info[{}].pdu_index={} pdu_info[{}].discard_factor_pdu={}", offset, pdu_type, offset, rnti, offset, pdu_index, offset, discard_factor_pdu);
                         offset++;
                     }
                 }
@@ -6397,19 +6311,27 @@ void phy::send_error_indication_l1(scf_fapi_message_id_e msg_id, scf_fapi_error_
                         pdu_info[offset].rnti = cell_error->pdcch_errors.pdu_error_contexts[i].rnti;
                         pdu_info[offset].pdu_index = 0;
                         pdu_info[offset].discard_factor_pdu = SCF_FAPI_PDCCH_L1_LIMIT_EXCEEDED;
-                        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "Error extension PDCCH limit exceeded pdu_info[{}].pdu_type={} pdu_info[{}].rnti={} pdu_info[{}].pdu_index={} pdu_info[{}].discard_factor_pdu={}", offset, +pdu_info[offset].pdu_type, offset, +pdu_info[offset].rnti, offset, pdu_info[offset].pdu_index, offset, pdu_info[offset].discard_factor_pdu);
+                        const auto pdu_type = pdu_info[offset].pdu_type;
+                        const auto rnti = pdu_info[offset].rnti;
+                        const auto pdu_index = pdu_info[offset].pdu_index;
+                        const auto discard_factor_pdu = pdu_info[offset].discard_factor_pdu;
+                        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "Error extension PDCCH limit exceeded pdu_info[{}].pdu_type={} pdu_info[{}].rnti={} pdu_info[{}].pdu_index={} pdu_info[{}].discard_factor_pdu={}", offset, pdu_type, offset, rnti, offset, pdu_index, offset, discard_factor_pdu);
                         offset++;
                     }
                 }
 
                 // TODO: Add PDSCH limit error handling
                 if ((error_code & SCF_FAPI_PDSCH_L1_LIMIT_EXCEEDED) == SCF_FAPI_PDSCH_L1_LIMIT_EXCEEDED) {
-                    for (uint8_t i = 0; i < cell_error->pdsch_pdu_error_contexts_info.pdsch_pdu_error_ctxt_num; i++) {
+                    for (uint16_t i = 0; i < cell_error->pdsch_pdu_error_contexts_info.pdsch_pdu_error_ctxt_num; i++) {
                         pdu_info[offset].pdu_type = DL_TTI_PDU_TYPE_PDSCH;
                         pdu_info[offset].rnti = cell_error->pdsch_pdu_error_contexts_info.pdsch_pdu_error_contexts[i].rnti;
                         pdu_info[offset].pdu_index = cell_error->pdsch_pdu_error_contexts_info.pdsch_pdu_error_contexts[i].pduIndex;
                         pdu_info[offset].discard_factor_pdu = SCF_FAPI_PDSCH_L1_LIMIT_EXCEEDED;
-                        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "Error extension PDSCH limit exceeded pdu_info[{}].pdu_type={} pdu_info[{}].rnti={} pdu_info[{}].pdu_index={} pdu_info[{}].discard_factor_pdu={}", offset, +pdu_info[offset].pdu_type, offset, +pdu_info[offset].rnti, offset, pdu_info[offset].pdu_index, offset, pdu_info[offset].discard_factor_pdu);
+                        const auto pdu_type = pdu_info[offset].pdu_type;
+                        const auto rnti = pdu_info[offset].rnti;
+                        const auto pdu_index = pdu_info[offset].pdu_index;
+                        const auto discard_factor_pdu = pdu_info[offset].discard_factor_pdu;
+                        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "Error extension PDSCH limit exceeded pdu_info[{}].pdu_type={} pdu_info[{}].rnti={} pdu_info[{}].pdu_index={} pdu_info[{}].discard_factor_pdu={}", offset, pdu_type, offset, rnti, offset, pdu_index, offset, discard_factor_pdu);
                         offset++;
                     }
                 }
@@ -6424,6 +6346,129 @@ void phy::send_error_indication_l1(scf_fapi_message_id_e msg_id, scf_fapi_error_
     transport.notify(IPC_NOTIFY_VALUE);
     metrics_.incr_tx_packet_count(SCF_FAPI_ERROR_INDICATION);
 }
+
+#ifdef ENABLE_FAPI_STORE_REPLAY
+namespace
+{
+
+/**
+ * Logs each PDU an L1-limit ERROR.indication extension lists, one line per
+ * PDU, in the per-cell ERROR.indication's format, level and channel order
+ * (SSB, CSI-RS, PDCCH, PDSCH). Each line names the PDU's index in the
+ * extension.
+ *
+ * @param[in] extension  The extension written into the message.
+ * @param[in] listed     PDUs it lists.
+ */
+void log_error_extension(const scf_fapi_error_extension_t& extension, const std::size_t listed) noexcept
+{
+    std::size_t ssb_errors = 0;
+    for(std::size_t i = 0; i < listed; ++i)
+    {
+        const uint16_t pdu_type = extension.pdu_info[i].pdu_type;
+        ssb_errors += (pdu_type == DL_TTI_PDU_TYPE_SSB) ? 1U : 0U;
+    }
+    static constexpr std::array<uint16_t, 4> CHANNEL_ORDER{
+        DL_TTI_PDU_TYPE_SSB, DL_TTI_PDU_TYPE_CSI_RS, DL_TTI_PDU_TYPE_PDCCH, DL_TTI_PDU_TYPE_PDSCH};
+    for(const uint16_t channel : CHANNEL_ORDER)
+    {
+        for(std::size_t offset = 0; offset < listed; ++offset)
+        {
+            const auto& info     = extension.pdu_info[offset];
+            const auto  pdu_type = info.pdu_type;
+            if(pdu_type != channel)
+            {
+                continue;
+            }
+            const auto rnti               = info.rnti;
+            const auto pdu_index          = info.pdu_index;
+            const auto discard_factor_pdu = info.discard_factor_pdu;
+            switch(pdu_type)
+            {
+            case DL_TTI_PDU_TYPE_SSB:
+                NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "Error extension SSB PBCH limit exceeded pdu_info[{}].pdu_type={} pdu_info[{}].rnti={} pdu_info[{}].pdu_index={} pdu_info[{}].discard_factor_pdu={} ssb_errors={}", offset, pdu_type, offset, rnti, offset, pdu_index, offset, discard_factor_pdu, ssb_errors);
+                break;
+            case DL_TTI_PDU_TYPE_CSI_RS:
+                NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "Error extension CSIRS limit exceeded pdu_info[{}].pdu_type={} pdu_info[{}].rnti={} pdu_info[{}].pdu_index={} pdu_info[{}].discard_factor_pdu={}", offset, pdu_type, offset, rnti, offset, pdu_index, offset, discard_factor_pdu);
+                break;
+            case DL_TTI_PDU_TYPE_PDCCH:
+                NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "Error extension PDCCH limit exceeded pdu_info[{}].pdu_type={} pdu_info[{}].rnti={} pdu_info[{}].pdu_index={} pdu_info[{}].discard_factor_pdu={}", offset, pdu_type, offset, rnti, offset, pdu_index, offset, discard_factor_pdu);
+                break;
+            default:
+                NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "Error extension PDSCH limit exceeded pdu_info[{}].pdu_type={} pdu_info[{}].rnti={} pdu_info[{}].pdu_index={} pdu_info[{}].discard_factor_pdu={}", offset, pdu_type, offset, rnti, offset, pdu_index, offset, discard_factor_pdu);
+                break;
+            }
+        }
+    }
+}
+
+} // namespace
+
+void phy::send_l1_limit_error_indication(const L1LimitReport& report, const uint16_t sfn, const uint16_t slot) noexcept
+{
+    const int32_t               cell_idx  = get_carrier_id();
+    const scf_fapi_message_id_e msg_id    = report.message_id();
+    const uint8_t               err_code  = report.error_code();
+    nv::phy_mac_transport&      transport = phy_module().transport(cell_idx);
+    nv::phy_mac_msg_desc        msg_desc;
+    if(transport.tx_alloc(msg_desc) < 0)
+    {
+        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "Skip sending ERR.ind for SFN {}.{} cell_id={} msg_id=0x{:02X} err_code=0x{:02X}", sfn, slot, cell_idx, +msg_id, +err_code);
+        NVLOGD_FMT(TAG, "L1-limit ERR.ind not sent: SFN {}.{} cell_id={} dropped={}", sfn, slot, cell_idx, report.dropped());
+        return;
+    }
+    // The buffer is released on every path that does not send it.
+    auto release_guard = nv::make_scope_exit([&transport, &msg_desc] { transport.tx_release(msg_desc); });
+
+    auto* const body = add_scf_fapi_hdr<scf_fapi_error_ind_t>(msg_desc, SCF_FAPI_ERROR_INDICATION, cell_idx, false);
+    auto* const rsp  = aerial::casts::assume_cast<scf_fapi_error_ind_t>(body);
+    rsp->sfn      = sfn;
+    rsp->slot     = slot;
+    rsp->msg_id   = static_cast<uint8_t>(msg_id);
+    rsp->err_code = err_code;
+
+    // DL_TTI and UL_DCI reports carry the extension, right after the fixed
+    // body (at the current msg_len), within the message buffer.
+    std::size_t                              ext_len   = 0;
+    const scf_fapi_error_extension_t*        extension = nullptr;
+    if(report.request() != FapiRequest::UlTti)
+    {
+        const int buf_size = nv_ipc_get_buf_size(transport.get_nv_ipc_config(), NV_IPC_MEMPOOL_CPU_MSG);
+        if(std::cmp_greater(buf_size, msg_desc.msg_len))
+        {
+            auto* const msg_bytes = static_cast<uint8_t*>(msg_desc.msg_buf);
+            auto* const ext_bytes = msg_bytes + msg_desc.msg_len;
+            ext_len = report.write_error_extension(std::span{ext_bytes, msg_bytes + buf_size});
+            if(ext_len > 0)
+            {
+                extension = aerial::casts::assume_cast<const scf_fapi_error_extension_t>(ext_bytes);
+            }
+            body->length += static_cast<uint32_t>(ext_len);
+            msg_desc.msg_len += static_cast<int32_t>(ext_len);
+        }
+    }
+
+    NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "Send Err.ind for SFN {}.{} cell_id={} msg_id=0x{:02X} err_code=0x{:02X}", sfn, slot, cell_idx, +msg_id, +err_code);
+    NVLOGD_FMT(TAG, "L1-limit ERR.ind: SFN {}.{} cell_id={} dropped={} extension_bytes={}", sfn, slot, cell_idx, report.dropped(), ext_len);
+    if(extension != nullptr)
+    {
+        log_error_extension(*extension, (ext_len - sizeof(scf_fapi_error_extension_t)) / sizeof(scf_fapi_error_pdu_info_t));
+    }
+    try
+    {
+        transport.tx_send(msg_desc);
+    }
+    catch(const std::exception& e)
+    {
+        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT, "L1-limit Err.ind send failed for SFN {}.{} cell_id={}: {}",
+                   sfn, slot, cell_idx, e.what());
+        return;
+    }
+    release_guard.release();
+    transport.notify(IPC_NOTIFY_VALUE);
+    metrics_.incr_tx_packet_count(SCF_FAPI_ERROR_INDICATION);
+}
+#endif
 
 inline void phy::send_released_harq_buffer_error_indication(const ReleasedHarqBufferInfo &released_harq_buffer_info, const slot_command_api::pusch_params* params, uint16_t sfn, uint16_t slot) {
     for(int i =0; i< params->cell_grp_info.nCells; i++)
@@ -6618,10 +6663,12 @@ inline void phy::update_phy_stat_configs_l1(nv::PHYDriverProxy& phyDriver) {
     pusch_cell_stat_params.isLi = 0;
 #ifdef SCF_FAPI_10_04
     pusch_cell_stat_params.nCsi2Maps = nCsi2Maps;
+    pusch_cell_stat_params.csi2MapBufferSize = CUPHY_CSI2_SIZE_MAP_BUFFER_SIZE_PER_CELL;
     pusch_cell_stat_params.pCsi2MapBuffer = static_cast<uint16_t*>(csi2MapCpuBuffer.get());
     pusch_cell_stat_params.pCsi2MapPrm = static_cast<cuphyCsi2MapPrm_t*>(csi2MapParamsCpuBuffer.get());
 #else
     pusch_cell_stat_params.nCsi2Maps = 0;
+    pusch_cell_stat_params.csi2MapBufferSize = 0;
     pusch_cell_stat_params.pCsi2MapBuffer = nullptr;
     pusch_cell_stat_params.pCsi2MapPrm = nullptr;
 #endif
@@ -6648,8 +6695,16 @@ inline void phy::update_phy_stat_configs_l1(nv::PHYDriverProxy& phyDriver) {
         phy_driver_info.pusch_aggr_factor = phy_config.vendor_config_.pusch_aggr_factor;
         // Mirror FAPI-parsed fields into cell_phy_info for FrameworkCPlaneService.
         phy_driver_info.dl_freq_abs_a_khz = phy_config.carrier_config_.dl_freq_abs_A;
-        phy_driver_info.prach_seq_length  = phy_config.prach_config_.prach_seq_length;
-        NVLOGC_FMT(TAG, "{}: PHY Cell Id = {}, M-Plane Id= {}", __FUNCTION__, phy_driver_info.phy_stat.phyCellId, phy_driver_info.mplane_id);
+        phy_driver_info.ul_freq_abs_a_khz = phy_config.carrier_config_.ul_freq_abs_A;
+        phy_driver_info.prach_seq_length = phy_config.prach_config_.prach_seq_length;
+        static_assert(cell_tdd_symbol_pattern::kMaxSlots == nv::NV_MAX_TDD_PERIODICITY);
+        copy_parsed_tdd_pattern(phy_driver_info.tdd_pattern, phy_config.tdd_table_);
+        NVLOGC_FMT(
+                TAG,
+                "{}: PHY Cell Id = {}, M-Plane Id= {}",
+                __FUNCTION__,
+                phy_driver_info.phy_stat.phyCellId,
+                phy_driver_info.mplane_id);
     }
 }
 
@@ -6785,17 +6840,30 @@ void phy::copy_csi2_maps_from(uint16_t nCsi2MapsOther, uint16_t* csi2MapBufferOt
     std::copy(csi2MapParamsBufferOther, csi2MapParamsBufferOther + nCsi2Maps, csi2MapParamsCpuBuffer.get());
 }
 
-int phy::update_dbt_pdu_table_ptr(int32_t cell_id, void* dbt_pdu_table_ptr) {
-    if (phy_module().bf_enabled() == false) {
-        return -1;
-    }
-    this->dbt_pdu_table_ptr = dbt_pdu_table_ptr;
-    NVLOGD_FMT(TAG, "{}: [cell_id={}] dbt_pdu_table_ptr={}", __FUNCTION__, cell_id, dbt_pdu_table_ptr);
+tl::expected<void, nv::DbtPduFault> phy::store_dbt_pdu_table(const int32_t cell_id, const std::span<const uint8_t> dbt_pdu)
+{
+    clear_dbt_pdu_table();
+    NVLOGD_FMT(TAG, "{}: [cell_id={}] dbt_pdu len={}", __FUNCTION__, cell_id, dbt_pdu.size());
     auto& phyDriver = nv::PHYDriverProxy::getInstance();
-    if(phyDriver.driver_exist() && dbt_pdu_table_ptr) {
-        return phyDriver.l1_storeDBTPdu(cell_id, dbt_pdu_table_ptr);
+    if (!phyDriver.driver_exist())
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: cell_id={} no PHY driver; DBT PDU not stored", __FUNCTION__, cell_id);
+        return tl::unexpected(nv::DbtPduFault{nv::DbtPduError::NoFronthaul, 0});
     }
-    return -1;
+    auto stored = phyDriver.l1_storeDBTPdu(static_cast<uint16_t>(cell_id), dbt_pdu);
+    if (!stored)
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: cell_id={} DBT PDU not stored: {} (value={})", __FUNCTION__, cell_id,
+                   wise_enum::to_string(stored.error().error), stored.error().value);
+        return stored;
+    }
+    dbt_pdu_table_ = dbt_pdu;
+    return {};
+}
+
+void phy::clear_dbt_pdu_table() noexcept
+{
+    dbt_pdu_table_ = {};
 }
 
 void phy::update_cell_state(fapi_state_t other_state) {
@@ -6880,6 +6948,55 @@ void phy::update_cell_reconfig_params() {
   cell_update_config.prach_config_.start_ro_index = phy_config.prach_config_.start_ro_index;
 }
 
+uint8_t phy::capture_reconfig_dbt(const int32_t cell_id,
+                                  const int32_t data_pool,
+                                  void* const data_buf,
+                                  const int32_t data_len,
+                                  const std::span<const scf_fapi_tl_t* const> dbt_tlvs)
+{
+    if (!phy_module().bf_enabled()) {
+        NVLOGW_FMT(TAG, "{}: Beamforming is not enabled. DBT PDU for cell_id={} is left unchanged",
+            __FUNCTION__, cell_id);
+        return SCF_ERROR_CODE_MSG_OK;
+    }
+
+    if (data_pool == NV_IPC_MEMPOOL_CPU_LARGE && data_buf == nullptr) {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+            "{}: DBT PDU for cell_id={} has a CPU_LARGE pool and a null buffer",
+            __FUNCTION__, cell_id);
+        return SCF_ERROR_CODE_MSG_INVALID_CONFIG;
+    }
+
+    if (data_pool == NV_IPC_MEMPOOL_CPU_LARGE) {
+        const auto stored = store_dbt_pdu_table(
+            cell_id, std::span<const uint8_t>{static_cast<const uint8_t*>(data_buf), static_cast<size_t>(std::max(data_len, 0))});
+        // A reconfiguration never fans out to other cells; keep no view past this message.
+        clear_dbt_pdu_table();
+        if (!stored) {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                "{}: Failed to store DBT PDU for cell_id={} in CONFIGURED state",
+                __FUNCTION__, cell_id);
+            return dbt_store_error_code(stored.error().error);
+        }
+        replace_dbt_payload(cell_reconfig_phy_driver_info,
+                            std::span<const uint8_t>{static_cast<uint8_t*>(data_buf),
+                                                     (data_len > 0) ? static_cast<std::size_t>(data_len) : 0U});
+        return SCF_ERROR_CODE_MSG_OK;
+    }
+
+    if (dbt_tlvs.empty()) {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+            "{}: inline DBT PDU for cell_id={} has no TLV header", __FUNCTION__, cell_id);
+        return SCF_ERROR_CODE_MSG_INVALID_CONFIG;
+    }
+
+    cell_reconfig_phy_driver_info.bfw_dbt_pdu_payloads.clear();
+    for (const auto* dbt_tlv : dbt_tlvs) {
+        append_dbt_payload_from_inline_tlv(cell_reconfig_phy_driver_info, dbt_tlv);
+    }
+    return SCF_ERROR_CODE_MSG_OK;
+}
+
 void phy::update_phy_driver_info_reconfig(nv::PHYDriverProxy& phyDriver, const int32_t cell_id){
     cell_reconfig_phy_driver_info = phy_driver_info;
     cell_reconfig_phy_cell_params = phy_cell_params;
@@ -6937,6 +7054,66 @@ void phy::cell_update_success(nv::PHYDriverProxy& phyDriver, const int32_t cell_
     phy_config.prach_config_.start_ro_index = cell_update_config.prach_config_.start_ro_index;
     phy_driver_info = cell_reconfig_phy_driver_info;
     phy_cell_params.phyCellId = cell_reconfig_phy_cell_params.phyCellId;
+#ifdef ENABLE_FAPI_STORE_REPLAY
+    phy_module().arm_cplane_replace(static_cast<uint16_t>(cell_id));
+#endif
+}
+
+bool phy::fan_out_duplicate_config(nv::PHYDriverProxy& phyDriver, const int32_t source_cell_id)
+{
+    auto& config = phy_module().config_options();
+    if (!config.duplicateConfigAllCells || first_config_req || !phyDriver.driver_exist()) {
+        return true;
+    }
+    // Latch before the copies, matching both previous call sites. A failed copy
+    // is not retried as a fresh CONFIG.
+    first_config_req = true;
+    auto& instances = phy_module().PHY_instances();
+    total_cell_num = phyDriver.get_processing_cell_count();
+    const uint32_t cell_group_num = total_cell_num;
+    NVLOGI_FMT(TAG, "{}: duplicateConfigAllCells copying CONFIG from cell_id={} to {} cells",
+               __func__, source_cell_id, cell_group_num);
+    bool all_installed{true};
+    for (uint32_t i = 0; i < cell_group_num; i++) {
+        if (static_cast<int32_t>(i) == source_cell_id) {
+            continue;
+        }
+        auto& phy = instances[i];
+        auto& instance = reinterpret_cast<scf_5g_fapi::phy&>(phy.get());
+        instance.copy_phy_configs_from(phy_config);
+        instance.copy_csi2_maps_from(nCsi2Maps, csi2MapCpuBuffer.get(), csi2MapParamsCpuBuffer.get());
+        instance.phy_config.cell_config_.phy_cell_id = fake_phy_cell_id[i];
+        instance.phy_config.cell_config_.carrier_idx = static_cast<int32_t>(i);
+        instance.phy_driver_info.pmi_entries = phy_driver_info.pmi_entries;
+        instance.phy_driver_info.bfw_dbt_pdu_payloads = phy_driver_info.bfw_dbt_pdu_payloads;
+        instance.create_cell_configs();
+        instance.copy_precoding_configs_to(static_cast<int32_t>(i));
+        if (phy_module().bf_enabled() && !dbt_pdu_table_.empty()) {
+            const auto stored = instance.store_dbt_pdu_table(instance.phy_config.cell_config_.carrier_idx, dbt_pdu_table_);
+            instance.clear_dbt_pdu_table();
+            if (!stored) {
+                // Same handling as a failed C-plane install: the cell is not marked CONFIGURED.
+                NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                           "{}: DBT PDU not stored for duplicated cell {}: {}", __func__, i,
+                           wise_enum::to_string(stored.error().error));
+                all_installed = false;
+                continue;
+            }
+        }
+        if (l1_install_cplane_cell(phyDriver.get_driver(),
+                                   static_cast<uint16_t>(i),
+                                   config.bf_enabled,
+                                   config.precoding_enabled) != 0) {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                       "{}: l1_install_cplane_cell failed for duplicated cell {}", __func__, i);
+            all_installed = false;
+            continue;
+        }
+        instance.update_cell_state(fapi_state_t::FAPI_STATE_CONFIGURED);
+        phy_module().transport_wrapper().set_cell_configured(i);
+    }
+    clear_dbt_pdu_table();
+    return all_installed;
 }
 
 void phy::handle_cell_config_response(int32_t cell_id, uint8_t response_code) { 
@@ -6982,7 +7159,9 @@ int phy::build_and_send_dl_cplane(
     auto& phyDriver = nv::PHYDriverProxy::getInstance();
     const int send_result = l1_send_dl_cplane_from_stored_msg(
         phyDriver.get_driver(), dl_tti, ul_dci, transaction_id, slot_map_dl);
-    if (send_result != 0) {
+    // A skip during a pending C-plane replace is protocol behavior, not a
+    // send failure; the batch dispatcher already treats it as a non-error.
+    if (send_result != 0 && send_result != nv::CPLANE_SEND_SKIPPED) {
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
                    "{}: failed to send stored DL C-plane, ret={}",
                    __FUNCTION__, send_result);
@@ -7015,7 +7194,9 @@ int phy::build_and_send_ul_cplane(
     auto& phyDriver = nv::PHYDriverProxy::getInstance();
     const int send_result = l1_send_ul_cplane_from_stored_msg(
         phyDriver.get_driver(), ul_tti, transaction_id, slot_map_ul);
-    if (send_result != 0) {
+    // A skip during a pending C-plane replace is protocol behavior, not a
+    // send failure; the batch dispatcher already treats it as a non-error.
+    if (send_result != 0 && send_result != nv::CPLANE_SEND_SKIPPED) {
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
                    "{}: failed to send stored UL C-plane, ret={}",
                    __FUNCTION__, send_result);

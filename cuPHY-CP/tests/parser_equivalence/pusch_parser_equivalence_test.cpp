@@ -53,6 +53,7 @@
 #include "scf_5g_fapi_ul_slot_processor.hpp"
 
 #include "nv_fapi_pdu_utils.hpp"
+#include "slot_command/slot_command_test_layout.hpp"
 
 namespace cuphy_cp::tests
 {
@@ -429,7 +430,7 @@ TEST_F(TestMacPuschEquivalence, LegacyVsNewParserEquivalence)
                     static_cast<uint16_t>(m.cell_id) + k_phy_cell_id_offset);
 
                 // --- Legacy path (oracle) ---
-                slot_command_api::cell_group_command legacy_grp{};
+                slot_command_api::cell_group_command legacy_grp{slot_command_api::make_test_slot_command_layout()};
                 slot_command_api::cell_sub_command   legacy_cell{};
                 legacy_cell.cell = phy_cell_id;
                 run_legacy_pusch(req, m.cell_id, legacy_grp, legacy_cell);

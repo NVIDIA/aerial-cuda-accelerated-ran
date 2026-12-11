@@ -332,8 +332,18 @@ void kernelSelect(uint16_t nUciUes,
 }
 
 
-void computePerUciPrms0(perUciPrms0_t& perUciPrms, PerTbParams& uePrms, cuphyPuschRxUeGrpPrms_t& ueGrpPrms)
+cuphyStatus_t computePerUciPrms0(perUciPrms0_t& perUciPrms, PerTbParams& uePrms, cuphyPuschRxUeGrpPrms_t& ueGrpPrms)
 {
+   // Bound the original counts before narrowing or indexing symbol arrays.
+   const uint32_t symbolCount = uint32_t{ueGrpPrms.nDataSym} +
+       (ueGrpPrms.nDmrsCdmGrpsNoData == 1 ? uint32_t{ueGrpPrms.nDmrsSyms} : 0U);
+   if(symbolCount == 0 || symbolCount > MAX_ND_SUPPORTED ||
+      ueGrpPrms.nDmrsSyms == 0 || ueGrpPrms.nDmrsSyms > N_MAX_DMRS_SYMS ||
+      ueGrpPrms.dataSymLoc[0] >= OFDM_SYMBOLS_PER_SLOT ||
+      ueGrpPrms.dmrsSymLoc[0] >= OFDM_SYMBOLS_PER_SLOT)
+   {
+      return CUPHY_STATUS_INVALID_ARGUMENT;
+   }
 
    // User parameters:
    uint32_t G_harq_rvd  = uePrms.G_harq_rvd;
@@ -345,7 +355,6 @@ void computePerUciPrms0(perUciPrms0_t& perUciPrms, PerTbParams& uePrms, cuphyPus
    uint8_t  nBitsPerRe  = nLayers * nBitsPerQam;
    
    // User group parameters:
-   uint8_t  nDataSym    =  ueGrpPrms.nDataSym;
    uint8_t  nDmrsSyms   =  ueGrpPrms.nDmrsSyms;
    uint8_t* pDataSymLoc =  ueGrpPrms.dataSymLoc;
    uint8_t* pDmrsSymLoc =  ueGrpPrms.dmrsSymLoc;
@@ -353,8 +362,9 @@ void computePerUciPrms0(perUciPrms0_t& perUciPrms, PerTbParams& uePrms, cuphyPus
    uint8_t nDmrsCdmGrpsNoData = ueGrpPrms.nDmrsCdmGrpsNoData;
 
    // Allocation parameters:
-   uint32_t   numUnassignedBitsInSymbols[nDataSym];
-   uint16_t   numUnassignedResInSymbols[nDataSym];
+   // Symbol-indexed scratch includes DMRS symbols when one CDM group is used.
+   uint32_t   numUnassignedBitsInSymbols[MAX_ND_SUPPORTED];
+   uint16_t   numUnassignedResInSymbols[MAX_ND_SUPPORTED];
    reGrid_t* pRvdHarqReGrids    = perUciPrms.rvdHarqReGrids;
    reGrid_t* pHarqReGrids       = perUciPrms.harqReGrids;
    reGrid_t* pCsi1ReGrids       = perUciPrms.csi1ReGrids;
@@ -364,11 +374,7 @@ void computePerUciPrms0(perUciPrms0_t& perUciPrms, PerTbParams& uePrms, cuphyPus
    uint32_t*  pSchRmBuffOffsets  = perUciPrms.schRmBuffOffsets;
 
    // Determine number of symbols containing SCH and/or UCI
-   if(nDmrsCdmGrpsNoData == 1){
-      nSym = nDataSym + nDmrsSyms;
-   }else{
-      nSym = nDataSym;
-   }
+   nSym = static_cast<uint8_t>(symbolCount);
 
    // Determine first symbol in slot containing SCH and/or UCI
    uint8_t startSymInSlot = 0;
@@ -383,7 +389,13 @@ void computePerUciPrms0(perUciPrms0_t& perUciPrms, PerTbParams& uePrms, cuphyPus
    {
       for(int i = 0; i < nDmrsSyms; ++i)
       {
-         uint8_t dmrsSymIdx_within_schAndUciSymbols    = pDmrsSymLoc[i] - startSymInSlot;
+         const uint32_t symbol = pDmrsSymLoc[i];
+         if(symbol >= OFDM_SYMBOLS_PER_SLOT || symbol < startSymInSlot ||
+            symbol - startSymInSlot >= symbolCount)
+         {
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+         }
+         const uint32_t dmrsSymIdx_within_schAndUciSymbols = symbol - startSymInSlot;
          pDmrsFlags[dmrsSymIdx_within_schAndUciSymbols] = true;
       }
    }
@@ -554,10 +566,11 @@ void computePerUciPrms0(perUciPrms0_t& perUciPrms, PerTbParams& uePrms, cuphyPus
    // Wrap:
    perUciPrms.nBitsPerRe   = nBitsPerRe;
    perUciPrms.harqSpx1Flag = harqSpx1Flag;
+   return CUPHY_STATUS_SUCCESS;
 }
 
 
-void  uciOnPuschSegLLRs0::setup( uint16_t                             nUciUes,
+cuphyStatus_t uciOnPuschSegLLRs0::setup( uint16_t                             nUciUes,
                                  uint16_t*                            pUciUeIdxs,
                                  PerTbParams*                         pTbPrmsCpu,
                                  PerTbParams*                         pTbPrmsGpu,
@@ -572,6 +585,10 @@ void  uciOnPuschSegLLRs0::setup( uint16_t                             nUciUes,
                                  cuphyUciOnPuschSegLLRs0LaunchCfg_t*  pLaunchCfg,
                                  cudaStream_t                         strm)
 {
+   if(nUciUes > CUPHY_MAX_N_UCI_ON_PUSCH || nUeGrps > MAX_N_USER_GROUPS_SUPPORTED)
+   {
+      return CUPHY_STATUS_INVALID_ARGUMENT;
+   }
    // pipeline parameters
    pCpuDynDesc->pUePrmsGpu    = pTbPrmsGpu;
    pCpuDynDesc->pUeGrpPrmsGpu = pUeGrpPrmsGpu;
@@ -580,6 +597,7 @@ void  uciOnPuschSegLLRs0::setup( uint16_t                             nUciUes,
    // input buffer addrs
    for(int ueGrpIdx = 0; ueGrpIdx < nUeGrps; ++ueGrpIdx)
    {
+      if(pTensorPrmsEqOutLLRs[ueGrpIdx].desc == nullptr) return CUPHY_STATUS_INVALID_ARGUMENT;
       auto                     tensorDesc       = static_cast<tensor_desc&> (*pTensorPrmsEqOutLLRs[ueGrpIdx].desc);
       const tensor_layout_any& tEqOutLLRsLayout = tensorDesc.layout();
       void*                    tEqOutLLRsAddr   = pTensorPrmsEqOutLLRs[ueGrpIdx].pAddr;
@@ -593,15 +611,19 @@ void  uciOnPuschSegLLRs0::setup( uint16_t                             nUciUes,
    for(int uciIdx = 0; uciIdx < nUciUes; ++uciIdx)
    {
       uint16_t ueIdx = pUciUeIdxs[uciIdx];
+      if(ueIdx >= MAX_N_TBS_PER_CELL_GROUP_SUPPORTED) return CUPHY_STATUS_INVALID_ARGUMENT;
       if(((uciToSeg == SEG_ONLY_EARLY_UCI) && (pTbPrmsCpu[ueIdx].isEarlyHarq)) || (uciToSeg == SEG_ALL_UCI))
       {
          // Indicies:
-         uint16_t ueGrpIdx = pTbPrmsCpu[ueIdx].userGroupIndex;
+         const uint32_t ueGrpIdx = pTbPrmsCpu[ueIdx].userGroupIndex;
+         if(ueGrpIdx >= nUeGrps) return CUPHY_STATUS_INVALID_ARGUMENT;
          pCpuDynDesc->uciToUserMap[nSelectedUciUes].ueIdx    = ueIdx;
          pCpuDynDesc->uciToUserMap[nSelectedUciUes].ueGrpIdx = ueGrpIdx;
 
          // Compute per UCI parameters:
-         computePerUciPrms0(pCpuDynDesc->perUciPrmsArray[nSelectedUciUes], pTbPrmsCpu[ueIdx], pUeGrpPrmsCpu[ueGrpIdx]);
+         const auto status = computePerUciPrms0(
+             pCpuDynDesc->perUciPrmsArray[nSelectedUciUes], pTbPrmsCpu[ueIdx], pUeGrpPrmsCpu[ueGrpIdx]);
+         if(status != CUPHY_STATUS_SUCCESS) return status;
 
          nSelectedUciUes += 1;
       }
@@ -637,6 +659,7 @@ void  uciOnPuschSegLLRs0::setup( uint16_t                             nUciUes,
 
    pLaunchCfg->kernelArgs[0]                       = &m_kernelArgs.pDynDescr;
    pLaunchCfg->kernelNodeParamsDriver.kernelParams = &(pLaunchCfg->kernelArgs[0]);
+   return CUPHY_STATUS_SUCCESS;
 
    // reGrid_t* pHarqRvdReGrid = pCpuDynDesc->perUciPrmsArray[0].rvdHarqReGrids;
    // for(int symIdx = 0; symIdx < 13; ++symIdx)

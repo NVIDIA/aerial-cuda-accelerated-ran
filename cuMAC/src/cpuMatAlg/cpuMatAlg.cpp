@@ -17,6 +17,7 @@
 
  #include <Eigen/Dense>
  #include "cumac.h"
+ #include "common/cumacUtils.h"
 
  // cuMAC namespace
  namespace cumac {
@@ -32,7 +33,8 @@
  }
 
  // column-major matrix access
- void cpuMatAlg::matMultiplication_ab(cuComplex* A, int A_R, int A_C, cuComplex* B, int B_C, cuComplex* Result) 
+ template <bool explicitFma>
+ static void matMultiplication_ab_impl(cuComplex* A, int A_R, int A_C, cuComplex* B, int B_C, cuComplex* Result)
  {
      for (int rowIdx = 0; rowIdx < A_R; rowIdx++) {
          for (int colIdx = 0; colIdx < B_C; colIdx++) {
@@ -41,14 +43,29 @@
              for (int i = 0; i < A_C; i++) {
                  cuComplex temp1 = A[i*A_R + rowIdx];
                  cuComplex temp2 = B[colIdx*A_C + i];
-                 Result[colIdx*A_R + rowIdx].x += temp1.x*temp2.x - temp1.y*temp2.y;
-                 Result[colIdx*A_R + rowIdx].y += temp1.x*temp2.y + temp2.x*temp1.y;
+                 if constexpr (explicitFma) {
+                     Result[colIdx*A_R + rowIdx] = util::addProduct(Result[colIdx*A_R + rowIdx], temp1, temp2);
+                 } else {
+                     Result[colIdx*A_R + rowIdx].x += temp1.x*temp2.x - temp1.y*temp2.y;
+                     Result[colIdx*A_R + rowIdx].y += temp1.x*temp2.y + temp2.x*temp1.y;
+                 }
              }
          }
      }
  }
 
- void cpuMatAlg::matMultiplication_aHb(cuComplex* A, int A_R, int A_C, cuComplex* B, int B_C, cuComplex* Result)
+ void cpuMatAlg::matMultiplication_ab(cuComplex* A, int A_R, int A_C, cuComplex* B, int B_C, cuComplex* Result)
+ {
+    matMultiplication_ab_impl<false>(A, A_R, A_C, B, B_C, Result);
+ }
+
+ void cpuMatAlg::matMultiplication_ab_mmseIrc(cuComplex* A, int A_R, int A_C, cuComplex* B, int B_C, cuComplex* Result)
+ {
+    matMultiplication_ab_impl<true>(A, A_R, A_C, B, B_C, Result);
+ }
+
+ template <bool explicitFma>
+ static void matMultiplication_aHb_impl(cuComplex* A, int A_R, int A_C, cuComplex* B, int B_C, cuComplex* Result)
  {
     for (int rowIdx = 0; rowIdx < A_C; rowIdx++) {
         for (int colIdx = 0; colIdx < B_C; colIdx++) {
@@ -57,11 +74,25 @@
             for (int i = 0; i < A_R; i++) {
                 cuComplex temp1 = A[rowIdx*A_R + i];
                 cuComplex temp2 = B[colIdx*A_R + i];
-                Result[colIdx*A_C + rowIdx].x += temp1.x*temp2.x + temp1.y*temp2.y;
-                Result[colIdx*A_C + rowIdx].y += temp1.x*temp2.y - temp2.x*temp1.y;
+                if constexpr (explicitFma) {
+                    Result[colIdx*A_C + rowIdx] = util::addConjugateLeftProduct(Result[colIdx*A_C + rowIdx], temp1, temp2);
+                } else {
+                    Result[colIdx*A_C + rowIdx].x += temp1.x*temp2.x + temp1.y*temp2.y;
+                    Result[colIdx*A_C + rowIdx].y += temp1.x*temp2.y - temp2.x*temp1.y;
+                }
             }
         }
     }
+ }
+
+ void cpuMatAlg::matMultiplication_aHb(cuComplex* A, int A_R, int A_C, cuComplex* B, int B_C, cuComplex* Result)
+ {
+    matMultiplication_aHb_impl<false>(A, A_R, A_C, B, B_C, Result);
+ }
+
+ void cpuMatAlg::matMultiplication_aHb_mmseIrc(cuComplex* A, int A_R, int A_C, cuComplex* B, int B_C, cuComplex* Result)
+ {
+    matMultiplication_aHb_impl<true>(A, A_R, A_C, B, B_C, Result);
  }
 
  void cpuMatAlg::matMultiplication_aHa(cuComplex* A, int A_R, int A_C, cuComplex* Result)
@@ -97,21 +128,37 @@
     }
  }
 
- void cpuMatAlg::matMultiplication_aaHplusb(cuComplex* A, int A_R, int A_C, cuComplex* Result)
+ template <bool explicitFma>
+ static void matMultiplication_aaHplusb_impl(cuComplex* A, int A_R, int A_C, cuComplex* Result)
  {
     for (int rowIdx = 0; rowIdx < A_R; rowIdx++) {
          for (int colIdx = 0; colIdx < A_R; colIdx++) {
             for (int i = 0; i < A_C; i++) {
                  cuComplex temp1 = A[i*A_R + rowIdx];
                  cuComplex temp2 = A[i*A_R + colIdx];
-                 Result[colIdx*A_R + rowIdx].x += temp1.x*temp2.x + temp1.y*temp2.y;
-                 Result[colIdx*A_R + rowIdx].y += temp2.x*temp1.y - temp1.x*temp2.y;
+                 if constexpr (explicitFma) {
+                     Result[colIdx*A_R + rowIdx] = util::addConjugateRightProduct(Result[colIdx*A_R + rowIdx], temp1, temp2);
+                 } else {
+                     Result[colIdx*A_R + rowIdx].x += temp1.x*temp2.x + temp1.y*temp2.y;
+                     Result[colIdx*A_R + rowIdx].y += temp2.x*temp1.y - temp1.x*temp2.y;
+                 }
              }
          }
     }
  }
 
- void cpuMatAlg::matInverse(cuComplex* A, int A_D, cuComplex* Result)
+ void cpuMatAlg::matMultiplication_aaHplusb(cuComplex* A, int A_R, int A_C, cuComplex* Result)
+ {
+    matMultiplication_aaHplusb_impl<false>(A, A_R, A_C, Result);
+ }
+
+ void cpuMatAlg::matMultiplication_aaHplusb_mmseIrc(cuComplex* A, int A_R, int A_C, cuComplex* Result)
+ {
+    matMultiplication_aaHplusb_impl<true>(A, A_R, A_C, Result);
+ }
+
+ template <bool explicitFma>
+ static void matInverse_impl(cuComplex* A, int A_D, cuComplex* Result)
  {
     for (int col_i = 0; col_i < A_D; col_i++) {
         for (int row_i=0; row_i < A_D; row_i++) {
@@ -135,15 +182,24 @@
 
     for (int col_i = 0; col_i < A_D; col_i++) {
         d_coeff = A[col_i*A_D + col_i];
-        d_multp = 1.0/(d_coeff.x*d_coeff.x + d_coeff.y*d_coeff.y);
+        if constexpr (explicitFma) {
+            d_multp = util::reciprocalNorm(d_coeff);
+        } else {
+            d_multp = 1.0/(d_coeff.x*d_coeff.x + d_coeff.y*d_coeff.y);
+        }
 
         for (int col_j = 0; col_j < A_D; col_j++) {
             c_coeff = A[col_j*A_D + col_i];
             c_inv_coeff = Result[col_j*A_D + col_i];
-            A[col_j*A_D + col_i].x = d_multp * (c_coeff.x*d_coeff.x + c_coeff.y*d_coeff.y);
-            A[col_j*A_D + col_i].y = d_multp * (c_coeff.y*d_coeff.x - c_coeff.x*d_coeff.y);
-            Result[col_j*A_D + col_i].x = d_multp * (c_inv_coeff.x*d_coeff.x + c_inv_coeff.y*d_coeff.y);
-            Result[col_j*A_D + col_i].y = d_multp * (c_inv_coeff.y*d_coeff.x - c_inv_coeff.x*d_coeff.y);
+            if constexpr (explicitFma) {
+                A[col_j*A_D + col_i] = util::normalize(c_coeff, d_coeff, d_multp);
+                Result[col_j*A_D + col_i] = util::normalize(c_inv_coeff, d_coeff, d_multp);
+            } else {
+                A[col_j*A_D + col_i].x = d_multp * (c_coeff.x*d_coeff.x + c_coeff.y*d_coeff.y);
+                A[col_j*A_D + col_i].y = d_multp * (c_coeff.y*d_coeff.x - c_coeff.x*d_coeff.y);
+                Result[col_j*A_D + col_i].x = d_multp * (c_inv_coeff.x*d_coeff.x + c_inv_coeff.y*d_coeff.y);
+                Result[col_j*A_D + col_i].y = d_multp * (c_inv_coeff.y*d_coeff.x - c_inv_coeff.x*d_coeff.y);
+            }
         }
 
         for (int row_i = 0; row_i < A_D; row_i++) {
@@ -157,13 +213,28 @@
                 c_coeff = A[row_i+col_j*A_D];
                 c_inv_coeff = Result[row_i+col_j*A_D];
 
-                A[row_i+col_j*A_D].x = c_coeff.x - (l_coeff.x*p_coeff.x - l_coeff.y*p_coeff.y);
-                A[row_i+col_j*A_D].y = c_coeff.y - (l_coeff.x*p_coeff.y + l_coeff.y*p_coeff.x);
-                Result[row_i+col_j*A_D].x = c_inv_coeff.x - (l_coeff.x*p_inv_coeff.x - l_coeff.y*p_inv_coeff.y);
-                Result[row_i+col_j*A_D].y = c_inv_coeff.y - (l_coeff.x*p_inv_coeff.y + l_coeff.y*p_inv_coeff.x);  
+                if constexpr (explicitFma) {
+                    A[row_i+col_j*A_D] = util::subtractProduct(c_coeff, l_coeff, p_coeff);
+                    Result[row_i+col_j*A_D] = util::subtractProduct(c_inv_coeff, l_coeff, p_inv_coeff);
+                } else {
+                    A[row_i+col_j*A_D].x = c_coeff.x - (l_coeff.x*p_coeff.x - l_coeff.y*p_coeff.y);
+                    A[row_i+col_j*A_D].y = c_coeff.y - (l_coeff.x*p_coeff.y + l_coeff.y*p_coeff.x);
+                    Result[row_i+col_j*A_D].x = c_inv_coeff.x - (l_coeff.x*p_inv_coeff.x - l_coeff.y*p_inv_coeff.y);
+                    Result[row_i+col_j*A_D].y = c_inv_coeff.y - (l_coeff.x*p_inv_coeff.y + l_coeff.y*p_inv_coeff.x);
+                }
             }
         }
     }   
+ }
+
+ void cpuMatAlg::matInverse(cuComplex* A, int A_D, cuComplex* Result)
+ {
+    matInverse_impl<false>(A, A_D, Result);
+ }
+
+ void cpuMatAlg::matInverse_mmseIrc(cuComplex* A, int A_D, cuComplex* Result)
+ {
+    matInverse_impl<true>(A, A_D, Result);
  }
 
  // row-major matrix access

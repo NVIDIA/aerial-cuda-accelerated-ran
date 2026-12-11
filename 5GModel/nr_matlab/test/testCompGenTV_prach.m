@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -199,14 +199,24 @@ parfor n = 1:NallTest
         prachFormat = '0';
     end
     if ismember(caseNum, TcToTest) && (mod(caseNum, subSetMod(2)) == subSetMod(1))
-        rng(caseNum);
+        rng(caseNum, 'threefry');
         SysPar = initSysPar(testAlloc);
         SysPar.SimCtrl.relNum = relNum;        
         SysPar.SimCtrl.N_frame = 1;
         SysPar.SimCtrl.N_slot_run = 0;
+        if ~strcmp(prachFormat, '1')
+            SysPar.prach{1}.allSubframes = 1;
+            if CFG{idxSet, 3} == 1 % mu = 1
+                SysPar.SimCtrl.N_slot_run = 2;
+            else
+                SysPar.SimCtrl.N_slot_run = 1;
+            end
+        end
         if genTV
             nTV = nTV + 1;
             SysPar.SimCtrl.genTV.enable = 1;
+            SysPar.SimCtrl.genTV.enableUE = 1;
+            SysPar.SimCtrl.genTV.genYamlCfg = 0;
             SysPar.SimCtrl.genTV.TVname = sprintf('TVnr_%04d', caseNum);
             if ismember(caseNum, disabled_TC)
                 SysPar.SimCtrl.genTV.TVname = sprintf('disabled_TVnr_%04d', caseNum);
@@ -215,12 +225,8 @@ parfor n = 1:NallTest
                 SysPar.SimCtrl.genTV.slotIdx = [0:19];
             elseif CFG{idxSet, 3} == 1 % mu = 1
                 SysPar.SimCtrl.genTV.slotIdx = [0:1];
-                SysPar.prach{1}.allSubframes = 1;
-                SysPar.SimCtrl.N_slot_run = 2;
             else
                 SysPar.SimCtrl.genTV.slotIdx = [0];
-                SysPar.prach{1}.allSubframes = 1;
-                SysPar.SimCtrl.N_slot_run = 1;
             end
 %             SysPar.SimCtrl.genTV.forceSlotIdxFlag = 1;
 %             SysPar.SimCtrl.N_slot_run = 2;
@@ -376,12 +382,6 @@ parfor n = 1:NallTest
         % update Nre_max which is used to calculate beta value in BFP
         SysPar.SimCtrl.oranComp.Nre_max = SysPar.carrier.N_grid_size_mu*12;
         
-        % save SysPar into Cfg_<TC#>.yaml config file
-        if SysPar.SimCtrl.genTV.genYamlCfg
-            fileName = sprintf('Cfg_%04d.yaml', caseNum);
-            WriteYaml(fileName, SysPar);
-        end
-        
         if SysPar.SimCtrl.genTV.enable && SysPar.SimCtrl.genTV.launchPattern
             if ~ismember(caseNum, disabled_TC)
                 LPFileName = 'launch_pattern_nrSim';
@@ -390,6 +390,15 @@ parfor n = 1:NallTest
             end
             slotIdx =  SysPar.SimCtrl.genTV.slotIdx;
             genSingleSlotLPFile(LPFileName, caseNum, slotIdx);
+        end
+
+        % save final SysPar passed to nrSimulator into Cfg_<TC#>.yaml
+        if SysPar.SimCtrl.genTV.genYamlCfg
+            fileName = sprintf('Cfg_%04d.yaml', caseNum);
+            tvDirName = 'GPU_test_input';
+            [status,msg] = mkdir(tvDirName);
+            fileName = [tvDirName filesep fileName];
+            WriteYaml(fileName, SysPar);
         end
         
         [SysPar, UE, gNB] = nrSimulator(SysPar);        

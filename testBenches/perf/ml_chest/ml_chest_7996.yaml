@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ChEst-3: mixed one/two-layer UE groups in the widest plan.
+# rbStart [0,129]; PRBs [129,144]; layers [1,2].
+# DMRS ports: [2] FDM; [0,1] CDM.
+# Expected [P0,P1,P2,P3] [0,0,0,3], total B=3 per cell.
+# PUSCH-only F14 TDD traffic: one cell, four RX antennas, two DMRS symbols.
+
+config:
+  usecase: F14
+  testbench_folder: /opt/nvidia/cuBB/build.aarch64/testBenches
+  testvectors_folder: /opt/nvidia/cuBB/testVectors
+  vector_files:
+    # The standard runner requires both channel catalogs; no_pdsch disables DL.
+    PDSCH:
+    - TVnr_DLMIX_7567_PDSCH_gNB_CUPHY_s0p5.h5
+    PUSCH:
+    - TVnr_7996_PUSCH_gNB_CUPHY_s0p1.h5
+  tdd_pattern: dddsuudddd
+  tdd_priorities:
+    PUSCH: 3
+    PUSCH2: 3
+    GPU_CMN: 0
+  tdd_slot_config:
+    dddsuudddd:
+      PDSCH: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      PDCCH: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      CSIRS: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      PBCH: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      MAC: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  # RTX PRO 4500 defaults; perf_func_ml_chest.sh overrides these for the selected GPU.
+  target: [82]
+  freq: 1610
+  start: 1
+  cap: 1
+  iterations: 1
+  slots: 10
+  delay: 10000
+  graph: false                   # Override with --graph for CUDA graphs.
+  no_pdsch: true
+  groups_pusch: true
+  ldpc_parallel: true
+  pusch_subslot_proc: "00"
+  device_max_connections: 16
+  enable_ref_check: true

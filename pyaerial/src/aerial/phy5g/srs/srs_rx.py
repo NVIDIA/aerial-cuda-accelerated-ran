@@ -41,6 +41,8 @@ class SrsRx(SrsRxPipeline[SrsRxConfig, SrsReport, Array]):
                  *,
                  num_rx_ant: List[int],
                  chest_algo_idx: int = 0,
+                 chest_normalization_algo: int = 0,
+                 chest_constant_scaler: float = 1.0,
                  enable_delay_offset_correction: int = 1,
                  chest_params: dict = None,
                  num_max_srs_ues: int = 192,
@@ -54,6 +56,17 @@ class SrsRx(SrsRxPipeline[SrsRxConfig, SrsReport, Array]):
                 - 0: MMSE
                 - 1: RKHS
 
+            chest_normalization_algo (int): Normalization of the channel estimates reported
+                to L2. Default: 0 (constant scaling).
+
+                - 0: constant scaling by `chest_constant_scaler`
+                - 1: peak value normalization, scaled so that the peak magnitude is 32768
+
+            chest_constant_scaler (float): Constant scaling factor applied to the channel
+                estimates reported to L2 when `chest_normalization_algo` is 0. Default: 1.0.
+                Ignored by cuPHY builds with ``ASIM_CUPHY_SRS_OUTPUT_FP32`` enabled (as in the
+                pyAerial build presets), which always use 1.0.
+
             enable_delay_offset_correction (int): Enable/disable delay offset correction.
                 Default: 1 (enabled).
 
@@ -65,6 +78,11 @@ class SrsRx(SrsRxPipeline[SrsRxConfig, SrsReport, Array]):
                 created. Use ``with stream:`` to scope work; call ``stream.synchronize()``
                 explicitly when sync is needed.
         """
+        if chest_normalization_algo not in (0, 1):
+            raise ValueError(
+                f"Invalid value {chest_normalization_algo} given for chest_normalization_algo!"
+            )
+
         self._cuda_stream = CudaStream() if cuda_stream is None else cuda_stream
 
         num_cells = len(num_rx_ant)
@@ -76,6 +94,8 @@ class SrsRx(SrsRxPipeline[SrsRxConfig, SrsReport, Array]):
         self.srs_rx = pycuphy.SrsRx(num_cells,
                                     num_rx_ant,
                                     chest_algo_idx,
+                                    chest_normalization_algo,
+                                    chest_constant_scaler,
                                     enable_delay_offset_correction,
                                     chest_params,
                                     num_max_srs_ues,

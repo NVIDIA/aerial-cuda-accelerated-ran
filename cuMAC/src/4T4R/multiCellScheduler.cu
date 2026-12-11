@@ -16,6 +16,7 @@
  */
 
 #include "cumac.h"
+#include "common/cumacUtils.h"
 #include "common/schedulerTimeMeasure.h"
 
 // cuMAC namespace
@@ -242,7 +243,8 @@ inline __device__ void findUeMaxBand ( int totNumAssocUeFound, int nBand, uint16
 	  if ( (tid + niter) < nBand ) {
 	    int testband = tempBand[ (tid+niter)+nBand*iue ];
 	    float testmetric = unsorted_pfMetricArr[testband+nBand*iue];
-	    if ( testmetric > maxmetric ) {
+	    // Match the CPU priority order when two PRGs have the same metric.
+	    if ( testmetric > maxmetric || (testmetric == maxmetric && testband < bandmax) ) {
 	      bandmax = testband;
 	      maxmetric = testmetric;
 	    }
@@ -348,16 +350,17 @@ inline __device__ void prefixMin ( int iue, float *unsorted_pfMetricArr2, int nB
   // While we haven't yet done log2(length_ steps 
   while ( length >  .5 ) { /// Todo:  need to think - but this can probably be replaced with > 1)
     
-    // So long a sthe result is in the valid range
-    if ( position+direction < nBand && position + direction >= 0 ) {
-      
-      // find the min for the current two elements
-      unsorted_pfMetricArr2[ (position+direction)+nBand*iue] = min (
-								    unsorted_pfMetricArr2[ (position+direction)+nBand*iue],
-								    unsorted_pfMetricArr2[ (position)+nBand*iue]
-								    );      
+    const bool inRange = position + direction < nBand && position + direction >= 0;
+    float prefix = 0.0f;
+    if (inRange) {
+      prefix = min(unsorted_pfMetricArr2[(position + direction) + nBand*iue],
+                   unsorted_pfMetricArr2[position + nBand*iue]);
+    }
+    // Complete this step's reads before any thread overwrites a shared input.
+    __syncthreads();
+    if (inRange) {
+      unsorted_pfMetricArr2[(position + direction) + nBand*iue] = prefix;
       direction *= 2;
-      
     }
     
     length *= .5;
@@ -790,8 +793,7 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
                 for (int j = 0; j<pDynDescr->nBsAnt; j++) {
                     cuComplex tmp1 = pDynDescr->estH_fr[hInterfMatStart + rowIdx[threadIdx.x] + j*pDynDescr->nUeAnt];
                     cuComplex tmp2 = pDynDescr->estH_fr[hInterfMatStart + colIdx[threadIdx.x] + j*pDynDescr->nUeAnt];
-                    CMat[CMatIdx[threadIdx.x]].x += tmp1.x*tmp2.x + tmp1.y*tmp2.y;
-                    CMat[CMatIdx[threadIdx.x]].y += tmp2.x*tmp1.y - tmp1.x*tmp2.y;
+                    CMat[CMatIdx[threadIdx.x]] = util::addConjugateRightProduct(CMat[CMatIdx[threadIdx.x]], tmp1, tmp2);
                 }
             }
             if (colIdx[threadIdx.x] == rowIdx[threadIdx.x]) {
@@ -811,14 +813,12 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
             if (uIdx >= 0 && eIdx < nUeAntSqrd) {
                 if (rowIdx[threadIdx.x] == col_i) {
                     d_coeff = CMat[CMatIdxTemp[threadIdx.x]+col_i*pDynDescr->nUeAnt+col_i];
-                    d_multp = 1.0/(d_coeff.x*d_coeff.x + d_coeff.y*d_coeff.y);
+                    d_multp = util::reciprocalNorm(d_coeff);
                     c_coeff = CMat[CMatIdx[threadIdx.x]];
                     c_inv_coeff = CInvMat[CMatIdx[threadIdx.x]];
 
-                    CMat[CMatIdx[threadIdx.x]].x = d_multp * (c_coeff.x*d_coeff.x + c_coeff.y*d_coeff.y);
-                    CMat[CMatIdx[threadIdx.x]].y = d_multp * (c_coeff.y*d_coeff.x - c_coeff.x*d_coeff.y);
-                    CInvMat[CMatIdx[threadIdx.x]].x = d_multp * (c_inv_coeff.x*d_coeff.x + c_inv_coeff.y*d_coeff.y);
-                    CInvMat[CMatIdx[threadIdx.x]].y = d_multp * (c_inv_coeff.y*d_coeff.x - c_inv_coeff.x*d_coeff.y);
+                    CMat[CMatIdx[threadIdx.x]] = util::normalize(c_coeff, d_coeff, d_multp);
+                    CInvMat[CMatIdx[threadIdx.x]] = util::normalize(c_inv_coeff, d_coeff, d_multp);
                 } else {
                     l_coeff = CMat[CMatIdxTemp[threadIdx.x]+rowIdx[threadIdx.x]+col_i*pDynDescr->nUeAnt];
                 }
@@ -832,10 +832,8 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
                     c_coeff = CMat[CMatIdx[threadIdx.x]];
                     c_inv_coeff = CInvMat[CMatIdx[threadIdx.x]];
 
-                    CMat[CMatIdx[threadIdx.x]].x = c_coeff.x - (l_coeff.x*p_coeff.x - l_coeff.y*p_coeff.y);
-                    CMat[CMatIdx[threadIdx.x]].y = c_coeff.y - (l_coeff.x*p_coeff.y + l_coeff.y*p_coeff.x);
-                    CInvMat[CMatIdx[threadIdx.x]].x = c_inv_coeff.x - (l_coeff.x*p_inv_coeff.x - l_coeff.y*p_inv_coeff.y);
-                    CInvMat[CMatIdx[threadIdx.x]].y = c_inv_coeff.y - (l_coeff.x*p_inv_coeff.y + l_coeff.y*p_inv_coeff.x);  
+                    CMat[CMatIdx[threadIdx.x]] = util::subtractProduct(c_coeff, l_coeff, p_coeff);
+                    CInvMat[CMatIdx[threadIdx.x]] = util::subtractProduct(c_inv_coeff, l_coeff, p_inv_coeff);
                 }
             }
             __syncthreads();
@@ -858,8 +856,7 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
             for (int j = 0; j<pDynDescr->nUeAnt; j++) {
                 cuComplex tmp1 = pDynDescr->estH_fr[hMatStart+rowIdx2[threadIdx.x]*pDynDescr->nUeAnt+j];
                 cuComplex tmp2 = CInvMat[CMatIdxTemp[threadIdx.x]+colIdx2[threadIdx.x]*pDynDescr->nUeAnt+j];
-                CMat[CMatIdx2[threadIdx.x]].x += tmp1.x*tmp2.x + tmp1.y*tmp2.y;
-                CMat[CMatIdx2[threadIdx.x]].y += tmp1.x*tmp2.y - tmp2.x*tmp1.y;
+                CMat[CMatIdx2[threadIdx.x]] = util::addConjugateLeftProduct(CMat[CMatIdx2[threadIdx.x]], tmp1, tmp2);
             }
         }
         __syncthreads();
@@ -878,8 +875,7 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
             for (int j = 0; j<pDynDescr->nUeAnt; j++) {
                 cuComplex tmp1 = CMat[CMatIdxTemp2[threadIdx.x]+j*pDynDescr->nBsAnt+rowIdx2[threadIdx.x]];
                 cuComplex tmp2 = pDynDescr->estH_fr[hMatStart+colIdx2[threadIdx.x]*pDynDescr->nUeAnt+j];
-                CInvMat[CMatIdx3[threadIdx.x]].x += tmp1.x*tmp2.x - tmp1.y*tmp2.y;
-                CInvMat[CMatIdx3[threadIdx.x]].y += tmp1.x*tmp2.y + tmp2.x*tmp1.y;
+                CInvMat[CMatIdx3[threadIdx.x]] = util::addProduct(CInvMat[CMatIdx3[threadIdx.x]], tmp1, tmp2);
             }
 
             if (colIdx2[threadIdx.x] == rowIdx2[threadIdx.x]) {
@@ -905,14 +901,12 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
             if (uIdx >= 0) {
                 if (rowIdx2[threadIdx.x] == col_i) {
                     d_coeff = CInvMat[CMatIdxTemp3[threadIdx.x]+col_i*pDynDescr->nBsAnt+col_i];
-                    d_multp = 1.0/(d_coeff.x*d_coeff.x + d_coeff.y*d_coeff.y);
+                    d_multp = util::reciprocalNorm(d_coeff);
                     c_coeff = CInvMat[CMatIdx3[threadIdx.x]];
                     c_inv_coeff = DInvMat[CMatIdx3[threadIdx.x]];
 
-                    CInvMat[CMatIdx3[threadIdx.x]].x = d_multp * (c_coeff.x*d_coeff.x + c_coeff.y*d_coeff.y);
-                    CInvMat[CMatIdx3[threadIdx.x]].y = d_multp * (c_coeff.y*d_coeff.x - c_coeff.x*d_coeff.y);
-                    DInvMat[CMatIdx3[threadIdx.x]].x = d_multp * (c_inv_coeff.x*d_coeff.x + c_inv_coeff.y*d_coeff.y);
-                    DInvMat[CMatIdx3[threadIdx.x]].y = d_multp * (c_inv_coeff.y*d_coeff.x - c_inv_coeff.x*d_coeff.y);
+                    CInvMat[CMatIdx3[threadIdx.x]] = util::normalize(c_coeff, d_coeff, d_multp);
+                    DInvMat[CMatIdx3[threadIdx.x]] = util::normalize(c_inv_coeff, d_coeff, d_multp);
                 } else {
                     l_coeff = CInvMat[CMatIdxTemp3[threadIdx.x]+rowIdx2[threadIdx.x]+col_i*pDynDescr->nBsAnt];
                 }
@@ -926,10 +920,8 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
                     c_coeff = CInvMat[CMatIdx3[threadIdx.x]];
                     c_inv_coeff = DInvMat[CMatIdx3[threadIdx.x]];
 
-                    CInvMat[CMatIdx3[threadIdx.x]].x = c_coeff.x - (l_coeff.x*p_coeff.x - l_coeff.y*p_coeff.y);
-                    CInvMat[CMatIdx3[threadIdx.x]].y = c_coeff.y - (l_coeff.x*p_coeff.y + l_coeff.y*p_coeff.x);
-                    DInvMat[CMatIdx3[threadIdx.x]].x = c_inv_coeff.x - (l_coeff.x*p_inv_coeff.x - l_coeff.y*p_inv_coeff.y);
-                    DInvMat[CMatIdx3[threadIdx.x]].y = c_inv_coeff.y - (l_coeff.x*p_inv_coeff.y + l_coeff.y*p_inv_coeff.x);  
+                    CInvMat[CMatIdx3[threadIdx.x]] = util::subtractProduct(c_coeff, l_coeff, p_coeff);
+                    DInvMat[CMatIdx3[threadIdx.x]] = util::subtractProduct(c_inv_coeff, l_coeff, p_inv_coeff);
                 }
             }
             __syncthreads(); 
@@ -945,13 +937,18 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
         if (uIdx >= 0 && eIdx < pDynDescr->nUeAnt) {
             float sinrTemp = 1.0/DInvMat[CMatIdxTemp3[threadIdx.x]+eIdx*pDynDescr->nBsAnt+eIdx].x;
             pDynDescr->postEqSinr[pDynDescr->setSchdUePerCellTTI[uIdx]*pDynDescr->nPrbGrp*pDynDescr->nUeAnt + rbgIdx*pDynDescr->nUeAnt + eIdx] = sinrTemp - 1.0;
-            sinrTemp = pDynDescr->W*static_cast<float>(log2(static_cast<double>(sinrTemp)));
-            atomicAdd(&pfMetric[realAssocUeIdxInBlk], sinrTemp);
+            // The inverse is complete; reuse CMat for per-layer spectral efficiencies.
+            CMat[CMatIdxTemp[threadIdx.x] + eIdx].x = static_cast<float>(log2(static_cast<double>(sinrTemp)));
         }
         __syncthreads(); 
 
         if (uIdx >= 0 && eIdx == 0) {
-            pfMetric[realAssocUeIdxInBlk] = pow(pfMetric[realAssocUeIdxInBlk], pDynDescr->betaCoeff)/pDynDescr->avgRates[uIdx];
+            // Match the reference's layer order instead of an atomic floating-point sum.
+            float dataRate = 0.0f;
+            for (int layer = 0; layer < pDynDescr->nUeAnt; ++layer) {
+                dataRate = util::multiplyAdd(pDynDescr->W, CMat[CMatIdxTemp[threadIdx.x] + layer].x, dataRate);
+            }
+            pfMetric[realAssocUeIdxInBlk] = pow(dataRate, pDynDescr->betaCoeff)/pDynDescr->avgRates[uIdx];
             ueIdxArr[realAssocUeIdxInBlk] = uIdx;
         }
         if (cnt){
@@ -980,6 +977,8 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
         pDynDescr->allocSol[rbgIdx*pDynDescr->totNumCell + cIdx] = maxi;
         // printf("cIdx = %d, pDynDescr->allocSol = %d, maxv = %f\n", cIdx, pDynDescr->allocSol[rbgIdx*pDynDescr->totNumCell + cIdx], maxv);
     }
+    // Finish reading the winner before the next PRG resets shared metrics.
+    __syncthreads();
   }
 }
 
@@ -1373,8 +1372,7 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
                 for (int j = 0; j<pDynDescr->nBsAnt; j++) {
                     cuComplex tmp1 = pDynDescr->estH_fr[hInterfMatStart + rowIdx[threadIdx.x] + j*pDynDescr->nUeAnt];
                     cuComplex tmp2 = pDynDescr->estH_fr[hInterfMatStart + colIdx[threadIdx.x] + j*pDynDescr->nUeAnt];
-                    CMat[CMatIdx[threadIdx.x]].x += tmp1.x*tmp2.x + tmp1.y*tmp2.y;
-                    CMat[CMatIdx[threadIdx.x]].y += tmp2.x*tmp1.y - tmp1.x*tmp2.y;
+                    CMat[CMatIdx[threadIdx.x]] = util::addConjugateRightProduct(CMat[CMatIdx[threadIdx.x]], tmp1, tmp2);
                 }
             }
             if (colIdx[threadIdx.x] == rowIdx[threadIdx.x]) {
@@ -1394,14 +1392,12 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
             if (uIdx >= 0 && eIdx < nUeAntSqrd) {
                 if (rowIdx[threadIdx.x] == col_i) {
                     d_coeff = CMat[CMatIdxTemp[threadIdx.x]+col_i*pDynDescr->nUeAnt+col_i];
-                    d_multp = 1.0/(d_coeff.x*d_coeff.x + d_coeff.y*d_coeff.y);
+                    d_multp = util::reciprocalNorm(d_coeff);
                     c_coeff = CMat[CMatIdx[threadIdx.x]];
                     c_inv_coeff = CInvMat[CMatIdx[threadIdx.x]];
 
-                    CMat[CMatIdx[threadIdx.x]].x = d_multp * (c_coeff.x*d_coeff.x + c_coeff.y*d_coeff.y);
-                    CMat[CMatIdx[threadIdx.x]].y = d_multp * (c_coeff.y*d_coeff.x - c_coeff.x*d_coeff.y);
-                    CInvMat[CMatIdx[threadIdx.x]].x = d_multp * (c_inv_coeff.x*d_coeff.x + c_inv_coeff.y*d_coeff.y);
-                    CInvMat[CMatIdx[threadIdx.x]].y = d_multp * (c_inv_coeff.y*d_coeff.x - c_inv_coeff.x*d_coeff.y);
+                    CMat[CMatIdx[threadIdx.x]] = util::normalize(c_coeff, d_coeff, d_multp);
+                    CInvMat[CMatIdx[threadIdx.x]] = util::normalize(c_inv_coeff, d_coeff, d_multp);
                 } else {
                     l_coeff = CMat[CMatIdxTemp[threadIdx.x]+rowIdx[threadIdx.x]+col_i*pDynDescr->nUeAnt];
                 }
@@ -1415,10 +1411,8 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
                     c_coeff = CMat[CMatIdx[threadIdx.x]];
                     c_inv_coeff = CInvMat[CMatIdx[threadIdx.x]];
 
-                    CMat[CMatIdx[threadIdx.x]].x = c_coeff.x - (l_coeff.x*p_coeff.x - l_coeff.y*p_coeff.y);
-                    CMat[CMatIdx[threadIdx.x]].y = c_coeff.y - (l_coeff.x*p_coeff.y + l_coeff.y*p_coeff.x);
-                    CInvMat[CMatIdx[threadIdx.x]].x = c_inv_coeff.x - (l_coeff.x*p_inv_coeff.x - l_coeff.y*p_inv_coeff.y);
-                    CInvMat[CMatIdx[threadIdx.x]].y = c_inv_coeff.y - (l_coeff.x*p_inv_coeff.y + l_coeff.y*p_inv_coeff.x);  
+                    CMat[CMatIdx[threadIdx.x]] = util::subtractProduct(c_coeff, l_coeff, p_coeff);
+                    CInvMat[CMatIdx[threadIdx.x]] = util::subtractProduct(c_inv_coeff, l_coeff, p_inv_coeff);
                 }
             }
             __syncthreads();
@@ -1434,8 +1428,7 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
             for (int j = 0; j<pDynDescr->nUeAnt; j++) {
                 cuComplex tmp1 = pDynDescr->estH_fr[hMatStart+rowIdx2[threadIdx.x]*pDynDescr->nUeAnt+j];
                 cuComplex tmp2 = CInvMat[CMatIdxTemp[threadIdx.x]+colIdx2[threadIdx.x]*pDynDescr->nUeAnt+j];
-                CMat[CMatIdx2[threadIdx.x]].x += tmp1.x*tmp2.x + tmp1.y*tmp2.y;
-                CMat[CMatIdx2[threadIdx.x]].y += tmp1.x*tmp2.y - tmp2.x*tmp1.y;
+                CMat[CMatIdx2[threadIdx.x]] = util::addConjugateLeftProduct(CMat[CMatIdx2[threadIdx.x]], tmp1, tmp2);
             }
         }
         __syncthreads();
@@ -1448,8 +1441,7 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
             for (int j = 0; j<pDynDescr->nUeAnt; j++) {
                 cuComplex tmp1 = CMat[CMatIdxTemp2[threadIdx.x]+j*pDynDescr->nBsAnt+rowIdx2[threadIdx.x]];
                 cuComplex tmp2 = pDynDescr->estH_fr[hMatStart+colIdx2[threadIdx.x]*pDynDescr->nUeAnt+j];
-                CInvMat[CMatIdx3[threadIdx.x]].x += tmp1.x*tmp2.x - tmp1.y*tmp2.y;
-                CInvMat[CMatIdx3[threadIdx.x]].y += tmp1.x*tmp2.y + tmp2.x*tmp1.y;
+                CInvMat[CMatIdx3[threadIdx.x]] = util::addProduct(CInvMat[CMatIdx3[threadIdx.x]], tmp1, tmp2);
             }
 
             if (colIdx2[threadIdx.x] == rowIdx2[threadIdx.x]) {
@@ -1469,14 +1461,12 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
             if (uIdx >= 0) {
                 if (rowIdx2[threadIdx.x] == col_i) {
                     d_coeff = CInvMat[CMatIdxTemp3[threadIdx.x]+col_i*pDynDescr->nBsAnt+col_i];
-                    d_multp = 1.0/(d_coeff.x*d_coeff.x + d_coeff.y*d_coeff.y);
+                    d_multp = util::reciprocalNorm(d_coeff);
                     c_coeff = CInvMat[CMatIdx3[threadIdx.x]];
                     c_inv_coeff = DInvMat[CMatIdx3[threadIdx.x]];
 
-                    CInvMat[CMatIdx3[threadIdx.x]].x = d_multp * (c_coeff.x*d_coeff.x + c_coeff.y*d_coeff.y);
-                    CInvMat[CMatIdx3[threadIdx.x]].y = d_multp * (c_coeff.y*d_coeff.x - c_coeff.x*d_coeff.y);
-                    DInvMat[CMatIdx3[threadIdx.x]].x = d_multp * (c_inv_coeff.x*d_coeff.x + c_inv_coeff.y*d_coeff.y);
-                    DInvMat[CMatIdx3[threadIdx.x]].y = d_multp * (c_inv_coeff.y*d_coeff.x - c_inv_coeff.x*d_coeff.y);
+                    CInvMat[CMatIdx3[threadIdx.x]] = util::normalize(c_coeff, d_coeff, d_multp);
+                    DInvMat[CMatIdx3[threadIdx.x]] = util::normalize(c_inv_coeff, d_coeff, d_multp);
                 } else {
                     l_coeff = CInvMat[CMatIdxTemp3[threadIdx.x]+rowIdx2[threadIdx.x]+col_i*pDynDescr->nBsAnt];
                 }
@@ -1490,10 +1480,8 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
                     c_coeff = CInvMat[CMatIdx3[threadIdx.x]];
                     c_inv_coeff = DInvMat[CMatIdx3[threadIdx.x]];
 
-                    CInvMat[CMatIdx3[threadIdx.x]].x = c_coeff.x - (l_coeff.x*p_coeff.x - l_coeff.y*p_coeff.y);
-                    CInvMat[CMatIdx3[threadIdx.x]].y = c_coeff.y - (l_coeff.x*p_coeff.y + l_coeff.y*p_coeff.x);
-                    DInvMat[CMatIdx3[threadIdx.x]].x = c_inv_coeff.x - (l_coeff.x*p_inv_coeff.x - l_coeff.y*p_inv_coeff.y);
-                    DInvMat[CMatIdx3[threadIdx.x]].y = c_inv_coeff.y - (l_coeff.x*p_inv_coeff.y + l_coeff.y*p_inv_coeff.x);  
+                    CInvMat[CMatIdx3[threadIdx.x]] = util::subtractProduct(c_coeff, l_coeff, p_coeff);
+                    DInvMat[CMatIdx3[threadIdx.x]] = util::subtractProduct(c_inv_coeff, l_coeff, p_inv_coeff);
                 }
             }
             __syncthreads(); 
@@ -1502,13 +1490,18 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
         if (uIdx >= 0 && eIdx < pDynDescr->nUeAnt) {
             float sinrTemp = 1.0/DInvMat[CMatIdxTemp3[threadIdx.x]+eIdx*pDynDescr->nBsAnt+eIdx].x;
             pDynDescr->postEqSinr[pDynDescr->setSchdUePerCellTTI[uIdx]*pDynDescr->nPrbGrp*pDynDescr->nUeAnt + rbgIdx*pDynDescr->nUeAnt + eIdx] = sinrTemp - 1.0;
-            sinrTemp = pDynDescr->W*static_cast<float>(log2(static_cast<double>(sinrTemp)));
-            atomicAdd(&pfMetric[realAssocUeIdxInBlk], sinrTemp);
+            // The inverse is complete; reuse CMat for per-layer spectral efficiencies.
+            CMat[CMatIdxTemp[threadIdx.x] + eIdx].x = static_cast<float>(log2(static_cast<double>(sinrTemp)));
         }
         __syncthreads(); 
 
         if (uIdx >= 0 && eIdx == 0) {
-            pfMetric[realAssocUeIdxInBlk] = pow(pfMetric[realAssocUeIdxInBlk], pDynDescr->betaCoeff)/pDynDescr->avgRates[uIdx];
+            // Match the reference's layer order instead of an atomic floating-point sum.
+            float dataRate = 0.0f;
+            for (int layer = 0; layer < pDynDescr->nUeAnt; ++layer) {
+                dataRate = util::multiplyAdd(pDynDescr->W, CMat[CMatIdxTemp[threadIdx.x] + layer].x, dataRate);
+            }
+            pfMetric[realAssocUeIdxInBlk] = pow(dataRate, pDynDescr->betaCoeff)/pDynDescr->avgRates[uIdx];
             ueIdxArr[realAssocUeIdxInBlk] = pDynDescr->nPrbGrp*uIdx + rbgIdx;
 
             if (rbgIdx == 0) {
@@ -1757,9 +1750,20 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
 		minhighmetric = 0;
 	      }
 	    
+	      // A new peak must exceed the min of both neighbours. The suppression branches below use the exact
+	      // complements of these tests (not strict '>' on the neighbour side), so ties and NaN neighbour minima
+	      // still zero a range containing globalMaxBand[iue] and every iteration of the while loop makes progress.
+	      // (lowUE == -1 / highUE == -1 give a 0 min, which globalMax > 0 always beats.)
+	      const bool beatsLow  = globalMax[iue] > minlowmetric;
+	      const bool beatsHigh = globalMax[iue] > minhighmetric;
+
 	      // IF - Peak > both mins, then this is a new peak
-	      if ( globalMax[iue] > minlowmetric && globalMax[iue] > minhighmetric ) {  
-	      
+	      if ( beatsLow && beatsHigh ) {
+
+		// All warps must have evaluated thisUeFound[iue] above before thread 0 updates it; otherwise a lagging
+		// warp skips this UE and the block reaches the __syncthreads() in prefixMin() divergently.
+		__syncthreads();
+
 		if ( threadIdx.x == 0 ) {
 		  // Mark as a peak
 		  thisUeFound[iue] = 2;  // jump straight to 2.
@@ -1780,21 +1784,22 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
 	      }
 	      else {
 
-		if ( ( (lowUE > -1) && (minlowmetric > globalMax[iue]) ) &&  ( (highUE > -1) && (minhighmetric > globalMax[iue]) ) ) {
-		  // lower than both peaks - so zero the entire range
+		// Established peaks win ties (and NaN comparisons).
+		if ( ( (lowUE > -1) && !beatsLow ) &&  ( (highUE > -1) && !beatsHigh ) ) {
+		  // no greater than either peak - so zero the entire range
 		  if ( threadIdx.x >= foundPeakBand[lowUE] && threadIdx.x <= foundPeakBand[highUE] )  {
 		    unsorted_pfMetricArr[threadIdx.x+nBand*iue] = -1;		    
 		  }
 		}
 
-		// Else zero this UEs metrics over the interval for which the min is greater than the peak. (could be both)
-		else if ( (lowUE > -1) && (minlowmetric > globalMax[iue]) ) {
+		// Else zero this UEs metrics over the interval for which the min is at least the peak. (could be both)
+		else if ( (lowUE > -1) && !beatsLow ) {
 		  // zero the low range - PARALLEL over nBand
 		  if ( threadIdx.x >= foundPeakBand[lowUE] && threadIdx.x <= globalMaxBand[iue] )  {
 		    unsorted_pfMetricArr[threadIdx.x+nBand*iue] = -1;
 		  }
 		}
-		else if ( (highUE > -1) && (minhighmetric > globalMax[iue]) ) {
+		else if ( (highUE > -1) && !beatsHigh ) {
 		  // zero the high range - PARALLEL over nBand
 		  if ( threadIdx.x >= globalMaxBand[iue] && threadIdx.x <= foundPeakBand[highUE] ) {	   
 		    unsorted_pfMetricArr[threadIdx.x+nBand*iue] = -1;
@@ -1872,10 +1877,15 @@ static __global__ __launch_bounds__ (1024, MinBlkPerSM_) void multiCellScheduler
 	  // low-band is the subband of the 'lower' peak
 	  int isblow = foundPeakBand[iue];
 	  int isbhi = foundPeakBand[highUE];
+	  const auto lowUeId = pDynDescr->pfIdArr[pfStartCell+iue]/pDynDescr->nPrbGrp;
+	  const auto highUeId = pDynDescr->pfIdArr[pfStartCell+highUE]/pDynDescr->nPrbGrp;
 	  while ( (isbhi - isblow) > 1 ) {
 	    
 	    int isbtry = (isblow+isbhi)/2;
-	    if ( pfMetric_prefixMin[isbtry+nBand*iue] > pfMetric_prefixMin[isbtry+nBand*highUE]) {
+	    const float lowMetric = pfMetric_prefixMin[isbtry+nBand*iue];
+	    const float highMetric = pfMetric_prefixMin[isbtry+nBand*highUE];
+	    // Match the CPU's UE priority when both peaks can extend with the same score.
+	    if ( lowMetric > highMetric || (lowMetric == highMetric && lowUeId < highUeId) ) {
 	      isblow = isbtry;
 	    }
 	    else {

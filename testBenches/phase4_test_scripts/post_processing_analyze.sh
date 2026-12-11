@@ -32,7 +32,9 @@ cuBB_SDK=${cuBB_SDK:-$(realpath $SCRIPT_DIR/../..)}
 source "$SCRIPT_DIR/post_processing_defaults.cfg"
 
 MMIMO_FLAG=""
-FRAMEWORK_CPLANE_FLAG=""
+# Default omits tick_to_fhcb_completion (store-replay does not emit DL Task FH Callback).
+# --include-fhcb-completion extracts and validates it (legacy C-plane path).
+FHCB_COMPLETION_FLAG=""
 LABEL=""
 MAX_DURATION_EXPLICIT=0
 IGNORE_DURATION_EXPLICIT=0
@@ -65,7 +67,7 @@ show_usage() {
     echo
     echo "Optional Arguments:"
     echo "  --mmimo                 Enable mMIMO mode (-e flag to Python scripts)"
-    echo "  --framework-cplane      Framework C-plane mode (soft-skip metrics arch. absent on framework path; --perf-metrics only)"
+    echo "  --include-fhcb-completion  Include tick_to_fhcb_completion in perf.csv (legacy C-plane; --perf-metrics only). Omitted by default."
     echo "  --max-duration <sec>    Override max duration (default: mode-dependent from post_processing_defaults.cfg)"
     echo "  --ignore-duration <sec> Override ignore duration (default: mode-dependent from post_processing_defaults.cfg)"
     echo "  -c, --ignore-ul-channels <names...>  Same as cicd_performance_metrics.py -c; --perf-metrics only"
@@ -169,8 +171,8 @@ while [[ $# -gt 0 ]]; do
             MMIMO_FLAG="-e"
             shift
             ;;
-        --framework-cplane)
-            FRAMEWORK_CPLANE_FLAG="--framework-cplane"
+        --include-fhcb-completion)
+            FHCB_COMPLETION_FLAG="--include-fhcb-completion"
             shift
             ;;
         --max-duration)
@@ -348,7 +350,7 @@ case $MODE in
             -m "$MAX_DURATION" \
             -i "$IGNORE_DURATION" \
             $MMIMO_FLAG \
-            $FRAMEWORK_CPLANE_FLAG \
+            $FHCB_COMPLETION_FLAG \
             "${IGNORE_UL_ARGS[@]}" \
             "${IGNORE_DL_ARGS[@]}"
 

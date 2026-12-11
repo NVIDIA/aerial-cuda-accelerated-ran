@@ -1,0 +1,1506 @@
+{
+  "artifacts": [
+    {
+      "datasets": [
+        {
+          "dtype": "[('re', '<f2'), ('im', '<f2')]",
+          "name": "DataRx",
+          "sha256": "8c1515dc75ec0e2b5b484e768ec804e6a7c034cb2122870abb1aedc1162a8f9a",
+          "shape": [
+            4,
+            14,
+            3276
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "Data_sym_loc",
+          "sha256": "61215f8d801d213775ac751a0b0c833c336fb3ca785698e4368db3d80b93c94b",
+          "shape": [
+            1,
+            13
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "Noise_pwr",
+          "sha256": "17c1df4619b74759c3388cdb83077236d4b77c88d2b67da54bab636d3f6ea528",
+          "shape": [
+            273,
+            4,
+            4
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "Ree_inv_ULPIA_input",
+          "sha256": "85fa436b851cf8d57768364d5b4fd516356a35461481ed3a191024512544f556",
+          "shape": [
+            273,
+            4,
+            12
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "RxxInv",
+          "sha256": "e00e5eb9444182f352323374ef4e08ebcb784725fdd4fd612d7730540b3e0c8c",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "[('re', '<f2'), ('im', '<f2')]",
+          "name": "ShiftSeq",
+          "sha256": "9587c561b9fdb31288df06cdb830a91addc0e5042229b9d2ca59919b4d76d8f2",
+          "shape": [
+            1,
+            48
+          ]
+        },
+        {
+          "dtype": "[('re', '<f2'), ('im', '<f2')]",
+          "name": "ShiftSeq4",
+          "sha256": "e8249978b6c98d6292670dd7392db03e1a48c78b9bd3e8a9b882c20f89ae056c",
+          "shape": [
+            1,
+            24
+          ]
+        },
+        {
+          "dtype": "uint16",
+          "name": "StartPrb",
+          "sha256": "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "[('re', '<f2'), ('im', '<f2')]",
+          "name": "UnShiftSeq",
+          "sha256": "bbddaa501c3a8955ee025e68ae40c1f905868e94dc1630cb82d27dbbdac94bcd",
+          "shape": [
+            1,
+            97
+          ]
+        },
+        {
+          "dtype": "[('re', '<f2'), ('im', '<f2')]",
+          "name": "UnShiftSeq4",
+          "sha256": "d540b7be54cb362bea1cf6a46b1de1465c0a42166ee8cce18c255a402b40708f",
+          "shape": [
+            1,
+            49
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "WFreq",
+          "sha256": "cbe8c9a58aaef8c2dd3d9976d7a9716d6cd4cb777826f2a039d56db21a400748",
+          "shape": [
+            3,
+            48,
+            49
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "WFreq4",
+          "sha256": "5a70182c5c9e6be99ea3eca0fc197b49224af41f73c0c9ee18f0897455498632",
+          "shape": [
+            3,
+            24,
+            25
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "WFreqSmall",
+          "sha256": "944101c55ec002e5ad00dac1c08ce0629a6155e420caebcf9e41fe21f9809f1a",
+          "shape": [
+            3,
+            18,
+            37
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "X_ULPIA_input",
+          "sha256": "d589473fbd03b561846fb4d2f65c92209e8bc86181ac86b4479cd6056de1e2e8",
+          "shape": [
+            4,
+            14,
+            3276
+          ]
+        },
+        {
+          "dtype": "[('re', '<f2'), ('im', '<f2')]",
+          "name": "X_ULPIA_input_fp16",
+          "sha256": "9e5aee61c89676d4e09ec4ad7c570b24473adceb221107c14d64a1b3000d01e6",
+          "shape": [
+            4,
+            14,
+            3276
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "X_tf",
+          "sha256": "ce3b35444d704e18bd86e04bb43fda3631ed3cd8e76bd029b8ad0d27d0471298",
+          "shape": [
+            4,
+            14,
+            3276
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "X_tf_cSamples_bfp14",
+          "sha256": "ab0e00b5dfabab19ceec5c03553ed793e6674aee03eb467021bb500b81be0f0f",
+          "shape": [
+            657384,
+            1
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "X_tf_cSamples_bfp9",
+          "sha256": "9018df7a1f7e15cb1b6bc6bb2f9226dafd6438bcce32ea2c5799d5f540c4ab07",
+          "shape": [
+            428064,
+            1
+          ]
+        },
+        {
+          "dtype": "[('re', '<f2'), ('im', '<f2')]",
+          "name": "X_tf_fp16",
+          "sha256": "8c1515dc75ec0e2b5b484e768ec804e6a7c034cb2122870abb1aedc1162a8f9a",
+          "shape": [
+            4,
+            14,
+            3276
+          ]
+        },
+        {
+          "dtype": "uint32",
+          "name": "cbErr0",
+          "sha256": "de47c9b27eb8d300dbb5f2c353e632c393262cf06340c4fa7f1b40c4cbd36f90",
+          "shape": [
+            1,
+            5
+          ]
+        },
+        {
+          "dtype": "[('forceNumCsi2BitsFlag', 'u1'), ('forcedNumCsi2Bits', '<u2')]",
+          "name": "debug_pars",
+          "sha256": "709e80c88487a2411e1ee4dfb9f22a861492d20c4765150c0c794abd70f8147c",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float64",
+          "name": "dmrsSymbIdxs",
+          "sha256": "161f4c0b1a18a0501127332c387e782b5acc10c6c7a9f7e494c1e3394c49bad5",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "[('nUserGroups', '<f8'), ('mu', '<u4'), ('nRx', '<u4'), ('nPrb', '<u4'), ('cellId', '<u4'), ('slotNumber', '<u4'), ('numTb', '<u4'), ('enableEarlyHarq', 'u1'), ('enableCfoCorrection', 'u1'), ('enableCfoEstimation', 'u1'), ('enableWeightedAverageCfo', 'u1'), ('enableToEstimation', 'u1'), ('enableToCorrection', 'u1'), ('TdiMode', 'u1'), ('enableDftSOfdm', 'u1'), ('enableRssiMeasurement', 'u1'), ('enableSinrMeasurement', 'u1'), ('enable_static_dynamic_beamforming', 'u1'), ('ldpcEarlyTermination', '<u4'), ('ldpcAlgoIndex', '<u4'), ('ldpcFlags', '<u4'), ('ldpcUseHalf', '<u4'), ('numBbuLayers', '<u4'), ('ldpcMaxNumItr', 'u1'), ('ldpcMaxNumItrAlgIdx', 'u1'), ('dmrsChEstAlgIdx', 'u1'), ('enablePerPrgChEst', 'u1'), ('eqCoeffAlgoIdx', 'u1'), ('listLength', 'u1'), ('enableCsiP2Fapiv3', 'u1'), ('nCsi2Maps', '<u2'), ('csi2Maps_sumOfPrmSizes', 'u1', (4,)), ('csi2Maps_bufferStartIdxs', '<u4', (4,)), ('csi2Maps_buffer', '<u2', (20,))]",
+          "name": "gnb_pars",
+          "sha256": "f64dda9bf0201c49c325d34ae6d98bca9236f0d1a535200f9d79c8b34ca10e97",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "reference_ChEst_w_delay_est_H_LS_est_save0",
+          "sha256": "d3d18a7636d9b0aca64ada4bb2a9efa4b189a7a928963b53548c2a653987ed4c",
+          "shape": [
+            4,
+            1,
+            1638
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "reference_ChEst_w_delay_est_R10",
+          "sha256": "b74cdbf1b67fcca2791f16a93e833fbc3c82446880debe163d87cda345304e1b",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_ChEst_w_delay_est_delay_mean0",
+          "sha256": "4eddae1b7bd90e2af558c79ec9c20718bb9d9dafc7d06055b380deb76d181e62",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "reference_ChEst_w_delay_est_shiftSeq0",
+          "sha256": "fe8bfa5e62e419f1b59bfc10c58f356c5ca5dd086844ad309fe697e8d29685bb",
+          "shape": [
+            1,
+            48
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "reference_ChEst_w_delay_est_shiftSeq40",
+          "sha256": "6cd83958c4848fbf1b9cee1e2678bb9b805dfc69685ac9338c5c60317e009471",
+          "shape": [
+            1,
+            24
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "reference_ChEst_w_delay_est_unShiftSeq0",
+          "sha256": "524585cb50e35e3483ea4f9a30683404df4afc823625fdcac149bb07c31e43e9",
+          "shape": [
+            1,
+            97
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "reference_ChEst_w_delay_est_unShiftSeq40",
+          "sha256": "840f6c15cb4a5a52b7d662f6186cda7657dfc9fb7b99b217d6a775f67e91a9f9",
+          "shape": [
+            1,
+            49
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "reference_Eq_coef0",
+          "sha256": "bb336097e3bdd3842c3e2da3621b79fc7e7206648d0d112a3899b6317e7d846b",
+          "shape": [
+            3276,
+            4,
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "reference_H_est",
+          "sha256": "75c0752674221ccc42bd93e25bb7cc6960416fbbf98095bb9deb92ad71baa554",
+          "shape": [
+            3276,
+            1,
+            4
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "reference_H_est0",
+          "sha256": "75c0752674221ccc42bd93e25bb7cc6960416fbbf98095bb9deb92ad71baa554",
+          "shape": [
+            3276,
+            1,
+            4
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_LLR_descr",
+          "sha256": "34c6ed6e9e68ee1d02d1f476e78ad08b5edeca7f35b5568826bfcc71793c2989",
+          "shape": [
+            1,
+            85176
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_Ree0",
+          "sha256": "5e25ed3816daea8d13a5f23dbfa4f9ead20068c8f3067ee4c9805ea92db6841a",
+          "shape": [
+            3276,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_TbCbs_est",
+          "sha256": "0dbc70dd0f4586f2ad03b3b2a54dd251af79c6a1c95bb1540549cd8963f57d5f",
+          "shape": [
+            1,
+            17600
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "reference_TbCbs_est0",
+          "sha256": "e57ec6fdae52b24a82a43142db84e49dcfee6c007f34100a0cec18d7a36e0d0e",
+          "shape": [
+            5,
+            3520
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "reference_X_est0",
+          "sha256": "24c371df4815dd3a363d2d07f0a2009f65688c06fdc1a898e28060237881ef23",
+          "shape": [
+            13,
+            3276
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_cfoAngle",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_cfoAngle0",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_cfoEst",
+          "sha256": "6f91366959059ff671babcb62b4cf8b3dfd3c02bb5057674dd18ab30b9452d47",
+          "shape": [
+            1,
+            14
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "reference_cfoEst0",
+          "sha256": "837d95727c32a06c18117f52588173c8080feb2dca22aa4cc63fff2362d19bfb",
+          "shape": [
+            1,
+            14
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_cfoEstHz0",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_cfoEstHzPerUe",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_derateCbs",
+          "sha256": "5ccc10471ea7329cd40355420751b78f7b8037e9616a991747f5bd99fe791ed6",
+          "shape": [
+            1,
+            91520
+          ]
+        },
+        {
+          "dtype": "uint32",
+          "name": "reference_derateCbsIndices",
+          "sha256": "3edef9edb8f9e07276b48f5222be82c18535f6ec2ceb10be399f7ab296cbd206",
+          "shape": [
+            1,
+            85176
+          ]
+        },
+        {
+          "dtype": "uint32",
+          "name": "reference_derateCbsIndicesSizes",
+          "sha256": "77bd355f80f05dcde1bb8c733bd0c7038a106d1603f35dddfb9f8424582be4bb",
+          "shape": [
+            1,
+            5
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_eqOutLLRs0",
+          "sha256": "ef0e9cfc4a4a7310c23cf032812ba9d631230f9fdf6a5236edf872bda3671a86",
+          "shape": [
+            13,
+            3276,
+            1,
+            8
+          ]
+        },
+        {
+          "dtype": "float64",
+          "name": "reference_foCompensationBuffer0",
+          "sha256": "6c3c396ed6b5c36dcae172271f462051b1266b851e92df3deea8ac65478fd712",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float64",
+          "name": "reference_foCompensationBufferOutput0",
+          "sha256": "6c3c396ed6b5c36dcae172271f462051b1266b851e92df3deea8ac65478fd712",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float64",
+          "name": "reference_ldpcNumItr",
+          "sha256": "aebb3169f7becc09d68d08e86f8eea4b7de17e53d69b1ab9d2d3e8c3f374422e",
+          "shape": [
+            5,
+            1
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "reference_nCov0",
+          "sha256": "79d5cbacf6d96208c5fc0d37b873f0b2a7fbd225372b0f3f021bbb1dc48e997a",
+          "shape": [
+            273,
+            4,
+            4
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_noiseVardB",
+          "sha256": "01cad75d6006922c49eb3a1e2016b37e1b6ef5389f5c67b98dcbdda1ae10c36b",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_noiseVardBPerUe",
+          "sha256": "01cad75d6006922c49eb3a1e2016b37e1b6ef5389f5c67b98dcbdda1ae10c36b",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_postEqNoiseVardB",
+          "sha256": "bd5cbc36d144a3f1f63fab2093cbf3b2c2d7b852d5359a482720b6a6d45fdf02",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_postEqNoiseVardBvec",
+          "sha256": "bd5cbc36d144a3f1f63fab2093cbf3b2c2d7b852d5359a482720b6a6d45fdf02",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_postEqSinrdB",
+          "sha256": "5d5d32c7cf8e2ca77d9af6bf35a0ba5cd09074ccb4f3871aba6f67420b324a57",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_postEqSinrdBVec",
+          "sha256": "5d5d32c7cf8e2ca77d9af6bf35a0ba5cd09074ccb4f3871aba6f67420b324a57",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_rmOutLLRs0",
+          "sha256": "5ccc10471ea7329cd40355420751b78f7b8037e9616a991747f5bd99fe791ed6",
+          "shape": [
+            1,
+            91520
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_rsrpdB",
+          "sha256": "8665aa130867aa571b2ee223536498962cc35f9b07dc96087c4d9026e3f4d786",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_rsrpdB_ehq",
+          "sha256": "8665aa130867aa571b2ee223536498962cc35f9b07dc96087c4d9026e3f4d786",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_rssi",
+          "sha256": "764ae60ca8f776690ea2844240abca250a9e23150fe2a8d0ee20709178960650",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_rssi0",
+          "sha256": "764ae60ca8f776690ea2844240abca250a9e23150fe2a8d0ee20709178960650",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_rssiFull",
+          "sha256": "46e3db4be35bbecf4463f5cc8a822e1faa6cd4ca0f43970a3ccab64afbd12c96",
+          "shape": [
+            4,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_rssiFull0",
+          "sha256": "46e3db4be35bbecf4463f5cc8a822e1faa6cd4ca0f43970a3ccab64afbd12c96",
+          "shape": [
+            4,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_rssi_ehq",
+          "sha256": "764ae60ca8f776690ea2844240abca250a9e23150fe2a8d0ee20709178960650",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_rssi_ehq0",
+          "sha256": "764ae60ca8f776690ea2844240abca250a9e23150fe2a8d0ee20709178960650",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_sinrdB",
+          "sha256": "866ee9a98f7e3c73251efe0e3695c14eaf608ed7ee8ac43c33f3d6a0a310c0d5",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_sinrdB_ehq",
+          "sha256": "866ee9a98f7e3c73251efe0e3695c14eaf608ed7ee8ac43c33f3d6a0a310c0d5",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_taEst0",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_taEstMicroSec0",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_taEstMicroSecPerUe",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float32",
+          "name": "reference_taEstSec0",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "reference_uciCsi1DetStatus",
+          "sha256": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "reference_uciCsi2DetStatus",
+          "sha256": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "reference_uciHarqDetStatus",
+          "sha256": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "[('G_harq', '<u4'), ('G_harq_rvd', '<u4'), ('G_csi1', '<u4'), ('G_csi2', '<u4'), ('nBitsCsi2', '<u2'), ('G', '<u4'), ('harqRvdFlag', 'u1')]",
+          "name": "reference_uci_pars",
+          "sha256": "25887ff66a9459ffef740d373ea2f04a426c270426b6bf4ca6f11740bd3a9aa7",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "uint32",
+          "name": "tbErr",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "tb_data",
+          "sha256": "46ec15dd95b05d4fcc4317225e17d064f1afa0944a7b553329bc1d6920147d29",
+          "shape": [
+            2020,
+            1
+          ]
+        },
+        {
+          "dtype": "[('nRnti', '<u4'), ('numLayers', '<u4'), ('startSym', '<u4'), ('numSym', '<u4'), ('userGroupIndex', '<u4'), ('dataScramId', '<u4'), ('mcsTableIndex', '<u4'), ('mcsIndex', '<u4'), ('rv', '<u4'), ('ndi', '<u4'), ('nTbByte', '<u4'), ('nCb', '<u4'), ('I_LBRM', 'u1'), ('maxLayers', 'u1'), ('maxQm', 'u1'), ('n_PRB_LBRM', '<u2'), ('qamModOrder', 'u1'), ('targetCodeRate', '<u2'), ('nBitsHarq', '<u2'), ('nBitsCsi1', '<u2'), ('pduBitmap', '<u2'), ('alphaScaling', 'u1'), ('betaOffsetHarqAck', 'u1'), ('betaOffsetCsi1', 'u1'), ('betaOffsetCsi2', 'u1'), ('nPart1Prms', 'u1', (16,)), ('prmSizes', 'u1', (64,)), ('prmOffsets', '<u2', (64,)), ('csi2sizeMapIdx', '<u2', (16,)), ('nCsi2Reports', '<u2'), ('flagCsiPart2', '<u2'), ('rankBitOffset', 'u1'), ('rankBitSize', 'u1'), ('dmrsAddlPosition', '<u4'), ('dmrsMaxLength', '<u4'), ('dmrsScramId', '<u4'), ('nSCID', '<u4'), ('dmrsPortBmsk', '<u4'), ('dmrsSymLocBmsk', '<u4'), ('rssiSymLocBmsk', '<u4'), ('numDmrsCdmGrpsNoData', 'u1'), ('DTXthreshold', '<f4'), ('enableTfPrcd', 'u1'), ('puschIdentity', 'u1'), ('N_slot_frame', 'u1'), ('N_symb_slot', 'u1'), ('groupOrSequenceHopping', 'u1'), ('lowPaprGroupNumber', 'u1'), ('lowPaprSequenceNumber', '<u2'), ('foForgetCoeff', '<f4'), ('ldpcEarlyTerminationPerUe', '<f4'), ('ldpcMaxNumItrPerUe', '<f4')]",
+          "name": "tb_pars",
+          "sha256": "441b9542e72b5748721d1ae3ce71b18e246c32e977353b760cbaba569bf8dbc8",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "tb_payload",
+          "sha256": "a11dd995ad89be15f36aa45798142d8f7792c7a53d4c07047e768261d97d4863",
+          "shape": [
+            2020,
+            1
+          ]
+        },
+        {
+          "dtype": "[('nUes', '<u2'), ('UePrmIdxs', '<u2'), ('startPrb', '<u2'), ('nPrb', '<u2'), ('StartSymbolIndex', 'u1'), ('NrOfSymbols', 'u1'), ('prgSize', '<u2'), ('enablePerPrgChEst', '<u2'), ('dmrsSymLocBmsk', '<u2'), ('rssiSymLocBmsk', '<u2'), ('nUplinkStreams', '<f8')]",
+          "name": "ueGrp_pars",
+          "sha256": "96cc6305676c06b36c8f33797a3f2a273dcec7a80da67addca09a4bd625b4f0e",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "[('harqPayloadByteOffset', '<u4'), ('nHarqBytes', '<u4'), ('harqCrcFlagOffset', '<u4'), ('csi1PayloadByteOffset', '<u4'), ('nCsi1Bytes', '<u4'), ('csi1CrcFlagOffset', '<u4'), ('csi2PayloadByteOffset', '<u4'), ('nCsi2Bytes', '<u4'), ('csi2CrcFlagOffset', '<u4')]",
+          "name": "ue_refBufferOffsets",
+          "sha256": "6db65fd59fd356f6729140571b5bcd6bb3b83492a16e1bf0a3884442fc3c8a0e",
+          "shape": [
+            1
+          ]
+        }
+      ],
+      "path": "${ORACLE_ROOT}/GPU_test_input/TVnr_7201_PUSCH_gNB_CUPHY_s0p0.h5",
+      "sha256": "0d28ec36b6bd79a28b24b40ec4d141e0cec8a55d5bea666cfce3372b49d89e51",
+      "size_bytes": 10018092
+    },
+    {
+      "datasets": [
+        {
+          "dtype": "[('enableRssiMeas', '<u4'), ('enableSinrMeas', '<u4'), ('enableIrc', '<u4'), ('Rww_regularizer_val', '<u4'), ('enable_nCov_shrinkage', '<u4'), ('nCov_shrinkage_method', '<u4'), ('pusch_sinr_selector', '<u4'), ('LDPC_maxItr', '<u4'), ('LDPC_enableEarlyTerm', '<u4'), ('LDPC_earlyTermAlg', '<u4', (6,)), ('LDPC_earlyTerm_NBF_num_consecutive_itr', '<u4'), ('LDPC_earlyTerm_SAFEET_badItrThres', '<u4'), ('LDPC_flags', '<u4'), ('LDPC_DMI_method', '<u4'), ('LDPC_DMI_ML_confidence_thres', '<u4'), ('LDPC_DMI_LUT_SNRmargin_dB', '<u4'), ('LDPC_DMI_LUT_numItr_vec', '<u4', (2,)), ('LDPC_use_5Gtoolbox_flag', '<u4'), ('tdi1_alg', '<u4', (9,)), ('ChEst_use_vPRBs', '<u4'), ('enableEarlyHarq', '<u4'), ('lastEarlyHarqSymZeroIndexed', '<u4'), ('dft_s_ofdm_enable_bluestein_fft', '<u4'), ('dft_s_ofdm_bluestein_fft_size_lut_row1', '<u4', (7,)), ('dft_s_ofdm_bluestein_fft_size_lut_row2', '<u4', (7,)), ('ChEst_alg_selector', '<u4'), ('ChEst_MMSE_w_delay_and_spread_est_opt', '<u4'), ('ChEst_enable_update_W', '<u4'), ('ChEst_enable_quantize_delay_spread_est', '<u4'), ('ChEst_quantize_levels_delay_spread_est', '<u4', (4,)), ('pusch_equalizer_bias_corr_limit', '<u4'), ('srs_chEst_alg_selector', '<u4'), ('srs_chEst_toL2_normalization_algo_selector', '<u4'), ('srs_chEst_toL2_constant_scaler', '<u4'), ('fakeSNRdBForZf', '<u4'), ('enableCfoEstimation', '<u4'), ('enableCfoCorrection', '<u4'), ('enableWeightedAverageCfo', '<u4'), ('enableToEstimation', '<u4'), ('enableToCorrection', '<u4'), ('enableDftSOfdm', '<u4'), ('TdiMode', '<u4'), ('TdiModePf3', '<u4'), ('dtxModePf2', '<u4'), ('dtxModePf3', '<u4'), ('dtxModeUciOnPusch', '<u4'), ('listLength', '<u4'), ('enablePrcdBf', '<u4'), ('enable_get_genie_meas', '<u4'), ('enable_use_genie_nCov', '<u4'), ('genie_nCov_method', '<u4', (23,)), ('enable_sphere_decoder', '<u4'), ('enable_use_genie_channel_for_equalizer', '<u4'), ('enable_avg_nCov_prbs_fd', '<u4'), ('win_size_avg_nCov_prbs_fd', '<u4'), ('threshold_avg_nCov_prbs_fd_dB', '<u4'), ('enable_instant_equ_coef_cfo_corr', '<u4'), ('bfwPowerNormAlg_selector', '<u4'), ('enablePerPrgChEst', '<u4')]",
+          "name": "Alg_Config",
+          "sha256": "ed91efeb4fad410a53af7fec26657f05e4d0e5b56a3052843cb6bffb9e8e4810",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "uint32",
+          "name": "BFPforCuphy",
+          "sha256": "01b4f6bd5d6a06a7b74a8565ceb4f845afe0ae96a0ac05cf5e86066bf7b538ec",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "[('dlGridSize', '<u4'), ('ulGridSize', '<u4'), ('dlBandwidth', '<u4'), ('ulBandwidth', '<u4'), ('numTxAnt', '<u4'), ('numRxAnt', '<u4'), ('numRxAntSrs', '<u4'), ('numTxPort', '<u4'), ('numRxPort', '<u4'), ('mu', '<u4'), ('phyCellId', '<u4'), ('dmrsTypeAPos', '<u4'), ('FrameDuplexType', '<u4'), ('enable_fapiv3_csi2_api', '<u4'), ('ul_gain_calibration', '<f8'), ('enable_codebook_BF', '<u4'), ('max_amp_ul', '<f8'), ('enable_dynamic_BF', '<u4'), ('enable_static_dynamic_beamforming', '<u4'), ('negTV_enable', '<u4'), ('pusch_seg0_Tchan_start_offset', '<f8'), ('pusch_seg0_Tchan_duration', '<f8'), ('pusch_seg1_Tchan_start_offset', '<f8'), ('pusch_seg1_Tchan_duration', '<f8')]",
+          "name": "Cell_Config",
+          "sha256": "40c292a311c27b1956fb0537f3043e4d577ce15368fdc92484aa61c6b791cabc",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "uint32",
+          "name": "FixedPointforCuphy",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "[('idxPdu', '<u4'), ('type', '<u4'), ('TbCrcStatus', '<u4'), ('NumCb', '<u4'), ('UL_CQI', '<u4'), ('UL_CQI_POSTEQ', '<u4'), ('TimingAdvance', '<u4'), ('TimingAdvanceNano', '<i2'), ('RSSI', '<u4'), ('RSSI_ehq', '<u4'), ('RSRP', '<u4'), ('RSRP_ehq', '<u4'), ('sinrdB', '<i2'), ('sinrdB_ehq', '<i2'), ('postEqSinrdB', '<i2'), ('noiseVardB', '<i2'), ('postEqNoiseVardB', '<i2')]",
+          "name": "IND1",
+          "sha256": "f75ffad63fc61a972574656232ca5537cfa0fda4e2467220ae7e333999db833c",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "IND1_CbCrcStatus",
+          "sha256": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "[('type', '<u4'), ('pduBitmap', '<u4'), ('RNTI', '<u4'), ('pduIndex', '<u4'), ('BWPSize', '<u4'), ('BWPStart', '<u4'), ('SubcarrierSpacing', '<u4'), ('CyclicPrefix', '<u4'), ('NrOfCodewords', '<u4'), ('targetCodeRate', '<u4'), ('qamModOrder', '<u4'), ('mcsIndex', '<u4'), ('mcsTable', '<u4'), ('TransformPrecoding', '<u4'), ('TBSize', '<u4'), ('dataScramblingId', '<u4'), ('nrOfLayers', '<u4'), ('DmrsSymbPos', '<u4'), ('DmrsMappingType', '<u4'), ('dmrsConfigType', '<u4'), ('DmrsScramblingId', '<u4'), ('puschIdentity', '<u4'), ('groupOrSequenceHopping', '<u4'), ('SCID', '<u4'), ('numDmrsCdmGrpsNoData', '<u4'), ('dmrsPorts', '<u4'), ('resourceAlloc', '<u4'), ('rbStart', '<u4'), ('rbSize', '<u4'), ('VRBtoPRBMapping', '<u4'), ('FrequencyHopping', '<u4'), ('txDirectCurrentLocation', '<u4'), ('uplinkFrequencyShift7p5khz', '<u4'), ('StartSymbolIndex', '<u4'), ('NrOfSymbols', '<u4'), ('prcdBf', '<u4'), ('rvIndex', '<u4'), ('harqProcessID', '<u4'), ('newDataIndicator', '<u4'), ('numCb', '<u4'), ('cbPresentAndPosition', '<u4'), ('I_LBRM', '<u4'), ('maxLayers', '<u4'), ('maxQm', '<u4'), ('n_PRB_LBRM', '<u4'), ('idxUeg', '<u4'), ('idxUE', '<u4'), ('alphaScaling', '<u4'), ('betaOffsetHarqAck', '<u4'), ('betaOffsetCsi1', '<u4'), ('betaOffsetCsi2', '<u4'), ('harqAckBitLength', '<u4'), ('csiPart1BitLength', '<u4'), ('nCsi2Reports', '<u4'), ('calcCsi2Size_csi2MapIdx', '<u4', (16,)), ('calcCsi2Size_nPart1Prms', '<u4', (16,)), ('calcCsi2Size_prmOffsets', '<u4', (64,)), ('calcCsi2Size_prmSizes', '<u4', (64,)), ('flagCsiPart2', '<u4'), ('rankBitOffset', '<u4'), ('rankBitSize', '<u4'), ('DTXthreshold', '<u4'), ('numPRGs', '<u4'), ('prgSize', '<u4'), ('enable_prg_chest', '<u4'), ('digBFInterfaces', '<u4'), ('beamIdx', '<u4', (4,)), ('foForgetCoeff', '<f4'), ('ldpcEarlyTerminationPerUe', '<f4'), ('ldpcMaxNumItrPerUe', '<f4'), ('puschPduIdx', '<u4'), ('lastPuschPdu', '<u4'), ('tbErr', '<u4'), ('toEstMicroSec', '<f4'), ('cfoEstHz', '<f4'), ('dmrsRssiReportedDb', '<f4'), ('dmrsRssiReportedDb_ehq', '<f4'), ('postEqNoiseVardB', '<f4'), ('noiseVardB', '<f4'), ('rsrpdB', '<f4'), ('rsrpdB_ehq', '<f4'), ('sinrdB', '<f4'), ('sinrdB_ehq', '<f4'), ('postEqSinrdB', '<f4'), ('isEarlyHarq', '<u4'), ('harqDetStatus', '<u4'), ('harqDetStatus_earlyHarq', '<u4'), ('csi1DetStatus', '<u4'), ('csi2DetStatus', '<u4'), ('lowPaprGroupNumber', '<u4'), ('lowPaprSequenceNumber', '<u4'), ('idxInd', '<u4'), ('nInd', '<u4')]",
+          "name": "PDU1",
+          "sha256": "0e93ed44d588f87f4d8075fa8e10e34c1176f3a9fcd21fa5ee890815d4894062",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "PDU1_cbErr",
+          "sha256": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "PDU1_csi1Uci",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "shape": [
+            1,
+            0
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "PDU1_csi2Uci",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "shape": [
+            1,
+            0
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "PDU1_harqUci",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "shape": [
+            1,
+            0
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "PDU1_harqUci_earlyHarq",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "shape": [
+            1,
+            0
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "PDU1_payload",
+          "sha256": "f78e2864b6bebe8fcde2dc12382ec8a5cb86cf9417d65395d720a20212270520",
+          "shape": [
+            1,
+            2017
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM10_coef_imag",
+          "sha256": "4216aee7195c2de4bbaa7d0eb6fe936fbff6e3789b8efe7ae9f7a3e8c5031719",
+          "shape": [
+            1,
+            12
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM10_coef_real",
+          "sha256": "c6c40362d08969edfd10f28303d3f0932f09b987de630c6d8f97ce2258e1fdfe",
+          "shape": [
+            1,
+            12
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM10_dim",
+          "sha256": "8073c94ef47ecc86dcd78a8d9027a23484fadcd7cea37150319ba8cbf1c70b6b",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM11_coef_imag",
+          "sha256": "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925",
+          "shape": [
+            1,
+            16
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM11_coef_real",
+          "sha256": "21ff01a4330aafeff5d47b9e6c0ebce11313026d547d3c0056e4efb8ffe08bcb",
+          "shape": [
+            1,
+            16
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM11_dim",
+          "sha256": "267833806a8e9c01c5355ae70125042abfa3e90ca6708f00e944a4e6e5addd9f",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM12_coef_imag",
+          "sha256": "c2532488e57684c1d5a95cfe57ac4fb8cca5c98ece8c27a02c561e7d995eb030",
+          "shape": [
+            1,
+            16
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM12_coef_real",
+          "sha256": "fde0fd8596d5081bd7044f8fe47f2ab2d5a904e27fb563a03b145f467666f581",
+          "shape": [
+            1,
+            16
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM12_dim",
+          "sha256": "267833806a8e9c01c5355ae70125042abfa3e90ca6708f00e944a4e6e5addd9f",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM13_coef_imag",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            2
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM13_coef_real",
+          "sha256": "42a2794dcc8eb49ad6946d3887e26f4969438ebc4fb35ed55efb44e5908f494e",
+          "shape": [
+            1,
+            2
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM13_dim",
+          "sha256": "34fb5c825de7ca4aea6e712f19d439c1da0c92c37b423936c5f618545ca4fa1f",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM14_coef_imag",
+          "sha256": "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925",
+          "shape": [
+            1,
+            16
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM14_coef_real",
+          "sha256": "8a76ae26be2d4a4a8efe6de32d4dc1721e72c19e8e5080197d1e4b4755ca801a",
+          "shape": [
+            1,
+            16
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM14_dim",
+          "sha256": "267833806a8e9c01c5355ae70125042abfa3e90ca6708f00e944a4e6e5addd9f",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM15_coef_imag",
+          "sha256": "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc",
+          "shape": [
+            1,
+            4
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM15_coef_real",
+          "sha256": "ad210b0a2e4e130203a5efa3ee7c3d20a9eea297ef506dd6ae7d0a51f4b8415f",
+          "shape": [
+            1,
+            4
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM15_dim",
+          "sha256": "77ee7ce65c84d38465b8162c58afd76001b97d06f7e68e7abc06ad7eee78756c",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM1_coef_imag",
+          "sha256": "4cd83b74d82ca8551cd9c829ca94f2996b7f1244a9cfa9c4e6ea80e87d7ad3c7",
+          "shape": [
+            1,
+            2
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM1_coef_real",
+          "sha256": "042881d2a1ff09b83889b7a420fcd838fc760abcbecf268a1c88399468002c92",
+          "shape": [
+            1,
+            2
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM1_dim",
+          "sha256": "34fb5c825de7ca4aea6e712f19d439c1da0c92c37b423936c5f618545ca4fa1f",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM2_coef_imag",
+          "sha256": "637beafe5d44c62ca4ea3bbb57c2e67530f1d4dce468d41bc9bc5e78e79cf82c",
+          "shape": [
+            1,
+            2
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM2_coef_real",
+          "sha256": "042881d2a1ff09b83889b7a420fcd838fc760abcbecf268a1c88399468002c92",
+          "shape": [
+            1,
+            2
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM2_dim",
+          "sha256": "34fb5c825de7ca4aea6e712f19d439c1da0c92c37b423936c5f618545ca4fa1f",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM3_coef_imag",
+          "sha256": "40fe57d43c6c816f6915e40b83cf76308e7bd3847df26f5393cc0f61aa66af8a",
+          "shape": [
+            1,
+            4
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM3_coef_real",
+          "sha256": "8726ba8c290d99bf1b00b5ca960bcd43c4f2e3db093750ffe24a3499bf0574f2",
+          "shape": [
+            1,
+            4
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM3_dim",
+          "sha256": "77ee7ce65c84d38465b8162c58afd76001b97d06f7e68e7abc06ad7eee78756c",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM4_coef_imag",
+          "sha256": "f79c0e475e117c4ae28b570901505af64ca1ccf2b343eef19e36a72feccd1d19",
+          "shape": [
+            1,
+            4
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM4_coef_real",
+          "sha256": "8ee1bbe16607efafa10f9703a1db61eb2b259770e9273d174781e40d5fba5fa7",
+          "shape": [
+            1,
+            4
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM4_dim",
+          "sha256": "77ee7ce65c84d38465b8162c58afd76001b97d06f7e68e7abc06ad7eee78756c",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM5_coef_imag",
+          "sha256": "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc",
+          "shape": [
+            1,
+            4
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM5_coef_real",
+          "sha256": "5a6434c2ce1d1328ae988646ef2a9f7e790a6a55cbf13dee151727ebf52153c8",
+          "shape": [
+            1,
+            4
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM5_dim",
+          "sha256": "41d805e613efbe1acb36eaa0127a35da4a1faa1ac97985d078e50d1fd96055fd",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM6_coef_imag",
+          "sha256": "40fe57d43c6c816f6915e40b83cf76308e7bd3847df26f5393cc0f61aa66af8a",
+          "shape": [
+            1,
+            4
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM6_coef_real",
+          "sha256": "256fc9595ac84d595bda7be1d7598051a027581d69cd1c1857f88d68b858ff0d",
+          "shape": [
+            1,
+            4
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM6_dim",
+          "sha256": "41d805e613efbe1acb36eaa0127a35da4a1faa1ac97985d078e50d1fd96055fd",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM7_coef_imag",
+          "sha256": "522500df86035da3536f439e9ef77263eae79f838cc2d2bf52f8df2f90b4045d",
+          "shape": [
+            1,
+            8
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM7_coef_real",
+          "sha256": "abdc26deed6d15a65e8262b8c4eccb69243ef4361f3c0213181d46b46d50a2ef",
+          "shape": [
+            1,
+            8
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM7_dim",
+          "sha256": "5821e0d4c400650dd06f099d465f0aa8d18a53da3f106272a1ab49035f253b04",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM8_coef_imag",
+          "sha256": "60462139be647986b91df96b0290d41a067ab3b3c3f63b16959a3a370c4637b4",
+          "shape": [
+            1,
+            8
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM8_coef_real",
+          "sha256": "be68c2cb29ef21179c125289f71d0bb20deae3ca3c0f39f9d573d19bffb21d36",
+          "shape": [
+            1,
+            8
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM8_dim",
+          "sha256": "5821e0d4c400650dd06f099d465f0aa8d18a53da3f106272a1ab49035f253b04",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM9_coef_imag",
+          "sha256": "9d908ecfb6b256def8b49a7c504e6c889c4b0e41fe6ce3e01863dd7b61a20aa0",
+          "shape": [
+            1,
+            12
+          ]
+        },
+        {
+          "dtype": "float16",
+          "name": "PM9_coef_real",
+          "sha256": "a27f050c81c21403da31445b94913163e88e40d13159ace7574ab1b69fc4ed80",
+          "shape": [
+            1,
+            12
+          ]
+        },
+        {
+          "dtype": "[('nLayers', '<u4'), ('nPorts', '<u4')]",
+          "name": "PM9_dim",
+          "sha256": "8073c94ef47ecc86dcd78a8d9027a23484fadcd7cea37150319ba8cbf1c70b6b",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "[('prachSequenceLength', '<u4'), ('prachSubCSpacing', '<u4'), ('restrictedSetConfig', '<u4'), ('numPrachFdOccasions', '<u4'), ('prachConfigIndex', '<u4'), ('SsbPerRach', '<u4'), ('prachMultipleCarriersInABand', '<u4')]",
+          "name": "Prach_Config",
+          "sha256": "5cea131ad02a58d0ebad461dbd86f816f0b88b2147bc7c4b6fa6a66b6f0c3af7",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "[('prachRootSequenceIndex', '<u4'), ('numRootSequences', '<u4'), ('k1', '<u4'), ('prachZeroCorrConf', '<u4'), ('numUnusedRootSequences', '<u4')]",
+          "name": "RO_Config_1",
+          "sha256": "a009a0039751262975551058b1caf0b23dc3dde3d2630c5f7047085ff1da2a59",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "uint32",
+          "name": "SFN",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "[('pduType', '<f8'), ('Tchan_start_offset', '<f8'), ('Tchan_duration', '<f8')]",
+          "name": "Timeline_0",
+          "sha256": "013b9eb68354835a2200fa9262b3814d74be1bc09670ccf127936dc08ac7fc37",
+          "shape": [
+            1
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "X_tf",
+          "sha256": "ce3b35444d704e18bd86e04bb43fda3631ed3cd8e76bd029b8ad0d27d0471298",
+          "shape": [
+            4,
+            14,
+            3276
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "X_tf_cSamples_bfp14",
+          "sha256": "7fb2db4aee73f7c81f808add43cbc285ad4c0091a1227a0983671ca0ab4e58f0",
+          "shape": [
+            657384,
+            1
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "X_tf_cSamples_bfp9",
+          "sha256": "d633aec8c031b17594ea64b34c14a8cad96020cc00625c60c9b1e5f0854c593f",
+          "shape": [
+            428064,
+            1
+          ]
+        },
+        {
+          "dtype": "[('re', '<f2'), ('im', '<f2')]",
+          "name": "X_tf_fp16",
+          "sha256": "8c1515dc75ec0e2b5b484e768ec804e6a7c034cb2122870abb1aedc1162a8f9a",
+          "shape": [
+            4,
+            14,
+            3276
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "X_tf_fx",
+          "sha256": "b778841e5f6208851c5de320208144bad87000a12b3014312e1904c5d011ceaf",
+          "shape": [
+            1,
+            733824
+          ]
+        },
+        {
+          "dtype": "[('re', '<f4'), ('im', '<f4')]",
+          "name": "X_tf_prach_1",
+          "sha256": "82e2bd7f4313c8576da2de755a6e892251b37f1bbfe2f7c6047dfa563b9df7b5",
+          "shape": [
+            4,
+            1668
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "X_tf_prach_1_cSamples_bfp14",
+          "sha256": "f5175dc138603d4a85d9fc92319d7cf9641c32d7e13d06fe4754d56fae80df0d",
+          "shape": [
+            23908,
+            1
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "X_tf_prach_1_cSamples_bfp9",
+          "sha256": "bce45af515f9749b5a0ec64e94d9b3e503bf604abc89f52194380ea9bb9421a5",
+          "shape": [
+            15568,
+            1
+          ]
+        },
+        {
+          "dtype": "[('re', '<f2'), ('im', '<f2')]",
+          "name": "X_tf_prach_1_fp16",
+          "sha256": "01bfe2dd902918d5c867dd5ead857ed32117e67c826b340cf1bd79de8bd2d2b1",
+          "shape": [
+            4,
+            1668
+          ]
+        },
+        {
+          "dtype": "uint8",
+          "name": "X_tf_prach_1_fx",
+          "sha256": "3afad5da8877e245579ee3e830c2e3c723e1c90dbda3997ef5feb0a0c05876b1",
+          "shape": [
+            1,
+            26688
+          ]
+        },
+        {
+          "dtype": "{'names': ['numPart1Params', 'sizesPart1Params', 'mapBitWidth', 'map'], 'formats': ['u1', 'O', 'u1', 'O'], 'offsets': [0, 1, 17, 18], 'itemsize': 34}",
+          "name": "csi2MapPrms",
+          "sha256": "ffab025bf24ed955215e592e07f050eb249b2165d933372b35c11786e5352883",
+          "shape": [
+            4
+          ]
+        },
+        {
+          "dtype": "int16",
+          "name": "enable_static_dynamic_beamforming",
+          "sha256": "96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "uint32",
+          "name": "fhMsgMode",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float64",
+          "name": "nCsi2Maps",
+          "sha256": "400c52dd5bd0047d64c0582af027b387a7938a64283d0d4f727331140cb6462c",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "uint32",
+          "name": "nMsg",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "uint32",
+          "name": "nMsg_new",
+          "sha256": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "float64",
+          "name": "nPM",
+          "sha256": "950b4cbf64175991383c55306a9f2f1ff88eb265e5bf3762f380a7da00088927",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "uint32",
+          "name": "nPdu",
+          "sha256": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "uint32",
+          "name": "nPrach",
+          "sha256": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "uint32",
+          "name": "nTimelines",
+          "sha256": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450",
+          "shape": [
+            1,
+            1
+          ]
+        },
+        {
+          "dtype": "uint32",
+          "name": "n_RO_Config",
+          "sha256": "67abdd721024f0ff4e0b3f4c2fc13bc5bad42d0b7851d456d88d203d15aaa450",
+          "shape": [
+            1,
+            1
+          ]
+        }
+      ],
+      "path": "${ORACLE_ROOT}/GPU_test_input/TVnr_7201_gNB_FAPI_s0.h5",
+      "sha256": "b945a58edb21c7d44dcd44d15a00c1a7deffd81a89d2ebca23b7134898be9521",
+      "size_bytes": 4217068
+    }
+  ],
+  "case": 7201,
+  "schema": "lls.oracle_h5_inventory.v1",
+  "source": "LLS (ULPIA dataset-name projection; artifact hashes identify the original source files)"
+}

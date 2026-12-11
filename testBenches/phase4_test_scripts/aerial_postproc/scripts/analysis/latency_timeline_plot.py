@@ -16,7 +16,7 @@
 # limitations under the License.
 
 import argparse
-from aerial_postproc.logplot import comparison_legend, ccdf_breakout, timeline_plot_generic, ccdf_comparison, color_select
+from aerial_postproc.logplot import comparison_legend, ccdf_breakout, timeline_plot_generic, ccdf_comparison, color_select, to_cds, add_html_titles
 
 import argparse
 import numpy as np
@@ -97,6 +97,7 @@ def main(args):
         out_filename = args.out_filename
     else:
         out_filename = "result.html"
+    fig = add_html_titles(fig)
     output_file(filename=out_filename, title=os.path.split(__file__)[1])
     print("Writing output to %s"%out_filename)
     if(args.out_filename):
@@ -157,48 +158,53 @@ def get_figs(df_du_rx_timing_list,df_du_rx_srs_timing_list,df_ti_list,df_tx_timi
             df_du_rx_timing['window_tir'] = df_du_rx_timing['tir'] + df_du_rx_timing['window_start_deadline']*1e-6
             df_du_rx_timing['start_tir'] = df_du_rx_timing['window_tir'] + df_du_rx_timing['start_offset']*1e-6
             df_du_rx_timing['end_tir'] = df_du_rx_timing['window_tir'] + df_du_rx_timing['end_offset']*1e-6
-            du_rx_timing_source = ColumnDataSource(df_du_rx_timing)
+            du_rx_timing_source = to_cds(df_du_rx_timing)
 
             #Add min start and max end to original dataframe, create a view that only contains symbol 0 points
             gb = df_du_rx_timing.groupby(['t0_timestamp','sfn','slot'])
-            df_du_rx_timing = df_du_rx_timing.assign(start_min=gb['start_offset'].transform(min),end_max=gb['end_offset'].transform(max))
+            df_du_rx_timing = df_du_rx_timing.assign(start_min=gb['start_offset'].transform("min"),end_max=gb['end_offset'].transform("max"))
             df_du_rx_timing_per_slot = df_du_rx_timing[(df_du_rx_timing.symbol == 0) & (df_du_rx_timing.cell == df_du_rx_timing.cell.min())]
-            source_slot = ColumnDataSource(df_du_rx_timing_per_slot)
+            source_slot = to_cds(df_du_rx_timing_per_slot)
 
         if HAS_DU_RX_SRS_TIMES:
             #Add tir of window for SRS
             df_du_rx_srs_timing['window_tir'] = df_du_rx_srs_timing['tir'] + df_du_rx_srs_timing['window_start_deadline']*1e-6
             df_du_rx_srs_timing['start_tir'] = df_du_rx_srs_timing['window_tir'] + df_du_rx_srs_timing['start_offset']*1e-6
             df_du_rx_srs_timing['end_tir'] = df_du_rx_srs_timing['window_tir'] + df_du_rx_srs_timing['end_offset']*1e-6
-            du_rx_srs_timing_source = ColumnDataSource(df_du_rx_srs_timing)
+            du_rx_srs_timing_source = to_cds(df_du_rx_srs_timing)
 
             #Add min start and max end to original dataframe, create a view that only contains one point per slot
             gb = df_du_rx_srs_timing.groupby(['t0_timestamp','sfn','slot'])
-            df_du_rx_srs_timing = df_du_rx_srs_timing.assign(start_min=gb['start_offset'].transform(min),end_max=gb['end_offset'].transform(max))
+            df_du_rx_srs_timing = df_du_rx_srs_timing.assign(start_min=gb['start_offset'].transform("min"),end_max=gb['end_offset'].transform("max"))
             
             # Take first occurrence for each slot instead of filtering by symbol 0
             df_du_rx_srs_timing_per_slot = df_du_rx_srs_timing.groupby(['t0_timestamp','sfn','slot']).first().reset_index()
-            source_srs_slot = ColumnDataSource(df_du_rx_srs_timing_per_slot)
+            source_srs_slot = to_cds(df_du_rx_srs_timing_per_slot)
 
         if HAS_RU_RX_TIMES:
             #Add min start and max end to original dataframe
             df_ru_rx_timing['window_tir'] = df_ru_rx_timing['tir'] + df_ru_rx_timing['window_start_deadline']*1e-6
             df_ru_rx_timing['start_tir'] = df_ru_rx_timing['window_tir'] + df_ru_rx_timing['start_offset']*1e-6
             df_ru_rx_timing['end_tir'] = df_ru_rx_timing['window_tir'] + df_ru_rx_timing['end_offset']*1e-6
-            ru_dlu_rx_timing_source = ColumnDataSource(df_ru_rx_timing[df_ru_rx_timing.task=='DL U Plane'])
-            ru_dlc_rx_timing_source = ColumnDataSource(df_ru_rx_timing[df_ru_rx_timing.task=='DL C Plane'])
-            ru_ulc_rx_timing_source = ColumnDataSource(df_ru_rx_timing[df_ru_rx_timing.task=='UL C Plane'])
+            ru_dlu_rx_timing_source = to_cds(df_ru_rx_timing[df_ru_rx_timing.task=='DL U Plane'])
+            ru_dlc_rx_timing_source = to_cds(df_ru_rx_timing[df_ru_rx_timing.task=='DL C Plane'])
+            ru_ulc_rx_timing_source = to_cds(df_ru_rx_timing[df_ru_rx_timing.task=='UL C Plane'])
 
         if HAS_TI_TIMES and HAS_DU_RX_TIMES:
             current_df_ti = df_ti[(df_ti.task=='UL Task UL AGGR 3') & (df_ti.subtask=='Wait Order')].copy()
             current_df_ti['window_tir'] = current_df_ti['tir'] + (ulu_rx_window_start + 13.*500/14.)*1e-6
             current_df_ti['end_offset'] = current_df_ti['end_deadline'] - (ulu_rx_window_start + 13.*500/14.)
-            source2 = ColumnDataSource(current_df_ti)
+            source2 = to_cds(current_df_ti)
+
+            current_df_ti = df_ti[(df_ti.task=='UL Task UL AGGR 3') & (df_ti.subtask=='Wait ULPI-A Order')].copy()
+            current_df_ti['window_tir'] = current_df_ti['tir'] + (ulu_rx_window_start + 13.*500/14.)*1e-6
+            current_df_ti['end_offset'] = current_df_ti['end_deadline'] - (ulu_rx_window_start + 13.*500/14.)
+            source2_ulpia = to_cds(current_df_ti)
 
             current_df_ti = df_ti[(df_ti.task=='UL Task UL AGGR 3') & (df_ti.subtask=='Wait SRS Order')].copy()
             current_df_ti['window_tir'] = current_df_ti['tir'] + (ulu_rx_window_start + 13.*500/14.)*1e-6
             current_df_ti['end_offset'] = current_df_ti['end_deadline'] - (ulu_rx_window_start + 13.*500/14.)
-            source2_srs = ColumnDataSource(current_df_ti)
+            source2_srs = to_cds(current_df_ti)
 
 
         if ENABLE_FIG1:
@@ -219,32 +225,33 @@ def get_figs(df_du_rx_timing_list,df_du_rx_srs_timing_list,df_ti_list,df_tx_timi
 
             if HAS_DU_RX_TIMES:
 
-                fig1.circle(x='window_tir',y='start_min',source=source_slot,legend_label="Earliest Packet For Slot",color='green')
-                fig1.circle(x='window_tir',y='end_max',source=source_slot,legend_label="Latest Packet For Slot",color='red')
+                fig1.scatter(x='window_tir',y='start_min',source=source_slot,legend_label="Earliest Packet For Slot",color='green')
+                fig1.scatter(x='window_tir',y='end_max',source=source_slot,legend_label="Latest Packet For Slot",color='red')
 
                 if(per_symbol):
-                    fig1.circle(x='window_tir',y='start_offset',source=du_rx_timing_source,legend_label="DU Earliest Packet (per Symbol/Cell)",color='lightgreen')
-                    fig1.circle(x='window_tir',y='end_offset',source=du_rx_timing_source,legend_label="DU Latest Packet (per Symbol/Cell)",color='salmon')
+                    fig1.scatter(x='window_tir',y='start_offset',source=du_rx_timing_source,legend_label="DU Earliest Packet (per Symbol/Cell)",color='lightgreen')
+                    fig1.scatter(x='window_tir',y='end_offset',source=du_rx_timing_source,legend_label="DU Latest Packet (per Symbol/Cell)",color='salmon')
             
             if HAS_RU_RX_TIMES and per_symbol:
-                fig1.circle(x='window_tir',y='start_offset',source=ru_dlu_rx_timing_source,legend_label="RU DLU Earliest Packet (per Symbol/Cell)",color='blue')
-                fig1.circle(x='window_tir',y='end_offset',source=ru_dlu_rx_timing_source,legend_label="RU DLU Latest Packet (per Symbol/Cell)",color='purple')
-                fig1.circle(x='window_tir',y='start_offset',source=ru_dlc_rx_timing_source,legend_label="RU DLC Earliest Packet (per Symbol/Cell)",color='orange')
-                fig1.circle(x='window_tir',y='end_offset',source=ru_dlc_rx_timing_source,legend_label="RU DLC Latest Packet (per Symbol/Cell)",color='black')
-                fig1.circle(x='window_tir',y='start_offset',source=ru_ulc_rx_timing_source,legend_label="RU ULC Earliest Packet (per Symbol/Cell)",color='brown')
-                fig1.circle(x='window_tir',y='end_offset',source=ru_ulc_rx_timing_source,legend_label="RU ULC Latest Packet (per Symbol/Cell)",color='darkgray')
+                fig1.scatter(x='window_tir',y='start_offset',source=ru_dlu_rx_timing_source,legend_label="RU DLU Earliest Packet (per Symbol/Cell)",color='blue')
+                fig1.scatter(x='window_tir',y='end_offset',source=ru_dlu_rx_timing_source,legend_label="RU DLU Latest Packet (per Symbol/Cell)",color='purple')
+                fig1.scatter(x='window_tir',y='start_offset',source=ru_dlc_rx_timing_source,legend_label="RU DLC Earliest Packet (per Symbol/Cell)",color='orange')
+                fig1.scatter(x='window_tir',y='end_offset',source=ru_dlc_rx_timing_source,legend_label="RU DLC Latest Packet (per Symbol/Cell)",color='black')
+                fig1.scatter(x='window_tir',y='start_offset',source=ru_ulc_rx_timing_source,legend_label="RU ULC Earliest Packet (per Symbol/Cell)",color='brown')
+                fig1.scatter(x='window_tir',y='end_offset',source=ru_ulc_rx_timing_source,legend_label="RU ULC Latest Packet (per Symbol/Cell)",color='darkgray')
 
             if HAS_DU_RX_SRS_TIMES:
-                fig1.circle(x='window_tir',y='start_min',source=source_srs_slot,legend_label="SRS Earliest Packet For Slot",color='darkblue')
-                fig1.circle(x='window_tir',y='end_max',source=source_srs_slot,legend_label="SRS Latest Packet For Slot",color='darkred')
+                fig1.scatter(x='window_tir',y='start_min',source=source_srs_slot,legend_label="SRS Earliest Packet For Slot",color='darkblue')
+                fig1.scatter(x='window_tir',y='end_max',source=source_srs_slot,legend_label="SRS Latest Packet For Slot",color='darkred')
 
                 if(per_symbol):
-                    fig1.circle(x='window_tir',y='start_offset',source=du_rx_srs_timing_source,legend_label="SRS Earliest Packet (per Symbol/Cell)",color='lightblue')
-                    fig1.circle(x='window_tir',y='end_offset',source=du_rx_srs_timing_source,legend_label="SRS Latest Packet (per Symbol/Cell)",color='pink')
+                    fig1.scatter(x='window_tir',y='start_offset',source=du_rx_srs_timing_source,legend_label="SRS Earliest Packet (per Symbol/Cell)",color='lightblue')
+                    fig1.scatter(x='window_tir',y='end_offset',source=du_rx_srs_timing_source,legend_label="SRS Latest Packet (per Symbol/Cell)",color='pink')
 
             if HAS_TI_TIMES and HAS_DU_RX_TIMES:
-                fig1.circle(x='window_tir',y='end_offset',source=source2,legend_label="Order Kernel Complete",color='orange')
-                fig1.circle(x='window_tir',y='end_offset',source=source2_srs,legend_label="SRS Order Kernel Complete",color='purple')
+                fig1.scatter(x='window_tir',y='end_offset',source=source2,legend_label="Order Kernel Complete",color='orange')
+                fig1.scatter(x='window_tir',y='end_offset',source=source2_ulpia,legend_label="ULPI-A Order Complete (PUSCH)",color='red')
+                fig1.scatter(x='window_tir',y='end_offset',source=source2_srs,legend_label="SRS Order Kernel Complete",color='purple')
             fig1.legend.location = "top_left"
             fig1.legend.click_policy = "hide"
             fig1.xaxis.axis_label = "Symbol Window, Time In Run (sec)"
@@ -299,34 +306,38 @@ def get_figs(df_du_rx_timing_list,df_du_rx_srs_timing_list,df_ti_list,df_tx_timi
 
         #RU TX plots
         if ENABLE_RU_ENQUEUE_TIMELINE:
+            # Field/title selection depends only on the RU_TX_RELATIVE_TO_SYMBOL_WINDOW
+            # config flag, not on whether per-symbol RU TX data is present. Define it
+            # unconditionally so the enqueue-timeline figure (and its tooltips) can also
+            # be built from TX_SUM-only data (HAS_RU_TX_TIMES=False, HAS_RU_TX_SUM_TIMES=True).
+            sym_tx_field = "tx_sym_deadline"
+            sym_enqueue_field = "enqueue_sym_deadline"
+            sym_headroom_field = "enqueue_headroom"
+            if RU_TX_RELATIVE_TO_SYMBOL_WINDOW:
+                tx_field = sym_tx_field
+                enqueue_field = sym_enqueue_field
+                fig_title = "RU TX Time Relative To Start Of Symbol Window"
+                fig_yaxis_label = "TX/Enqueue Time Relative To Start Of Symbol Window (usec)"
+            else:
+                tx_field = "tx_deadline"
+                enqueue_field = "enqueue_deadline"
+                fig_title = "RU TX Time Relative To T0"
+                fig_yaxis_label = "TX/Enqueue Time Relative To T0 (usec)"
+
             if HAS_RU_TX_TIMES:
                 df_tx_timing['tx_tir'] = df_tx_timing['tir'] + df_tx_timing['tx_deadline']*1e-6
 
                 #Produce metrics based on symbol window
-                sym_tx_field = "tx_sym_deadline"
-                sym_enqueue_field = "enqueue_sym_deadline"
-                sym_headroom_field = "enqueue_headroom"
                 df_tx_timing[sym_tx_field] = df_tx_timing['tx_deadline'] - df_tx_timing['window_start_deadline']
                 df_tx_timing[sym_enqueue_field] = df_tx_timing['enqueue_deadline'] - df_tx_timing['window_start_deadline']
                 df_tx_timing[sym_headroom_field] = df_tx_timing['tx_deadline'] - df_tx_timing['enqueue_deadline']
-
-                if RU_TX_RELATIVE_TO_SYMBOL_WINDOW:
-                    tx_field = sym_tx_field
-                    enqueue_field = sym_enqueue_field
-                    fig_title = "RU TX Time Relative To Start Of Symbol Window"
-                    fig_yaxis_label = "TX/Enqueue Time Relative To Start Of Symbol Window (usec)"
-                else:
-                    tx_field = "tx_deadline"
-                    enqueue_field = "enqueue_deadline"
-                    fig_title = "RU TX Time Relative To T0"
-                    fig_yaxis_label = "TX/Enqueue Time Relative To T0 (usec)"
 
                 # Get unique channels found in the data for dynamic sources and plotting
                 unique_channels = sorted(df_tx_timing['channel'].unique())
                 channel_sources = {}
                 for channel in unique_channels:
                     channel_data = df_tx_timing[df_tx_timing.channel==channel]
-                    channel_sources[channel] = ColumnDataSource(channel_data)
+                    channel_sources[channel] = to_cds(channel_data)
 
                 # Create CCDF 1: All data broken out by symbol (0-13)
                 df_enqueue_by_symbol_list = []
@@ -363,7 +374,7 @@ def get_figs(df_du_rx_timing_list,df_du_rx_srs_timing_list,df_ti_list,df_tx_timi
                 channel_sources_sum = {}
                 for channel in unique_channels_sum:
                     channel_data_sum = df_tx_timing_sum[df_tx_timing_sum.channel==channel]
-                    channel_sources_sum[channel] = ColumnDataSource(channel_data_sum)
+                    channel_sources_sum[channel] = to_cds(channel_data_sum)
 
             
             TOOLTIPS = [('tx_field','@%s'%tx_field),
@@ -385,8 +396,8 @@ def get_figs(df_du_rx_timing_list,df_du_rx_srs_timing_list,df_ti_list,df_tx_timi
                 for i, channel in enumerate(unique_channels):
                     color_tx = color_select(i, total_series)
                     color_enqueue = color_select(i + len(unique_channels), total_series)
-                    fig2.circle(x='tx_tir',y=tx_field,source=channel_sources[channel],legend_label=f"{channel} TX Time",color=color_tx)
-                    fig2.circle(x='tx_tir',y=enqueue_field,source=channel_sources[channel],legend_label=f"{channel} Enqueue Time",color=color_enqueue)
+                    fig2.scatter(x='tx_tir',y=tx_field,source=channel_sources[channel],legend_label=f"{channel} TX Time",color=color_tx)
+                    fig2.scatter(x='tx_tir',y=enqueue_field,source=channel_sources[channel],legend_label=f"{channel} Enqueue Time",color=color_enqueue)
 
             if HAS_RU_TX_SUM_TIMES:
                 # Plot TX_TIMINGS_SUM data dynamically for all channels found
@@ -395,11 +406,11 @@ def get_figs(df_du_rx_timing_list,df_du_rx_srs_timing_list,df_ti_list,df_tx_timi
                 for i, channel in enumerate(unique_channels_sum):
                     if(not RU_TX_RELATIVE_TO_SYMBOL_WINDOW):
                         color = color_select(sum_color_offset + i, total_series)
-                        fig2.circle(x='tx_tir',y=enqueue_field,source=channel_sources_sum[channel],legend_label=f"{channel} Cell Fully Enqueued",color=color)
+                        fig2.scatter(x='tx_tir',y=enqueue_field,source=channel_sources_sum[channel],legend_label=f"{channel} Cell Fully Enqueued",color=color)
                     else:
                         color = color_select(sum_color_offset + i, total_series)
-                        fig2.circle(x='tx_tir',y='enqueue_sym0_margin',source=channel_sources_sum[channel],legend_label=f"{channel} Cell Fully Enqueued (sym0)",color=color)
-                        fig2.circle(x='tx_tir',y='enqueue_sym13_margin',source=channel_sources_sum[channel],legend_label=f"{channel} Cell Fully Enqueued (sym13)",color=color)
+                        fig2.scatter(x='tx_tir',y='enqueue_sym0_margin',source=channel_sources_sum[channel],legend_label=f"{channel} Cell Fully Enqueued (sym0)",color=color)
+                        fig2.scatter(x='tx_tir',y='enqueue_sym13_margin',source=channel_sources_sum[channel],legend_label=f"{channel} Cell Fully Enqueued (sym13)",color=color)
 
             fig2.legend.location = "top_left"
             fig2.legend.click_policy = "hide"
@@ -455,16 +466,16 @@ def get_figs(df_du_rx_timing_list,df_du_rx_srs_timing_list,df_ti_list,df_tx_timi
             lateness_fig = figure(width=width,height=height//2,title="ULU/SRS/DLU Latencies",x_range=fig3.x_range,
                                   tooltips=[('cell','@cell'),('sfn','@sfn'),('slot','@slot'),('symbol','@symbol')])
             gb = df_du_rx_timing.groupby(['t0_timestamp','sfn','slot','symbol'])
-            df_temp = df_du_rx_timing.assign(start_min=gb['start_offset'].transform(min),end_max=gb['end_offset'].transform(max))
-            temp_source1 = ColumnDataSource(df_temp)
+            df_temp = df_du_rx_timing.assign(start_min=gb['start_offset'].transform("min"),end_max=gb['end_offset'].transform("max"))
+            temp_source1 = to_cds(df_temp)
             df_dlu = df_ru_rx_timing[df_ru_rx_timing.task=='DL U Plane']
             gb = df_dlu.groupby(['t0_timestamp','sfn','slot','symbol'])
-            df_temp = df_dlu.assign(start_min=gb['start_offset'].transform(min),end_max=gb['end_offset'].transform(max))
-            temp_source2 = ColumnDataSource(df_temp)
-            lateness_fig.circle(source=temp_source1,x='window_tir',y='start_min',legend_label='ULU earliest',color='green')
-            lateness_fig.circle(source=temp_source1,x='window_tir',y='end_max',legend_label='ULU latest',color='red')
-            lateness_fig.circle(source=temp_source2,x='window_tir',y='start_min',legend_label='DLU earliest',color='greenyellow')
-            lateness_fig.circle(source=temp_source2,x='window_tir',y='end_max',legend_label='DLU latest',color='pink')
+            df_temp = df_dlu.assign(start_min=gb['start_offset'].transform("min"),end_max=gb['end_offset'].transform("max"))
+            temp_source2 = to_cds(df_temp)
+            lateness_fig.scatter(source=temp_source1,x='window_tir',y='start_min',legend_label='ULU earliest',color='green')
+            lateness_fig.scatter(source=temp_source1,x='window_tir',y='end_max',legend_label='ULU latest',color='red')
+            lateness_fig.scatter(source=temp_source2,x='window_tir',y='start_min',legend_label='DLU earliest',color='greenyellow')
+            lateness_fig.scatter(source=temp_source2,x='window_tir',y='end_max',legend_label='DLU latest',color='pink')
             lateness_fig.legend.click_policy='hide'
             lateness_fig.xaxis.axis_label='Time in Run'
             lateness_fig.yaxis.axis_label='Latency relative to symbol window (usec)'
@@ -481,10 +492,10 @@ def get_figs(df_du_rx_timing_list,df_du_rx_srs_timing_list,df_ti_list,df_tx_timi
                 
                 # Add SRS points to lateness figure
                 gb = df_du_rx_srs_timing.groupby(['t0_timestamp','sfn','slot','symbol'])
-                df_temp_srs = df_du_rx_srs_timing.assign(start_min=gb['start_offset'].transform(min),end_max=gb['end_offset'].transform(max))
-                temp_source_srs = ColumnDataSource(df_temp_srs)
-                lateness_fig.circle(source=temp_source_srs,x='window_tir',y='start_min',legend_label='SRS earliest',color='blue')
-                lateness_fig.circle(source=temp_source_srs,x='window_tir',y='end_max',legend_label='SRS latest',color='purple')
+                df_temp_srs = df_du_rx_srs_timing.assign(start_min=gb['start_offset'].transform("min"),end_max=gb['end_offset'].transform("max"))
+                temp_source_srs = to_cds(df_temp_srs)
+                lateness_fig.scatter(source=temp_source_srs,x='window_tir',y='start_min',legend_label='SRS earliest',color='blue')
+                lateness_fig.scatter(source=temp_source_srs,x='window_tir',y='end_max',legend_label='SRS latest',color='purple')
                 
             transfer_figs.extend([lateness_fig, fig5, fig6])  # Add remaining figures
             
@@ -508,8 +519,12 @@ def get_figs(df_du_rx_timing_list,df_du_rx_srs_timing_list,df_ti_list,df_tx_timi
 
         if ENABLE_RU_ENQUEUE_TIMELINE:
             inner_col_list.append(fig2)
-            inner_col_list.append(column([fig_enqueue_by_symbol_legend, fig_enqueue_by_symbol_ccdf]))
-            inner_col_list.append(column([fig_enqueue_by_channel_legend, fig_enqueue_by_channel_ccdf]))
+            # The per-symbol/per-channel enqueue-headroom CCDFs are built from per-symbol
+            # RU TX data; they don't exist on TX_SUM-only runs (HAS_RU_TX_TIMES=False), so
+            # only add them when that data is present (fig2 above covers the SUM-only case).
+            if HAS_RU_TX_TIMES:
+                inner_col_list.append(column([fig_enqueue_by_symbol_legend, fig_enqueue_by_symbol_ccdf]))
+                inner_col_list.append(column([fig_enqueue_by_channel_legend, fig_enqueue_by_channel_ccdf]))
 
         col_list.append(column(inner_col_list))
 

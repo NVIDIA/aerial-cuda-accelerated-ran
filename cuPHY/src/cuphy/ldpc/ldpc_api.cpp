@@ -81,6 +81,7 @@ void LDPC_decode_desc::add_tensor_as_tb(const tensor_desc& llrTensorDesc,
     // Iteration output slots are unused
     iter_output[num_tbs].addr           = nullptr;
     iter_output[num_tbs].num_codewords  = 0;
+    tb_config[num_tbs] = {static_cast<uint16_t>(config.num_parity_nodes), static_cast<uint16_t>(config.Z)};
     ++num_tbs;
 }
 
@@ -114,6 +115,7 @@ void LDPC_decode_desc::add_tensor_as_tb(const tensor_desc& llrTensorDesc,
     // Set the flag in the decoder descriptor to indicate that soft outputs
     // are desired.
     config.flags |= CUPHY_LDPC_DECODE_WRITE_SOFT_OUTPUTS;
+    tb_config[num_tbs] = {static_cast<uint16_t>(config.num_parity_nodes), static_cast<uint16_t>(config.Z)};
     ++num_tbs;
 }
 
@@ -161,6 +163,7 @@ void LDPC_decode_desc::add_tensor_as_tb(const tensor_desc& llrTensorDesc,
     {
         config.flags |= CUPHY_LDPC_DECODE_WRITE_ITER_COUNT;
     }
+    tb_config[num_tbs] = {static_cast<uint16_t>(config.num_parity_nodes), static_cast<uint16_t>(config.Z)};
     ++num_tbs;
 }
 
@@ -210,6 +213,7 @@ void LDPC_decode_desc::add_tensor_as_tb(const tensor_desc& llrTensorDesc,
     {
         config.flags |= CUPHY_LDPC_DECODE_WRITE_ITER_COUNT;
     }
+    tb_config[num_tbs] = {static_cast<uint16_t>(config.num_parity_nodes), static_cast<uint16_t>(config.Z)};
     ++num_tbs;
 }
 
@@ -264,24 +268,6 @@ size_t LDPC_decoder::get_workspace_size(const cuphyLDPCDecodeConfigDesc_t& cfg,
         throw cuphy_fn_exception(s, "cuphyErrorCorrectionLDPCDecodeGetWorkspaceSize()");
     }
     return szBuf;
-}
-
-void LDPC_decoder::decode(const LDPC_decode_tensor_params& params,
-                          cudaStream_t                     strm) const
-{
-    cuphyStatus_t s = cuphyErrorCorrectionLDPCDecode(handle(),
-                                                     params.dst_desc,
-                                                     params.dst_addr,
-                                                     params.LLR_desc,
-                                                     params.LLR_addr,
-                                                     params.softOutputs_desc,
-                                                     params.softOutputs_addr,
-                                                     &params.config,
-                                                     strm);
-    if(CUPHY_STATUS_SUCCESS != s)
-    {
-        throw cuphy_fn_exception(s, "cuphyErrorCorrectionLDPCDecode()");
-    }
 }
 
 void LDPC_decoder::decode(const cuphyLDPCDecodeDesc_t& desc,

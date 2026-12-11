@@ -338,6 +338,129 @@ struct ldpc_schedule_dynamic_desc<1,
     }
 };
 
+////////////////////////////////////////////////////////////////////////
+// ldpc_schedule_dynamic_desc_punctured_rows
+//
+// Experimental BG1 schedule for cumulative RV0+RV2 decoding. Parity rows
+// [7, 13) use zero-based CHECK_IDX values and are known to have no channel
+// observations.
+template <int                  BG,
+          class                TAPPLoc,
+          class                TC2VCache,
+          class                TKernelParams,
+          class                BGDesc,
+          int                  MIN_PARITY_ROWS,
+          int                  MAX_PARITY_ROWS>
+struct ldpc_schedule_dynamic_desc_punctured_rows;
+
+template <class TAPPLoc, class TC2VCache, class TKernelParams, class BGDesc, int MIN_PARITY_ROWS, int MAX_PARITY_ROWS>
+struct ldpc_schedule_dynamic_desc_punctured_rows<1,
+                                            TAPPLoc,
+                                            TC2VCache,
+                                            TKernelParams,
+                                            BGDesc,
+                                            MIN_PARITY_ROWS,
+                                            MAX_PARITY_ROWS> :
+    ldpc_schedule_dynamic_desc_base<1,
+                                    TAPPLoc,
+                                    TC2VCache,
+                                    TKernelParams,
+                                    BGDesc,
+                                    MIN_PARITY_ROWS,
+                                    MAX_PARITY_ROWS>
+{
+    static_assert(MIN_PARITY_ROWS == 36, "Row-hole schedule expects a minimum p=36 endpoint");
+    static_assert(MAX_PARITY_ROWS == 45, "Row-hole schedule expects a maximum p=45 endpoint");
+
+    typedef ldpc_schedule_dynamic_desc_base<1,
+                                           TAPPLoc,
+                                           TC2VCache,
+                                           TKernelParams,
+                                           BGDesc,
+                                           MIN_PARITY_ROWS,
+                                           MAX_PARITY_ROWS> inherited_t;
+    typedef BGDesc bg_desc_t;
+
+    __device__
+    ldpc_schedule_dynamic_desc_punctured_rows(const TKernelParams& params,
+                                         const bg_desc_t&     bg_desc,
+                                         int                  soffset,
+                                         unsigned int         t_idx) : inherited_t(params, bg_desc, soffset, t_idx)
+    {
+    }
+
+    __device__
+    ldpc_schedule_dynamic_desc_punctured_rows(char*                smem,
+                                         const TKernelParams& params,
+                                         const bg_desc_t&     bg_desc,
+                                         int                  soffset,
+                                         unsigned int         t_idx) : inherited_t(smem, params, bg_desc, soffset, t_idx)
+    {
+    }
+
+    __device__
+    void do_iteration()
+    {
+        (*this).template process_row<0>(); __syncthreads();
+        (*this).template process_row<1>(); __syncthreads();
+        (*this).template process_row<2>(); __syncthreads();
+        (*this).template process_row<3>(); (*this).template iter_sync_check_done<3>();
+        const int punctured_row_start = (*this).params.punctured_row_start;
+        if(punctured_row_start == 4) goto punctured_rows_skipped;
+        (*this).template process_row<4>();  (*this).template iter_sync_check_done<4>();
+        if(punctured_row_start == 5) goto punctured_rows_skipped;
+        (*this).template process_row<5>();  (*this).template iter_sync_check_done<5>();
+        if(punctured_row_start == 6) goto punctured_rows_skipped;
+        (*this).template process_row<6>();  (*this).template iter_sync_check_done<6>();
+        if(punctured_row_start == 7) goto punctured_rows_skipped;
+        (*this).template process_row<7>();  (*this).template iter_sync_check_done<7>();
+        if(punctured_row_start == 8) goto punctured_rows_skipped;
+        (*this).template process_row<8>();  (*this).template iter_sync_check_done<8>();
+        if(punctured_row_start == 9) goto punctured_rows_skipped;
+        (*this).template process_row<9>();  (*this).template iter_sync_check_done<9>();
+        if(punctured_row_start == 10) goto punctured_rows_skipped;
+        (*this).template process_row<10>(); (*this).template iter_sync_check_done<10>();
+        if(punctured_row_start == 11) goto punctured_rows_skipped;
+        (*this).template process_row<11>(); (*this).template iter_sync_check_done<11>();
+punctured_rows_skipped:
+        // Rows [punctured_row_start, 13) are omitted. Rendezvous explicitly
+        // because row_seq_sync only describes adjacent processed rows.
+        __syncthreads();
+        (*this).template process_row<13>(); (*this).template iter_sync_check_done<13>();
+        (*this).template process_row<14>(); (*this).template iter_sync_check_done<14>();
+        (*this).template process_row<15>(); (*this).template iter_sync_check_done<15>();
+        (*this).template process_row<16>(); (*this).template iter_sync_check_done<16>();
+        (*this).template process_row<17>(); (*this).template iter_sync_check_done<17>();
+        (*this).template process_row<18>(); (*this).template iter_sync_check_done<18>();
+        (*this).template process_row<19>(); (*this).template iter_sync_check_done<19>();
+        (*this).template process_row<20>(); (*this).template iter_sync_check_done<20>();
+        (*this).template process_row<21>(); (*this).template iter_sync_check_done<21>();
+        (*this).template process_row<22>(); (*this).template iter_sync_check_done<22>();
+        (*this).template process_row<23>(); (*this).template iter_sync_check_done<23>();
+        (*this).template process_row<24>(); (*this).template iter_sync_check_done<24>();
+        (*this).template process_row<25>(); (*this).template iter_sync_check_done<25>();
+        (*this).template process_row<26>(); (*this).template iter_sync_check_done<26>();
+        (*this).template process_row<27>(); (*this).template iter_sync_check_done<27>();
+        (*this).template process_row<28>(); (*this).template iter_sync_check_done<28>();
+        (*this).template process_row<29>(); (*this).template iter_sync_check_done<29>();
+        (*this).template process_row<30>(); (*this).template iter_sync_check_done<30>();
+        (*this).template process_row<31>(); (*this).template iter_sync_check_done<31>();
+        (*this).template process_row<32>(); (*this).template iter_sync_check_done<32>();
+        (*this).template process_row<33>(); (*this).template iter_sync_check_done<33>();
+        (*this).template process_row<34>(); (*this).template iter_sync_check_done<34>();
+        (*this).template process_row<35>(); if((*this).template iter_sync_check_done<35>()) return;
+        (*this).template process_row<36>(); if((*this).template iter_sync_check_done<36>()) return;
+        (*this).template process_row<37>(); if((*this).template iter_sync_check_done<37>()) return;
+        (*this).template process_row<38>(); if((*this).template iter_sync_check_done<38>()) return;
+        (*this).template process_row<39>(); if((*this).template iter_sync_check_done<39>()) return;
+        (*this).template process_row<40>(); if((*this).template iter_sync_check_done<40>()) return;
+        (*this).template process_row<41>(); if((*this).template iter_sync_check_done<41>()) return;
+        (*this).template process_row<42>(); if((*this).template iter_sync_check_done<42>()) return;
+        (*this).template process_row<43>(); if((*this).template iter_sync_check_done<43>()) return;
+        (*this).template process_row<44>(); __syncthreads();
+    }
+};
+
 // ldpc_schedule_dynamic_desc specialization for base graph 2
 template <class TAPPLoc, class TC2VCache, class TKernelParams, class BGDesc, int MIN_PARITY_ROWS, int MAX_PARITY_ROWS>
 struct ldpc_schedule_dynamic_desc<2,

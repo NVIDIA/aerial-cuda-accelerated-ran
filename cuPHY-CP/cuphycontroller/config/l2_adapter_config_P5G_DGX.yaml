@@ -14,7 +14,7 @@
 # limitations under the License.
 
 ---
-aerial_sdk_version: 26-2-cubb
+aerial_sdk_version: 26-3-cubb
 #gnb_module
 msg_type: scf_5g_fapi
 phy_class: scf_5g_fapi
@@ -39,14 +39,6 @@ message_thread_config:
   cpu_affinity: 16
   # thread priority
   sched_priority: 95
-# Low-priority worker for offloaded non-slot CONFIG/START/STOP. cpu_affinity below is a
-# per-platform placeholder overridden by autoconfig (auto_override_yaml_cores.py via
-# l1_logical_cores_DU_*), the same convention timer_thread/message_thread follow;
-# priority kept below msg_processing (95) and timer (99) so it never preempts them.
-nonslot_lp_thread_config:
-  name: nonslot_lp
-  cpu_affinity: 4
-  sched_priority: 94
 # Lowest TTI for Ticking
 mu_highest: 1
 dl_tb_loc: 1

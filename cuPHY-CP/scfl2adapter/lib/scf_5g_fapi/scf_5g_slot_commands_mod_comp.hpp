@@ -30,7 +30,15 @@ namespace scf_5g_fapi {
 
 static constexpr uint8_t DEFAULT_MODCOMP_EXT_TYPE = 4;
 
-static constexpr std::array<float, 5> QAM_SCALER_LUT{1.0, (2.0/sqrt(2.0)/SQRT_2), (4.0/sqrt(10.0)/SQRT_2), (8.0/sqrt(42.0)/SQRT_2), (16.0/sqrt(170.0)/SQRT_2)};
+// Indexed by getTblIndex(qamOrder). Matches 5GModel fhComp/genFhMsgParams.m qamScaler
+// (1-based QPSK..1024QAM) plus LUT[0]=1.0 for BPSK/unused.
+static constexpr std::array<float, 6> QAM_SCALER_LUT{
+    1.0,
+    (2.0 / sqrt(2.0) / SQRT_2),
+    (4.0 / sqrt(10.0) / SQRT_2),
+    (8.0 / sqrt(42.0) / SQRT_2),
+    (16.0 / sqrt(170.0) / SQRT_2),
+    (32.0 / sqrt(682.0) / SQRT_2)};
 
 inline void update_mod_comp_info_common(prb_info_t& prb_info, float bwScaler);
 inline void update_mod_comp_info_section(prb_info_t& prb_info, uint16_t reMask ,float beta, uint16_t qamOrder);
@@ -69,6 +77,7 @@ inline uint8_t getUdIqWidth(uint8_t qamOrder) {
         case CUPHY_QAM_16:
         case CUPHY_QAM_64:
         case CUPHY_QAM_256:
+        case CUPHY_QAM_1024:
         default:
             return qamOrder >> 1;
     }
@@ -81,6 +90,7 @@ inline uint8_t getTblIndex(uint8_t qamOrder) {
         case CUPHY_QAM_16:
         case CUPHY_QAM_64:
         case CUPHY_QAM_256:
+        case CUPHY_QAM_1024:
         default:
             return qamOrder >> 1;
     }

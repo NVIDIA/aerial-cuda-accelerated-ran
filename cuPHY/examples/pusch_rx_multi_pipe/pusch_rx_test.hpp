@@ -47,6 +47,92 @@ struct PuschRxTestOptions
     cuphyPuschEarlySchCbDecodeMode_t earlySchCbDecodeMode{PUSCH_EARLY_SCH_CB_DECODE_DISABLED};
     /** Writes timing samples to this JSON path when nonempty. */
     std::string timingJsonPath{};
+    /** Validates equalizer coefficients and soft-demapper LLRs against the TV references. */
+    bool validateFrontend{false};
+    /** Number of initial iterations to execute but exclude from timing statistics. */
+    uint32_t warmupSkipCount{1};
+    /** Checks that validated results come from the last iteration's timed run phases (see PuschRunIntegrity). */
+    bool checkRunOutputs{false};
+};
+
+/**
+ * With --check-run-outputs: checks that the results validated after the
+ * timing loop come from the timed run phases of the last iteration, and keeps
+ * the received samples out of setup. Its own work runs outside the timed
+ * windows; inside them, Run-P1 ends at subSlotCompletedEvent, and Run-P3
+ * reads about 2 us higher, likely because the copy lands in host buffers the
+ * CPU has just junk-filled. Only the last iteration's results are validated;
+ * the other passes are timed but not checked.
+ *
+ * - Before every pass the host run outputs are overwritten with junk, so a
+ *   result can only pass if the pass that is checked wrote it.
+ * - Run-P1 ends at subSlotCompletedEvent (see PuschRxTest::runTest).
+ * - When the last pass's Run-P3 ends, a copy of the host run outputs is taken
+ *   once the stream's earlier work has completed; the run fails if the outputs
+ *   differ from it during validation, i.e., if any result arrived after the
+ *   timed window.
+ * - During setup the received samples (and, for the ULPIA split, the
+ *   equalized samples and Ree inverses) hold a scrambled copy of themselves,
+ *   as in cuphydriver, where setup runs before the slot's samples arrive.
+ *   They are restored between Setup-P2 and Run-P1.
+ * - A decoy pass runs the last iteration once on the scrambled samples
+ *   before the validated pass, so state left over from earlier passes
+ *   (device buffers included) is wrong rather than a correct stale answer.
+ *   Every TB whose CRC passes in the validated pass must fail its CRC in the
+ *   decoy: a TB that decodes from scrambled samples was not decoded from them.
+ *   The decoy comparison covers TBs only, not UCI or measurements.
+ */
+class PuschRunIntegrity final
+{
+public:
+    enum class Pass
+    {
+        DECOY,
+        VALIDATED
+    };
+
+    PuschRunIntegrity(DynApiDataset& dataset, cudaStream_t strm);
+    PuschRunIntegrity(PuschRunIntegrity const&)            = delete;
+    PuschRunIntegrity& operator=(PuschRunIntegrity const&) = delete;
+
+    /** Overwrites the host run outputs with junk. No library work may be in flight. */
+    void poisonOutputs();
+    /** Copies the host run outputs, as the given pass's snapshot, once the work
+     *  queued on strm has completed. A host-to-host cudaMemcpyAsync blocks the
+     *  CPU until then, as for the early-HARQ captures in runTest. */
+    void snapshotOutputs(cudaStream_t strm, Pass pass);
+    /** Throws std::runtime_error if the host run outputs differ from the validated pass's snapshot. */
+    void checkOutputsMatchSnapshot(const char* when) const;
+    /**
+     * Throws std::runtime_error if a TB whose CRC passes in the validated pass
+     * also passes in the decoy. Returns the number of TBs checked.
+     */
+    uint32_t checkDecoyTbCrcs() const;
+    /** Enqueues the scrambled samples into the input sample tensors. */
+    void scrambleRxSamples(cudaStream_t strm);
+    /** Enqueues the original samples into the input sample tensors. */
+    void restoreRxSamples(cudaStream_t strm);
+    /** Total bytes of host run outputs covered by the checks. */
+    [[nodiscard]] size_t outputBytes() const { return m_snapshot.size(); }
+
+private:
+    struct RxSamples
+    {
+        void*                                        addr{nullptr};
+        size_t                                       bytes{0};
+        cuphy::buffer<uint8_t, cuphy::device_alloc> original{};
+        cuphy::buffer<uint8_t, cuphy::device_alloc> scrambled{};
+    };
+    void addSamples(const cuphyTensorPrm_t& tensor, cudaStream_t strm);
+
+    std::vector<DynApiDataset::OutputRegion>     m_outputs{};
+    cuphy::buffer<uint8_t, cuphy::pinned_alloc> m_snapshot{};
+    cuphy::buffer<uint8_t, cuphy::pinned_alloc> m_decoySnapshot{};
+    bool                                         m_snapshotTaken{false};
+    bool                                         m_decoySnapshotTaken{false};
+    size_t                                       m_tbCrcOffset{0}; // of the TB CRCs within a snapshot
+    size_t                                       m_nTbCrcs{0};
+    std::vector<RxSamples>                       m_rx{};
 };
 
 class PuschRxTest {
@@ -93,7 +179,12 @@ public:
 
 private:
     void SpawnPipelineWrkrThrds(const std::string& trtYamlInput, const cuphy::cudaGreenContext& greenCtx);
-    void runTest(uint32_t instIdx, uint32_t transmission, uint32_t iterIdx, cuphy::pusch_rx &puschRxPipe, StaticApiDataset &staticApiDataset, DynApiDataset &dynApiDataset);
+    /**
+     * Runs one setup + run iteration. runIntegrity is null unless
+     * --check-run-outputs is set; with decoy set, the run phases see the
+     * scrambled samples and the snapshot is the decoy's (see PuschRunIntegrity).
+     */
+    void runTest(uint32_t instIdx, uint32_t transmission, uint32_t iterIdx, cuphy::pusch_rx &puschRxPipe, StaticApiDataset &staticApiDataset, DynApiDataset &dynApiDataset, PuschRunIntegrity *runIntegrity, bool decoy);
 
     /** Records and optionally displays one pipeline timing sample. */
     void DisplayTiming(uint32_t instIdx, uint32_t slotIdx, uint32_t transmissionIdx, uint32_t nBytes, bool debug = false, bool throughput = true, bool execTime = true);
@@ -145,6 +236,9 @@ private:
     uint32_t m_harqAttempts    = 1;
     bool     m_drmDebug        = false;
     bool     m_debugEqualizer  = false;
+    bool     m_validateFrontend = false;
+    uint32_t m_warmupSkipCount  = 1;
+    bool     m_checkRunOutputs  = false;
 
     cudaStream_t  m_delayCuStrm = 0; // CUDA stream on which the delay kernel is launched
     cudaEvent_t   m_eStartProc;
@@ -196,8 +290,14 @@ private:
 };
 
 void DisplayBler(EvalDataset& evalDataset, StaticApiDataset const& staticApiDataset, DynApiDataset const& dynApiDataset, uint32_t instIdx = 0, bool debug = false, bool drmDebug = false);
-
-
-
+/**
+ * Validates equalizer coefficients and soft-demapper LLRs against the TV references.
+ *
+ * @param[in] outputHdf5Path Debug-output HDF5 file written by the PUSCH receiver.
+ * @param[in] evalDataset Evaluation dataset holding the reference tensors.
+ * @return true only if at least one check ran and every UE group met the SNR thresholds;
+ *         false if any check failed or the output file or a required dataset is missing.
+ */
+[[nodiscard]] bool ValidateFrontendCorrectness(const std::string& outputHdf5Path, EvalDataset& evalDataset);
 
 #endif // !defined(PUSCH_RX_TEST_HPP_INCLUDED_)

@@ -1,0 +1,55 @@
+{
+  "schema": "lls.architecture-validation.v1",
+  "source_revision": "ac8370cbb2b20498921afa1236ce84132eeab5d9",
+  "worktree": "architecture-milestones-0-through-8",
+  "gpu_visibility": "CUDA_VISIBLE_DEVICES=4,5,6,7",
+  "physical_gpus": [4, 5, 6, 7],
+  "logical_gpus": [0, 1, 2, 3],
+  "cpu_suite": {
+    "passed": 926,
+    "skipped": 7,
+    "deselected": 121,
+    "seconds": 191.48
+  },
+  "gpu_inventory": {
+    "collected": 121,
+    "known_green": 112,
+    "skipped": 2,
+    "inherited_failures": 7
+  },
+  "inherited_gpu_failures": [
+    "tests/test_pucch_gpu_boundaries.py::test_performance_pdus_share_their_single_lls_ue_channel",
+    "tests/test_pusch_performance_level1.py::test_tc7805_two_layer_cdl_matches_oracle",
+    "tests/test_pusch_performance_level2.py::test_tc7801_cdl_auto_harq_matches_oracle",
+    "tests/test_pusch_performance_level3.py::test_level3_performance_gpu_matches_oracle[7912]",
+    "tests/test_pusch_performance_level3.py::test_level3_performance_gpu_matches_oracle[7992]",
+    "tests/test_pusch_tc7001.py::test_tc7001_full_frame_matches_performance_oracle",
+    "tests/test_pusch_phase1_architecture.py::test_gpu_fast_performance_replay_uses_owned_components_and_state"
+  ],
+  "baseline_reproduction": {
+    "revision": "ac8370cbb2b20498921afa1236ce84132eeab5d9",
+    "scratch_root": "<scratch>/ref_lls",
+    "reproduced": 7,
+    "changed_expectations": 0
+  },
+  "level3_all_channel_gentv": {
+    "current_seconds": [56.9, 57.0, 57.1],
+    "current_median_seconds": 57.0,
+    "baseline_seconds": [56.4, 56.9, 56.6],
+    "baseline_median_seconds": 56.6,
+    "median_delta_percent": 0.7,
+    "current_passes": 3,
+    "baseline_passes": 3,
+    "refactor_tolerance_percent": 3.0
+  },
+  "steady_state_ssb": {
+    "runs_per_repetition": 8,
+    "repetitions": 3,
+    "current_median_submission_seconds": 3.807489262893796,
+    "current_median_total_seconds": 3.807611593976617,
+    "baseline_median_submission_seconds": 3.938824523240328,
+    "baseline_median_total_seconds": 3.93910058401525,
+    "submission_delta_percent": -3.3,
+    "total_delta_percent": -3.3
+  }
+}

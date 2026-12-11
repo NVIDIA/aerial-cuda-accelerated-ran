@@ -1,0 +1,126 @@
+{
+  "scope": "UMa, full TDL-A and full CDL-A tutorial execution",
+  "environment": "Reference GH200 environment; Aerial container; component Python environment and GNU Octave 8.4.0",
+  "run_order": "sequential",
+  "cases": [
+    {
+      "case": "cpp-build",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.364,
+      "expected_markers": []
+    },
+    {
+      "case": "cpp-uma",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.465,
+      "expected_markers": [
+        "TTI 9: channel model run completed"
+      ]
+    },
+    {
+      "case": "cpp-tdl",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.414,
+      "expected_markers": [
+        "TDL channel test done:",
+        "avg over 1 iterations"
+      ]
+    },
+    {
+      "case": "cpp-cdl",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.415,
+      "expected_markers": [
+        "CDL channel test done:",
+        "avg over 1 iterations"
+      ]
+    },
+    {
+      "case": "python-uma",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.615,
+      "expected_markers": [
+        "UMa links: 1",
+        "Finite path loss: True"
+      ]
+    },
+    {
+      "case": "python-tdl",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.715,
+      "expected_markers": [
+        "TDL shape: (1, 1, 1, 14, 3276)",
+        "Finite samples: True"
+      ]
+    },
+    {
+      "case": "python-cdl",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.665,
+      "expected_markers": [
+        "CDL shape: (1, 1, 1, 14, 3276)",
+        "Finite samples: True"
+      ]
+    },
+    {
+      "case": "octave-uma",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.465,
+      "expected_markers": [
+        "UMa cells: 3, UEs: 20, active links: 60",
+        "Finite CIR and path loss: 1"
+      ]
+    },
+    {
+      "case": "octave-tdl",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.414,
+      "expected_markers": [
+        "TDL links: 1, BS antennas: 4, UE antennas: 4",
+        "Finite CIR: 1"
+      ]
+    },
+    {
+      "case": "octave-cdl",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.414,
+      "expected_markers": [
+        "CDL links: 1, BS antennas: 4, UE antennas: 4",
+        "Finite CIR: 1"
+      ]
+    },
+    {
+      "case": "mex-build",
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.364,
+      "scope": "incremental component build with MEX enabled"
+    }
+  ],
+  "matlab": {
+    "status": "NOT_RUN",
+    "reason": "MATLAB runtime unavailable; MEX examples executed in Octave"
+  },
+  "boundaries": "Process wall times include startup; incremental builds reuse existing trees. These are execution checks, not channel-latency or clean-build benchmarks.",
+  "instruction_verification": {
+    "status": "PASS",
+    "record": "tutorial-step-results.json",
+    "scope": "Setup and sequential UMa/TDL/CDL steps in C++, Python and Octave; Quickstart; native help and optional HDF5 diagnostics",
+    "matlab_runtime": "NOT_RUN"
+  },
+  "gaussian_input_verification": {
+    "status": "PASS",
+    "record": "quickstart-results.json",
+    "scope": "Python TDL/CDL examples rerun with independent Gaussian I/Q scaled by 1/sqrt(2), including all three Python model blocks in one interpreter."
+  }
+}

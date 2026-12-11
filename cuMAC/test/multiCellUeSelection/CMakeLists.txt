@@ -35,3 +35,4 @@ target_compile_options(test_multiCellUeSelection PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 
 add_test(NAME test_multiCellUeSelection COMMAND test_multiCellUeSelection)
+set_tests_properties(test_multiCellUeSelection PROPERTIES LABELS requires-gpu)

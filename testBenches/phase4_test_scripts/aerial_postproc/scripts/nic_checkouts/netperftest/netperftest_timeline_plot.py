@@ -20,7 +20,7 @@ import pandas as pd
 import os
 from bokeh.io import output_file, save, show
 from bokeh.layouts import column
-from aerial_postproc.logplot import stats_plot
+from aerial_postproc.logplot import stats_plot, add_html_titles
 from bokeh.models import CrosshairTool
 
 def main(args):
@@ -55,12 +55,13 @@ def main(args):
         out_filename = args.out_filename
     else:
         out_filename = "result.html"
+    final_layout = add_html_titles(column(fig_list))
     output_file(filename=out_filename, title=os.path.split(__file__)[1])
     print("Writing output to %s"%out_filename)
     if(args.out_filename):
-        save(column(fig_list))
+        save(final_layout)
     else:
-        show(column(fig_list))
+        show(final_layout)
 
     print(data)
 

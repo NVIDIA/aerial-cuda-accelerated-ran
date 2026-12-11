@@ -40,7 +40,7 @@ struct cell_phy_info;
 enum class PrachReconfigOutcome
 {
     Committed,           //!< Staged, temp handles created, static config applied, committed, swap armed.
-    Busy,                //!< A prior handover is still draining; nothing staged (caller may retry later).
+    Busy,                //!< A prior handover could not finish (an aggregator is still in use by a slot); nothing staged (caller may retry later).
     StageFailed,         //!< stageCellConfig failed (staged config discarded).
     CreateFailed,        //!< Temp (PONG) handle creation failed (temp handles cleaned up).
     StaticConfigFailed,  //!< The injected static cell-config step failed (staged config discarded).
@@ -75,8 +75,9 @@ enum class PrachReconfigOutcome
  * The pool reference stays valid as the pool is populated after construction.
  *
  * Threading: reconfigure() (and its internal stage/create/commit/discard/arm steps) runs
- * on the `nonslot_lp` worker; tryCommit runs on the slot (SLOT.INDICATION) thread; cancel
- * runs on the reset/shutdown thread. Lock order is fixed and is a property of this type:
+ * on the `nonslot_lp` worker; tryCommit runs on the slot (SLOT.INDICATION) thread and,
+ * from reconfigure(), on the `nonslot_lp` worker -- the handover mutex serializes the two;
+ * cancel runs on the reset/shutdown thread. Lock order is fixed and is a property of this type:
  * the handover mutex (inside PrachOffloadHandover) is always taken before the PRACH
  * aggregator lock -- a hook reaching from inside aggr_lock_ back into the handover would
  * invert it.
@@ -106,12 +107,14 @@ public:
      * after the temp handles exist and before the PRACH commit (it has no dependency on the
      * committed vectors, and its failure must leave the PRACH config unpublished). After
      * commit() the incremental handle swap is armed and drains on later SLOT.INDICATION
-     * tryCommit() calls -- no blocking wait (legacy parity).
+     * tryCommit() calls, or at the start of the next reconfigure() -- no blocking wait.
      *
-     * Rejects re-entry (returns Busy, stages nothing) while a prior handover is still armed
-     * and draining: a fresh stageConfig() would overwrite the staged_ buffers that the prior
-     * handover's still-active (pre-swap) handle reads from, so the new reconfig must wait until
-     * the in-flight swap has drained.
+     * A prior handover that is still armed is drained first (see finishPendingHandover()):
+     * with cells started but no slot run yet, no SLOT.INDICATION would drain it. If an
+     * aggregator is still in use by a slot, this returns Busy without staging, because
+     * re-creating the temp handles would overwrite the not-yet-swapped new handle in
+     * handle_temp. Once drained, handle_temp holds the retired pre-swap handles, which are
+     * freed before the new ones are created.
      *
      * @tparam CommitStaticConfig Invocable returning int (0 == success). Taken by forwarding
      *         reference (no std::function, no heap), and kept a parameter rather than a
@@ -134,12 +137,11 @@ public:
         {
             return PrachReconfigOutcome::ArmFailed;
         }
-        if(handover_.armed())
+        if(!finishPendingHandover())
         {
-            // A prior handover's per-slot tryCommit() swap is still in flight. Re-staging now
-            // would overwrite the staged_ buffers the prior, not-yet-swapped handle still reads.
             return PrachReconfigOutcome::Busy;
         }
+        deleteTempObjects();
         if(const auto staged = stageCellConfig(cell, cell_pinfo); !staged.has_value())
         {
             return toReconfigOutcome(staged.error());
@@ -162,7 +164,7 @@ public:
      * Slot-boundary hook: swaps each idle pending PRACH aggregator to its new handle.
      *
      * Lock-free no-op when no handover is armed. Called once per slot from the
-     * SLOT.INDICATION handler.
+     * SLOT.INDICATION handler, and by reconfigure() before it stages a new config.
      */
     void tryCommit();
 
@@ -218,6 +220,13 @@ private:
     [[nodiscard]] bool armable() const noexcept;
 
     /**
+     * Completes an armed prior handover now by swapping every idle aggregator (tryCommit()).
+     * @return true if no handover is left armed; false if an aggregator is still in use by a
+     *         slot, so the prior handover must keep draining at slot boundaries.
+     */
+    [[nodiscard]] bool finishPendingHandover();
+
+    /**
      * Arms the incremental per-aggregator handle swap and returns WITHOUT blocking (legacy
      * parity: never waits for the swap; drains on later SLOT.IND tryCommit() calls, the
      * analog of legacy's num_new_prach_handles countdown in getNextPrachAggr).
@@ -225,7 +234,7 @@ private:
      */
     void arm();
 
-    void deleteTempObjects();  //!< Free every aggregator's temp (PONG) handle.
+    void deleteTempObjects();  //!< Free every aggregator's temp handle (failed-create cleanup, or the handles retired by a drained handover).
 
     std::vector<std::unique_ptr<PhyPrachAggr>>& aggrs_;      //!< Shared PRACH aggregator pool (non-owning).
     Mutex&                                      aggr_lock_;  //!< Shared PRACH reservation lock (non-owning).

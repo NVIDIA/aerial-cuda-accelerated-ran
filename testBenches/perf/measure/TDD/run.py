@@ -25,6 +25,7 @@ from typing import Optional
 from .traffic import traffic_avg, traffic_het
 from .execute import run
 from .check_cell_capacity import check_cell_capacity
+from ..gpu_selection import cuda_device_identity
 
 
 def _fix_testcases(lst: Optional[list[str]], k: int) -> Optional[list[str]]:
@@ -137,7 +138,7 @@ def run_TDD(args, sms, mig=None):
     if not args.is_no_mps:
         if mig is None:
             system = (
-                f"CUDA_VISIBLE_DEVICES={args.gpu} CUDA_MPS_PIPE_DIRECTORY=. "
+                f"CUDA_VISIBLE_DEVICES={cuda_device_identity(args)} CUDA_MPS_PIPE_DIRECTORY=. "
                 "CUDA_MPS_LOG_DIRECTORY=. CUDA_LOG_DIRECTORY=."
             )
         else:
@@ -158,15 +159,22 @@ def run_TDD(args, sms, mig=None):
         else:
             system = (
                 "if pgrep -f '(^|/)nvidia-cuda-mps-control -d$' >/dev/null; then "
-                f"echo quit | CUDA_VISIBLE_DEVICES={args.gpu} "
+                f"echo quit | CUDA_VISIBLE_DEVICES={cuda_device_identity(args, mig)} "
                 "CUDA_MPS_PIPE_DIRECTORY=. CUDA_LOG_DIRECTORY=. "
                 "nvidia-cuda-mps-control; fi"
             )
 
         if args.is_test:
             print(system)
-
-        os.system(system)
+        else:
+            status = os.system(system)
+            if status != 0 and (
+                not args.is_use_green_contexts or args.is_enable_mps_for_green_contexts
+            ):
+                device = args.gpu if mig is None else mig
+                raise RuntimeError(
+                    f"Failed to start MPS for device {device}: shell status {status}"
+                )
 
     k = args.start
 

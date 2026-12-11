@@ -18,6 +18,8 @@
 #ifndef CH_EST_TRTENGINE_PRE_POST_CONVERSION_HPP
 #define CH_EST_TRTENGINE_PRE_POST_CONVERSION_HPP
 
+#include "cuphy.hpp" // cuphy::buffer, cuphy::device_alloc
+
 #include "trt_engine/trt_engine_interfaces.hpp"
 
 namespace ch_est {

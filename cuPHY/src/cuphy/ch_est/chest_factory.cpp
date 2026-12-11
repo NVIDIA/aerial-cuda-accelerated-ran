@@ -20,11 +20,18 @@
 #include "chest_factory.hpp"
 
 #include "ch_est.hpp"
+#include "ch_est_config_loader.hpp"
+#include "ml_chest/ml_chest.hpp"
 #include "trtengine_chest.hpp"
 
 namespace ch_est::factory {
-    std::unique_ptr<IKernelBuilder> createPuschRxChEstKernelBuilder() {
-        return std::make_unique<puschRxChEstKernelBuilder>();
+    std::unique_ptr<IKernelBuilder>
+    createPuschRxChEstKernelBuilder(const cuphyPuschChEstAlgoType_t chEstAlgo,
+                                    cuphyMemoryFootprint* const     pMemoryFootprint,
+                                    const gsl_lite::span<uint16_t>  preWorkEntriesCpu,
+                                    const gsl_lite::span<uint16_t>  preWorkEntriesGpu) {
+        return std::make_unique<puschRxChEstKernelBuilder>(
+            chEstAlgo, pMemoryFootprint, preWorkEntriesCpu, preWorkEntriesGpu);
     }
 
     template <typename CH_EST_TYPE>
@@ -54,6 +61,10 @@ namespace ch_est::factory {
                          statDescrsGpu,
                          strm);
         }
+        catch(const ModuleInitializationError& error)
+        {
+            return {nullptr, error.status()};
+        }
         catch(const std::bad_alloc& eba)
         {
             return {nullptr, CUPHY_STATUS_ALLOC_FAILED};
@@ -77,6 +88,10 @@ namespace ch_est::factory {
         // Vanilla chest if no filename for specific chest related configs.
         if (!chEstSettings.puschrxChestFactorySettingsFilename ||
             chEstSettings.puschrxChestFactorySettingsFilename->empty()) {
+            NVLOGC_FMT(NVLOG_PUSCH,
+                       "PUSCH ChEst selected: backend=conventional algorithm={} "
+                       "reason=empty_factory_settings_filename; ML was not requested",
+                       static_cast<int>(chEstSettings.chEstAlgo));
             return createPuschRxChEstImpl<puschRxChEst>(kernelBuilder,
                                                         chEstSettings,
                                                         earlyHarqModeEnabled,
@@ -85,12 +100,36 @@ namespace ch_est::factory {
                                                         statDescrsGpu,
                                                         strm);
         }
-        return createPuschRxChEstImpl<TrtEnginePuschRxChEst>(kernelBuilder,
-                                                             chEstSettings,
-                                                             earlyHarqModeEnabled,
-                                                             enableCpuToGpuDescrAsyncCpy,
-                                                             statDescrsCpu,
-                                                             statDescrsGpu,
-                                                             strm);
+
+        ChestFactoryKind factoryKind{ChestFactoryKind::kUnknown};
+        const auto status = loadChestFactoryKind(chEstSettings.puschrxChestFactorySettingsFilename.value(), factoryKind);
+        if (status != CUPHY_STATUS_SUCCESS) {
+            return {nullptr, status};
+        }
+
+        switch (factoryKind) {
+            case ChestFactoryKind::kTrtEngine:
+                return createPuschRxChEstImpl<TrtEnginePuschRxChEst>(kernelBuilder,
+                                                                     chEstSettings,
+                                                                     earlyHarqModeEnabled,
+                                                                     enableCpuToGpuDescrAsyncCpy,
+                                                                     statDescrsCpu,
+                                                                     statDescrsGpu,
+                                                                     strm);
+            case ChestFactoryKind::kMlBased:
+                NVLOGI_FMT(NVLOG_PUSCH, "PUSCH ChEst selected: backend=ml_chest config={} algorithm={}",
+                           *chEstSettings.puschrxChestFactorySettingsFilename,
+                           static_cast<int>(chEstSettings.chEstAlgo));
+                return createPuschRxChEstImpl<MlBasedPuschRxChEst>(kernelBuilder,
+                                                                chEstSettings,
+                                                                earlyHarqModeEnabled,
+                                                                enableCpuToGpuDescrAsyncCpy,
+                                                                statDescrsCpu,
+                                                                statDescrsGpu,
+                                                                strm);
+            case ChestFactoryKind::kUnknown:
+                break;
+        }
+        return {nullptr, CUPHY_STATUS_INVALID_ARGUMENT};
     }
 }

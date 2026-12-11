@@ -156,11 +156,33 @@ elif [[ "$test" == "pfmsort" ]];then
    fi
 
 elif [[ "$test" == "muuegrp" ]];then
+   muuegrp_summary="${log}/${test}/muuegrp_results.csv"
+   rm -f "$muuegrp_summary" || exit 1
    echo "Start to run cumac $test tests (480 TVs) ..."
    muuegrp_script="${cuBB_SDK}/cuMAC/examples/muMimoUeGrpL2Integration/run_cumac_muuegrp_test.sh"
    if [[ ! -f "$muuegrp_script" ]]; then
       echo "Error: ${muuegrp_script} not found (expected under cuMAC/examples/muMimoUeGrpL2Integration in cuBB_SDK)." >&2
       exit 1
+   fi
+   muuegrp_build_dir="${cuBB_SDK}/build.$(uname -m)"
+   muuegrp_bin_dir="${muuegrp_build_dir}/cuMAC/examples/muMimoUeGrpL2Integration"
+   muuegrp_targets=(l1_muUeGrp_test cumac_muUeGrp_test l2_muUeGrp_test)
+   muuegrp_executables_ready() {
+      local target executable
+      for target in "${muuegrp_targets[@]}"; do
+         executable="${muuegrp_bin_dir}/${target}"
+         if [[ ! -f "$executable" || ! -x "$executable" ]]; then
+            echo "Missing or non-executable muuegrp binary: $executable" >&2
+            return 1
+         fi
+      done
+      return 0
+   }
+   if ! muuegrp_executables_ready; then
+      echo "Muuegrp executables not available under ${muuegrp_bin_dir}; building via build_aerial_sdk.sh ..."
+      (cd "$cuBB_SDK" && bash testBenches/phase4_test_scripts/build_aerial_sdk.sh \
+         --targets "${muuegrp_targets[@]}") || exit 1
+      muuegrp_executables_ready || exit 1
    fi
    muuegrp_passed=0
    muuegrp_failed=0
@@ -181,6 +203,7 @@ elif [[ "$test" == "muuegrp" ]];then
        fi
    done
    echo "cuMAC muuegrp summary: ${muuegrp_passed} passed, ${muuegrp_failed} failed (total ${tv_total})."
+   printf 'total,passed,failed\n%d,%d,%d\n' "$tv_total" "$muuegrp_passed" "$muuegrp_failed" > "$muuegrp_summary" || exit 1
    if (( muuegrp_failed > 0 )); then
        echo "Error: ${muuegrp_failed} of ${tv_total} muuegrp test(s) failed." >&2
        exit 1

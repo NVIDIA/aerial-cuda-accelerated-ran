@@ -219,6 +219,11 @@ if (NOT TARGET slot_command)
     add_subdirectory(slot_command)
 endif()
 
+if (NOT TARGET slot_command_reset)
+    message(STATUS "including slot_command_reset")
+    add_subdirectory(slot_command_reset)
+endif()
+
 if (NOT TARGET cuda_driver_utils)
     message(STATUS "including cuda_driver_utils")
     add_subdirectory(cuda_driver_utils)

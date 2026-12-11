@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,6 +20,8 @@
 
 #include "cuphydriver_api.hpp"
 #include "shm_logger.h"
+
+class ULInputBuffer;
 
 /**
  * @brief PCAP capture information for a single UL slot.
@@ -47,6 +49,16 @@ struct ul_pcap_capture_context_info
     std::atomic<uint8_t> ul_pcap_capture_read_idx{0};                       ///< Read index (consumer)
 };
 typedef struct ul_pcap_capture_context_info ul_pcap_capture_context_info_t;
+
+/**
+ * Copy order-kernel device PCAP rings to host before writing a PCAP file.
+ *
+ * @param[in,out] pcap_buf Device/host UL PCAP payload buffer descriptor.
+ * @param[in,out] pcap_buf_ts Device/host UL PCAP timestamp buffer descriptor.
+ * @return true when both copies complete successfully. The caller must check the return value.
+ * @return false when an input pointer is null or a copy fails.
+ */
+[[nodiscard]] bool ul_pcap_sync_device_to_host(ULInputBuffer* pcap_buf, ULInputBuffer* pcap_buf_ts);
 
 /**
  * @brief UL PCAP capture thread entry point.

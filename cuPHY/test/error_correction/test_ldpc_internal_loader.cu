@@ -37,9 +37,9 @@ using namespace ldpc2;
 // a time.
 template <typename T, class TLoader>
 __global__
-void kernel_loader_test(LDPC_kernel_params params,
-                        T*                 out,
-                        size_t             out_stride_elements)
+void kernel_loader_test(cuphyLDPCDecodeDesc_t decode_desc,
+                        T*                    out,
+                        size_t                out_stride_elements)
 {
     //typedef llr_loader_fixed<__half2, Z, V>   llr_loader_t;
     //typedef llr_loader_fixed_debug<__half2, Z, V>   llr_loader_t;
@@ -56,25 +56,25 @@ void kernel_loader_test(LDPC_kernel_params params,
 
     //------------------------------------------------------------------
     // Initialize shared memory values
-    for(int i = threadIdx.x; i < params.Z_var; i += blockDim.x)
+    for(int i = threadIdx.x; i < decode_desc.config.Z; i += blockDim.x)
     {
         app_smem[i] = hInf_hInf;
     }
     __syncthreads();
     //------------------------------------------------------------------
     llr_loader_t loader;
-    loader.load_sync(ldpc_dec_loader_params<T>(smem, params, blockIdx.x));
+    loader.load_sync(ldpc_dec_loader_params<T>(smem, decode_desc, blockIdx.x));
 
     T* wordOutput = out + (blockIdx.x * out_stride_elements);
-    for(int i = 0; i < params.num_var_nodes; ++i)
+    for(int i = 0; i < get_num_LLRs(decode_desc) / decode_desc.config.Z; ++i)
     {
         //if(0 == threadIdx.x)
         //{
-        //    float2 fCheck = __half22float2(app_smem[(i * params.Z) + threadIdx.x]);
-        //    //printf("[%u]: HI = %f, LO = %f\n", (i * params.Z) + threadIdx.x, fCheck.y, fCheck.x);
+        //    float2 fCheck = __half22float2(app_smem[(i * decode_desc.config.Z) + threadIdx.x]);
+        //    //printf("[%u]: HI = %f, LO = %f\n", (i * decode_desc.config.Z) + threadIdx.x, fCheck.y, fCheck.x);
         //
         //}
-        wordOutput[(i * params.Z) + threadIdx.x] = app_smem[(i * params.Z) + threadIdx.x];
+        wordOutput[(i * decode_desc.config.Z) + threadIdx.x] = app_smem[(i * decode_desc.config.Z) + threadIdx.x];
     }
 }
 
@@ -96,7 +96,6 @@ TEST(LDPCInternalLoader, Loader_fp16x2)
     const int NUM_CW = 3;
 #endif
     const int N      = (mb + Kb) * Z;
-    const int K      = Kb * Z;
     //const int V      = mb + Kb;
     //------------------------------------------------------------------
     // Allocate input, output, and "test" tensors. Input will be a set
@@ -106,7 +105,6 @@ TEST(LDPCInternalLoader, Loader_fp16x2)
     // and low values of a fp16x2 word.
     cuphy::typed_tensor<CUPHY_R_16F, cuphy::pinned_alloc> tLLR(N, NUM_CW);
     cuphy::typed_tensor<CUPHY_C_16F, cuphy::pinned_alloc> tTest(N, (NUM_CW + 1) / 2);
-    cuphy::tensor_device                                  tOut(CUPHY_BIT, K, NUM_CW);
     //------------------------------------------------------------------
     // Generate random data
     // Random number generation. Choose an interval that will not
@@ -136,14 +134,11 @@ TEST(LDPCInternalLoader, Loader_fp16x2)
                                      BG,          // base graph
                                      0,           // algorithm index
                                      nullptr);    // workspace
-    LDPC_kernel_params params(config,               // LDPC config
-                              tLLR.strides()[1],    // input_stride_elem
-                              tLLR.addr(),          // input_addr
-                              tOut.strides()[1]/32, // output_stride_words
-                              tOut.addr(),          // output_addr
-                              0,                    // soft_out_stride_elem
-                              nullptr,              // soft_out_addr
-                              NUM_CW);
+    cuphy::LDPC_decode_desc decode_desc(config, 1);
+    decode_desc.llr_input[0].addr            = tLLR.addr();
+    decode_desc.llr_input[0].stride_elements = tLLR.strides()[1];
+    decode_desc.llr_input[0].num_codewords   = NUM_CW;
+    decode_desc.num_tbs                      = 1;
     dim3 blkDim(Z);
     dim3 grdDim((NUM_CW + 1) / 2);
 #if 1
@@ -157,7 +152,7 @@ TEST(LDPCInternalLoader, Loader_fp16x2)
     //typedef llr_loader_fixed<__half2, Z, mb + Kb>            llr_loader_t;
     typedef llr_loader_variable_batch<__half2, 4, llr_op_none> llr_loader_t;
 
-    kernel_loader_test<__half2, llr_loader_t><<<grdDim, blkDim, SHMEM_SIZE>>>(params,
+    kernel_loader_test<__half2, llr_loader_t><<<grdDim, blkDim, SHMEM_SIZE>>>(decode_desc,
                                                                               tTest.addr(),
                                                                               tTest.strides()[1]);
     //------------------------------------------------------------------
@@ -247,9 +242,7 @@ int generate_random_scan_set(cuphyLDPCDecodeDesc_t& desc,
 // kernel_tb_scan()
 // Test kernel for the device function that determines which transport
 // block (and index within that transport block) a given CTA is assigned
-// to. The LDPC decoder "transport block" interface uses this function.
-// In contrast, the tensor interface uses a "regular" layout and has no
-// need for search.
+// to. The LDPC decoder uses this function for transport-block descriptors.
 template <int CW_PER_CTA>
 __global__ void kernel_tb_scan(cuphyLDPCDecodeDesc_t decode_desc,
                                tb_token*             tokens)

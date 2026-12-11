@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 
 namespace nv {
@@ -226,6 +227,29 @@ private:
     std::atomic<std::uint64_t> produced_{};   //!< Staged cells that have sent >= 1 slot message.
     std::atomic<std::uint64_t> committed_{};  //!< Cells the EOM expectation waits on (= staged & produced at last boundary).
 };
+
+/**
+ * Whether a slot payload message must be dropped because its cell is outside the slot's
+ * committed snapshot.
+ *
+ * A just-started cell commits only at the SLOT.IND after its first produced message, so the
+ * slot it first produces for was fixed without it: EOM does not wait for it and the early
+ * C-plane slot maps bind no DL/UL buffers for it. Its payload must not reach channel
+ * aggregation for that slot. A provisional snapshot (the slot's SLOT.IND has not run yet)
+ * and an empty one (startup, no cell committed yet) drop nothing.
+ *
+ * @param[in] snapshot_final True once the slot's SLOT.IND has fixed @p slot_snapshot.
+ * @param[in] slot_snapshot  Committed mask snapshotted for the message's slot.
+ * @param[in] cell_id        Cell that sent the message.
+ * @return True when the message must be released instead of stored.
+ */
+[[nodiscard]] constexpr bool uncommitted_cell_payload_must_drop(const bool          snapshot_final,
+                                                                const std::uint64_t slot_snapshot,
+                                                                const std::size_t   cell_id) noexcept
+{
+    const std::uint64_t bit = (cell_id < ActiveCellMask::kMaxCells) ? (std::uint64_t{1} << cell_id) : 0ULL;
+    return snapshot_final && slot_snapshot != 0ULL && (slot_snapshot & bit) == 0ULL;
+}
 
 } // namespace nv
 

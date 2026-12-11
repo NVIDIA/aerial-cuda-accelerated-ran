@@ -29,7 +29,11 @@
 #include "prach_offload_handover.hpp"
 #include "prach_offload_reconfig.hpp"
 
+#include <array>
+#include <atomic>
+#include <barrier>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <thread>
 
@@ -239,6 +243,74 @@ TEST(PrachOffloadHandover, MidRunReconfigSwapsAggregatorsOnlyWhenIdle)
     EXPECT_EQ(h.phase(), PrachOffloadHandover::Phase::Committed);
     EXPECT_EQ(h.pendingCount(), 0);
     EXPECT_EQ(h.wait(std::chrono::milliseconds{0}), PrachOffloadHandover::WaitResult::Committed);
+}
+
+// reconfigure() drains a pending handover on the nonslot_lp worker while the SLOT.IND hook
+// may drain the same handover on the slot thread. Both threads enter each drain round
+// together, and the drain that takes the handover mutex first holds it until the other thread
+// has started its own tryCommit(), so the two calls overlap. Every aggregator must swap
+// exactly once, each thread must swap one aggregator per round, and the handover must commit.
+TEST(PrachOffloadHandover, ConcurrentDrainsSwapEachAggregatorOnce)
+{
+    constexpr std::size_t kNumAggrs    = 8;
+    constexpr std::size_t kNumThreads  = 2;
+    constexpr std::size_t kDrainRounds = kNumAggrs / kNumThreads;
+    constexpr int         kRepeats     = 50;
+
+    for(int repeat = 0; repeat < kRepeats; ++repeat)
+    {
+        PrachOffloadHandover                   h;
+        std::array<int, kNumAggrs>             swaps{};
+        std::array<std::thread::id, kNumAggrs> swapped_by{};
+        std::atomic<std::size_t>               started{0};
+        const auto swap_lowest_pending = [&](std::uint64_t& pending_mask, std::int32_t& pending_count) {
+            // Runs under the handover mutex: hold it until every thread of this drain round
+            // has started its tryCommit() call.
+            const std::size_t swapped       = kNumAggrs - static_cast<std::size_t>(pending_count);
+            const std::size_t round_started = (swapped / kNumThreads + 1) * kNumThreads;
+            while(started.load(std::memory_order_acquire) < round_started)
+            {
+                std::this_thread::yield();
+            }
+            for(std::size_t i = 0; i < kNumAggrs; ++i)
+            {
+                const std::uint64_t b = std::uint64_t{1} << i;
+                if((pending_mask & b) != 0)
+                {
+                    ++swaps[i];
+                    swapped_by[i] = std::this_thread::get_id();
+                    pending_mask &= ~b;
+                    --pending_count;
+                    return;
+                }
+            }
+        };
+
+        h.arm(kNumAggrs);
+        std::barrier sync(static_cast<std::ptrdiff_t>(kNumThreads));
+        const auto drain_rounds = [&] {
+            for(std::size_t r = 0; r < kDrainRounds; ++r)
+            {
+                sync.arrive_and_wait();
+                started.fetch_add(1, std::memory_order_acq_rel);
+                h.tryCommit(swap_lowest_pending);
+            }
+        };
+        std::jthread slot_thread(drain_rounds);
+        const auto   slot_id = slot_thread.get_id();
+        drain_rounds();
+        slot_thread.join();
+
+        ASSERT_EQ(h.phase(), PrachOffloadHandover::Phase::Committed) << "repeat " << repeat;
+        ASSERT_EQ(h.pendingCount(), 0) << "repeat " << repeat;
+        std::size_t swapped_by_slot = 0;
+        for(std::size_t i = 0; i < kNumAggrs; ++i)
+        {
+            ASSERT_EQ(swaps[i], 1) << "repeat " << repeat << " aggregator " << i;
+            swapped_by_slot += (swapped_by[i] == slot_id) ? 1U : 0U;
+        }
+        ASSERT_EQ(swapped_by_slot, kDrainRounds) << "repeat " << repeat;
+    }
 }
 
 // toReconfigOutcome() is the sole consumer of PrachStageError: reconfigure() maps the

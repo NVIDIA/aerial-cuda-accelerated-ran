@@ -26,8 +26,12 @@ namespace scf_5g_fapi
 {
 
 bool decode_reconfig_tlvs(const scf_fapi_config_request_msg_t& config_request,
-                          nv::cell_update_config&              out)
+                          nv::cell_update_config&              out,
+                          std::vector<const scf_fapi_tl_t*>*   dbt_tlvs)
 {
+    if (dbt_tlvs != nullptr) {
+        dbt_tlvs->clear();
+    }
     const uint8_t* body_ptr = &config_request.msg_body.tlvs[0];
     const auto     num_tlvs = config_request.msg_body.num_tlvs;
 
@@ -116,8 +120,14 @@ bool decode_reconfig_tlvs(const scf_fapi_config_request_msg_t& config_request,
                 NVLOGI_FMT(TAG, "{} config request: PRACH Restricted Set Config (message ID {:X}) value {}", __FUNCTION__, static_cast<int>(hdr->tag), out.prach_config_.restricted_set_config);
                 break;
             case CONFIG_TLV_VENDOR_DIGITAL_BEAM_TABLE_PDU:
-                // Flag only; the caller stores the DBT PDU if the cell update succeeds.
+                // Headers only. The caller stores CPU_LARGE bytes from the IPC
+                // buffer, or the inline bytes that follow each header. Every DBT
+                // TLV is kept: the initial-CONFIG path appends one payload per
+                // TLV, so a reconfig must capture the same multi-PDU shape.
                 dbt_present = true;
+                if (dbt_tlvs != nullptr) {
+                    dbt_tlvs->push_back(hdr);
+                }
                 break;
         }
         // Round up TLV length to 4-byte boundary according to specs

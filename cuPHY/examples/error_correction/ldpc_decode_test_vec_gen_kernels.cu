@@ -152,7 +152,7 @@ void create_codeword_kernel(tensor_layout_any tLayout,
                 if((bit_idx >= 0) && (bit_idx < layout_bits))
                 {
                     size_t out = tLayout.offset(n);
-                    uint8_t bit = msb_first ? (byte >> (7 - l)) & 0x01 : (byte >> l) & 0x01;
+                    uint8_t bit = static_cast<uint8_t>(msb_first ? (byte >> (7 - l)) & 0x01 : (byte >> l) & 0x01);
                     tData_addr[out] = bit;
                 }
             }
@@ -208,7 +208,7 @@ void create_codeword_kernel(tensor_layout_any tLayout,
         for(int l = 0; l < remainderBits; ++l)
         {
             const int bit_idx = base_bit_idx + l;
-            const uint8_t bit = msb_first ? (byte >> (7 - l)) & 0x01 : (byte >> l) & 0x01;
+            const uint8_t bit = static_cast<uint8_t>(msb_first ? (byte >> (7 - l)) & 0x01 : (byte >> l) & 0x01);
 
             if(use_existing_info_bits == false)
             {
@@ -252,8 +252,8 @@ void create_codeword_kernel(tensor_layout_any tLayout,
                 if((bit_idx >= 0) && (bit_idx < layout_bits))
                 {
                     size_t out = tLayout.offset(n);
-                    uint8_t bit = msb_first ? (crc_bytes[kByte] >> (7 - l)) & 0x01
-                                            : (crc_bytes[kByte] >> l) & 0x01;
+                    uint8_t bit = static_cast<uint8_t>(msb_first ? (crc_bytes[kByte] >> (7 - l)) & 0x01
+                                                                : (crc_bytes[kByte] >> l) & 0x01);
                     tData_addr[out] = bit;
                 }
             }
@@ -276,8 +276,8 @@ void create_codeword_kernel(tensor_layout_any tLayout,
                 if((bit_idx >= 0) && (bit_idx < layout_bits))
                 {
                     size_t out = tLayout.offset(n);
-                    uint8_t bit = msb_first ? (crc_bytes[kByte] >> (7 - l)) & 0x01
-                                            : (crc_bytes[kByte] >> l) & 0x01;
+                    uint8_t bit = static_cast<uint8_t>(msb_first ? (crc_bytes[kByte] >> (7 - l)) & 0x01
+                                                                : (crc_bytes[kByte] >> l) & 0x01);
                     tData_addr[out] = bit;
                 }
             }

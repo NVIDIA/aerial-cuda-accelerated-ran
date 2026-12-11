@@ -323,21 +323,21 @@ switch pduType
                 mcs_table = puschTable.McsTable2;
             case 2
                 mcs_table = puschTable.McsTable3;
-            case 3
-                mcs_table = puschTable.McsTable4;
             case 4
                 mcs_table = puschTable.McsTable5;
+            case 5
+                mcs_table = puschTable.McsTable6;
         end
         if mcs == 100
             qam = 2;
             codeRate = 1024;
-        elseif (ismember(mcsTable, [1, 3, 4]) && mcs > 27) || ...
+        elseif (ismember(mcsTable, [1, 4, 5]) && mcs > 27) || ...
                 (ismember(mcsTable, [0, 2]) && mcs > 28)
             qam = pusch.qamModOrder;
             codeRate = pusch.targetCodeRate/10;
         else
-            if pusch.pi2BPSK && ((mcsTable == 3 && mcs <= 1) || ...
-                    (mcsTable == 4 && mcs <= 5))
+            if pusch.pi2BPSK && ((mcsTable == 4 && mcs <= 1) || ...
+                    (mcsTable == 5 && mcs <= 5))
                 factor = 2;
             else
                 factor = 1;
@@ -400,7 +400,7 @@ switch pduType
         else
             pdu.TBSize = 0;
         end
-        if (ismember(mcsTable, [1, 3, 4]) && mcs > 27) || ...
+        if (ismember(mcsTable, [1, 4, 5]) && mcs > 27) || ...
                 (ismember(mcsTable, [0, 2]) && mcs > 28)
             pdu.TBSize = pusch.TBSize;
         end
@@ -1066,7 +1066,10 @@ for idxPdu = 1:nPdu
                     end
                     if SimCtrl.enable_get_genie_channel_matrix
                         global_slot_idx = mod(carrier.idxSlotInFrame, carrier.N_slot_frame_mu) + carrier.idxFrame*carrier.N_slot_frame_mu;
-                        SimCtrl.results.pusch{idx}.NMSE_ChestError_dB(global_slot_idx+1) = rxDataList{idx}.NMSE_ChestError_dB;
+                        SimCtrl.results.pusch{idx}.chEstErrorPower(global_slot_idx+1) = rxDataList{idx}.chEstErrorPower;
+                        SimCtrl.results.pusch{idx}.chEstReferencePower(global_slot_idx+1) = rxDataList{idx}.chEstReferencePower;
+                        SimCtrl.results.pusch{idx}.chEstNmseDb(global_slot_idx+1) = rxDataList{idx}.chEstNmseDb;
+                        SimCtrl.results.pusch{idx}.NMSE_ChestError_dB(global_slot_idx+1) = rxDataList{idx}.chEstNmseDb;
                     end
                     if SimCtrl.alg.ChEst_alg_selector==1 % enable logging when using 'MMSE_w_delay_and_spread_est'
                         global_slot_idx = mod(carrier.idxSlotInFrame, carrier.N_slot_frame_mu) + carrier.idxFrame*carrier.N_slot_frame_mu;
@@ -1291,4 +1294,3 @@ end
 rxSamp_prach = Xtf_prach;
 
 return
-

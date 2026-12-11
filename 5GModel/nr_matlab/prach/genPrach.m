@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -42,7 +42,7 @@ idxPdu = pdu.prachPduIdx-1;
 
 if SimCtrl.genTV.enableUE && SimCtrl.genTV.cuPHY && ...
         ismember(idxSlot, SimCtrl.genTV.slotIdx)
-    TVname = [SimCtrl.genTV.TVname, '_UE_CUPHY_s', num2str(idxSlot),...
+    TVname = [SimCtrl.genTV.TVname, '_PRACH_UE_CUPHY_s', num2str(idxSlot),...
         'p', num2str(idxPdu)];
     saveTV_prach(SimCtrl.genTV.tvDirName, TVname,  PrachParams, Xtf);
     SimCtrl.genTV.idx = SimCtrl.genTV.idx + 1;
@@ -209,5 +209,4 @@ hdf5_write_nv(h5File, 'X_tf', single(Xtf));
 H5F.close(h5File);
 
 return
-
 

@@ -19,6 +19,8 @@
 #define CH_EST_HPP_INCLUDED_
 
 #include "tensor_desc.hpp"
+#include "cuphy.hpp"
+#include <array>
 #include <unordered_map>
 
 #include "IModule.hpp"
@@ -31,15 +33,75 @@
 namespace ch_est
 {
 /**
+ * Populate static tensors used by the conventional multistage-MMSE kernels.
+ *
+ * Alternate full-slot estimators still require these tensors when Early-HARQ
+ * or front-loaded-DMRS sub-slot processing uses the conventional secondary
+ * kernel.
+ * @param[in] settings Input channel-estimator configuration.
+ * @param[out] ppStatDescrsCpu Target CPU tensor descriptor span to populate.
+ */
+void populatePuschRxChEstMmseStatDescrs(
+    const cuphyChEstSettings& settings,
+    gsl_lite::span<uint8_t*> ppStatDescrsCpu);
+
+/**
+ * @brief Preload supported conventional fallback kernels and prepare their launch stack.
+ * @param[in] settings Pipeline configuration selecting supported conventional MMSE variants.
+ * @return Owned, never-launched executable graph containing deduplicated supported
+ * primary and secondary kernels. The caller must retain it for the estimator's
+ * lifetime and destroy it with cuGraphExecDestroy() while its CUDA context is alive.
+ * @throws ModuleInitializationError If a required conventional specialization is unavailable.
+ * @throws cuphy::cuda_driver_exception If kernel resolution, loading, or graph creation/
+ * instantiation fails.
+ * @note Initialization-only: requires the estimator's CUDA context to be current
+ * on the owning initialization thread, before slot processing begins. Does not
+ * launch kernels or initialize slot descriptors. Do not call during graph capture
+ * or concurrently with slot processing on the same estimator.
+ */
+[[nodiscard]] CUgraphExec preloadPuschRxChEstMmseKernels(const cuphyChEstSettings& settings);
+
+/**
  * @brief concreate implementation of IKernelBuilder
  * @see IKernelBuilder for API declaration.
  */
 class puschRxChEstKernelBuilder final : public IKernelBuilder {
 public:
-    puschRxChEstKernelBuilder() {
+    explicit puschRxChEstKernelBuilder(cuphyPuschChEstAlgoType_t chEstAlgo,
+                                       cuphyMemoryFootprint*     pMemoryFootprint,
+                                       gsl_lite::span<uint16_t>  preWorkEntriesCpu = {},
+                                       gsl_lite::span<uint16_t>  preWorkEntriesGpu = {}) {
         // reserve in unordered map only works for hash buckets, not nodes (key/values pairs)
         m_ChEstHashTable.reserve(MAX_N_USER_GROUPS_SUPPORTED);
+        if(chEstPreUsesFusedWorkList(chEstAlgo))
+        {
+            const bool usesOwnerStorage = !preWorkEntriesCpu.empty() && !preWorkEntriesGpu.empty();
+            if(usesOwnerStorage)
+            {
+                gsl_Expects(preWorkEntriesCpu.size() >= CH_EST_PRE_MAX_WORK_ENTRIES);
+                gsl_Expects(preWorkEntriesGpu.size() >= CH_EST_PRE_MAX_WORK_ENTRIES);
+                m_pChEstPreWorkEntriesCpu = preWorkEntriesCpu.data();
+                m_pChEstPreWorkEntriesGpu = preWorkEntriesGpu.data();
+                m_preWorkListIncludedInOwnerCopy = true;
+            }
+            else
+            {
+                m_chEstPreWorkEntriesCpu =
+                    cuphy::buffer<uint16_t, cuphy::pinned_alloc>{CH_EST_PRE_MAX_WORK_ENTRIES};
+                m_chEstPreWorkEntriesGpu =
+                    cuphy::buffer<uint16_t, cuphy::device_alloc>{
+                        CH_EST_PRE_MAX_WORK_ENTRIES, pMemoryFootprint};
+                m_pChEstPreWorkEntriesCpu = m_chEstPreWorkEntriesCpu.addr();
+                m_pChEstPreWorkEntriesGpu = m_chEstPreWorkEntriesGpu.addr();
+            }
+        }
     }
+
+    /**
+     * Cache the device SM count for the launch-geometry heuristics.
+     * @param[in] nSm SM count (<= 0 is treated as "unknown")
+     */
+    void setDeviceSmCount(int nSm) final { m_deviceSmCount = (nSm > 0) ? nSm : 0; }
 
     void init(gsl_lite::span<uint8_t*> ppStatDescrsCpu,
               gsl_lite::span<uint8_t*> ppStatDescrsGpu,
@@ -65,6 +127,7 @@ public:
           gsl_lite::span<uint8_t*>                        ppDynDescrsGpu,
           pusch::IStartKernels*                      pStartKernels,
           gsl_lite::span<cuphyPuschRxChEstLaunchCfgs_t>   launchCfgs,
+          uint32_t&                              fullSlotPreLaunchIdx,
           uint8_t                               enableEarlyHarqProc,
           uint8_t                               enableFrontLoadedDmrsProc,
           uint8_t                               enableDeviceGraphLaunch,
@@ -77,6 +140,8 @@ public:
           cudaStream_t                          strm) final;
 
 private:
+    friend CUgraphExec preloadPuschRxChEstMmseKernels(const cuphyChEstSettings& settings);
+
     // kernelSelectL0 -  5 templates (PRB cluster sizes)
     // kernelSelectL1 - 11 templates (Layers, DMRS symbols, DMRS grids)
     // Max # of heterogenous configs needed = 11 * 5 = 55 but capping CUPHY_PUSCH_RX_CH_EST_N_MAX_HET_CFGS to 16
@@ -210,6 +275,19 @@ private:
     // class state modified by setup saved in data member
     puschRxChEstKernelArgsArr_t m_kernelArgsArr[CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST]{};
 
+    // Pre has only two physical launch indices: time zero and, for sub-slot modes, the full-slot
+    // remainder. Each index points into one region of the dedicated scheduling storage.
+    puschRxChEstPreKernelArgsArr_t m_chEstPreKernelArgs[CH_EST_PRE_MAX_N_FUSED_LAUNCHES]{};
+    void* m_chEstPreKernelArgPtrs[CH_EST_PRE_MAX_N_FUSED_LAUNCHES]
+                                  [CH_EST_PRE_N_MAX_HET_CFGS]{};
+    // Time-zero and remainder launches share one packed spatial work list. PUSCH supplies storage
+    // inside its dynamic-descriptor bundle; standalone ChEst owns these fallback buffers instead.
+    cuphy::buffer<uint16_t, cuphy::pinned_alloc> m_chEstPreWorkEntriesCpu{};
+    cuphy::buffer<uint16_t, cuphy::device_alloc> m_chEstPreWorkEntriesGpu{};
+    uint16_t* m_pChEstPreWorkEntriesCpu{};
+    uint16_t* m_pChEstPreWorkEntriesGpu{};
+    bool m_preWorkListIncludedInOwnerCopy{};
+
     typedef struct _puschRxChEstHetCfg
     {
         CUfunction func{};
@@ -220,12 +298,16 @@ private:
     using puschRxChEstHetCfgArr_t = std::array<puschRxChEstHetCfg_t, CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS>;
     puschRxChEstHetCfgArr_t m_hetCfgsArr[CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST]{};
 
+    using puschRxChEstHashKey_t = std::tuple<int, int, int, int, int, int, int, int>;
+
     struct puschRxChEstHash_t
     {
-        std::size_t operator()(const std::tuple<int, int, int, int, int, int>& comb) const
+        std::size_t operator()(const puschRxChEstHashKey_t& comb) const
         {
-            // Combine hashes of three integer indices using XOR and multiplication
-            return std::get<0>(comb) ^ (std::get<1>(comb) * 7) ^ (std::get<2>(comb) * 13) ^ (std::get<3>(comb) * 17) ^ (std::get<4>(comb) * 31) ^ (std::get<5>(comb) * 63);
+            return std::get<0>(comb) ^ (std::get<1>(comb) * 7) ^
+                   (std::get<2>(comb) * 13) ^ (std::get<3>(comb) * 17) ^
+                   (std::get<4>(comb) * 31) ^ (std::get<5>(comb) * 63) ^
+                   (std::get<6>(comb) * 127) ^ (std::get<7>(comb) * 251);
         }
     };
 
@@ -239,10 +321,14 @@ private:
                 : func(f), hetCfgIdx(idx) {};
     };
 
-    using chEstHashMap_t = std::unordered_map<std::tuple<int, int, int, int, int, int>, chEstHashVal, puschRxChEstHash_t>;
+    using chEstHashMap_t = std::unordered_map<puschRxChEstHashKey_t, chEstHashVal, puschRxChEstHash_t>;
 
     // used in setup function for channel estimation to check if a het config has been used previously
     chEstHashMap_t m_ChEstHashTable;
+
+    // Device SM count, provided once at component creation (0 = unset -> the per-slot
+    // build() falls back to a nominal count).
+    int m_deviceSmCount{};
 };
 
 /**

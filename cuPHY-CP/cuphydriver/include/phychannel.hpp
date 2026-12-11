@@ -192,13 +192,37 @@ public:
 
     //Completion signaling
     int                 signalRunCompletion();                                              ///< Signal run completion via host pinned buffer and GDR flag (optionally with host buffer write)
-    int                 signalRunCompletionEvent(bool trigger_write_kernel);                ///< Signal run completion via CUDA event (optionally with host buffer write)
-    int                 signalRunCompletionEvent(cudaStream_t stream_, bool trigger_write_kernel);  ///< Signal run completion via CUDA event (optionally with host buffer write)
+    /**
+     * Record run_completion on the channel stream.
+     *
+     * @param[in] trigger_write_kernel When true, also write the host completion flag before the record
+     * @return 0 when cuEventRecord succeeds
+     * @return -1 when cuEventRecord fails. The previous record of run_completion stays in place.
+     */
+    [[nodiscard]] int   signalRunCompletionEvent(bool trigger_write_kernel);
+    /**
+     * Record run_completion on the given stream.
+     *
+     * @param[in] stream_ Stream that records run_completion
+     * @param[in] trigger_write_kernel When true, also write the host completion flag before the record
+     * @return 0 when cuEventRecord succeeds
+     * @return -1 when cuEventRecord fails. The previous record of run_completion stays in place.
+     */
+    [[nodiscard]] int   signalRunCompletionEvent(cudaStream_t stream_, bool trigger_write_kernel);
     cudaEvent_t         getRunCompletionEvent() {return run_completion;};                   ///< Get CUDA event for run completion synchronization
 
     //Generic event waiting functions
     int                 waitEvent(cudaEvent_t event);                               ///< CPU blocking wait on CUDA event (cuEventSynchronize)
-    int                 waitEventNonBlocking(cudaEvent_t event);                    ///< CPU non-blocking query on CUDA event (cuEventQuery)
+    /**
+     * Non-blocking query of a CUDA event.
+     *
+     * run_completion is reused across slots. A query failure is not completion.
+     *
+     * @param[in] event Event to query
+     * @return 1 when cuEventQuery reports CUDA_SUCCESS
+     * @return 0 when the event is not ready or cuEventQuery fails
+     */
+    [[nodiscard]] int   waitEventNonBlocking(cudaEvent_t event);
 
     //CPU waiting function specific to start_run event
     int                 waitStartRunEvent();                                        ///< CPU blocking wait for start_run event
@@ -222,11 +246,11 @@ public:
     virtual int         cleanup();                                                      ///< Clean up channel resources
     virtual int         release();                                                      ///< Release channel resources
 
-    void setSetupStatus(ch_setup_status_t status);                                      ///< Set setup phase status
-    void setRunStatus(ch_run_status_t status);                                          ///< Set run phase status
-    ch_setup_status_t getSetupStatus();                                                 ///< Get setup phase status
-    ch_run_status_t getRunStatus();                                                     ///< Get run phase status
-    void checkPhyChannelObjCreationError(cuphyStatus_t errorStatus,std::string& phyChannelName);  ///< Check and handle cuPHY object creation errors
+    void setSetupStatus(ch_setup_status_t status) noexcept;                             ///< Set setup phase status (release; see setup_status)
+    void setRunStatus(ch_run_status_t status) noexcept;                                 ///< Set run phase status (release; see run_status)
+    [[nodiscard]] ch_setup_status_t getSetupStatus() const noexcept;                    ///< Get setup phase status (acquire; see setup_status)
+    [[nodiscard]] ch_run_status_t getRunStatus() const noexcept;                        ///< Get run phase status (acquire; see run_status)
+    void checkPhyChannelObjCreationError(cuphyStatus_t errorStatus, const std::string& phyChannelName);  ///< Check and handle cuPHY object creation errors
 
     MemFoot              mf;                                                            ///< Memory footprint tracker for cuphydriver allocations
     MemFoot              cuphyMf;                                                       ///< Memory footprint tracker for cuPHY library allocations
@@ -238,8 +262,8 @@ protected:
     slot_command_api::channel_type channel_type;               ///< Channel type (PUSCH, PDSCH, PRACH, PUCCH, etc.)
     std::string                    channel_name;               ///< Human-readable channel name
     std::atomic<bool>              active;                     ///< Atomic flag indicating if channel is active
-    ch_setup_status_t                setup_status;             ///< Setup phase status (not done, done no error, done with error)
-    ch_run_status_t                  run_status;               ///< Run phase status (not done, done no error, done with error)
+    std::atomic<ch_setup_status_t>   setup_status{CH_SETUP_NOT_DONE}; ///< Setup phase status; cross-worker, release in setSetupStatus() / acquire in getSetupStatus()
+    std::atomic<ch_run_status_t>     run_status{CH_RUN_NOT_DONE};     ///< Run phase status; cross-worker, release in setRunStatus() / acquire in getRunStatus()
     GpuDevice*                     gDev;                       ///< Pointer to GPU device manager
     cell_id_t                      cell_id;                    ///< Cell identifier for this channel
     struct slot_params *           current_slot_params;        ///< Current slot parameters (non-aggregated mode)

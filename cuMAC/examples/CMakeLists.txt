@@ -28,3 +28,8 @@ add_subdirectory(scheduleTrafficTest)
 add_subdirectory(trafficModel)
 add_subdirectory(muMimoUeGrpL2Integration)
 add_subdirectory(pfmSort)
+
+# Optional internal-only examples (not part of the public release).
+if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/internal/CMakeLists.txt)
+    add_subdirectory(internal)
+endif()

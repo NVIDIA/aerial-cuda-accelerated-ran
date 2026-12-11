@@ -15,7 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Three-step orchestrator:
+# cuBB/cuMAC-CP/L2SA test orchestrator:
 #   Step 1 — Run cuBB test and dump SRS TV (H5 files)
 #   Step 2 — Generate cuMAC TV via run_cumcp_sa.sh inside gNB container
 #   Step 3 — Run cuBB + cuMAC-CP combined 4-app test
@@ -33,14 +33,16 @@ function usage {
     echo "                    E.g. \"F08_6C_79_MODCOMP_STT480000_EH_1P\""
     echo "  duration          Duration (s).  E.g. 300"
     echo "  alloc_type        (optional) cuMAC alloc type for TV dir naming.  Default: 1"
-    echo "                    Only used by cumcp-sa / ue-group / other; ignored for cubb / cubb-srs."
+    echo "                    Used by cumcp-sa / cumcp-l2sa / ue-group / other; ignored for cubb / cubb-srs / l2sa."
     echo "  gpu_share         (optional) GPU share mode.  Default: 0"
-    echo "                    Only used by cumcp-sa / ue-group / other; ignored for cubb / cubb-srs."
+    echo "                    Used by cumcp-sa / cumcp-l2sa / ue-group / other; ignored for cubb / cubb-srs / l2sa."
     echo ""
     echo "  --test <mode>     Test mode (default: ue-group):"
     echo "    cubb            Normal cuBB Test — no SRS TV dump"
     echo "    cubb-srs        cuBB Test + SRS TV Dump (prerequisite for ue-group)"
     echo "    cumcp-sa        cuMAC-CP Standalone TV Generation only"
+    echo "    l2sa            L2SA Test — l2_adapter_cuphycontroller_scf + test_mac"
+    echo "    cumcp-l2sa      cuMAC-CP + L2SA Test — l2_adapter_cuphycontroller_scf + cumac_cp + test_mac"
     echo "    ue-group        cuBB + cuMAC-CP UE Group:"
     echo "                      gpu_share=2 → cuBB Test + SRS TV Dump → cuMAC-CP SA → cuBB + cuMAC-CP Combined Test"
     echo "                      gpu_share≠2 → cuMAC-CP SA → cuBB + cuMAC-CP Combined Test"
@@ -55,11 +57,12 @@ function usage {
     echo "  --cumac_task <mask>"
     echo "                    cuMAC-CP task bitmask (default: \$CUMAC_TASK_MASK or 0xF)."
     echo "                    E.g. --cumac_task 0x20"
+    echo "  --gpu_id <index>  CUDA device for cuBB and cuMAC-CP apps (default: \$GPU_ID or 0)."
     echo ""
     echo "Required env (set in env.sh):"
     echo "  GNB_SERVER   gNB server hostname or IP"
     echo "  RU_SERVER    RU server hostname or IP"
-    echo "  CUBB_HOST    NFS path — same on all hosts and inside containers (data: YAML, logs, TV)"
+    echo "  CUBB_HOST    Host-side SDK tree (shared NFS or corresponding host-local path)"
     echo "  HOST_CONFIG  Platform string for parse_test_config_params.sh, e.g. SPRK_R750"
     echo ""
     echo "Optional env:"
@@ -71,17 +74,30 @@ function usage {
     echo "  CONTAINER         Docker container name (default: c_aerial_\${SSH_USER})"
     echo "  DUMP_SRS_SLOT_NUM SRS slots to dump in cubb-srs / ue-group (default: 4)"
     echo "  CUMAC_TASK_MASK   Default cuMAC-CP task bitmask (overridden by --cumac_task)"
+    echo "  DU_ETH0/DU_ETH1   gNB fronthaul NIC interfaces (default: aerial00/aerial01)"
+    echo "  RU_ETH0/RU_ETH1   RU fronthaul NIC interfaces (default: aerial00/aerial01)"
     echo "  SRS_SLOT_LAG      SRS slot lag applied in ue-group Step 3 (default: 13)"
+    echo "  GPU_ID            CUDA device for cuphycontroller, testMAC, TV generation and cuMAC-CP"
     echo "  TDD_PATTERN       TDD slot pattern for Step 2 TV generation (SDDDS / SSSSS)"
     echo "  SHM_LEVEL         Global nvlog SHM level"
     echo "  LOG_SIZE          Maximum rotating nvlog file size in bytes"
     echo "  NVIPC_PCAP_ENABLE 1 = enable nvIPC PCAP and collect nvipc.pcap (default: 0)"
     echo "  TRY               1 = keep result checking active through transient failures"
+    echo "  RU_READY_TIMEOUT  Base RU startup timeout in seconds (default: 180)"
+    echo "  RU_READY_TIMEOUT_PER_CELL"
+    echo "                    Per-cell RU startup allowance (default: 10)"
+    echo "  CUMAC_UE_GROUP_READY_TIMEOUT_PER_CELL"
+    echo "                    Per-cell cuMAC UE-group startup allowance (default: 60)"
+    echo "  SLOT_PER_SECOND   Slots generated per test second (default: 2000)"
+    echo "  RU_STAGE_LOCAL    1 = stage RU TVs locally; defaults to gNB_RU_Share"
+    echo "  RU_STAGE_DIR      Optional local RAM/NVMe directory for RU TV staging"
     echo ""
     echo "Examples:"
     echo "  $script_name \"F08_1C_66c_BFP9_STT455000_EH_1P\" 60 --test cubb"
     echo "  $script_name \"F08_1C_66c_BFP9_STT455000_EH_1P\" 60 --test cubb-srs"
     echo "  $script_name \"F08_1C_66c_BFP9_STT455000_EH_1P\" 60 1 2 --test cumcp-sa"
+    echo "  $script_name \"F08_4C_60c_BFP9_STT455000_EH_1P\" 60 --test l2sa"
+    echo "  $script_name \"F08_4C_60c_BFP9_STT455000_EH_1P\" 60 1 0 --cumac_task 0xF --test cumcp-l2sa"
     echo "  $script_name \"F08_1C_66c_BFP9_STT455000_EH_1P\" 60 1 2 --cumac_task 0x20 --test ue-group"
     echo "  $script_name \"F08_1C_66c_BFP9_STT455000_EH_1P\" 60 1 0 --cumac_task 0xF --test other"
 }
@@ -143,6 +159,15 @@ test_case_string="$1"; shift
 duration="$1"; shift
 alloc_type=1
 gpu_share=0
+if [[ ! "$duration" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: Invalid duration: '$duration' (expected a positive integer)"
+    exit 1
+fi
+if [[ ! "${SLOT_PER_SECOND}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: SLOT_PER_SECOND must be a positive integer (got '${SLOT_PER_SECOND}')"
+    exit 1
+fi
+test_num_slots=$((duration * SLOT_PER_SECOND))
 # Consume the next positionals as alloc_type / gpu_share only if they are not flags.
 [[ $# -gt 0 && "$1" != -* ]] && { alloc_type="$1"; shift; }
 [[ $# -gt 0 && "$1" != -* ]] && { gpu_share="$1"; shift; }
@@ -165,6 +190,11 @@ while [[ $# -gt 0 ]]; do
             CUMAC_TASK_MASK="$2"; shift 2 ;;
         --cumac_task=*)
             CUMAC_TASK_MASK="${1#*=}"; shift ;;
+        --gpu_id)
+            [[ -n "${2+x}" ]] || { echo "ERROR: --gpu_id requires an index"; usage; exit 1; }
+            GPU_ID="$2"; shift 2 ;;
+        --gpu_id=*)
+            GPU_ID="${1#*=}"; shift ;;
         -h|--help)
             usage; exit 0 ;;
         *)
@@ -174,6 +204,10 @@ done
 
 if [[ ! "$CUMAC_TASK_MASK" =~ ^(0[xX][0-9a-fA-F]+|[0-9]+)$ ]]; then
     echo "ERROR: Invalid --cumac_task value: '$CUMAC_TASK_MASK' (expected decimal or hexadecimal mask)"
+    exit 1
+fi
+if [[ ! "$GPU_ID" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: Invalid --gpu_id value: '$GPU_ID' (expected a non-negative integer)"
     exit 1
 fi
 
@@ -200,10 +234,7 @@ phase4="$CUBB_SDK/testBenches/phase4_test_scripts"
 cumcp_scripts_sdk="$CUBB_SDK/cuPHY-CP/testMAC/scripts"
 cumac_tv_dir="$CUBB_SDK/testVectors/cumac.${cell_num}c.type${alloc_type}.gpu_share${gpu_share}"
 cumac_tv_link="$CUBB_SDK/testVectors/cumac"
-# The parser runs inside the container; the top-level script reads the same
-# bind-mounted file through the corresponding host path.
-TEST_PARAMS_HOST="$CUBB_HOST/test_params.sh"
-TEST_PARAMS_SDK="$CUBB_SDK/test_params.sh"
+# TEST_PARAMS_FILE / TEST_PARAMS_FILE_CONTAINER are set after LOG_RUN_DIR below.
 
 # ── Log path setup ────────────────────────────────────────────────────────────
 ts=$(date -u "+%Y%m%d_%H%M%S")
@@ -216,8 +247,18 @@ LOG_RUN_DIR="$_log_parent/${ts}_${test_case_string}"
 mkdir -p "$LOG_RUN_DIR"
 chmod 775 "$LOG_RUN_DIR"
 
-# 'latest' symlink for easy monitoring
-ln -sfn "$LOG_RUN_DIR" "$_log_parent/latest"
+# test_params.sh is written by the parser inside the gNB container, then sourced here
+# and inside the RU container, so it must be on a path all three see.
+#   gNB_RU_Share=1: CUBB_HOST is shared NFS, bind-mounted at CUBB_SDK in the containers.
+#   gNB_RU_Share=0: CUBB_HOST is local to each host, so use the run log dir instead;
+#                   LOG_BASE is NFS and bind-mounted at the same path in every container.
+if [[ "${gNB_RU_Share:-0}" -eq 1 ]]; then
+    TEST_PARAMS_FILE="$CUBB_HOST/test_params.sh"
+    TEST_PARAMS_FILE_CONTAINER="$CUBB_SDK/test_params.sh"
+else
+    TEST_PARAMS_FILE="$LOG_RUN_DIR/test_params.sh"
+    TEST_PARAMS_FILE_CONTAINER="$TEST_PARAMS_FILE"
+fi
 
 MAIN_LOG="$LOG_RUN_DIR/main.log"
 
@@ -234,6 +275,30 @@ log_cfg()   { _log "CFG " "$1"; }
 log_cmd()   { _log "CMD " "$1"; }
 log_check() { _log "CHK " "$1"; }
 log_err()   { _log "ERR " "$1"; }
+
+# Replace the monitoring link itself instead of following an existing directory.
+# Older script versions could turn "latest" into a real directory containing one
+# symlink per run. Preserve such a directory once, then restore the intended link.
+update_latest_link() {
+    local target="$1"
+    local latest="$_log_parent/latest"
+    if [[ -d "$latest" && ! -L "$latest" ]]; then
+        local legacy="${latest}.legacy"
+        if [ -e "$legacy" ]; then
+            legacy="${legacy}.$(date -u '+%Y%m%d_%H%M%S')"
+        fi
+        if mv "$latest" "$legacy"; then
+            log_info "Moved legacy latest directory to $legacy"
+        else
+            log_err "Unable to preserve legacy latest directory: $latest"
+            return 1
+        fi
+    fi
+    ln -sfnT "$target" "$latest"
+}
+
+# 'latest' symlink for easy monitoring
+update_latest_link "$LOG_RUN_DIR" || true
 
 # SSH helpers are defined in env.sh (sourced above).
 # Route their log output through this script's structured logger.
@@ -270,7 +335,7 @@ check_srs_tv() {
 #   $1 = ssh helper (ssh_gnb | ssh_ru), $2 = variable name
 _resolve_param_on_host() {
     local ssh_fn="$1" var="$2"
-    "$ssh_fn" "source ${TEST_PARAMS_SDK} && echo \$${var}" 2>/dev/null \
+    "$ssh_fn" "source ${TEST_PARAMS_FILE_CONTAINER} && echo \$${var}" 2>/dev/null \
         | grep -v '^\[' | tr -d '\r' | tail -1
 }
 
@@ -298,7 +363,9 @@ detect_cumac_build_dir() {
 #   RU  build dir: parsed from RUN1_RU_PARAMS (already RU-resolved)
 # BUILD_AERIAL_PARAMS_GNB / BUILD_AERIAL_PARAMS_RU were pre-resolved per host in
 # generate_test_params, so they are passed directly.
+# Pass 1 to build only the gNB side (used by L2SA modes, which have no RU app).
 build_if_needed() {
+    local gnb_only="${1:-0}"
     local gnb_bdir ru_bdir
     gnb_bdir=$(detect_cumac_build_dir)
     # Fall back to build.$(uname -m) when unresolved: otherwise an empty gnb_bdir
@@ -310,7 +377,6 @@ build_if_needed() {
 
     local gnb_exists ru_exists
     gnb_exists=$(ssh_gnb "[ -d ${CUBB_SDK}/${gnb_bdir} ] && echo yes || echo no" 2>/dev/null | grep -v '^\[' | tr -d '\r' | tail -1)
-    ru_exists=$(ssh_ru  "[ -d ${CUBB_SDK}/${ru_bdir} ] && echo yes || echo no"  2>/dev/null | grep -v '^\[' | tr -d '\r' | tail -1)
 
     if [[ "${gnb_exists}" = "yes" && "${FORCE_REBUILD_CUBB}" != "1" ]]; then
         log_info "gNB build folder ${CUBB_SDK}/${gnb_bdir} exists — skipping gNB build."
@@ -320,6 +386,19 @@ build_if_needed() {
             || { log_err "build_aerial_sdk.sh (gNB) failed"; return 1; }
     fi
 
+    if [ "$gnb_only" -eq 1 ]; then
+        return 0
+    fi
+
+    # A shared SDK exposes the same build tree to both containers. When both
+    # resolved architectures are identical (for example MGX1_MGX1), the gNB
+    # build above also produces the RU binary, including for forced rebuilds.
+    if [[ "${gNB_RU_Share:-0}" = "1" && "${gnb_bdir}" = "${ru_bdir}" ]]; then
+        log_info "Shared same-architecture build [${gnb_bdir}] already handled on gNB — skipping duplicate RU build."
+        return 0
+    fi
+
+    ru_exists=$(ssh_ru  "[ -d ${CUBB_SDK}/${ru_bdir} ] && echo yes || echo no"  2>/dev/null | grep -v '^\[' | tr -d '\r' | tail -1)
     if [[ "${ru_exists}" = "yes" && "${FORCE_REBUILD_CUBB}" != "1" ]]; then
         log_info "RU build folder ${CUBB_SDK}/${ru_bdir} exists — skipping RU build."
     else
@@ -369,6 +448,28 @@ wait_for_log_pattern() {
     return 1
 }
 
+# Scale RU startup time for large launch patterns. Keep RU_READY_TIMEOUT as the
+# floor so existing small-cell behavior and explicit larger overrides remain.
+ru_ready_timeout() {
+    local scaled_timeout=$((cell_num * RU_READY_TIMEOUT_PER_CELL))
+    if (( scaled_timeout > RU_READY_TIMEOUT )); then
+        echo "${scaled_timeout}"
+    else
+        echo "${RU_READY_TIMEOUT}"
+    fi
+}
+
+cumac_ready_timeout() {
+    local timeout="${CUMAC_READY_TIMEOUT}"
+    if (( (CUMAC_TASK_MASK & 0x20) != 0 )); then
+        local scaled_timeout=$((cell_num * CUMAC_UE_GROUP_READY_TIMEOUT_PER_CELL))
+        if (( scaled_timeout > timeout )); then
+            timeout="${scaled_timeout}"
+        fi
+    fi
+    echo "${timeout}"
+}
+
 # ── Monitor screen sessions for unexpected exits ─────────────────────────────
 # Runs in the background alongside check_result_cumcp.py.
 # If any app exits (exit-code line appears in its screenlog) before the checker
@@ -394,7 +495,7 @@ monitor_screens() {
 }
 
 # ── Runtime diagnostics and application log collection ───────────────────────
-gnb_procs="cuphycontroller_scf cumac_cp test_mac"
+gnb_procs="cuphycontroller_scf l2_adapter_cuphycontroller_scf cumac_cp test_mac"
 ru_procs="ru_emulator"
 
 _core_snapshot_cmd() {
@@ -426,6 +527,18 @@ l2_adapter_config_path() {
     echo "${CUBB_SDK}/cuPHY-CP/cuphycontroller/config/l2_adapter_config_${test_group}_${du_platform}.yaml"
 }
 
+# Translate a host path under CUBB_HOST to the corresponding bind-mounted path
+# inside containers. Keep host-side log paths unchanged so all step subfolders
+# remain beneath LOG_RUN_DIR.
+container_path() {
+    local host_path="$1"
+    if [[ "${gNB_RU_Share:-0}" -eq 1 && "${host_path}" == "${CUBB_HOST}"* ]]; then
+        echo "${CUBB_SDK}${host_path#${CUBB_HOST}}"
+    else
+        echo "${host_path}"
+    fi
+}
+
 configure_nvipc_pcap() {
     case "${NVIPC_PCAP_ENABLE:-0}" in
         0|"")
@@ -446,71 +559,122 @@ configure_nvipc_pcap() {
 
 collect_runtime_logs() {
     local log_dir="$1"
-    local gnb_bdir l2_yaml ipc_dump pcap_collect
+    local container_log_dir gnb_bdir l2_yaml ipc_dump pcap_collect
+    container_log_dir=$(container_path "$log_dir")
     gnb_bdir=$(detect_cumac_build_dir)
-    l2_yaml=$(grep -o "L2Adapter config file:.*\.yaml" "${log_dir}/screenlog_phy.log" 2>/dev/null \
-        | awk '{print $NF}' | head -1)
+    gnb_bdir="${gnb_bdir:-build.$(uname -m)}"
+    if [ -f "${log_dir}/screenlog_l2sa.log" ]; then
+        l2_yaml="${CUBB_SDK}/cuPHY-CP/scfl2adapter/scf_app/cuphycontroller/cuphycontroller.yaml"
+    else
+        l2_yaml=$(grep -o "L2Adapter config file:.*\.yaml" "${log_dir}/screenlog_phy.log" 2>/dev/null \
+            | awk '{print $NF}' | head -1)
+    fi
     l2_yaml="${l2_yaml:-$(l2_adapter_config_path)}"
     ipc_dump="${CUBB_SDK}/${gnb_bdir}/cuPHY-CP/gt_common_libs/nvIPC/tests/dump/ipc_dump"
     pcap_collect="${CUBB_SDK}/${gnb_bdir}/cuPHY-CP/gt_common_libs/nvIPC/tests/pcap/pcap_collect"
 
     log_step "Collecting rotating application logs to ${log_dir} ..."
+    local gnb_logs=""
+    [ -f "${log_dir}/screenlog_phy.log" ]  && gnb_logs="${gnb_logs} /tmp/phy.log*"
+    [ -f "${log_dir}/screenlog_l2sa.log" ] && gnb_logs="${gnb_logs} /tmp/l2sa.log* /tmp/l2a_standalone.log*"
+    [ -f "${log_dir}/screenlog_mac.log" ]  && gnb_logs="${gnb_logs} /tmp/testmac.log*"
+    [ -f "${log_dir}/screenlog_cum.log" ]  && gnb_logs="${gnb_logs} /tmp/cumac_cp.log*"
     {
-        ssh_gnb "cp -f /tmp/phy.log* /tmp/testmac.log* /tmp/cumac_cp.log* ${log_dir}/ 2>/dev/null || true"
-        ssh_gnb "cp -f /tmp/ul_packet_times.txt ${log_dir}/ 2>/dev/null || true"
-        ssh_ru  "cp -f /tmp/ru.log* ${log_dir}/ 2>/dev/null || true"
+        [ -z "$gnb_logs" ] || ssh_gnb "cp -f ${gnb_logs} ${container_log_dir}/ 2>/dev/null || true"
+        if [ -f "${log_dir}/screenlog_phy.log" ]; then
+            ssh_gnb "cp -f /tmp/ul_packet_times.txt ${container_log_dir}/ 2>/dev/null || true"
+        fi
+        if [ -f "${log_dir}/screenlog_ru.log" ]; then
+            ssh_ru  "cp -f /tmp/ru.log* ${container_log_dir}/ 2>/dev/null || true"
+        fi
     } > "${log_dir}/nvlog_collect.log" 2>&1
 
     log_step "Collecting nvIPC queue dump ..."
-    ssh_gnb "cd ${log_dir} && sudo ${ipc_dump} nvipc ${l2_yaml}" \
+    ssh_gnb "cd ${container_log_dir} && sudo ${ipc_dump} nvipc ${l2_yaml}" \
         > "${log_dir}/ipc_dump.phy.nvipc.log" 2>&1 || true
 
     if [ "${NVIPC_PCAP_ENABLE:-0}" = "1" ]; then
         log_step "Collecting nvIPC PCAP ..."
         # Use a short relative destination: nvIPC's PCAP writer has a small
         # internal path buffer and truncates long absolute log directory names.
-        ssh_gnb "cd ${log_dir} && sudo ${pcap_collect} nvipc ." \
+        ssh_gnb "cd ${container_log_dir} && sudo ${pcap_collect} nvipc ." \
             >> "${log_dir}/nvlog_collect.log" 2>&1 || true
     fi
 }
 
 # ── Dump configurations and system info to a step log directory ───────────────
 # Call after kill_all so all processes have stopped and config files are stable.
-# Copies: cuphycontroller/ru-emulator/testMAC/cuMAC-CP/nvlog configs from containers,
-# test_params.sh, and a system-info snapshot (kernel, GPU driver, CUDA version).
+# Keep the files directly in the step log directory, matching the phase4_f08
+# log layout: controller/L2/RU/testMAC/nvlog configs, launch pattern, generated
+# physical-core mappings and test summaries.
 # Failures are non-fatal — we always attempt a best-effort capture.
 dump_configs() {
     local log_dir="$1"
-    local cfg_dir="${log_dir}/configs"
+    local cfg_dir="${log_dir}"
+    local container_cfg_dir
+    container_cfg_dir=$(container_path "${cfg_dir}")
+    local du_platform="${HOST_CONFIG%%_*}"
+    local is_l2sa=0 with_cumac=0
+    [ -f "${log_dir}/screenlog_l2sa.log" ] && is_l2sa=1
+    [ -f "${log_dir}/screenlog_cum.log" ] && with_cumac=1
+    local l2_yaml
+    l2_yaml=$(l2_adapter_config_path)
     log_step "Dumping configs and system info to ${cfg_dir} ..."
     mkdir -p "${cfg_dir}"
 
     # test_params.sh — already on NFS
-    [ -f "${TEST_PARAMS_HOST}" ] && cp "${TEST_PARAMS_HOST}" "${cfg_dir}/" 2>/dev/null || true
+    [ -f "${TEST_PARAMS_FILE}" ] && cp "${TEST_PARAMS_FILE}" "${cfg_dir}/" 2>/dev/null || true
+    local launch_pattern="${CUBB_HOST}/testVectors/multi-cell/launch_pattern_F08_${cell_num}C_${pattern}.yaml"
+    [ -f "${launch_pattern}" ] && cp "${launch_pattern}" "${cfg_dir}/" 2>/dev/null || true
 
-    # Extract the cuphycontroller YAML actually used from the phy screenlog.
-    # cuphycontroller logs: [CTL.SCF] Config file: /path/to/cuphycontroller_X.yaml
-    local phy_yaml
-    phy_yaml=$(grep -o "Config file:.*\.yaml" "${log_dir}/screenlog_phy.log" 2>/dev/null \
-               | awk '{print $NF}' | head -1)
+    if [ "$is_l2sa" -eq 1 ]; then
+        # L2SA has no cuphycontroller or RU process. Keep only the standalone
+        # L2 adapter, testMAC, logging, and optional cuMAC-CP configurations.
+        local l2sa_cfg_cmd="mkdir -p ${container_cfg_dir}; \
+            cp ${CUBB_SDK}/cuPHY-CP/scfl2adapter/scf_app/cuphycontroller/cuphycontroller.yaml ${container_cfg_dir}/l2sa_cuphycontroller.yaml 2>/dev/null || true; \
+            cp ${CUBB_SDK}/cuPHY-CP/testMAC/testMAC/test_mac_config.yaml ${container_cfg_dir}/ 2>/dev/null || true; \
+            cp ${CUBB_SDK}/cuPHY/nvlog/config/nvlog_config.yaml ${container_cfg_dir}/ 2>/dev/null || true"
+        if [ "$with_cumac" -eq 1 ]; then
+            l2sa_cfg_cmd="${l2sa_cfg_cmd}; \
+                cp ${CUBB_SDK}/cuPHY-CP/testMAC/testMAC/test_cumac_config.yaml ${container_cfg_dir}/ 2>/dev/null || true; \
+                cp ${CUBB_SDK}/cuMAC-CP/config/cumac_cp.yaml ${container_cfg_dir}/ 2>/dev/null || true"
+        fi
+        ssh_gnb "${l2sa_cfg_cmd}" 2>/dev/null || true
+    else
+        # Extract the cuphycontroller YAML actually used from the phy screenlog.
+        # cuphycontroller logs: [CTL.SCF] Config file: /path/to/cuphycontroller_X.yaml
+        local phy_yaml
+        phy_yaml=$(grep -o "Config file:.*\.yaml" "${log_dir}/screenlog_phy.log" 2>/dev/null \
+                   | awk '{print $NF}' | head -1)
+        phy_yaml="${phy_yaml:-${CUBB_SDK}/cuPHY-CP/cuphycontroller/config/cuphycontroller_${test_group}_${du_platform}.yaml}"
 
-    # Build the phy yaml copy command locally to avoid single quotes inside the
-    # ssh_gnb string (single quotes break the docker exec bash -c '...' wrapper).
-    local phy_yaml_cmd=""
-    [ -n "${phy_yaml}" ] && phy_yaml_cmd="cp ${phy_yaml} ${log_dir}/configs/ 2>/dev/null || true;"
+        # Build the phy yaml copy command locally to avoid single quotes inside the
+        # ssh_gnb string (single quotes break the docker exec bash -c '...' wrapper).
+        local phy_yaml_cmd="cp ${phy_yaml} ${container_cfg_dir}/ 2>/dev/null || true;"
+        local cumac_yaml_cmd=""
+        if [ -f "${log_dir}/screenlog_cum.log" ]; then
+            cumac_yaml_cmd="cp ${CUBB_SDK}/cuPHY-CP/testMAC/testMAC/test_cumac_config.yaml ${container_cfg_dir}/ 2>/dev/null || true; \
+                cp ${CUBB_SDK}/cuMAC-CP/config/cumac_cp.yaml ${container_cfg_dir}/ 2>/dev/null || true;"
+        fi
 
-    # gNB container: the specific cuphycontroller yaml + testMAC + cuMAC-CP main configs
-    ssh_gnb "mkdir -p ${log_dir}/configs && \
+        # gNB container: the active phase4 configs and generated setup artifacts.
+        ssh_gnb "mkdir -p ${container_cfg_dir} && \
              ${phy_yaml_cmd} \
-             cp ${CUBB_SDK}/cuPHY-CP/testMAC/testMAC/test_mac_config.yaml   ${log_dir}/configs/ 2>/dev/null || true; \
-             cp ${CUBB_SDK}/cuPHY-CP/testMAC/testMAC/test_cumac_config.yaml ${log_dir}/configs/ 2>/dev/null || true; \
-             cp ${CUBB_SDK}/cuMAC-CP/config/cumac_cp.yaml                   ${log_dir}/configs/ 2>/dev/null || true; \
-             cp ${CUBB_SDK}/cuPHY/nvlog/config/nvlog_config.yaml            ${log_dir}/configs/ 2>/dev/null || true" \
+             cp ${l2_yaml} ${container_cfg_dir}/ 2>/dev/null || true; \
+             cp ${CUBB_SDK}/cuPHY-CP/testMAC/testMAC/test_mac_config.yaml ${container_cfg_dir}/ 2>/dev/null || true; \
+             ${cumac_yaml_cmd} \
+             cp ${CUBB_SDK}/cuPHY/nvlog/config/nvlog_config.yaml ${container_cfg_dir}/ 2>/dev/null || true; \
+             cp ${phase4}/physical_cores_du.yaml ${container_cfg_dir}/ 2>/dev/null || true; \
+             cp ${phase4}/test_config_summary.sh ${container_cfg_dir}/ 2>/dev/null || true" \
         2>/dev/null || true
 
-    # RU container: ru-emulator main yaml only
-    ssh_ru "cp ${CUBB_SDK}/cuPHY-CP/ru-emulator/config/ru_emulator_config.yaml \
-               ${log_dir}/configs/ 2>/dev/null || true" 2>/dev/null || true
+        if [ -f "${log_dir}/screenlog_ru.log" ]; then
+            # RU container: active RU config and generated physical-core mapping.
+            ssh_ru "cp ${CUBB_SDK}/cuPHY-CP/ru-emulator/config/config.yaml ${container_cfg_dir}/ru_config.yaml 2>/dev/null || \
+                cp ${CUBB_SDK}/cuPHY-CP/ru-emulator/config/ru_emulator_config.yaml ${container_cfg_dir}/ 2>/dev/null || true; \
+                cp ${phase4}/physical_cores_ru.yaml ${container_cfg_dir}/ 2>/dev/null || true" 2>/dev/null || true
+        fi
+    fi
 
     # System info from gNB container
     {
@@ -532,9 +696,11 @@ dump_configs() {
 # pgrep -af "[c]uphycontroller_scf" matches the checker shell itself and
 # _verify_killed always reports "still alive".
 _bracket_pat() {
-    # $1 = process name → "[c]uphycontroller_scf"
+    # Match a complete argv token. The boundaries prevent cuphycontroller_scf
+    # from matching l2_adapter_cuphycontroller_scf in the checker command line.
+    # Bracketing the first character prevents pgrep/pkill from matching itself.
     local p="$1"
-    echo "[${p:0:1}]${p:1}"
+    echo "(^|/|[[:space:]])[${p:0:1}]${p:1}([[:space:]]|$)"
 }
 
 _alive_procs_cmd() {
@@ -628,6 +794,36 @@ kill_all() {
     return "${kill_ok}"
 }
 
+# Signal cleanup must not spend time in serial SSH calls, sleeps, or process
+# verification. Kill local helpers first, then issue both remote kills in
+# parallel. Normal end-of-test cleanup continues to use kill_all().
+_interrupt_cleanup_active=0
+interrupt_cleanup() {
+    local signal_name="${1:-INT}"
+    if [ "${_interrupt_cleanup_active}" -eq 1 ]; then
+        return
+    fi
+    _interrupt_cleanup_active=1
+    trap - INT TERM HUP
+
+    log_err "Received SIG${signal_name} — immediately stopping local and remote test processes."
+
+    local pid
+    for pid in $(jobs -pr); do
+        kill -KILL "${pid}" 2>/dev/null || true
+    done
+
+    local gnb_cleanup_procs="${gnb_procs} nvidia-cuda-mps-server nvidia-cuda-mps-control"
+    ssh_gnb "$(_kill_procs_cmd "${gnb_cleanup_procs}")" >/dev/null 2>&1 &
+    local gnb_kill_pid=$!
+    ssh_ru "$(_kill_procs_cmd "${ru_procs}")" >/dev/null 2>&1 &
+    local ru_kill_pid=$!
+    wait "${gnb_kill_pid}" "${ru_kill_pid}" 2>/dev/null || true
+
+    log_info "Interrupt cleanup dispatched to gNB and RU."
+    exit 130
+}
+
 # ── Stop NVIDIA MPS on gNB container ──────────────────────────────────────────
 # Force-kill any running MPS daemon before launching apps each step.
 # run2_cuPHYcontroller.sh does its own restart_mps() internally; we just need to
@@ -639,6 +835,17 @@ stop_mps_gnb() {
              sleep 1" || true
 }
 
+restart_mps_gnb() {
+    stop_mps_gnb
+    log_step "Starting NVIDIA MPS on gNB container ..."
+    ssh_gnb "export CUDA_DEVICE_ORDER=PCI_BUS_ID && \
+             export CUDA_MPS_PIPE_DIRECTORY=/tmp/nvidia-mps && \
+             export CUDA_MPS_LOG_DIRECTORY=/var/log/nvidia-mps && \
+             sudo -E nvidia-cuda-mps-control -d && \
+             echo start_server -uid 0 | sudo -E nvidia-cuda-mps-control" \
+        || { log_err "Failed to start NVIDIA MPS"; return 1; }
+}
+
 # ── Generate test_params.sh via parse_test_config_params.sh ──────────────────
 # Runs inside gNB container (where cuBB_SDK is set and parse_test_config_params.py
 # has its preset files).  Writes test_params.sh to the NFS CUBB_HOST root so it
@@ -647,17 +854,25 @@ stop_mps_gnb() {
 # COPY_TEST_FILES), then re-resolves the arch-specific params (BUILD/RUN*) per host.
 generate_test_params() {
     log_step "Generating test_params.sh via parse_test_config_params.sh ..."
-    log_cmd  "parse_test_config_params.sh \"${test_case_string}\" \"${HOST_CONFIG}\" ${TEST_PARAMS_SDK}"
+    log_cmd  "parse_test_config_params.sh \"${test_case_string}\" \"${HOST_CONFIG}\" ${TEST_PARAMS_FILE_CONTAINER}"
 
     ssh_gnb "cd ${CUBB_SDK} && \
         ${phase4}/parse_test_config_params.sh \
-        \"${test_case_string}\" \"${HOST_CONFIG}\" \"${TEST_PARAMS_SDK}\"" \
+        \"${test_case_string}\" \"${HOST_CONFIG}\" \"${TEST_PARAMS_FILE_CONTAINER}\"" \
         || { log_err "parse_test_config_params.sh failed"; return 1; }
 
-    log_info "Sourcing ${TEST_PARAMS_HOST} ..."
+    log_info "Sourcing ${TEST_PARAMS_FILE} ..."
     # shellcheck disable=SC1090
-    source "${TEST_PARAMS_HOST}" \
-        || { log_err "Failed to source ${TEST_PARAMS_HOST}"; return 1; }
+    source "${TEST_PARAMS_FILE}" \
+        || { log_err "Failed to source ${TEST_PARAMS_FILE}"; return 1; }
+
+    # Optional fronthaul NIC overrides (setup1_DU.sh / setup2_RU.sh default to aerial00/aerial01).
+    local _p
+    for _p in 0 1; do
+        local _du="DU_ETH${_p}" _ru="RU_ETH${_p}"
+        [ -n "${!_du:-}" ] && SETUP1_DU_PARAMS="${SETUP1_DU_PARAMS} --du-eth${_p}=${!_du}"
+        [ -n "${!_ru:-}" ] && SETUP2_RU_PARAMS="${SETUP2_RU_PARAMS} --ru-eth${_p}=${!_ru}"
+    done
 
     log_info "test_params.sh loaded."
     log_info "  COPY_TEST_FILES_PARAMS = ${COPY_TEST_FILES_PARAMS:-<empty>}"
@@ -674,6 +889,25 @@ generate_test_params() {
     RUN1_RU_PARAMS=$(_resolve_param_on_host ssh_ru  RUN1_RU_PARAMS)
     RUN2_CUPHYCONTROLLER_PARAMS=$(_resolve_param_on_host ssh_gnb RUN2_CUPHYCONTROLLER_PARAMS)
     RUN3_TESTMAC_PARAMS=$(_resolve_param_on_host ssh_gnb RUN3_TESTMAC_PARAMS)
+
+    case "${RU_STAGE_LOCAL}" in
+        1)
+            if [[ "${RUN1_RU_PARAMS}" != *"--stage-local"* && "${RUN1_RU_PARAMS}" != *"--stage-dir"* ]]; then
+                if [ -n "${RU_STAGE_DIR}" ]; then
+                    RUN1_RU_PARAMS="${RUN1_RU_PARAMS} --stage-dir ${RU_STAGE_DIR}"
+                else
+                    RUN1_RU_PARAMS="${RUN1_RU_PARAMS} --stage-local"
+                fi
+            fi
+            ;;
+        0|"")
+            ;;
+        *)
+            log_err "RU_STAGE_LOCAL must be 0 or 1 (got '${RU_STAGE_LOCAL}')"
+            return 1
+            ;;
+    esac
+
     log_info "  BUILD_AERIAL_PARAMS = ${BUILD_AERIAL_PARAMS_RU:-<empty>} (RU) | ${BUILD_AERIAL_PARAMS_GNB:-<empty>} (gNB)"
     log_info "  RUN1_RU_PARAMS     = ${RUN1_RU_PARAMS:-<empty>}  (resolved on RU)"
     log_info "  RUN2_CUPHYCONTROLLER_PARAMS = ${RUN2_CUPHYCONTROLLER_PARAMS:-<empty>}  (resolved on gNB)"
@@ -712,6 +946,8 @@ run_cubb() {
     fi
     mkdir -p "$step1_log"
     export LOG_PATH="$step1_log"
+    local step1_log_container
+    step1_log_container=$(container_path "$step1_log")
 
     local _lp_file="${CUBB_HOST}/testVectors/multi-cell/launch_pattern_F08_${cell_num}C_${pattern}.yaml"
     if [ -z "${TV_SRC:-}" ] && [ -f "${_lp_file}" ]; then
@@ -743,7 +979,7 @@ run_cubb() {
     # and setup1_DU.sh writes test_config_summary.sh into the gNB container.
     # Exchange it via NFS before setup2_RU.sh, and sync back to gNB afterward.
     log_info "Running setup scripts ..."
-    ssh_gnb "$phase4/setup1_DU.sh ${SETUP1_DU_PARAMS}" \
+    ssh_gnb "$phase4/setup1_DU.sh ${SETUP1_DU_PARAMS} --gpu=${GPU_ID}" \
         || { log_err "setup1_DU.sh failed"; return 1; }
     if [ "${gNB_RU_Share:-0}" != "1" ]; then
         _copy_du_artifacts_to_nfs  || return 1
@@ -754,10 +990,11 @@ run_cubb() {
     if [ "${gNB_RU_Share:-0}" != "1" ]; then
         _sync_ru_artifacts_to_gnb  || return 1
     fi
-    ssh_gnb "$phase4/test_config.sh ${TEST_CONFIG_PARAMS}" \
+    # Keep testMAC's slot count aligned with the requested wall-clock duration.
+    ssh_gnb "$phase4/test_config.sh ${TEST_CONFIG_PARAMS} --num-slots ${test_num_slots}" \
         || { log_err "test_config.sh (gNB) failed"; return 1; }
     if [ "${gNB_RU_Share:-0}" != "1" ]; then
-        ssh_ru "$phase4/test_config.sh ${TEST_CONFIG_PARAMS}" \
+        ssh_ru "$phase4/test_config.sh ${TEST_CONFIG_PARAMS} --num-slots ${test_num_slots}" \
             || { log_err "test_config.sh (RU) failed"; return 1; }
     fi
     configure_nvipc_pcap || return 1
@@ -772,20 +1009,21 @@ run_cubb() {
     # Order: RU → PHY → MAC  (mirrors cubb_phase4_execute.sh wait_process pattern).
     log_info "Launching RU ..."
     ssh_ru_bg  "ru"  "$phase4/run1_RU.sh ${RUN1_RU_PARAMS}"
+    local ru_timeout; ru_timeout=$(ru_ready_timeout)
     wait_for_log_pattern "${step1_log}/screenlog_ru.log" \
-        "Cell.*Seconds" "$RU_READY_TIMEOUT" "RU" \
+        "Cell.*Seconds" "$ru_timeout" "RU" \
         || { kill_all; return 1; }
 
     log_info "Launching cuPHYcontroller ..."
     ssh_gnb_bg "phy" "export DUMP_SRS_SLOT_NUM=${DUMP_SRS_SLOT_NUM} && \
-                export LOG_PATH=${step1_log} && \
+                export LOG_PATH=${step1_log_container} && \
                 $phase4/run2_cuPHYcontroller.sh ${RUN2_CUPHYCONTROLLER_PARAMS}"
     wait_for_log_pattern "${step1_log}/screenlog_phy.log" \
         "cuPHYController initialized, L1 is ready" "$PHY_READY_TIMEOUT" "cuPHYcontroller" \
         || { kill_all; return 1; }
 
     log_info "Launching testMAC ..."
-    ssh_gnb_bg "mac" "export LOG_PATH=${step1_log} && \
+    ssh_gnb_bg "mac" "export LOG_PATH=${step1_log_container} && \
                 $phase4/run3_testMAC.sh ${RUN3_TESTMAC_PARAMS}"
     wait_for_log_pattern "${step1_log}/screenlog_mac.log" \
         "scheduler_thread_func" "$MAC_READY_TIMEOUT" "testMAC" \
@@ -805,18 +1043,11 @@ run_cubb() {
     monitor_screens "$step1_log" "ru phy mac" "$checker_pid" &
     local monitor_pid=$!
 
-    # Trap Ctrl+C
-    trap "log_err 'Interrupted. Killing checker and processes.'; \
-          kill -9 $checker_pid 2>/dev/null; kill $monitor_pid 2>/dev/null; kill_all; exit 1" SIGINT
-
     # Wait for checker
     wait $checker_pid
     local test_result=$?
     kill "$monitor_pid" 2>/dev/null
     wait "$monitor_pid" 2>/dev/null
-
-    # Restore the global SIGINT handler (trap - would reset to default, losing coverage).
-    trap 'log_err "Interrupted — running kill_all cleanup."; kill_all; exit 1' SIGINT
 
     # Stop applications gracefully before force cleanup so statistics files flush.
     stop_all_gracefully
@@ -854,14 +1085,13 @@ run_cumcp_sa() {
         log_info "SRS TV not needed for gpu_share=${gpu_share:-0}"
     fi
     local step2_log="$LOG_RUN_DIR/cumcp_sa"
-    local step2_log_sdk
-    if [[ "${step2_log}" == "${CUBB_HOST}/"* ]]; then
-        step2_log_sdk="${CUBB_SDK}${step2_log#${CUBB_HOST}}"
-    else
-        log_err "cuMAC-CP SA log path must be under CUBB_HOST: ${step2_log}"
-        return 1
-    fi
+    local step2_log_container
+    step2_log_container=$(container_path "$step2_log")
     mkdir -p "$step2_log"
+    local step2_done="$step2_log/.step2_exit_code"
+    local step2_done_container
+    step2_done_container=$(container_path "$step2_done")
+    rm -f "$step2_done"
     local cumac_bdir; cumac_bdir=$(detect_cumac_build_dir)
     log_info "cuMAC-CP standalone build dir: ${cumac_bdir}"
     restore_config_files || return 1
@@ -872,12 +1102,19 @@ run_cumcp_sa() {
         ssh_gnb "yq -i \".TDD_PATTERN = \\\"${TDD_PATTERN}\\\"\" ${muUeGrp_cfg} && yq .TDD_PATTERN ${muUeGrp_cfg}" \
             || { log_err "Failed to set TDD_PATTERN=${TDD_PATTERN} in muUeGrp config"; return 1; }
     fi
-    local run_cumcp_cmd="export LOG_PATH=${step2_log_sdk} && export BUILD=${cumac_bdir} && \
-        $cumcp_scripts_sdk/run_cumcp_sa.sh $duration $test_group $test_case --alloc_type $alloc_type --gpu_share $gpu_share --task $CUMAC_TASK_MASK"
+    local run_cumcp_cmd="export CUDA_DEVICE_ORDER=PCI_BUS_ID && export LOG_PATH=${step2_log_container} && export BUILD=${cumac_bdir} && \
+        $cumcp_scripts_sdk/run_cumcp_sa.sh $duration $test_group $test_case --alloc_type $alloc_type --gpu_share $gpu_share --gpu_id ${GPU_ID:-0} --task $CUMAC_TASK_MASK"
 
     if [ "${FORCE_RENEW_CUMAC_CP_TV}" = "1" ]; then
         run_cumcp_cmd="${run_cumcp_cmd} -r"
     fi
+    # Write the marker only after run_cumcp_sa.sh and all TV generators finish.
+    # The outer script must not rename LOG_RUN_DIR while remote processes still
+    # use its original pathname.
+    run_cumcp_cmd="${run_cumcp_cmd}; step2_rc=\$?; \
+        echo \${step2_rc} > ${step2_done_container}.tmp; \
+        mv ${step2_done_container}.tmp ${step2_done_container}; \
+        exit \${step2_rc}"
 
     # If the cumac TV symlink exists but points to the wrong target, remove it so
     # run_cumcp_sa.sh can create the correct one for this run's parameters.
@@ -900,6 +1137,26 @@ run_cumcp_sa() {
     log_cmd "run_cumcp_sa.sh: $run_cumcp_cmd"
     ssh_gnb "$run_cumcp_cmd"
     local rc=$?
+
+    # A remote PTY can return before a surviving docker-exec command completes.
+    # Wait for the explicit marker before checking TV output or finalizing logs.
+    if [ $rc -eq 0 ] && [ ! -s "$step2_done" ]; then
+        local marker_timeout=$((cell_num * 360 + 180))
+        local marker_waited=0
+        log_info "Waiting up to ${marker_timeout}s for Step 2 completion marker ..."
+        while [ ! -s "$step2_done" ] && [ $marker_waited -lt $marker_timeout ]; do
+            sleep 2
+            marker_waited=$((marker_waited + 2))
+        done
+        if [ ! -s "$step2_done" ]; then
+            log_err "Step 2 completion marker was not written within ${marker_timeout}s"
+            rc=1
+        fi
+    fi
+    if [ -s "$step2_done" ]; then
+        rc=$(tr -dc '0-9' < "$step2_done")
+        rc=${rc:-1}
+    fi
 
     local elapsed=$(( $(date +%s) - step_start ))
     if [ $rc -ne 0 ]; then
@@ -929,6 +1186,8 @@ run_cubb_cumcp() {
     # launch without a pre-existing symlink.
 
     local step3_log="$LOG_RUN_DIR/cubb_cumcp"
+    local step3_log_container
+    step3_log_container=$(container_path "$step3_log")
     mkdir -p "$step3_log"
     export LOG_PATH="$step3_log"
 
@@ -939,7 +1198,7 @@ run_cubb_cumcp() {
     restore_config_files || return 1
 
     log_info "Running setup scripts ..."
-    ssh_gnb "$phase4/setup1_DU.sh ${SETUP1_DU_PARAMS}" \
+    ssh_gnb "$phase4/setup1_DU.sh ${SETUP1_DU_PARAMS} --gpu=${GPU_ID}" \
         || { log_err "setup1_DU.sh failed"; return 1; }
     if [ "${gNB_RU_Share:-0}" != "1" ]; then
         _copy_du_artifacts_to_nfs  || return 1
@@ -950,10 +1209,11 @@ run_cubb_cumcp() {
     if [ "${gNB_RU_Share:-0}" != "1" ]; then
         _sync_ru_artifacts_to_gnb  || return 1
     fi
-    ssh_gnb "$phase4/test_config.sh ${TEST_CONFIG_PARAMS}" \
+    # Keep testMAC's slot count aligned with the requested wall-clock duration.
+    ssh_gnb "$phase4/test_config.sh ${TEST_CONFIG_PARAMS} --num-slots ${test_num_slots}" \
         || { log_err "test_config.sh (gNB) failed"; return 1; }
     if [ "${gNB_RU_Share:-0}" != "1" ]; then
-        ssh_ru "$phase4/test_config.sh ${TEST_CONFIG_PARAMS}" \
+        ssh_ru "$phase4/test_config.sh ${TEST_CONFIG_PARAMS} --num-slots ${test_num_slots}" \
             || { log_err "test_config.sh (RU) failed"; return 1; }
     fi
 
@@ -980,6 +1240,8 @@ run_cubb_cumcp() {
         cfg_set "enable_cubb"      "0"             "$cumac_cp_yaml"   || return 1
     fi
     cfg_set "cumac_cp_standalone"      "0"        "$test_cumac_yaml"  || return 1
+    cfg_set "gpu_id"                   "$GPU_ID"  "$cumac_cp_yaml"    || return 1
+    cfg_set "cuda_device_id"           "$GPU_ID"  "$cumac_cp_yaml"    || return 1
     configure_nvipc_pcap || return 1
     set_log_config || return 1
 
@@ -995,12 +1257,13 @@ run_cubb_cumcp() {
 
     log_info "Launching RU ..."
     ssh_ru_bg "ru" "$phase4/run1_RU.sh ${RUN1_RU_PARAMS}"
+    local ru_timeout; ru_timeout=$(ru_ready_timeout)
     wait_for_log_pattern "${step3_log}/screenlog_ru.log" \
-        "Cell.*Seconds" "$RU_READY_TIMEOUT" "RU" \
+        "Cell.*Seconds" "$ru_timeout" "RU" \
         || { kill_all; return 1; }
 
     log_info "Launching cuPHYcontroller ..."
-    ssh_gnb_bg "phy" "export LOG_PATH=${step3_log} && \
+    ssh_gnb_bg "phy" "export LOG_PATH=${step3_log_container} && \
                 $phase4/run2_cuPHYcontroller.sh ${RUN2_CUPHYCONTROLLER_PARAMS}"
     wait_for_log_pattern "${step3_log}/screenlog_phy.log" \
         "cuPHYController initialized, L1 is ready" "$PHY_READY_TIMEOUT" "cuPHYcontroller" \
@@ -1014,14 +1277,15 @@ run_cubb_cumcp() {
     local _bdir_flag=""
     [ -n "${cumac_bdir}" ] && _bdir_flag="-b ${cumac_bdir}"
     log_info "cuMAC-CP build dir: ${cumac_bdir:-<run_cuMAC_CP.sh default>}"
-    ssh_gnb_bg "cum" "export LOG_PATH=${step3_log} && \
+    ssh_gnb_bg "cum" "export CUDA_DEVICE_ORDER=PCI_BUS_ID && export GPU_ID=${GPU_ID} && export LOG_PATH=${step3_log_container} && \
                 $phase4/run_cuMAC_CP.sh ${_bdir_flag} -c $cell_num -a $alloc_type -g $gpu_share -m $CUMAC_TASK_MASK"
+    local cumac_timeout; cumac_timeout=$(cumac_ready_timeout)
     wait_for_log_pattern "${step3_log}/screenlog_cum.log" \
-        "cumac_receiver: initialized" "$CUMAC_READY_TIMEOUT" "cuMAC-CP" \
+        "cumac_receiver: initialized" "$cumac_timeout" "cuMAC-CP" \
         || { kill_all; return 1; }
 
     log_info "Launching testMAC ..."
-    ssh_gnb_bg "mac" "export LOG_PATH=${step3_log} && \
+    ssh_gnb_bg "mac" "export LOG_PATH=${step3_log_container} && \
                 $phase4/run3_testMAC.sh ${RUN3_TESTMAC_PARAMS}"
     wait_for_log_pattern "${step3_log}/screenlog_mac.log" \
         "scheduler_thread_func" "$MAC_READY_TIMEOUT" "testMAC" \
@@ -1041,17 +1305,11 @@ run_cubb_cumcp() {
     monitor_screens "$step3_log" "cum ru phy mac" "$checker_pid" &
     local monitor_pid=$!
 
-    trap "log_err 'Interrupted. Killing checker and processes.'; \
-          kill -9 $checker_pid 2>/dev/null; kill $monitor_pid 2>/dev/null; kill_all; exit 1" SIGINT
-
     # Wait for checker
     wait $checker_pid
     local test_result=$?
     kill "$monitor_pid" 2>/dev/null
     wait "$monitor_pid" 2>/dev/null
-
-    # Restore the global SIGINT handler (trap - would reset to default, losing coverage).
-    trap 'log_err "Interrupted — running kill_all cleanup."; kill_all; exit 1' SIGINT
 
     # Stop applications gracefully before force cleanup so statistics files flush.
     stop_all_gracefully
@@ -1069,20 +1327,189 @@ run_cubb_cumcp() {
 }
 
 # ────────────────────────────────────────────────────────────────────────────
+# L2SA — l2_adapter_cuphycontroller_scf + [cuMAC-CP +] test_mac
+# ────────────────────────────────────────────────────────────────────────────
+run_l2sa_test() {
+    local with_cumac="${1:-0}"
+    local step_start; step_start=$(date +%s)
+    local step_label="L2SA Test"
+    [ "$with_cumac" -eq 1 ] && step_label="cuMAC-CP + L2SA Test"
+    log_step "====== ${step_label} START ======"
+    log_info "test_case_string=$test_case_string  duration=$duration  GPU_ID=$GPU_ID"
+
+    local step_log="$LOG_RUN_DIR"
+    local step_log_container
+    step_log_container=$(container_path "$step_log")
+    export LOG_PATH="$step_log"
+
+    # A launch-pattern YAML may exist while one of its referenced H5 files is
+    # absent. Verify every referenced TV before deciding whether to copy.
+    local launch_pattern="${CUBB_HOST}/testVectors/multi-cell/launch_pattern_F08_${cell_num}C_${pattern}.yaml"
+    local missing_tvs=""
+    if [ -f "$launch_pattern" ]; then
+        while IFS= read -r tv; do
+            [ -f "${CUBB_HOST}/testVectors/${tv}" ] || missing_tvs="${missing_tvs} ${tv}"
+        done < <(grep -Eo "[[:alnum:]_]+\.h5" "$launch_pattern" | sort -u)
+    else
+        missing_tvs=" launch-pattern"
+    fi
+    if [ -z "$missing_tvs" ]; then
+        log_info "Launch pattern and all referenced test vectors are present."
+    else
+        log_info "Missing test-vector inputs:${missing_tvs}; running copy_test_files.sh ..."
+        if [[ "${gNB_RU_Share:-0}" = "1" && -n "${TV_SRC:-}" && -d "${TV_SRC}" ]]; then
+            # TV_SRC may be visible on the NFS client but not bind-mounted into
+            # the container. Copy locally into the shared SDK in that case.
+            cuBB_SDK="$CUBB_HOST" "$CUBB_HOST/testBenches/phase4_test_scripts/copy_test_files.sh" \
+                ${COPY_TEST_FILES_PARAMS} --src "$TV_SRC" \
+                || { log_err "copy_test_files.sh (shared NFS) failed"; return 1; }
+        else
+            local copy_tv_cmd="$phase4/copy_test_files.sh ${COPY_TEST_FILES_PARAMS}"
+            [ -n "${TV_SRC:-}" ] && copy_tv_cmd="${copy_tv_cmd} --src ${TV_SRC}"
+            ssh_gnb "$copy_tv_cmd" \
+                || { log_err "copy_test_files.sh (gNB) failed"; return 1; }
+        fi
+    fi
+
+    build_if_needed 1 || return 1
+    restore_config_files || return 1
+
+    # The phase4 test configurator requires both setup phases to mark setup as
+    # complete, even though L2SA does not launch an RU process at runtime.
+    log_info "Configuring DU/testMAC for L2SA ..."
+    ssh_gnb "$phase4/setup1_DU.sh ${SETUP1_DU_PARAMS} --gpu=${GPU_ID}" \
+        || { log_err "setup1_DU.sh failed"; return 1; }
+    if [ "${gNB_RU_Share:-0}" != "1" ]; then
+        _copy_du_artifacts_to_nfs || return 1
+        _copy_nfs_artifacts_to_ru || return 1
+    fi
+    ssh_ru "$phase4/setup2_RU.sh ${SETUP2_RU_PARAMS}" \
+        || { log_err "setup2_RU.sh failed"; return 1; }
+    if [ "${gNB_RU_Share:-0}" != "1" ]; then
+        _sync_ru_artifacts_to_gnb || return 1
+    fi
+    ssh_gnb "$phase4/test_config.sh ${TEST_CONFIG_PARAMS} --num-slots ${test_num_slots}" \
+        || { log_err "test_config.sh (gNB) failed"; return 1; }
+
+    local l2sa_yaml="${CUBB_SDK}/cuPHY-CP/scfl2adapter/scf_app/cuphycontroller/cuphycontroller.yaml"
+    local cumac_cp_yaml="${CUBB_SDK}/cuMAC-CP/config/cumac_cp.yaml"
+    local test_cumac_yaml="${CUBB_SDK}/cuPHY-CP/testMAC/testMAC/test_cumac_config.yaml"
+    cfg_set "cuda_device_id" "$GPU_ID" "$l2sa_yaml" || return 1
+    if [ "${NVIPC_PCAP_ENABLE:-0}" = "1" ]; then
+        cfg_set "pcap_enable" "1" "$l2sa_yaml" || return 1
+    elif [ "${NVIPC_PCAP_ENABLE:-0}" != "0" ] && [ -n "${NVIPC_PCAP_ENABLE:-}" ]; then
+        log_err "NVIPC_PCAP_ENABLE must be 0 or 1 (got '${NVIPC_PCAP_ENABLE}')"
+        return 1
+    fi
+
+    if [ "$with_cumac" -eq 1 ]; then
+        log_step "Configuring cuMAC-CP for L2SA (enable_cubb=0) ..."
+        cfg_set "enable_tv_test"      "1"                "$cumac_cp_yaml"  || return 1
+        cfg_set "enable_cubb"         "0"                "$cumac_cp_yaml"  || return 1
+        cfg_set "gpu_id"              "$GPU_ID"          "$cumac_cp_yaml"  || return 1
+        cfg_set "cuda_device_id"      "$GPU_ID"          "$cumac_cp_yaml"  || return 1
+        cfg_set "cell_num"            "$cell_num"        "$cumac_cp_yaml"  || return 1
+        cfg_set "task_bitmask"        "$CUMAC_TASK_MASK" "$cumac_cp_yaml"  || return 1
+        cfg_set "cumac_cp_standalone" "0"                "$test_cumac_yaml" || return 1
+        cfg_set "cumac_cell_num"      "$cell_num"        "$test_cumac_yaml" || return 1
+        cfg_set "task_bitmask"        "$CUMAC_TASK_MASK" "$test_cumac_yaml" || return 1
+    fi
+    set_log_config || return 1
+
+    kill_all
+    if [ "$with_cumac" -eq 1 ]; then
+        restart_mps_gnb || { kill_all; return 1; }
+    fi
+
+    local gnb_bdir; gnb_bdir=$(detect_cumac_build_dir)
+    gnb_bdir="${gnb_bdir:-build.$(uname -m)}"
+    local app_timeout=$((TIMEOUT_BASE + duration))
+    local l2sa_binary="${CUBB_SDK}/${gnb_bdir}/cuPHY-CP/scfl2adapter/scf_app/cuphycontroller/l2_adapter_cuphycontroller_scf"
+    local test_mac_binary="${CUBB_SDK}/${gnb_bdir}/cuPHY-CP/testMAC/testMAC/test_mac"
+
+    log_info "Launching L2SA ..."
+    ssh_gnb_bg "l2sa" "export CUDA_DEVICE_ORDER=PCI_BUS_ID && \
+                export LOG_PATH=${step_log_container} && cd ${step_log_container} && \
+                sudo -E timeout --kill-after=10 ${app_timeout} ${l2sa_binary} ${l2sa_yaml}"
+    wait_for_log_pattern "${step_log}/screenlog_l2sa.log" \
+        "wait for connect|Listening for nvipc client to connect" "$PHY_READY_TIMEOUT" "L2SA" \
+        || { kill_all; return 1; }
+
+    local monitor_titles="l2sa mac"
+    if [ "$with_cumac" -eq 1 ]; then
+        local bdir_flag=""
+        [ -n "${gnb_bdir}" ] && bdir_flag="-b ${gnb_bdir}"
+        log_info "Launching cuMAC-CP ..."
+        ssh_gnb_bg "cum" "export CUDA_DEVICE_ORDER=PCI_BUS_ID && export GPU_ID=${GPU_ID} && \
+                    export LOG_PATH=${step_log_container} && \
+                    $phase4/run_cuMAC_CP.sh ${bdir_flag} -c $cell_num -a $alloc_type -g $gpu_share -m $CUMAC_TASK_MASK"
+        local cumac_timeout; cumac_timeout=$(cumac_ready_timeout)
+        wait_for_log_pattern "${step_log}/screenlog_cum.log" \
+            "cumac_receiver: initialized" "$cumac_timeout" "cuMAC-CP" \
+            || { kill_all; return 1; }
+        monitor_titles="l2sa cum mac"
+    fi
+
+    log_info "Launching testMAC with FAPI validation disabled for L2SA ..."
+    ssh_gnb_bg "mac" "export CUDA_DEVICE_ORDER=PCI_BUS_ID && \
+                export LOG_PATH=${step_log_container} && cd ${step_log_container} && \
+                sudo -E timeout --kill-after=10 ${app_timeout} ${test_mac_binary} \
+                ${test_group} ${cell_num}C ${pattern} --no-validation"
+    wait_for_log_pattern "${step_log}/screenlog_mac.log" \
+        "scheduler_thread_func" "$MAC_READY_TIMEOUT" "testMAC" \
+        || { kill_all; return 1; }
+    collect_core_snapshots "$step_log"
+
+    export L2SA_TEST=1
+    log_info "Starting check_result_cumcp.py (${step_label}) ..."
+    local checker_args=(--mac-log "${step_log}/screenlog_mac.log")
+    if [ "$with_cumac" -eq 1 ]; then
+        checker_args+=(--cumcp-log "${step_log}/screenlog_cum.log" --cumcp-sa)
+    fi
+    python3 "$SCRIPT_DIR/check_result_cumcp.py" "$duration" "${checker_args[@]}" &
+    local checker_pid=$!
+    monitor_screens "$step_log" "$monitor_titles" "$checker_pid" &
+    local monitor_pid=$!
+
+    wait "$checker_pid"
+    local test_result=$?
+    kill "$monitor_pid" 2>/dev/null
+    wait "$monitor_pid" 2>/dev/null
+
+    stop_all_gracefully
+    collect_runtime_logs "$step_log"
+    dump_configs "$step_log"
+
+    local elapsed=$(( $(date +%s) - step_start ))
+    if [ "$test_result" -ne 0 ]; then
+        log_step "====== ${step_label} END: FAILED (elapsed ${elapsed}s, exit_code=$test_result) ======"
+        return "$test_result"
+    fi
+    log_step "====== ${step_label} END: PASSED (elapsed ${elapsed}s) ======"
+    return 0
+}
+
+# ────────────────────────────────────────────────────────────────────────────
 # MAIN
 # ────────────────────────────────────────────────────────────────────────────
 script_start=$(date +%s)
 
-# Top-level SIGINT safety net: ensure remote processes are cleaned up if Ctrl+C
-# arrives between steps (when no per-function trap is active).
-trap 'log_err "Interrupted — running kill_all cleanup."; kill_all; exit 1' SIGINT
+# A single handler covers setup, builds, readiness waits, and result checking.
+# TERM/HUP matter when this script is stopped by a wrapper or disconnected SSH.
+trap 'interrupt_cleanup INT' INT
+trap 'interrupt_cleanup TERM' TERM
+trap 'interrupt_cleanup HUP' HUP
 
 log_info "========== run_cumcp_cubb_test.sh =========="
 log_info "test_case_string=$test_case_string  (group=$test_group  cells=$cell_num  pattern=$pattern)"
-log_info "duration=$duration  alloc_type=$alloc_type  gpu_share=$gpu_share"
+log_info "duration=$duration  alloc_type=$alloc_type  gpu_share=$gpu_share  GPU_ID=$GPU_ID"
+log_info "SLOT_PER_SECOND=$SLOT_PER_SECOND  test_num_slots=$test_num_slots"
 log_info "GNB_SERVER=$GNB_SERVER  RU_SERVER=$RU_SERVER  HOST_CONFIG=$HOST_CONFIG"
 log_info "CONTAINER=$CONTAINER  CUBB_HOST=$CUBB_HOST  CUBB_SDK=$CUBB_SDK"
 log_info "DUMP_SRS_SLOT_NUM=$DUMP_SRS_SLOT_NUM  CUMAC_TASK_MASK=$CUMAC_TASK_MASK  SRS_SLOT_LAG=$SRS_SLOT_LAG  TV_SRC=${TV_SRC:-<auto>}  TDD_PATTERN=${TDD_PATTERN}"
+log_info "RU_READY_TIMEOUT=$RU_READY_TIMEOUT  RU_READY_TIMEOUT_PER_CELL=$RU_READY_TIMEOUT_PER_CELL  effective=$(ru_ready_timeout)s"
+log_info "CUMAC_READY_TIMEOUT=$CUMAC_READY_TIMEOUT  CUMAC_UE_GROUP_READY_TIMEOUT_PER_CELL=$CUMAC_UE_GROUP_READY_TIMEOUT_PER_CELL  effective=$(cumac_ready_timeout)s"
+log_info "RU_STAGE_LOCAL=$RU_STAGE_LOCAL  RU_STAGE_DIR=${RU_STAGE_DIR:-<run1_RU.sh default>}"
 log_info "SHM_LEVEL=${SHM_LEVEL:-<yaml-default>}  LOG_SIZE=${LOG_SIZE:-<yaml-default>}  NVIPC_PCAP_ENABLE=${NVIPC_PCAP_ENABLE:-0}  TRY=${TRY:-0}"
 log_info "LOG_BASE=${LOG_BASE:-${CUBB_HOST}/logs}  LOG_RUN_DIR=$LOG_RUN_DIR"
 log_info "Test mode: $RUN_TEST"
@@ -1111,6 +1538,14 @@ case "$RUN_TEST" in
         CASE_TYPE="CUMCP_SA"
         run_cumcp_sa || overall_result=$?
         ;;
+    l2sa)
+        CASE_TYPE="L2SA"
+        run_l2sa_test 0 || overall_result=$?
+        ;;
+    cumcp-l2sa)
+        CASE_TYPE="CUMCP_L2SA"
+        run_l2sa_test 1 || overall_result=$?
+        ;;
     ue-group)
         # cuBB + cuMAC-CP UE Group: [cuBB+SRS] → cuMAC-CP SA → cuBB+cuMAC-CP Combined
         # Step 1 (SRS dump) only runs when gpu_share=2
@@ -1134,7 +1569,7 @@ case "$RUN_TEST" in
         ;;
     *)
         echo "ERROR: Unknown --test value: '$RUN_TEST'"
-        echo "       Valid modes: cubb  cubb-srs  cumcp-sa  ue-group  other"
+        echo "       Valid modes: cubb  cubb-srs  cumcp-sa  l2sa  cumcp-l2sa  ue-group  other"
         exit 1
         ;;
 esac
@@ -1148,6 +1583,11 @@ log_info "Total elapsed: ${total_elapsed}s"
 # Classification priority: CRASH > FAIL > ERR > PASS.
 # A crash marker is written only when an app exits while the checker is still
 # active, so the expected SIGKILL exit codes emitted by cleanup are not crashes.
+# run_cumcp_sa() never starts check_result_cumcp.py, so check_result.log is absent
+# by design for --test cumcp-sa. Only require a checker PASS for modes that produce one.
+require_checker_pass=1
+[[ "$RUN_TEST" == "cumcp-sa" ]] && require_checker_pass=0
+
 crash_hits=$(find "$LOG_RUN_DIR" -name '.crash_detected' -print -quit 2>/dev/null)
 fail_hits=$(grep -rE "Test (FAIL|FAILED)|END: FAILED" \
     --include="check_result.log" "$LOG_RUN_DIR" 2>/dev/null | head -5)
@@ -1160,11 +1600,20 @@ pass_hits=$(grep -rE "Test PASS" \
 #     "Task aborted for Slot Map") and the first stats ticks read "DL 0.00 Mbps".
 #     Only start counting ERR lines once a NON-ZERO "DL <x> Mbps" appears, i.e.
 #     traffic is actually flowing.
-err_hits=$(grep -rE "[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6} ERR" \
-    --include="screenlog_*.log" --exclude="screenlog_phy.log" "$LOG_RUN_DIR" 2>/dev/null)
+#   - In every screenlog, ERR lines after the "received signal" line are ignored:
+#     SIGINT shutdown races in-flight work and those lines are not a test failure.
+#     Each file is judged on its own signal line (phy/mac/ru/cum are signalled at
+#     different times); a file with no signal line has all of its ERR lines counted.
+err_hits=$(
+    find "$LOG_RUN_DIR" -name 'screenlog_*.log' ! -name 'screenlog_phy.log' 2>/dev/null | while IFS= read -r logf; do
+        awk '/received signal/ { stop = 1; next }
+             !stop && /[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]+ ERR / { print FILENAME": "$0 }' "$logf"
+    done
+)
 phy_err_hits=$(
     find "$LOG_RUN_DIR" -name 'screenlog_phy.log' 2>/dev/null | while IFS= read -r logf; do
-        awk 'seen && /[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]+ ERR / { print FILENAME": "$0 }
+        awk '/received signal/ { stop = 1; next }
+             seen && !stop && /[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]+ ERR / { print FILENAME": "$0 }
              !seen && match($0, /DL[[:space:]]+[0-9.]+[[:space:]]+Mbps/) {
                  dl = substr($0, RSTART, RLENGTH); gsub(/[^0-9.]/, "", dl)
                  if (dl + 0 > 0) seen = 1
@@ -1172,7 +1621,7 @@ phy_err_hits=$(
     done
 )
 err_hits=$(printf '%s\n%s\n' "$err_hits" "$phy_err_hits" | grep -v '^[[:space:]]*$' | head -5)
-if [ "$RUN_TEST" = "cubb" ]; then
+if [[ "$RUN_TEST" = "cubb" || "$RUN_TEST" = "l2sa" ]]; then
     log_dir_final="$_log_parent/${ts}_${test_case_string}_${CASE_TYPE}_${duration}s"
 elif [[ -n "${TDD_PATTERN:-}" ]]; then
     log_dir_final="$_log_parent/${ts}_${test_case_string}_${CASE_TYPE}_TASK${CUMAC_TASK_MASK}_${TDD_PATTERN}_TYPE${alloc_type}_SHARE${gpu_share}_${duration}s"
@@ -1183,27 +1632,29 @@ if [ -n "$crash_hits" ]; then
     log_info "OVERALL: CRASH (application exited before result checking completed)"
     overall_result=3
     mv "$LOG_RUN_DIR" "${log_dir_final}_CRASH" 2>/dev/null || true
-    ln -sfn "${log_dir_final}_CRASH" "$_log_parent/latest"
+    update_latest_link "${log_dir_final}_CRASH" || true
     echo "Logs: ${log_dir_final}_CRASH"
-elif [ $overall_result -ne 0 ] || [ -n "$fail_hits" ] || [ -z "$pass_hits" ]; then
+elif [ $overall_result -ne 0 ] || [ -n "$fail_hits" ] || \
+     { [ "$require_checker_pass" -eq 1 ] && [ -z "$pass_hits" ]; }; then
     log_info "OVERALL: FAILED"
     [ -n "$fail_hits" ] && log_info "$fail_hits"
-    [ -z "$pass_hits" ] && log_info "No 'Test PASS' result found in check_result.log"
+    [ "$require_checker_pass" -eq 1 ] && [ -z "$pass_hits" ] && \
+        log_info "No 'Test PASS' result found in check_result.log"
     overall_result=2
     mv "$LOG_RUN_DIR" "${log_dir_final}_FAIL" 2>/dev/null || true
-    ln -sfn "${log_dir_final}_FAIL" "$_log_parent/latest"
+    update_latest_link "${log_dir_final}_FAIL" || true
     echo "Logs: ${log_dir_final}_FAIL"
 elif [ -n "$err_hits" ]; then
     log_info "OVERALL: ERR (ERR lines found in screenlogs)"
     log_info "$err_hits"
     overall_result=1
     mv "$LOG_RUN_DIR" "${log_dir_final}_ERR" 2>/dev/null || true
-    ln -sfn "${log_dir_final}_ERR" "$_log_parent/latest"
+    update_latest_link "${log_dir_final}_ERR" || true
     echo "Logs: ${log_dir_final}_ERR"
 else
     log_info "OVERALL: PASSED"
     mv "$LOG_RUN_DIR" "${log_dir_final}_PASS" 2>/dev/null || true
-    ln -sfn "${log_dir_final}_PASS" "$_log_parent/latest"
+    update_latest_link "${log_dir_final}_PASS" || true
     echo "Logs: ${log_dir_final}_PASS"
 fi
 

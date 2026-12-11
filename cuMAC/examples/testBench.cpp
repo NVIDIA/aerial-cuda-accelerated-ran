@@ -42,7 +42,7 @@ testBench::testBench(schedulerParams params, unsigned int gpuDev, unsigned int s
     m_schedParams = params;
 
     // create network 
-    net = new network(m_schedParams.direction, m_schedParams.schedulerType, 1, 1, 0);
+    net = new network(m_schedParams.direction, m_schedParams.schedulerType, 1, 1, true);
 
     net->genNetTopology();
     net->genLSFading();
@@ -53,9 +53,9 @@ testBench::testBench(schedulerParams params, unsigned int gpuDev, unsigned int s
     // Initialize traffic service
     TrafficType basic_traffic(5000, 0, 1);
     TrafficType low_traffic(100, 0, 1);
-    TrafficConfig traf_cfg(basic_traffic,totNumUesConst/2);
-    traf_cfg.AddFlows(low_traffic,totNumUesConst/2);
-    trafSvc = std::make_unique<TrafficService>(traf_cfg,net->cellGrpUeStatusCpu.get());
+    TrafficConfig traf_cfg(basic_traffic,totNumActiveUesConst/2);
+    traf_cfg.AddFlows(low_traffic,totNumActiveUesConst - totNumActiveUesConst/2);
+    trafSvc = std::make_unique<TrafficService>(traf_cfg,net->cellGrpUeStatusCpu.get(),net->getGpuBufferSize());
 
 
     // determine the number of interfering cells
@@ -135,7 +135,7 @@ void testBench::setup(int ttiNum)
     }
     generateChannel(ttiNum);
 
-    // Generate traffic
+    // Generate traffic; buffers are drained by the PHY abstraction in updateDataRate()
     trafSvc->Update();
 
     // setup API 
@@ -188,19 +188,6 @@ void testBench::setup(int ttiNum)
         mcsSelCpu->setup(net->cellGrpUeStatusCpu.get(), net->schdSolCpu.get(), net->cellGrpPrmsCpu.get());
     }
 
-    // Update Buffer based on scheduled traffic
-    std::string buffer_str;
-    for(int i=0; i<net->cellGrpPrmsCpu->nUe; i++)
-    {
-        auto allocSol = net->getGpuAllocSol();
-        auto alloc = net->getAllocBytes(i);
-        auto& bufferSize = net->cellGrpUeStatusCpu->bufferSize[i];
-        int sched_bytes = std::min({alloc,bufferSize});
-        bufferSize -= sched_bytes;
-        buffer_str += fmt::format("{:05}:{:06}\t",alloc,bufferSize);
-        if(i%numUePerCellConst==numUePerCellConst-1) buffer_str+="\n";//printf("\n");
-    }
-    NVLOGI_FMT(NVLOG_TESTBENCH, "Scheduled: \n{}",buffer_str);
     return;
 }
 

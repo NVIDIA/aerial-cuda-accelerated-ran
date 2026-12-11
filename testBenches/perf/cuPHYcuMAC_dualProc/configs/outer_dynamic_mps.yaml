@@ -1,0 +1,28 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Non-exclusive outer MPS clients. Both processes see the full device; their
+# per-channel Green Context YAMLs retain the same 74-SM cuPHY and 8-SM cuMAC
+# requests used under static MPS. This isolates the effect of the outer policy.
+outer_mps:
+  policy: dynamic
+  active_thread_percentage:
+    cuphy: 100
+    cumac: 100
+  # MPS supports normal (0) and below-normal (1) client priority. Give the
+  # latency-sensitive cuMAC client the normal band and demote cuPHY.
+  client_priority:
+    cuphy: 1
+    cumac: 0

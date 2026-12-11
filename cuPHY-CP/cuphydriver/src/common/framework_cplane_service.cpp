@@ -31,6 +31,7 @@
 #include "aerial-fh-driver/api.hpp"
 #include "aerial-fh-driver/partial_uplane_slot_info.hpp"
 #include "cuphydriver_api.hpp"
+#include "ulpi_profile.hpp"
 #include <aerial/casts/casts.hpp>
 
 #include <oran/cplane_generator.hpp>
@@ -40,28 +41,47 @@
 #include <oran/prach_utils.hpp>
 #include <oran/pmi_beam_utils.hpp>
 #include <oran/fapi_to_cplane.hpp>
-#if 0  // enable along with the call_once block in init() to route Oran logs to /tmp/phy.log
-    #include <log/rt_log.hpp>
-    #include <log/components.hpp>
-#endif
-#include "ran_common.hpp"
+#include <oran/ulpi_ext_utils.hpp>
+#include "oran/oran_common.hpp"
+
+#include "memtrace.h"
+
+#include <array>
+#include <atomic>
 
 #include <aerial/containers/static_vector.hpp>
 #include <oran/bfw_utils.hpp>
 
+#include <rte_ether.h>
 #include <rte_ethdev.h>
 #include <rte_memory.h>
 
 #include <algorithm>
+#include <mutex>
 #include <array>
+#include <concepts>
 #include <limits>
 #include <span>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <fmt/format.h>
 
 #undef  TAG
 #define TAG (NVLOG_TAG_BASE_CUPHY_DRIVER + 4) // DRV.API
+
+static_assert(
+        aerial::oran::MAX_DYNAMIC_BFW_SOURCES_PER_SLOT ==
+        static_cast<std::size_t>(slot_command_api::MAX_DL_UL_BF_UE_GROUPS));
+static_assert(aerial::oran::MAX_DYN_BFW_TRACKING_PORTS == MAX_AP_PER_SLOT_SRS);
+static_assert(aerial::oran::MAX_ORAN_CPLANE_MSGS_PER_SLOT == MAX_CPLANE_MSGS_PER_SLOT);
+static_assert(aerial::oran::MAX_ORAN_CPLANE_SECTIONS_PER_SLOT == MAX_CPLANE_SECTIONS_PER_SLOT);
+static_assert(
+        aerial::oran::MAX_PDSCH_PDUS_PER_SLOT ==
+        static_cast<std::size_t>(slot_command_api::MAX_ALLOWED_PDSCH_PDUS_PER_SLOT));
+static_assert(
+        aerial::oran::MAX_PDSCH_PDUS_PER_SLOT >=
+        static_cast<std::size_t>(slot_command_api::MAX_PDSCH_UE_PER_TTI));
 
 // --------------------------------------------------------------------------
 // Record-store types and pure helpers (used by the Impl record store below)
@@ -73,7 +93,7 @@ namespace {
 // by the framework's per-slot dynamic-BFW group reserve; static_vector keeps the
 // producer recording path allocation-free.
 using BfwCompletionVec =
-    aerial::static_vector<ran::oran::DynamicBfwCompletionRecord,
+    aerial::static_vector<aerial::oran::DynamicBfwCompletionRecord,
                           slot_command_api::MAX_DL_UL_BF_UE_GROUPS>;
 using BfwHeaderVec =
     aerial::static_vector<uint8_t*, slot_command_api::MAX_DL_UL_BF_UE_GROUPS>;
@@ -117,13 +137,13 @@ struct DirectBfwRecordSlot {
 // chaining can exceed 160 packets/slot/cell (observed 161 in phase-4 logs).
 inline constexpr std::size_t MAX_CPLANE_PACKETS_PER_SLOT = MAX_CPLANE_MSGS_PER_SLOT;
 inline constexpr std::size_t MAX_CPLANE_CHAIN_MBUFS_PER_SLOT =
-    MAX_CPLANE_PACKETS_PER_SLOT * ran::oran::MAX_CHAIN_MBUFS_PER_PACKET;
+    MAX_CPLANE_PACKETS_PER_SLOT * aerial::oran::MAX_CHAIN_MBUFS_PER_PACKET;
 
 using ChainMbufVec = aerial::static_vector<rte_mbuf*, MAX_CPLANE_CHAIN_MBUFS_PER_SLOT>;
 
 struct CPlaneSendBuffers {
     aerial::static_vector<rte_mbuf*,       MAX_CPLANE_PACKETS_PER_SLOT> mbufs{};        ///< Packet head mbufs alloc'd from the sender
-    aerial::static_vector<ran::oran::MBuf, MAX_CPLANE_PACKETS_PER_SLOT> mbuf_wrappers{}; ///< ORAN wrappers over mbufs[], handed to generate_*_packets
+    aerial::static_vector<aerial::oran::MBuf, MAX_CPLANE_PACKETS_PER_SLOT> mbuf_wrappers{}; ///< ORAN wrappers over mbufs[], handed to generate_*_packets
     ChainMbufVec                                                        chain_mbufs{};   ///< ext11 BFW chain tails (mMIMO only); empty on the 4T4R path
 };
 
@@ -158,26 +178,84 @@ void append_unique_header(BfwHeaderVec& headers, uint8_t* header)
 
 struct FrameworkCPlaneService::Impl {
     Config config;
-    bool active{false};
     PhyDriverCtx* pdctx{};
     std::size_t max_concurrent_transactions{1};
 
-    std::unique_ptr<ran::oran::CPlaneGenerator> cplane_gen;
+    std::unique_ptr<aerial::oran::CPlaneGenerator> cplane_gen;
     std::unordered_map<uint32_t, std::size_t> cell_index_by_phy_id;
     std::vector<std::vector<aerial_fh::CplaneSender>> dl_senders;
     std::vector<std::vector<aerial_fh::CplaneSender>> ul_senders;
 
+    // Empty: the sender slot holds a default CplaneSender and no TX queue.
+    // Live: make_cplane_sender has run for that cell.
+    enum class CplaneSenderState : std::uint8_t { Empty, Live };
+
+    // Release-stored last in ensure_shell(). An acquire load sees the map,
+    // sender vectors, and pdctx. A relaxed load does not.
+    std::atomic<bool> shell_ready_{false};
+    bool bf_enabled_{false};
+    bool precoding_enabled_{false};
+    std::vector<CplaneSenderState> dl_sender_state_;
+    std::vector<CplaneSenderState> ul_sender_state_;
+
     // Per-cell DL/UL BFW record rings, keyed slot % MAX_BFW_COFF_STORE_INDEX.
-    // Outer vector sized once in init() from the runtime cell count; inner array
-    // + static_vector storage is allocation-free per slot.
-    std::vector<std::array<DirectBfwRecordSlot,
-                           slot_command_api::MAX_BFW_COFF_STORE_INDEX>> dl_bfw_records_;
-    std::vector<std::array<DirectBfwRecordSlot,
-                           slot_command_api::MAX_BFW_COFF_STORE_INDEX>> ul_bfw_records_;
+    // Outer vector sized once in ensure_shell() from the runtime cell count; a
+    // cell's ring is allocated on its first install and stays null until then.
+    // Inner array + static_vector storage is allocation-free per slot.
+    using BfwRing = std::array<DirectBfwRecordSlot,
+                               slot_command_api::MAX_BFW_COFF_STORE_INDEX>;
+    std::vector<std::unique_ptr<BfwRing>> dl_bfw_records_;
+    std::vector<std::unique_ptr<BfwRing>> ul_bfw_records_;
 
     // Per-transaction send scratch, sized once in init() to
     // max_concurrent_transactions; each in-flight tx_id owns one slot exclusively.
     std::vector<CPlaneSendBuffers> send_buffers_;
+
+    // One cache line per cell so a neighbor's send does not bounce this line.
+    // users is the in-flight send count. generation bumps on every arm so a
+    // second arm during try_reinstall_cell is not cleared. installed is set by
+    // the cell's first successful install_cell(); until then the cell has no
+    // generator slot and no PHY settings to build from. bfw_reset_pending is set
+    // at cell start; the next send clears the sent flags on its own thread.
+    // install_failures bounds Busy retries after install_cell() errors; blocked
+    // is a terminal state once that budget is exhausted (cleared on the next
+    // arm_replace). skip_sends is the single send-path guard: set before any
+    // other arm store, cleared only after a successful commit. replace_state_mu_
+    // serializes arm_replace with the success/exhausted commit so a newer arm
+    // cannot be cleared by a stale retry.
+    static constexpr std::size_t kMaxReplaceCells = 64;
+    static constexpr std::uint32_t kMaxInstallRetries = 16;
+    struct alignas(64) CellReplaceState final {
+        std::atomic<std::uint32_t> users{0};
+        std::atomic<std::uint32_t> generation{0};
+        std::atomic<std::uint32_t> install_failures{0};
+        std::atomic<bool> installed{false};
+        std::atomic<bool> bfw_reset_pending{false};
+        std::atomic<bool> blocked{false};
+        std::atomic<bool> skip_sends{false};
+    };
+    std::array<CellReplaceState, kMaxReplaceCells> cell_replace_{};
+    std::size_t replace_cell_count_{0};
+    std::atomic<std::uint64_t> replace_pending_{};
+    std::mutex replace_state_mu_;
+
+    [[nodiscard]] bool try_begin_use(std::size_t index) noexcept;
+    void end_use(std::size_t index) noexcept;
+    [[nodiscard]] static std::uint64_t replace_bit(std::size_t index) noexcept;
+
+    class CellUseGuard final {
+    public:
+        CellUseGuard(Impl& impl, std::size_t index) noexcept;
+        ~CellUseGuard();
+        CellUseGuard(const CellUseGuard&) = delete;
+        CellUseGuard& operator=(const CellUseGuard&) = delete;
+        explicit operator bool() const noexcept { return held_; }
+
+    private:
+        Impl* impl_{};
+        std::size_t index_{};
+        bool held_{};
+    };
 
     // Record store API (only access path to the rings — DOP/Tell-Don't-Ask).
     /// Validate + convert a producer record and append it to its (sfn,slot) ring
@@ -208,8 +286,12 @@ int FrameworkCPlaneService::Impl::record_bfw_cvi(const uint16_t cell_id,
         return -1;
     }
 
+    if (table[cell_id] == nullptr) {
+        return -1;
+    }
+
     auto& slot_records =
-        table[cell_id][record.slot % slot_command_api::MAX_BFW_COFF_STORE_INDEX];
+        (*table[cell_id])[record.slot % slot_command_api::MAX_BFW_COFF_STORE_INDEX];
 
     if (!slot_records.valid ||
         slot_records.sfn != record.sfn ||
@@ -224,6 +306,14 @@ int FrameworkCPlaneService::Impl::record_bfw_cvi(const uint16_t cell_id,
         slot_records.slot_dynamic_beam_id_start = record.slot_dynamic_beam_id_start;
         slot_records.completion_records.clear();
         slot_records.coeff_headers.clear();
+        // The recorded SFN is only 10 bits, so a completion left from an earlier SFN
+        // cycle would alias onto this reservation. Drop it; only a recording made
+        // after this point can satisfy the gate for (record.sfn, record.slot).
+        if (record.direction == direct_bfw_direction::dl) {
+            pdctx->invalidateDlBFWCompletion(static_cast<int>(record.slot));
+        } else {
+            pdctx->invalidateUlBFWCompletion(static_cast<int>(record.slot));
+        }
     } else if (slot_records.slot_dynamic_beam_id_start !=
                record.slot_dynamic_beam_id_start) {
         // All groups of one slot must share a beam-ID base; a mismatch means the
@@ -291,7 +381,7 @@ int FrameworkCPlaneService::Impl::record_bfw_cvi(const uint16_t cell_id,
         return -1;
     }
 
-    ran::oran::DynamicBfwCompletionRecord completion{};
+    aerial::oran::DynamicBfwCompletionRecord completion{};
     completion.target_pdu_index = record.target_pdu_index;
     completion.rnti = record.rnti;
     completion.rb_start = record.rb_start;
@@ -339,7 +429,11 @@ DirectBfwRecordSlot* FrameworkCPlaneService::Impl::records_for_slot(
         return nullptr;
     }
 
-    auto& records = table[cell_id][slot % slot_command_api::MAX_BFW_COFF_STORE_INDEX];
+    if (table[cell_id] == nullptr) {
+        return nullptr;
+    }
+
+    auto& records = (*table[cell_id])[slot % slot_command_api::MAX_BFW_COFF_STORE_INDEX];
     if (!records.valid || records.sfn != sfn || records.slot != slot) {
         return nullptr;
     }
@@ -384,6 +478,12 @@ namespace {
 [[nodiscard]] std::array<uint8_t, RTE_ETHER_ADDR_LEN>
 resolve_direct_cplane_src_mac(const Cell& cell)
 {
+    // Prefer the selected peer's create-time SA so C-plane TX matches U-plane
+    // RX after OAM NIC moves (including custom-source A→B→A round-trips).
+    if (const auto peer_mac = cell.getEffectivePeerSrcMac()) {
+        return *peer_mac;
+    }
+
     auto src_mac = cell.getSrcEthAddr();
     const bool use_nic_mac = std::all_of(
         src_mac.begin(), src_mac.end(), [](const uint8_t octet) { return octet == 0; });
@@ -418,22 +518,22 @@ std::string mac_to_string(const std::array<uint8_t, 6>& mac)
                        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
-std::vector<ran::common::AntennaPortId>
+std::vector<aerial::oran::AntennaPortId>
 to_antenna_port_ids(const std::vector<uint16_t>& ids)
 {
-    std::vector<ran::common::AntennaPortId> result;
+    std::vector<aerial::oran::AntennaPortId> result;
     result.reserve(ids.size());
     for (auto id : ids) {
-        result.emplace_back(ran::common::AntennaPortId{id});
+        result.emplace_back(aerial::oran::AntennaPortId{id});
     }
     return result;
 }
 
 // Massive-MIMO vs regular port-mask policy, driven by the YAML mMIMO flag.
-[[nodiscard]] ran::oran::MimoMode to_oran_mimo_mode(const PhyDriverCtx& pdctx) noexcept
+[[nodiscard]] aerial::oran::MimoMode to_oran_mimo_mode(const PhyDriverCtx& pdctx) noexcept
 {
-    return pdctx.getmMIMO_enable() != 0 ? ran::oran::MimoMode::MassiveMimo
-                                        : ran::oran::MimoMode::Regular;
+    return pdctx.getmMIMO_enable() != 0 ? aerial::oran::MimoMode::MassiveMimo
+                                        : aerial::oran::MimoMode::Regular;
 }
 
 // Port count for one flow category = its eAxC vector size (mMIMO: layer count;
@@ -455,6 +555,61 @@ to_antenna_port_ids(const std::vector<uint16_t>& ids)
     return static_cast<uint16_t>(ids.size());
 }
 
+static_assert(aerial::oran::MAX_ULPI_LAYERS == MAX_ULPI_LAYERS);
+static_assert(aerial::oran::MAX_ULPI_EAXC_GROUPS == MAX_ULPI_EAXC_GROUPS);
+static_assert(aerial::oran::ULPI_UDCOMP_IQ_WIDTH == ULPI_CPLANE_IQ_BITWIDTH);
+static_assert(aerial::oran::ULPI_UEID_NON_UE_SENTINEL == ULPI_UEID_NON_UE_SENTINEL);
+static_assert(aerial::oran::ULPI_CPLANE_FLAGS_DISABLED == ULPI_FLAGS_DISABLED);
+static_assert(aerial::oran::ULPI_CPLANE_FLAGS_ENABLED == ULPI_FLAGS_ENABLED);
+static_assert(
+        aerial::oran::ULPI_UEID_MAX ==
+        static_cast<std::uint16_t>((1U << MAX_ULPI_UEID_BITS) - 2U));
+
+// Copy the cell's resolved ULPI-A profile into the ORAN generator config.
+// oran must not include ulpi_profile.hpp; this is the only hop that sees both.
+void configure_ulpi(aerial::oran::CPlaneGeneratorCellConfig& cc, const Cell& cell)
+{
+    cc.ulpi = {};
+    cc.eaxc.ulpi.clear();
+    if (cell.get_ulpi_flags() == ULPI_FLAGS_DISABLED) {
+        return;
+    }
+
+    const auto& profile_opt = cell.get_ulpi_profile();
+    if (!profile_opt.has_value()) {
+        throw std::runtime_error(fmt::format(
+                "CPlaneGenerator: cell {} has ulpi_flags set but no resolved ULPI profile",
+                cell.getIdx()));
+    }
+    const auto& profile = *profile_opt;
+    if (profile.rx_eaxc_id_groups.empty() ||
+        profile.rx_eaxc_id_groups.size() > aerial::oran::MAX_ULPI_EAXC_GROUPS) {
+        throw std::runtime_error(fmt::format(
+                "CPlaneGenerator: cell {} ULPI rx-eaxc-id-group count {} is outside [1, {}]",
+                cell.getIdx(),
+                profile.rx_eaxc_id_groups.size(),
+                aerial::oran::MAX_ULPI_EAXC_GROUPS));
+    }
+
+    cc.ulpi.flags = cell.get_ulpi_flags();
+    cc.ulpi.ueid_layer_bits_configured = profile.ueid_layer_bits_configured;
+    cc.ulpi.max_num_ues_supported = profile.max_num_ues_supported;
+    cc.ulpi.rx_eaxc_id_groups.reserve(profile.rx_eaxc_id_groups.size());
+
+    std::vector<uint16_t> representatives;
+    representatives.reserve(profile.rx_eaxc_id_groups.size());
+    for (const auto& group : profile.rx_eaxc_id_groups) {
+        aerial::oran::UlpiEaxcGroupConfig oran_group{};
+        oran_group.representative_rx_eaxc_id = group.representative_rx_eaxc_id;
+        oran_group.member_rx_eaxc_id = group.member_rx_eaxc_id;
+        cc.ulpi.rx_eaxc_id_groups.push_back(std::move(oran_group));
+        representatives.push_back(group.representative_rx_eaxc_id);
+    }
+    cc.eaxc.ulpi = to_antenna_port_ids(representatives);
+    cc.port_mask_config.num_ulpi_ports =
+            checked_eaxc_count(representatives, "ULPI", cell.getIdx());
+}
+
 [[nodiscard]] bool vectors_equal(const std::vector<uint16_t>& lhs,
                                  const std::vector<uint16_t>& rhs) noexcept
 {
@@ -463,17 +618,17 @@ to_antenna_port_ids(const std::vector<uint16_t>& ids)
 
 // Map the FAPI DL compression method to the ORAN generator compression enum.
 // Returns nullopt for methods the generator does not model (leaves default None).
-[[nodiscard]] std::optional<ran::oran::CompressionMethod>
+[[nodiscard]] std::optional<aerial::oran::CompressionMethod>
 to_oran_dl_compression(uint16_t method) noexcept
 {
     using aerial_fh::UserDataCompressionMethod;
     switch (static_cast<UserDataCompressionMethod>(method)) {
     case UserDataCompressionMethod::NO_COMPRESSION:
-        return ran::oran::CompressionMethod::None;
+        return aerial::oran::CompressionMethod::None;
     case UserDataCompressionMethod::BLOCK_FLOATING_POINT:
-        return ran::oran::CompressionMethod::BlockFloatingPoint;
+        return aerial::oran::CompressionMethod::BlockFloatingPoint;
     case UserDataCompressionMethod::MODULATION_COMPRESSION:
-        return ran::oran::CompressionMethod::ModulationCompression;
+        return aerial::oran::CompressionMethod::ModulationCompression;
     default:
         return std::nullopt;
     }
@@ -482,11 +637,12 @@ to_oran_dl_compression(uint16_t method) noexcept
 // mMIMO-only generator config: DL modcomp, BFW beam-ID ranges/send policy, and
 // owned DBT PDU payloads. Also enforces the framework's single-UL-flow-vector
 // constraint (PUCCH eAxC == PUSCH eAxC). 4T4R never calls this.
-void configure_mmimo(ran::oran::CPlaneGeneratorCellConfig& cc,
+void configure_mmimo(aerial::oran::CPlaneGeneratorCellConfig& cc,
                      const Cell& cell,
-                     PhyDriverCtx& pdctx)
+                     PhyDriverCtx& pdctx,
+                     const Cell::EaxcSnapshot& eaxc)
 {
-    if (!vectors_equal(cell.geteAxCIdsPucch(), cell.geteAxCIdsPusch())) {
+    if (!vectors_equal(eaxc.pucch, eaxc.pusch)) {
         NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
             "CPlaneGenerator mMIMO requires PUCCH eAxC IDs to match PUSCH eAxC IDs "
             "for cell {} (framework carries a single UL flow vector)", cell.getIdx());
@@ -508,123 +664,142 @@ void configure_mmimo(ran::oran::CPlaneGeneratorCellConfig& cc,
     cc.bfw_dbt_config.pdus.clear();
     cc.bfw_dbt_config.pdus.reserve(cell.getBfwDbtPduPayloads().size());
     for (const auto& pdu : cell.getBfwDbtPduPayloads()) {
-        cc.bfw_dbt_config.pdus.push_back(ran::oran::BfwDbtPduConfig{.payload = pdu});
+        cc.bfw_dbt_config.pdus.push_back(aerial::oran::BfwDbtPduConfig{.payload = pdu});
     }
 }
 
-ran::oran::CPlaneGeneratorConfig build_cplane_gen_config(
+[[nodiscard]] aerial::oran::CPlaneGeneratorCellConfig build_one_cell_config(
         PhyDriverCtx* pdctx,
-        const std::vector<Cell*>& cells,
-        bool bf_enabled,
-        bool precoding_enabled)
+        Cell& cell,
+        CplaneBeamformingFlags flags,
+        aerial::oran::MimoMode mimo_mode,
+        const Cell::EaxcSnapshot* eaxc_override)
 {
-    const auto mimo_mode = to_oran_mimo_mode(*pdctx);
+    const auto* eaxc = eaxc_override != nullptr ? eaxc_override : cell.eaxc_snapshot();
+    if (eaxc == nullptr) {
+        throw std::runtime_error(fmt::format(
+            "CPlaneGenerator: cell {} has no published eAxC snapshot", cell.getIdx()));
+    }
+    aerial::oran::CPlaneGeneratorCellConfig cc{};
+    const auto resolved_src_mac = resolve_direct_cplane_src_mac(cell);
+    cc.src_mac  = mac_to_string(resolved_src_mac);
+    cc.dst_mac  = mac_to_string(cell.getDstEthAddr());
+    cc.vlan_tci = cell.getVlanTci();
 
-    ran::oran::CPlaneGeneratorConfig config{};
-    config.max_concurrent_transactions = pdctx->getCplaneMaxConcurrentTransactions();
-    config.max_dynamic_bfw_groups_per_slot = slot_command_api::MAX_DL_UL_BF_UE_GROUPS;
-    config.cells.resize(cells.size());
+    cc.eaxc.dl    = to_antenna_port_ids(eaxc->pdsch);
+    cc.eaxc.ul    = to_antenna_port_ids(eaxc->pusch);
+    cc.eaxc.prach = to_antenna_port_ids(eaxc->prach);
+    cc.eaxc.srs   = to_antenna_port_ids(eaxc->srs);
 
-    for (std::size_t i = 0; i < cells.size(); ++i) {
-        Cell* cell = cells[i];
-        auto& cc = config.cells[i];
+    cc.mtu            = pdctx->getNicMtu(cell.getNicIndex());
+    cc.bandwidth_prbs = cell.getPrbDlBwp();
+    const uint8_t mu  = cell.getMu();
+    cc.numerology     = aerial::oran::from_scs_khz(15u * (1u << mu));
 
-        const auto resolved_src_mac = resolve_direct_cplane_src_mac(*cell);
-        cc.src_mac  = mac_to_string(resolved_src_mac);
-        cc.dst_mac  = mac_to_string(cell->getDstEthAddr());
-        cc.vlan_tci = cell->getVlanTci();
+    const auto* prach_stat = cell.getPrachCellStatConfig();
+    const uint32_t dl_freq_abs_a_khz = cell.getDlFreqAbsAKhz();
+    const uint32_t ul_freq_abs_a_khz = cell.getUlFreqAbsAKhz();
+    const uint32_t dl_freq_mhz = dl_freq_abs_a_khz / 1000U;
+    const uint32_t ul_freq_mhz = ul_freq_abs_a_khz / 1000U;
+    const nv::ssb_case nv_ssb = nv::getSSBCase(dl_freq_mhz, ul_freq_mhz, mu);
+    tl::expected<aerial::oran::SsbCase, aerial::oran::SsbError> ssb_case_result =
+        static_cast<aerial::oran::SsbCase>(static_cast<uint8_t>(nv_ssb));
+    if (nv_ssb == nv::ssb_case::CASE_UNKNOWN) {
+        ssb_case_result = aerial::oran::get_ssb_case(
+            aerial::oran::FrequencyKhz{dl_freq_abs_a_khz},
+            aerial::oran::FrequencyKhz{ul_freq_abs_a_khz},
+            mu);
+    }
+    if (!ssb_case_result.has_value()) {
+        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
+            "CPlaneGenerator: invalid SSB case for mu={} dl_point_a={}kHz ul_point_a={}kHz",
+            mu, dl_freq_abs_a_khz, ul_freq_abs_a_khz);
+        throw std::runtime_error(fmt::format(
+            "CPlaneGenerator: invalid SSB case for mu={} dl_point_a={}kHz ul_point_a={}kHz",
+            mu, dl_freq_abs_a_khz, ul_freq_abs_a_khz));
+    }
+    cc.ssb_case = ssb_case_result.value();
 
-        cc.eaxc.dl    = to_antenna_port_ids(cell->geteAxCIdsPdsch());
-        cc.eaxc.ul    = to_antenna_port_ids(cell->geteAxCIdsPusch());
-        cc.eaxc.prach = to_antenna_port_ids(cell->geteAxCIdsPrach());
-        cc.eaxc.srs   = to_antenna_port_ids(cell->geteAxCIdsSrs());
+    const auto l_max_result = aerial::oran::get_ssb_l_max(
+        cc.ssb_case, aerial::oran::FrequencyKhz{dl_freq_abs_a_khz});
+    if (!l_max_result.has_value()) {
+        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
+            "CPlaneGenerator: invalid L_max for ssb_case={}, freq={}kHz",
+            static_cast<int>(cc.ssb_case), dl_freq_abs_a_khz);
+        throw std::runtime_error(fmt::format(
+            "CPlaneGenerator: invalid L_max for freq={}kHz", dl_freq_abs_a_khz));
+    }
+    cc.ssb_l_max = l_max_result.value();
 
-        cc.mtu            = pdctx->getNicMtu(cell->getNicIndex());
-        cc.bandwidth_prbs = cell->getPrbDlBwp();
-        const uint8_t mu  = cell->getMu();
-        cc.numerology     = ran::oran::from_scs_khz(15u * (1u << mu));
-
-        const auto* prach_stat = cell->getPrachCellStatConfig();
-        const uint32_t dl_freq_mhz = static_cast<uint32_t>(cell->getDlFreqAbsAKhz() / 1000);
-        const uint32_t ul_freq_mhz = dl_freq_mhz;
-        const nv::ssb_case nv_ssb = nv::getSSBCase(dl_freq_mhz, ul_freq_mhz, mu);
-        tl::expected<ran::oran::SsbCase, ran::oran::SsbError> ssb_case_result = 
-            static_cast<ran::oran::SsbCase>(static_cast<uint8_t>(nv_ssb));
-        if (nv_ssb == nv::ssb_case::CASE_UNKNOWN) {
-            const auto dl_khz = ran::common::FrequencyKhz{cell->getDlFreqAbsAKhz()};
-            ssb_case_result = ran::oran::get_ssb_case(dl_khz, dl_khz, mu);
-        }
-        if (!ssb_case_result.has_value()) {
+    cc.prach_config.mu = mu;
+    cc.prach_config.num_prach_fd_occasions =
+        prach_stat ? prach_stat->nFdmOccasions : 0;
+    for (uint8_t fd = 0; fd < cc.prach_config.num_prach_fd_occasions; ++fd) {
+        const auto prach_freq_offset = cell.getPrachFreqOffset(fd);
+        if (!prach_freq_offset.has_value()) {
             NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
-                "CPlaneGenerator: invalid SSB case for mu={}", mu);
+                "CPlaneGenerator: invalid PRACH freq offset index fd={} num_fd={} phy_idx={}",
+                fd, cc.prach_config.num_prach_fd_occasions, cell.getIdx());
             throw std::runtime_error(fmt::format(
-                "CPlaneGenerator: invalid SSB case for mu={}", mu));
+                "CPlaneGenerator: invalid PRACH freq offset index fd={}", fd));
         }
-        cc.ssb_case = ssb_case_result.value();
+        cc.prach_config.prach_freq_offsets[fd] = *prach_freq_offset;
+    }
+    cc.prach_config.sect3_time_offset = cell.getSection3TimeOffset();
+    const uint32_t prach_nfft =
+        (cell.getPrachSeqLength() == 1) ? 256U : 1024U;
+    cc.prach_config.sect3_frame_structure =
+        aerial::oran::compute_frame_structure(prach_nfft, mu);
+    cc.prach_config.sect3_cp_length = 0;
 
-        const auto dl_freq_abs_a_khz = cell->getDlFreqAbsAKhz();
-        const auto l_max_result = ran::oran::get_ssb_l_max(
-            cc.ssb_case, ran::common::FrequencyKhz{dl_freq_abs_a_khz});
-        if (!l_max_result.has_value()) {
-            NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
-                "CPlaneGenerator: invalid L_max for ssb_case={}, freq={}kHz",
-                static_cast<int>(cc.ssb_case), dl_freq_abs_a_khz);
-            throw std::runtime_error(fmt::format(
-                "CPlaneGenerator: invalid L_max for freq={}kHz", dl_freq_abs_a_khz));
-        }
-        cc.ssb_l_max = l_max_result.value();
+    aerial::oran::PmiConfig pmi_config{};
+    for (const auto& entry : cell.getPmiEntries()) {
+        pmi_config.add_entry(entry.pmi_idx, entry.num_ant_ports);
+    }
+    cc.pmi_config = std::move(pmi_config);
 
-        cc.prach_config.mu = mu;
-        cc.prach_config.num_prach_fd_occasions =
-            prach_stat ? prach_stat->nFdmOccasions : 0;
-        for (uint8_t fd = 0; fd < cc.prach_config.num_prach_fd_occasions; ++fd) {
-            const auto prach_freq_offset = cell->getPrachFreqOffset(fd);
-            if (!prach_freq_offset.has_value()) {
-                NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
-                    "CPlaneGenerator: invalid PRACH freq offset index fd={} num_fd={} phy_idx={}",
-                    fd, cc.prach_config.num_prach_fd_occasions, cell->getIdx());
-                throw std::runtime_error(fmt::format(
-                    "CPlaneGenerator: invalid PRACH freq offset index fd={}", fd));
-            }
-            cc.prach_config.prach_freq_offsets[fd] = *prach_freq_offset;
-        }
-        cc.prach_config.sect3_time_offset = cell->getSection3TimeOffset();
-        const uint32_t prach_nfft =
-            (cell->getPrachSeqLength() == 1) ? 256U : 1024U;
-        cc.prach_config.sect3_frame_structure =
-            ran::oran::compute_frame_structure(prach_nfft, mu);
-        cc.prach_config.sect3_cp_length = 0;
+    // Port counts come from eAxC vector sizes, not getTxAnt(): in mMIMO these
+    // are layer counts; for 4T4R the eAxC vector size equals nTxAnt so this is
+    // byte-identical to the previous getTxAnt() form (asserted in validation).
+    const auto& dl_eaxc    = eaxc->pdsch;
+    const auto& pusch_eaxc = eaxc->pusch;
+    const auto& prach_eaxc = eaxc->prach;
+    const auto& srs_eaxc   = eaxc->srs;
+    const uint32_t cell_id = cell.getIdx();
+    cc.port_mask_config = aerial::oran::PortMaskConfig{
+        .bf_enabled        = flags.bf_enabled,
+        .precoding_enabled = flags.precoding_enabled,
+        .mimo_mode         = mimo_mode,
+        .num_ul_ports      = checked_eaxc_count(pusch_eaxc, "UL/PUSCH", cell_id),
+        .num_dl_ports      = checked_eaxc_count(dl_eaxc, "DL/PDSCH", cell_id),
+        .num_prach_ports   = checked_eaxc_count(prach_eaxc, "PRACH", cell_id),
+        .num_srs_ports     = checked_eaxc_count(srs_eaxc, "SRS", cell_id),
+    };
+    cc.enable_srs = (pdctx->get_enable_srs() != 0u);
+    configure_ulpi(cc, cell);
 
-        ran::oran::PmiConfig pmi_config{};
-        for (const auto& entry : cell->getPmiEntries()) {
-            pmi_config.add_entry(entry.pmi_idx, entry.num_ant_ports);
-        }
-        cc.pmi_config = std::move(pmi_config);
+    if (mimo_mode == aerial::oran::MimoMode::MassiveMimo) {
+        configure_mmimo(cc, cell, *pdctx, *eaxc);
+    }
 
-        // Port counts come from eAxC vector sizes, not getTxAnt(): in mMIMO these
-        // are layer counts; for 4T4R the eAxC vector size equals nTxAnt so this is
-        // byte-identical to the previous getTxAnt() form (asserted in validation).
-        const auto& dl_eaxc    = cell->geteAxCIdsPdsch();
-        const auto& pusch_eaxc = cell->geteAxCIdsPusch();
-        const auto& prach_eaxc = cell->geteAxCIdsPrach();
-        const auto& srs_eaxc   = cell->geteAxCIdsSrs();
-        const uint32_t cell_id = cell->getIdx();
-        cc.port_mask_config = ran::oran::PortMaskConfig{
-            .bf_enabled        = bf_enabled,
-            .precoding_enabled = precoding_enabled,
-            .mimo_mode         = mimo_mode,
-            .num_ul_ports      = checked_eaxc_count(pusch_eaxc, "UL/PUSCH", cell_id),
-            .num_dl_ports      = checked_eaxc_count(dl_eaxc, "DL/PDSCH", cell_id),
-            .num_prach_ports   = checked_eaxc_count(prach_eaxc, "PRACH", cell_id),
-            .num_srs_ports     = checked_eaxc_count(srs_eaxc, "SRS", cell_id),
-        };
-
-        if (mimo_mode == ran::oran::MimoMode::MassiveMimo) {
-            configure_mmimo(cc, *cell, *pdctx);
+    const auto& tdd_pattern = cell.getTddSymbolPattern();
+    static_assert(aerial::oran::TddSymbolPattern::MAX_SLOTS == cell_tdd_symbol_pattern::kMaxSlots);
+    const auto tdd_rows = static_cast<std::size_t>(tdd_pattern.slot_count);
+    if (tdd_rows > 0 && tdd_rows <= tdd_pattern.slots.size()) {
+        cc.tdd_pattern.slot_count = tdd_pattern.slot_count;
+        for (std::size_t i = 0; i < tdd_rows; ++i) {
+            const auto& src = tdd_pattern.slots[i];
+            cc.tdd_pattern.slots[i] = {
+                .dl_start = src.dl_start,
+                .dl_symbols = src.dl_symbols,
+                .ul_start = src.ul_start,
+                .ul_symbols = src.ul_symbols,
+            };
         }
     }
 
-    return config;
+    cc.installed = true;
+    return cc;
 }
 
 std::optional<std::vector<aerial_fh::CplaneSender>> create_cplane_senders(
@@ -721,10 +896,80 @@ struct SlotPoint {
     return static_cast<uint64_t>(sm_pos) * (window_ns / static_cast<uint64_t>(num_cells));
 }
 
-// Releases the consumed prior-slot BFW coefficient headers at scope exit, so a
-// send error path cannot leave headers BUSY and poison later slot-command state.
-// Templated on the impl type so this anon-namespace helper never names the
-// private FrameworkCPlaneService::Impl; CTAD deduces it at the (member) call site.
+// Absolute give-up time for the prior-slot BFW wait, on the Time::nowNs clock.
+// tx_win_start includes tai_offset. Every cell shares this deadline: the GPU
+// finishes the whole-cell BFW batch together. Per-cell C-plane TX stagger is
+// applied only to tx_window_bfw_start, not here.
+[[nodiscard]] t_ns bfwWaitDeadline(const t_ns tx_win_start,
+                                   const t_ns tai_offset,
+                                   const t_ns backoff) noexcept
+{
+    return (tx_win_start - tai_offset) - backoff;
+}
+
+// BUSY is set at FAPI parse when the coeff chunk is reserved, not when the GPU
+// has written the weights. All-FREE means the producer already reclaimed the
+// buffers, so this slot is static-only.
+[[nodiscard]] bool bfw_coeff_headers_busy(DirectBfwRecordSlot const& records) noexcept
+{
+    for (auto* header : records.coeff_headers) {
+        if (header != nullptr && *header == slot_command_api::BFW_COFF_MEM_BUSY) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Single DL/UL policy: attach prior-slot dynamic BFW records only when a header
+// is still BUSY *and* wait() reports Ready for that (sfn, slot). On any other
+// verdict leave completion_records empty so prepare_* suppresses dynamic SE11
+// and still sends the C-plane. wait() is invoked only on the BUSY path.
+// Returns true only when records were attached; the caller must then release
+// headers at scope exit. A false return leaves the ring entry (and its BUSY
+// headers) untouched: the dispatcher is single-shot, there is no retry, but
+// prepare_dl/ul_slot_command force-clears any still-BUSY header the next time
+// the producer reuses this slot % MAX_BFW_COFF_STORE_INDEX ring index (see
+// scf_5g_fapi_phy.cpp), so the buffer self-heals within one ring cycle instead
+// of leaking.
+template <std::invocable<> WaitFn>
+[[nodiscard]] bool attach_prior_slot_bfw_if_ready(aerial::oran::BfwSlotParams& bfw_params,
+                                    uint16_t&                 slot_dynamic_beam_id_start,
+                                    DirectBfwRecordSlot*      records,
+                                    WaitFn&&                  wait,
+                                    char const*               pipeline_name,
+                                    uint16_t                  current_sfn,
+                                    uint16_t                  current_slot,
+                                    SlotPoint                 prev,
+                                    int                       cell_id)
+{
+    if (records == nullptr || !bfw_coeff_headers_busy(*records)) {
+        return false;
+    }
+    const auto verdict = std::forward<WaitFn>(wait)();
+    if (verdict != nv::BfwGateVerdict::Ready) {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "Previous slot {} pipeline is not complete! reason={} "
+                   "sfn={} slot={} prev_sfn={} prev_slot={} cell_id={}",
+                   pipeline_name,
+                   wise_enum::to_string(verdict),
+                   current_sfn, current_slot, prev.sfn, prev.slot, cell_id);
+        return false;
+    }
+    bfw_params.completion_records =
+        std::span<const aerial::oran::DynamicBfwCompletionRecord>{
+            records->completion_records.data(),
+            records->completion_records.size()};
+    if (records->slot_dynamic_beam_id_start != 0) {
+        slot_dynamic_beam_id_start = records->slot_dynamic_beam_id_start;
+    }
+    return true;
+}
+
+// Releases attached prior-slot BFW coefficient headers at scope exit, so a send
+// error path cannot leave consumed headers BUSY. Construct with nullptr when
+// attach_prior_slot_bfw_if_ready did not attach (non-Ready / not BUSY): those
+// headers must stay in the ring. Templated on the impl type so this helper
+// never names the private FrameworkCPlaneService::Impl; CTAD at the call site.
 template <typename ImplT>
 class DirectBfwReleaseGuard final {
 public:
@@ -754,7 +999,7 @@ private:
 // Allocate chain mbufs to back ext11 BFW chaining and wire them to the packet
 // heads via one shared cursor (the count is a slot-level upper bound).
 [[nodiscard]] int alloc_cplane_chain_mbufs(aerial_fh::CplaneSender& sender,
-                                           std::span<ran::oran::MBuf> heads,
+                                           std::span<aerial::oran::MBuf> heads,
                                            ChainMbufVec& chain_mbufs,
                                            std::size_t chain_count,
                                            std::size_t& chain_mbufs_used)
@@ -765,7 +1010,7 @@ private:
         chain_mbufs.clear();
         return -1;
     }
-    ran::oran::assign_shared_chain_pool(
+    aerial::oran::assign_shared_chain_pool(
         heads, std::span<rte_mbuf*>{chain_mbufs.data(), chain_mbufs.size()}, chain_mbufs_used);
     return 0;
 }
@@ -798,6 +1043,34 @@ void free_cplane_send_buffers_on_error(aerial_fh::CplaneSender& sender,
     }
 }
 
+// Publish the PUSCH/PUCCH counts of the UL C-plane prepared under tx_id, stamped with
+// the UL_TTI's SFN/slot. Single-section cells, and any failure, stay on the FAPI count.
+void publish_ul_order_prbs(const aerial::oran::CPlaneGenerator& cplane_gen,
+                           const aerial::oran::CPlaneTransactionId tx_id,
+                           const scf_fapi_ul_tti_req_t& ul_tti_msg,
+                           const Cell& cell,
+                           const int cell_id,
+                           SlotMapUl& slot_map_ul,
+                           const int sm_pos)
+{
+    if (cell.getRUType() == ru_type::SINGLE_SECT_MODE) {
+        return;
+    }
+    const auto counts = cplane_gen.summarize_ul_order_prbs(tx_id);
+    if (!counts) {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "[UL_CP_SEND] cell_id={} summarize_ul_order_prbs failed: {}; order kernel uses FAPI PRB count",
+                   cell_id, counts.error().message());
+        return;
+    }
+    slot_map_ul.publishUlOrderPrbSummary(sm_pos,
+                                         UlOrderPrbSummary{
+                                                 .pusch_prbs_per_sym = counts->pusch_prbs_per_sym,
+                                                 .pucch_prbs_per_sym = counts->pucch_prbs_per_sym,
+                                                 .sfn = ul_tti_msg.sfn,
+                                                 .slot = ul_tti_msg.slot});
+}
+
 } // anonymous namespace
 
 // --------------------------------------------------------------------------
@@ -808,13 +1081,18 @@ FrameworkCPlaneService::FrameworkCPlaneService(Config cfg)
     : impl_(std::make_unique<Impl>())
 {
     impl_->config = cfg;
+    // After EAL/FH (PhyDriverCtx constructs FhProxy first). Independent of
+    // cell init()/teardown. Legacy constructs this with enabled=false.
+    if (impl_->config.enabled) {
+        aerial::oran::MBuf::initialize_timestamp_offsets();
+    }
 }
 
 FrameworkCPlaneService::~FrameworkCPlaneService() = default;
 
 bool FrameworkCPlaneService::is_active() const
 {
-    return impl_ && impl_->active;
+    return impl_ && impl_->shell_ready_.load(std::memory_order_relaxed);
 }
 
 std::optional<std::size_t> FrameworkCPlaneService::resolve_cell_index(uint32_t phy_id) const
@@ -829,6 +1107,18 @@ std::optional<std::size_t> FrameworkCPlaneService::resolve_cell_index(uint32_t p
     return it->second;
 }
 
+void FrameworkCPlaneService::on_cell_start(const Cell& cell)
+{
+    if (!is_active()) {
+        return;
+    }
+    // Defer the BFW sent-flag reset to the cell's next send: a send may still
+    // be inside the cell here, and only the send path writes the flags.
+    if (const auto cell_index = resolve_cell_index(cell.getIdx())) {
+        impl_->cell_replace_[*cell_index].bfw_reset_pending.store(true, std::memory_order_release);
+    }
+}
+
 int FrameworkCPlaneService::record_bfw_cvi(const uint16_t cell_id,
                                            const direct_bfw_cvi_record& record)
 {
@@ -838,111 +1128,548 @@ int FrameworkCPlaneService::record_bfw_cvi(const uint16_t cell_id,
     return impl_->record_bfw_cvi(cell_id, record);
 }
 
-int FrameworkCPlaneService::init(PhyDriverCtx* pdctx,
-                                 const std::vector<Cell*>& cells,
-                                 bool bf_enabled,
-                                 bool precoding_enabled)
+int FrameworkCPlaneService::ensure_shell(PhyDriverCtx* pdctx)
 {
-    impl_->pdctx = pdctx;
-
-    NVLOGC_FMT(TAG, "FrameworkCPlaneService::init: enabled={}, bf_enabled={}, precoding_enabled={}",
-        impl_->config.enabled, bf_enabled, precoding_enabled);
-
     if (!impl_->config.enabled) {
-        NVLOGC_FMT(TAG, "FrameworkCPlaneService::init: disabled, skipping CPlaneGenerator construction");
+        return 0;
+    }
+    if (impl_->shell_ready_.load(std::memory_order_acquire)) {
         return 0;
     }
 
+    const auto cells = pdctx->getSortedCells();
     if (cells.empty()) {
         NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
-            "FrameworkCPlaneService::init: no cells configured");
+            "FrameworkCPlaneService::ensure_shell: no cells configured");
+        return -1;
+    }
+    if (cells.size() > Impl::kMaxReplaceCells) {
+        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
+            "FrameworkCPlaneService::ensure_shell: {} cells exceeds {}",
+            cells.size(), Impl::kMaxReplaceCells);
         return -1;
     }
 
-    NVLOGC_FMT(TAG, "FrameworkCPlaneService::init: building config for {} cell(s)", cells.size());
-    for (std::size_t i = 0; i < cells.size(); ++i) {
-        Cell* c = cells[i];
-        NVLOGC_FMT(TAG, "  cell[{}]: mu={} bw_prb={} tx_ant={} dl_freq_khz={} prach_seq_len={} pmi_entries={}",
-            i, c->getMu(), c->getPrbDlBwp(), c->getTxAnt(),
-            c->getDlFreqAbsAKhz(), c->getPrachSeqLength(), c->getPmiEntries().size());
+    const MemtraceDisableScope md{}; // shell allocations
+
+    aerial::oran::CPlaneGeneratorConfig config{};
+    config.max_concurrent_transactions = pdctx->getCplaneMaxConcurrentTransactions();
+    config.max_dynamic_bfw_groups_per_slot = slot_command_api::MAX_DL_UL_BF_UE_GROUPS;
+    config.cells.resize(cells.size());
+    for (auto& cell_config : config.cells) {
+        cell_config.installed = false;
     }
+    const std::size_t max_concurrent_transactions = config.max_concurrent_transactions;
 
     try {
-        auto config = build_cplane_gen_config(pdctx,
-                                              cells,
-                                              bf_enabled,
-                                              precoding_enabled);
-        impl_->max_concurrent_transactions = config.max_concurrent_transactions;
-        impl_->cplane_gen = std::make_unique<ran::oran::CPlaneGenerator>(std::move(config));
-        NVLOGC_FMT(TAG,
-                   "CPlaneGenerator constructed successfully with {} cell(s), max_concurrent_transactions={}",
-                   cells.size(),
-                   impl_->max_concurrent_transactions);
-    } catch (const std::runtime_error& e) {
+        impl_->cplane_gen = std::make_unique<aerial::oran::CPlaneGenerator>(std::move(config));
+    } catch (const std::exception& e) {
         NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
-            "FrameworkCPlaneService::init: failed to build C-plane generator config: {}",
+            "FrameworkCPlaneService::ensure_shell: failed to construct C-plane generator: {}",
             e.what());
         impl_->cplane_gen.reset();
         return -1;
     } catch (...) {
         NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
-            "FrameworkCPlaneService::init: failed to build C-plane generator config: unknown exception");
+            "FrameworkCPlaneService::ensure_shell: failed to construct C-plane generator: unknown exception");
         impl_->cplane_gen.reset();
         return -1;
     }
-
-#if 0  // enable along with the <log/*.hpp> includes above to route Oran logs
-    static std::once_flag fw_log_once;
-    std::call_once(fw_log_once, [] {
-        framework::log::register_component<ran::oran::Oran>(
-            framework::log::LogLevel::Debug);
-    });
-#endif
+    impl_->max_concurrent_transactions = max_concurrent_transactions;
+    NVLOGC_FMT(TAG,
+               "CPlaneGenerator shell constructed with {} uninstalled cell(s), max_concurrent_transactions={}",
+               cells.size(),
+               impl_->max_concurrent_transactions);
 
     impl_->cell_index_by_phy_id.clear();
     for (std::size_t i = 0; i < cells.size(); ++i) {
         impl_->cell_index_by_phy_id[cells[i]->getIdx()] = i;
     }
 
-    // Size the per-cell BFW record rings once; static_vector storage inside each
-    // ring entry is inline, so no per-slot allocation occurs after this point.
+    FhProxy* fhproxy = pdctx->getFhProxy();
+    auto nic_list = fhproxy->getNicList();
+
+    // Sender slots hold a default CplaneSender (no TX queue) until the cell's
+    // first install_cell() creates its queue.
+    impl_->dl_senders.resize(nic_list.size());
+    impl_->ul_senders.resize(nic_list.size());
+    for (std::size_t nic_idx = 0; nic_idx < nic_list.size(); nic_idx++) {
+        impl_->dl_senders[nic_idx].resize(cells.size());
+        impl_->ul_senders[nic_idx].resize(cells.size());
+    }
+    impl_->dl_sender_state_.resize(cells.size());
+    impl_->ul_sender_state_.resize(cells.size());
+
+    // A cell's BFW rings are allocated on its first install; null until then.
     impl_->dl_bfw_records_.resize(cells.size());
     impl_->ul_bfw_records_.resize(cells.size());
+    impl_->replace_cell_count_ = cells.size();
 
     // One send-scratch slot per concurrent transaction id; reused every slot.
     impl_->send_buffers_.resize(impl_->max_concurrent_transactions);
 
+    impl_->pdctx = pdctx;
+    impl_->shell_ready_.store(true, std::memory_order_release);
+    return 0;
+}
+
+int FrameworkCPlaneService::install_cell(PhyDriverCtx* pdctx,
+                                         Cell* cell,
+                                         const CplaneBeamformingFlags flags)
+{
+    if (!impl_->config.enabled) {
+        return 0;
+    }
+    if (ensure_shell(pdctx) != 0) {
+        return -1;
+    }
+    if (cell == nullptr) {
+        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
+            "FrameworkCPlaneService::install_cell: null cell");
+        return -1;
+    }
+    const auto it = impl_->cell_index_by_phy_id.find(cell->getIdx());
+    if (it == impl_->cell_index_by_phy_id.end()) {
+        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
+            "FrameworkCPlaneService::install_cell: cell {} is not in the sorted cell list",
+            cell->getIdx());
+        return -1;
+    }
+    const std::size_t index = it->second;
+
+    const MemtraceDisableScope md{}; // queue and ring allocations
+
+    aerial::oran::CPlaneGeneratorCellConfig cc{};
+    try {
+        cc = build_one_cell_config(pdctx, *cell, flags, to_oran_mimo_mode(*pdctx), nullptr);
+    } catch (const std::exception& e) {
+        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
+            "FrameworkCPlaneService::install_cell: cell {} config build failed: {}",
+            cell->getIdx(), e.what());
+        return -1;
+    }
+
+    using SenderState = Impl::CplaneSenderState;
     FhProxy* fhproxy = pdctx->getFhProxy();
     auto nic_list = fhproxy->getNicList();
-    const int num_cplane_cells = static_cast<int>(cells.size());
+    const std::string nic_name = cell->getNicName();
+    const auto nic_it = std::ranges::find(nic_list, nic_name);
+    if (nic_it == nic_list.end()) {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+            "FrameworkCPlaneService::install_cell: cell {} queue not created: NIC {} is not registered",
+            cell->getIdx(), nic_name);
+        return -1;
+    }
+    const auto desired_nic_idx =
+        static_cast<std::size_t>(std::distance(nic_list.begin(), nic_it));
+    if (desired_nic_idx >= impl_->dl_senders.size()) {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+            "FrameworkCPlaneService::install_cell: cell {} queue not created: bad desired nic_index={}",
+            cell->getIdx(), desired_nic_idx);
+        return -1;
+    }
 
-    impl_->dl_senders.resize(nic_list.size());
-    impl_->ul_senders.resize(nic_list.size());
-    for (std::size_t nic_idx = 0; nic_idx < nic_list.size(); nic_idx++) {
+    const bool first_install =
+        impl_->dl_sender_state_[index] == SenderState::Empty &&
+        impl_->ul_sender_state_[index] == SenderState::Empty;
+    const int current_nic_index = cell->getCplaneNicIndex();
+    const bool nic_changed =
+        !first_install &&
+        ((current_nic_index < 0) ||
+         (static_cast<std::size_t>(current_nic_index) != desired_nic_idx));
+
+    // Allocate C-plane TXQs only on the cell's selected NIC. Creating spare
+    // senders on other NICs at first_install can consume queues that cells
+    // assigned to those NICs need; create those on demand when nic_changed.
+    auto ensure_senders_on_nic = [&](std::size_t nic_idx) -> int {
         auto nic_handle = fhproxy->getNic(nic_list[nic_idx]);
-        auto dl = create_cplane_senders(nic_handle, DIRECTION_DOWNLINK, num_cplane_cells, nic_list[nic_idx]);
-        auto ul = create_cplane_senders(nic_handle, DIRECTION_UPLINK, num_cplane_cells, nic_list[nic_idx]);
-        if (!dl || !ul) {
-            impl_->cplane_gen.reset();
+        bool created_dl = false;
+        if (impl_->dl_senders[nic_idx][index].empty()) {
+            auto dl = create_cplane_senders(nic_handle, DIRECTION_DOWNLINK, 1, nic_list[nic_idx]);
+            if (!dl) {
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                    "FrameworkCPlaneService::install_cell: cell {} DL queue not created on NIC {}",
+                    cell->getIdx(), nic_list[nic_idx]);
+                return -1;
+            }
+            impl_->dl_senders[nic_idx][index] = dl->front();
+            created_dl = true;
+        }
+        if (impl_->ul_senders[nic_idx][index].empty()) {
+            auto ul = create_cplane_senders(nic_handle, DIRECTION_UPLINK, 1, nic_list[nic_idx]);
+            if (!ul) {
+                if (created_dl) {
+                    impl_->dl_senders[nic_idx][index].release(nic_handle);
+                }
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                    "FrameworkCPlaneService::install_cell: cell {} UL queue not created on NIC {}",
+                    cell->getIdx(), nic_list[nic_idx]);
+                return -1;
+            }
+            impl_->ul_senders[nic_idx][index] = ul->front();
+        }
+        return 0;
+    };
+
+    // Snapshot emptiness so a failed replace_cell can release only senders
+    // created by this attempt (not ones left from a prior successful warm path).
+    const bool dest_dl_was_empty = impl_->dl_senders[desired_nic_idx][index].empty();
+    const bool dest_ul_was_empty = impl_->ul_senders[desired_nic_idx][index].empty();
+
+    if (first_install || nic_changed) {
+        if (ensure_senders_on_nic(desired_nic_idx) != 0) {
             return -1;
         }
-        impl_->dl_senders[nic_idx] = std::move(*dl);
-        impl_->ul_senders[nic_idx] = std::move(*ul);
-        NVLOGC_FMT(TAG, "CplaneSenders created for NIC {} (index {}): {} DL and {} UL queues (one per cell)",
-            nic_list[nic_idx], nic_idx, num_cplane_cells, num_cplane_cells);
-    }
-
-    for (auto* cell : cells) {
-        for (std::size_t nic_idx = 0; nic_idx < nic_list.size(); nic_idx++) {
-            if (cell->getNicName() == nic_list[nic_idx]) {
-                cell->setCplaneNicIndex(static_cast<int>(nic_idx));
-                break;
-            }
+        if (first_install) {
+            NVLOGC_FMT(TAG,
+                "FrameworkCPlaneService::install_cell: cell {} C-plane queues ready on active NIC {}",
+                cell->getIdx(), nic_list[desired_nic_idx]);
+        } else {
+            NVLOGC_FMT(TAG,
+                "FrameworkCPlaneService::install_cell: cell {} C-plane active NIC {} -> {} (index {} -> {})",
+                cell->getIdx(),
+                (current_nic_index >= 0 && static_cast<std::size_t>(current_nic_index) < nic_list.size())
+                    ? nic_list[static_cast<std::size_t>(current_nic_index)]
+                    : std::string{"<invalid>"},
+                nic_list[desired_nic_idx],
+                current_nic_index, desired_nic_idx);
         }
     }
 
-    impl_->active = true;
+    auto release_dest_senders_created_this_attempt = [&]() {
+        if (!(first_install || nic_changed)) {
+            return;
+        }
+        auto nic_handle = fhproxy->getNic(nic_list[desired_nic_idx]);
+        if (dest_dl_was_empty && !impl_->dl_senders[desired_nic_idx][index].empty()) {
+            impl_->dl_senders[desired_nic_idx][index].release(nic_handle);
+        }
+        if (dest_ul_was_empty && !impl_->ul_senders[desired_nic_idx][index].empty()) {
+            impl_->ul_senders[desired_nic_idx][index].release(nic_handle);
+        }
+    };
+
+    // Publish the active C-plane NIC index only after replace_cell commits, so a
+    // generator failure leaves send_*_cplane on the previous binding.
+    try {
+        impl_->cplane_gen->replace_cell(index, std::move(cc));
+        if (pdctx->getmMIMO_enable()) {
+            // Allocate into locals and commit only after both exist. A throw on the
+            // second allocation must not leave one ring installed, or the retry
+            // would treat the pair as done.
+            std::unique_ptr<Impl::BfwRing> new_dl;
+            std::unique_ptr<Impl::BfwRing> new_ul;
+            if (impl_->dl_bfw_records_[index] == nullptr) {
+                new_dl = std::make_unique<Impl::BfwRing>();
+            }
+            if (impl_->ul_bfw_records_[index] == nullptr) {
+                new_ul = std::make_unique<Impl::BfwRing>();
+            }
+            if (new_dl) {
+                impl_->dl_bfw_records_[index] = std::move(new_dl);
+            }
+            if (new_ul) {
+                impl_->ul_bfw_records_[index] = std::move(new_ul);
+            }
+        }
+    } catch (const std::exception& e) {
+        release_dest_senders_created_this_attempt();
+        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
+            "FrameworkCPlaneService::install_cell: cell {} install failed: {}",
+            cell->getIdx(), e.what());
+        return -1;
+    }
+
+    if (first_install || nic_changed) {
+        cell->setCplaneNicIndex(static_cast<int>(desired_nic_idx));
+        impl_->dl_sender_state_[index] = SenderState::Live;
+        impl_->ul_sender_state_[index] = SenderState::Live;
+        // try_reinstall_cell waits for users==0, so returning the previous NIC's
+        // TXQs to its free pool here cannot race an in-flight C-plane send.
+        if (nic_changed && current_nic_index >= 0 &&
+            static_cast<std::size_t>(current_nic_index) < nic_list.size() &&
+            static_cast<std::size_t>(current_nic_index) != desired_nic_idx) {
+            auto old_nic = fhproxy->getNic(nic_list[static_cast<std::size_t>(current_nic_index)]);
+            impl_->dl_senders[static_cast<std::size_t>(current_nic_index)][index].release(old_nic);
+            impl_->ul_senders[static_cast<std::size_t>(current_nic_index)][index].release(old_nic);
+        }
+    }
+
+    impl_->bf_enabled_ = flags.bf_enabled;
+    impl_->precoding_enabled_ = flags.precoding_enabled;
+    // Release: pairs with the acquire loads in preview_eaxc_update() and
+    // try_reinstall_cell().
+    impl_->cell_replace_[index].installed.store(true, std::memory_order_release);
     return 0;
+}
+
+std::uint64_t FrameworkCPlaneService::Impl::replace_bit(const std::size_t index) noexcept
+{
+    if (index >= kMaxReplaceCells) {
+        return 0ULL;
+    }
+    return std::uint64_t{1} << index;
+}
+
+bool FrameworkCPlaneService::Impl::try_begin_use(const std::size_t index) noexcept
+{
+    if (index >= replace_cell_count_) {
+        return true;
+    }
+    cell_replace_[index].users.fetch_add(1, std::memory_order_seq_cst);
+    // seq_cst pairs with arm_replace's skip_sends store and try_reinstall_cell's
+    // users load. An acquire load can miss that store after users was observed
+    // as zero, and then run alongside install_cell().
+    if (cell_replace_[index].skip_sends.load(std::memory_order_seq_cst)) {
+        cell_replace_[index].users.fetch_sub(1, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
+void FrameworkCPlaneService::Impl::end_use(const std::size_t index) noexcept
+{
+    if (index >= replace_cell_count_) {
+        return;
+    }
+    cell_replace_[index].users.fetch_sub(1, std::memory_order_release);
+}
+
+int FrameworkCPlaneService::preview_eaxc_update(
+    PhyDriverCtx* pdctx,
+    Cell* cell,
+    const std::unordered_map<int, std::vector<uint16_t>>& proposed)
+{
+    if (!impl_->config.enabled || pdctx == nullptr || cell == nullptr ||
+        !impl_->shell_ready_.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    const auto it = impl_->cell_index_by_phy_id.find(cell->getIdx());
+    if (it == impl_->cell_index_by_phy_id.end()) {
+        return 0;
+    }
+    // Acquire: pairs with the release in install_cell(). A cell without its
+    // first CONFIG has no PHY settings, so the build would reject any list.
+    // Accept the lists; the cell's first install_cell() validates them.
+    if (!impl_->cell_replace_[it->second].installed.load(std::memory_order_acquire)) {
+        return 0;
+    }
+
+    Cell::EaxcSnapshot snap{};
+    if (const auto* current = cell->eaxc_snapshot()) {
+        snap = *current;
+    }
+    for (const auto& [channel, ids] : proposed) {
+        const auto ch = static_cast<slot_command_api::channel_type>(channel);
+        if (ch == slot_command_api::channel_type::PDSCH) {
+            snap.pdsch = ids;
+        } else if (ch == slot_command_api::channel_type::PUSCH) {
+            snap.pusch = ids;
+        } else if (ch == slot_command_api::channel_type::PUCCH) {
+            snap.pucch = ids;
+        } else if (ch == slot_command_api::channel_type::PRACH) {
+            snap.prach = ids;
+        } else if (ch == slot_command_api::channel_type::SRS) {
+            snap.srs = ids;
+        }
+    }
+
+    try {
+        (void)build_one_cell_config(pdctx, *cell, CplaneBeamformingFlags{
+                .bf_enabled = impl_->bf_enabled_,
+                .precoding_enabled = impl_->precoding_enabled_},
+            to_oran_mimo_mode(*pdctx), &snap);
+    } catch (const std::exception& e) {
+        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
+            "FrameworkCPlaneService::preview_eaxc_update: cell {} rejected: {}",
+            cell->getIdx(), e.what());
+        return -1;
+    }
+    return 0;
+}
+
+int FrameworkCPlaneService::arm_replace(Cell* cell)
+{
+    if (!impl_->config.enabled) {
+        return 0;
+    }
+    // OAM eAxC update can run before the first FAPI CONFIG builds the shell
+    // (preview_eaxc_update accepts that case the same way). The lists are
+    // already on the Cell; the first install_cell() reads them. There is no
+    // generator slot to arm, and returning an error here does not roll the
+    // fronthaul update back.
+    if (!impl_->shell_ready_.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    if (cell == nullptr) {
+        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
+            "FrameworkCPlaneService::arm_replace: null cell");
+        return -1;
+    }
+    const auto it = impl_->cell_index_by_phy_id.find(cell->getIdx());
+    if (it == impl_->cell_index_by_phy_id.end()) {
+        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
+            "FrameworkCPlaneService::arm_replace: cell {} is not in the sorted cell list",
+            cell->getIdx());
+        return -1;
+    }
+    const auto index = it->second;
+    const auto bit = Impl::replace_bit(index);
+    if (bit == 0ULL) {
+        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
+            "FrameworkCPlaneService::arm_replace: cell index {} is past {}",
+            index, Impl::kMaxReplaceCells);
+        return -1;
+    }
+    // skip_sends first so CellUseGuard stays closed across the rest of the arm.
+    // Pending is published before blocked is cleared. Held with the commit
+    // path in try_reinstall_cell so those stores cannot interleave.
+    {
+        std::lock_guard<std::mutex> lock(impl_->replace_state_mu_);
+        auto& state = impl_->cell_replace_[index];
+        state.skip_sends.store(true, std::memory_order_seq_cst);
+        state.install_failures.store(0, std::memory_order_release);
+        state.generation.fetch_add(1, std::memory_order_seq_cst);
+        impl_->replace_pending_.fetch_or(bit, std::memory_order_seq_cst);
+        state.blocked.store(false, std::memory_order_release);
+    }
+    return 0;
+}
+
+CplaneReplaceResult FrameworkCPlaneService::try_reinstall_cell(PhyDriverCtx* pdctx, Cell* cell)
+{
+    if (!impl_->config.enabled) {
+        return CplaneReplaceResult::Committed;
+    }
+    if (cell == nullptr || !impl_->shell_ready_.load(std::memory_order_acquire)) {
+        return CplaneReplaceResult::Failed;
+    }
+    const auto it = impl_->cell_index_by_phy_id.find(cell->getIdx());
+    if (it == impl_->cell_index_by_phy_id.end()) {
+        return CplaneReplaceResult::Failed;
+    }
+    const auto index = it->second;
+    const auto bit = Impl::replace_bit(index);
+    if (bit == 0ULL) {
+        return CplaneReplaceResult::Failed;
+    }
+    if ((impl_->replace_pending_.load(std::memory_order_seq_cst) & bit) == 0ULL) {
+        return CplaneReplaceResult::Committed;
+    }
+    // No generator slot yet. Drop the arm: the cell's first install_cell()
+    // reads the current Cell state, which includes what the arming caller
+    // stored. Both run on nonslot_lp, so a first install is never in progress
+    // here. Acquire pairs with the release in install_cell().
+    if (!impl_->cell_replace_[index].installed.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(impl_->replace_state_mu_);
+        impl_->replace_pending_.fetch_and(~bit, std::memory_order_seq_cst);
+        impl_->cell_replace_[index].skip_sends.store(false, std::memory_order_seq_cst);
+        return CplaneReplaceResult::Committed;
+    }
+    if (impl_->cell_replace_[index].users.load(std::memory_order_seq_cst) != 0U) {
+        return CplaneReplaceResult::Busy;
+    }
+    const auto built_from = impl_->cell_replace_[index].generation.load(std::memory_order_seq_cst);
+    const int rc = install_cell(pdctx, cell, CplaneBeamformingFlags{
+            .bf_enabled = impl_->bf_enabled_,
+            .precoding_enabled = impl_->precoding_enabled_});
+    // An arm during install already rebound flows and bumped generation. Leave
+    // the pending bit set so a send cannot use the snapshot this install read.
+    if (impl_->cell_replace_[index].generation.load(std::memory_order_seq_cst) != built_from) {
+        return CplaneReplaceResult::Busy;
+    }
+    // OAM may already have moved Cell NIC/SA. On install failure keep C-plane
+    // skipped (skip_sends stays set) but bound Busy retries so SLOT.indication
+    // does not republish forever. After the budget, enter terminal blocked
+    // until the next arm_replace(). The lock covers the generation check and
+    // the pending/blocked stores so a newer arm is not dropped.
+    if (rc != 0) {
+        std::uint32_t failures = 0;
+        {
+            std::lock_guard<std::mutex> lock(impl_->replace_state_mu_);
+            auto& state = impl_->cell_replace_[index];
+            if (state.generation.load(std::memory_order_seq_cst) != built_from) {
+                return CplaneReplaceResult::Busy;
+            }
+            failures = state.install_failures.fetch_add(1, std::memory_order_seq_cst) + 1U;
+            if (failures >= Impl::kMaxInstallRetries) {
+                state.blocked.store(true, std::memory_order_release);
+                impl_->replace_pending_.fetch_and(~bit, std::memory_order_seq_cst);
+            }
+        }
+        if (failures < Impl::kMaxInstallRetries) {
+            NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
+                "FrameworkCPlaneService::try_reinstall_cell: cell {} install failed "
+                "({}/{}); leaving replace pending for retry",
+                cell->getIdx(), failures, Impl::kMaxInstallRetries);
+            return CplaneReplaceResult::Busy;
+        }
+        NVLOGE_FMT(TAG, AERIAL_NVIPC_API_EVENT,
+            "FrameworkCPlaneService::try_reinstall_cell: cell {} install failed "
+            "{} times; blocking C-plane until next arm_replace",
+            cell->getIdx(), failures);
+        return CplaneReplaceResult::Failed;
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl_->replace_state_mu_);
+        auto& state = impl_->cell_replace_[index];
+        if (state.generation.load(std::memory_order_seq_cst) != built_from) {
+            return CplaneReplaceResult::Busy;
+        }
+        state.install_failures.store(0, std::memory_order_release);
+        state.blocked.store(false, std::memory_order_release);
+        impl_->replace_pending_.fetch_and(~bit, std::memory_order_seq_cst);
+        state.skip_sends.store(false, std::memory_order_seq_cst);
+    }
+    return CplaneReplaceResult::Committed;
+}
+
+std::uint64_t FrameworkCPlaneService::replace_pending() const noexcept
+{
+    return impl_ ? impl_->replace_pending_.load(std::memory_order_acquire) : 0ULL;
+}
+
+bool FrameworkCPlaneService::bf_enabled() const
+{
+    return impl_ && impl_->bf_enabled_;
+}
+
+bool FrameworkCPlaneService::precoding_enabled() const
+{
+    return impl_ && impl_->precoding_enabled_;
+}
+
+int FrameworkCPlaneService::init(PhyDriverCtx* pdctx,
+                                 const std::vector<Cell*>& cells,
+                                 bool bf_enabled,
+                                 bool precoding_enabled)
+{
+    if (!impl_->config.enabled) {
+        return 0;
+    }
+    if (ensure_shell(pdctx) != 0) {
+        return -1;
+    }
+    for (Cell* cell : cells) {
+        if (install_cell(pdctx, cell, CplaneBeamformingFlags{
+                .bf_enabled = bf_enabled,
+                .precoding_enabled = precoding_enabled}) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+FrameworkCPlaneService::Impl::CellUseGuard::CellUseGuard(Impl& impl, const std::size_t index) noexcept
+    : impl_(&impl), index_(index), held_(impl.try_begin_use(index))
+{
+}
+
+FrameworkCPlaneService::Impl::CellUseGuard::~CellUseGuard()
+{
+    if (held_) {
+        impl_->end_use(index_);
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -957,9 +1684,6 @@ int FrameworkCPlaneService::send_dl_cplane(const nv::phy_mac_msg_desc* const dl_
                                            SlotMapDl* slot_map_dl)
 {
     const int early_cell_id = (dl_tti != nullptr) ? dl_tti->cell_id : ((ul_dci != nullptr) ? ul_dci->cell_id : -1);
-    NVLOGD_FMT(TAG, "[DL_CP_SEND] ENTER cell_id={} dl_tti={} ul_dci={} slot_map={}",
-               early_cell_id, dl_tti ? "valid" : "NULL", ul_dci ? "valid" : "NULL",
-               slot_map_dl ? "valid" : "NULL");
 
     if (!impl_->cplane_gen) {
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
@@ -1044,6 +1768,10 @@ int FrameworkCPlaneService::send_dl_cplane(const nv::phy_mac_msg_desc* const dl_
         return -1;
     }
     const std::size_t cell_index = it->second;
+    const Impl::CellUseGuard cell_use{*impl_, cell_index};
+    if (!cell_use) {
+        return SEND_CPLANE_SKIPPED;
+    }
 
     const bool single_section_mode = (cell->getRUType() == ru_type::SINGLE_SECT_MODE);
     const int64_t tti_ns = static_cast<int64_t>(Cell::getTtiNsFromMu(cell->getMu()));
@@ -1055,31 +1783,9 @@ int FrameworkCPlaneService::send_dl_cplane(const nv::phy_mac_msg_desc* const dl_
     if (sm_pos >= 0 && sm_pos < static_cast<int>(slot_map_dl->aggr_dlbuf_list.size())) {
         dlbuf = slot_map_dl->aggr_dlbuf_list[sm_pos];
     }
-    if (dlbuf != nullptr) {
-        FhProxy* fhproxy = impl_->pdctx->getFhProxy();
-        auto slot_ind = slot_map_dl->getSlot3GPP();
-        auto slot_oran_ind = slot_command_api::to_oran_slot_format(slot_ind);
-        bool commViaCpu = impl_->pdctx->gpuCommEnabledViaCpu();
-
-        t_ns start_tx = slot_map_dl->getSlotRefTs()
-            + t_ns(tti_ns * static_cast<int64_t>(cell->getSlotAhead()))
-            - t_ns(static_cast<int64_t>(cell->getT1aMaxUpNs()))
-            + t_ns(tai_offset);
-
-        const auto& eaxc_ids = cell->geteAxCIdsPdsch();
-        auto ret = fhproxy->setupUPlaneGpuComm(cell->getPeerId(), slot_oran_ind,
-            dlbuf->getTxMsgContainer(), cell->getDLGridSize(),
-            start_tx, commViaCpu, &partial_info,
-            &conv_params, eaxc_ids.data(),
-            static_cast<uint16_t>(eaxc_ids.size()));
-        if (ret == -1) {
-            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                      "setupUPlaneGpuComm failed. ret:{}", ret); 
-            return -1; 
-        }
-    } else {
-        NVLOGW_FMT(TAG, "[DL_CP_SEND] cell_id={} dlbuf=NULL — setupUPlaneGpuComm SKIPPED", cell_id);
-    }
+    // setupUPlaneGpuComm touches the GPU U-plane TXQ (doca timestamps). Do it
+    // after prepare_dl so a contended TXQ cannot hide a BFW/prepare hang, and
+    // so FAPI convert can finish without waiting on the previous slot's GPU TX.
 
     const int64_t tx_win_start = slot_map_dl->getSlotRefTs().count()
                                  + (tti_ns * static_cast<int64_t>(cell->getSlotAhead()))
@@ -1132,12 +1838,28 @@ int FrameworkCPlaneService::send_dl_cplane(const nv::phy_mac_msg_desc* const dl_
     const auto* dl_msg = (dl_tti_msg != nullptr) ? dl_tti_msg : &empty_dl_tti;
     const auto* ul_msg = (ul_dci_msg != nullptr) ? ul_dci_msg : &empty_ul_dci;
 
+    // Per-cell BFW C-plane TX offset inside the C-plane window (divide-per-cell).
+    // Not folded into the completion wait: the GPU finishes the whole-cell BFW
+    // batch together, so every cell shares one deadline.
+    const uint64_t bfw_stagger_ns = compute_bfw_cell_stagger_ns(
+        impl_->pdctx->getmMIMO_enable()
+            && impl_->pdctx->getFhProxy()->getDlcBfwEnableDividePerCell(),
+        sm_pos,
+        slot_map_dl->getNumCells(),
+        cell->getT1aMaxCpDlNs(),
+        cell->getT1aMinCpDlNs());
+
     // mMIMO: bind the prior-slot DL BFW completions for this slot. 4T4R leaves
     // bfw_params default-empty (no dynamic BFW, no chaining), byte-identical.
-    ran::oran::BfwSlotParams bfw_params{};
+    // The CUDA completion events are indexed by µ=1 slot (SLOTS_PER_FRAME = 20).
+    aerial::oran::BfwSlotParams bfw_params{};
     DirectBfwRecordSlot* bfw_records = nullptr;
+    bool bfw_records_attached = false;
     if (impl_->pdctx->getmMIMO_enable()) {
-        impl_->cplane_gen->reset_bfw_sent_flags(cell_index);
+        if (impl_->cell_replace_[cell_index].bfw_reset_pending.exchange(
+                    false, std::memory_order_acq_rel)) {
+            impl_->cplane_gen->reset_bfw_sent_flags(cell_index);
+        }
         const auto dl_slot_ind = slot_map_dl->getSlot3GPP();
         const auto slots_per_frame = static_cast<uint16_t>(10U * (1U << cell->getMu()));
         const auto prev = previous_slot_point(dl_slot_ind.sfn_, dl_slot_ind.slot_, slots_per_frame);
@@ -1147,63 +1869,60 @@ int FrameworkCPlaneService::send_dl_cplane(const nv::phy_mac_msg_desc* const dl_
         // prior-slot BFW records carry a non-zero absolute base.
         uint16_t slot_dynamic_beam_id_start =
             static_cast<uint16_t>(slot_map_dl->getDynBeamIdOffset());
-        if (bfw_records != nullptr) {
-            // Only attach dynamic records if at least one coeff buffer is still
-            // BUSY (i.e. its weights are live). All-FREE means the producer's
-            // output was already reclaimed, so treat this slot as static-only.
-            bool any_busy = false;
-            for (auto* header : bfw_records->coeff_headers) {
-                if (header != nullptr && *header == slot_command_api::BFW_COFF_MEM_BUSY) {
-                    any_busy = true;
-                    break;
-                }
-            }
-            if (any_busy) {
-                bfw_params.completion_records =
-                    std::span<const ran::oran::DynamicBfwCompletionRecord>{
-                        bfw_records->completion_records.data(),
-                        bfw_records->completion_records.size()};
-                if (bfw_records->slot_dynamic_beam_id_start != 0) {
-                    slot_dynamic_beam_id_start = bfw_records->slot_dynamic_beam_id_start;
-                }
-            }
-        }
+        bfw_records_attached = attach_prior_slot_bfw_if_ready(
+            bfw_params,
+            slot_dynamic_beam_id_start,
+            bfw_records,
+            [&] {
+                return impl_->pdctx->waitDlBFWCompletion(
+                    prev.sfn, static_cast<int>(prev.slot),
+                    bfwWaitDeadline(
+                        t_ns(tx_win_start), t_ns(tai_offset),
+                        t_ns(impl_->pdctx->getSendCPlane_dlbfw_backoff_th_ns())));
+            },
+            "DLBFW",
+            dl_slot_ind.sfn_,
+            dl_slot_ind.slot_,
+            prev,
+            cell_id);
         bfw_params.slot_dynamic_beam_id_start = slot_dynamic_beam_id_start;
         bfw_params.chaining_enabled =
             impl_->pdctx->getFhProxy()->getBfwCPlaneChainingMode() !=
             aerial_fh::BfwCplaneChainingMode::NO_CHAINING;
     }
-    // Release the consumed coefficient headers when this scope exits (after send),
-    // mirroring the legacy C-plane lifecycle so stale BUSY state cannot persist.
-    DirectBfwReleaseGuard bfw_guard{*impl_, direct_bfw_direction::dl, bfw_records};
+    // Release headers only when they were attached (Ready). A non-Ready wait
+    // leaves the ring entry BUSY so a later retry can still consume it.
+    DirectBfwReleaseGuard bfw_guard{
+        *impl_,
+        direct_bfw_direction::dl,
+        bfw_records_attached ? bfw_records : nullptr};
 
-    const uint64_t bfw_stagger_ns = compute_bfw_cell_stagger_ns(
-        impl_->pdctx->getmMIMO_enable()
-            && impl_->pdctx->getFhProxy()->getDlcBfwEnableDividePerCell(),
-        sm_pos,
-        slot_map_dl->getNumCells(),
-        cell->getT1aMaxCpDlNs(),
-        cell->getT1aMinCpDlNs());
-
-    const ran::oran::OranTxWindows tx_windows{
+    const aerial::oran::OranTxWindows tx_windows{
         .tx_window_start = static_cast<uint64_t>(tx_win_start),
         .tx_window_bfw_start = static_cast<uint64_t>(tx_win_start) + bfw_stagger_ns,
         .tx_window_end = static_cast<uint64_t>(tx_win_end),
     };
-    ran::oran::RuConfig ru_config{
-        .section_mode = single_section_mode ? ran::oran::RuSectionMode::SingleSection
-                                            : ran::oran::RuSectionMode::MultiSection,
+    const auto section_mode = single_section_mode ? aerial::oran::RuSectionMode::SingleSection
+                                                  : aerial::oran::RuSectionMode::MultiSection;
+    const auto section = aerial::oran::section_span_for_ru(
+        section_mode,
+        impl_->cplane_gen->tdd_pattern(cell_index),
+        slot_map_dl->getSlot3GPP().slot_,
+        aerial::oran::SectionDirection::Downlink);
+    aerial::oran::RuConfig ru_config{
+        .section_mode = section_mode,
+        .section = section,
     };
     if (impl_->pdctx->getmMIMO_enable()) {
         if (const auto dl_compression = to_oran_dl_compression(cell->getDLCompMeth())) {
             ru_config.dl_compression_method = *dl_compression;
         }
     }
-    const auto tx_id = ran::oran::CPlaneTransactionId{transaction_id};
+    const auto tx_id = aerial::oran::CPlaneTransactionId{transaction_id};
 
     auto pkt_count = impl_->cplane_gen->prepare_dl(
         tx_id,
-        ran::oran::CPlaneDlRequestView{
+        aerial::oran::CPlaneDlRequestView{
             .dl_tti = *dl_msg,
             .dl_body_len = dl_tti_len,
             .ul_dci = *ul_msg,
@@ -1219,8 +1938,8 @@ int FrameworkCPlaneService::send_dl_cplane(const nv::phy_mac_msg_desc* const dl_
         }
         const auto ec = pkt_count.error();
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                   "[DL_CP_SEND] cell_id={} EARLY_EXIT prepare_dl failed: value={} message={}",
-                   cell_id, ec.value(), ec.message());
+                   "[DL_CP_SEND] cell_id={} EARLY_EXIT prepare_dl failed: value={}",
+                   cell_id, ec.value());
         return -1;
     }
     if (pkt_count->num_packets == 0) {
@@ -1229,6 +1948,76 @@ int FrameworkCPlaneService::send_dl_cplane(const nv::phy_mac_msg_desc* const dl_
         }
         NVLOGW_FMT(TAG, "[DL_CP_SEND] cell_id={} EARLY_EXIT prepare_dl returned no packets", cell_id);
         return 0;
+    }
+
+    if (dlbuf != nullptr) {
+        FhProxy* fhproxy = impl_->pdctx->getFhProxy();
+        auto slot_ind = slot_map_dl->getSlot3GPP();
+        auto slot_oran_ind = slot_command_api::to_oran_slot_format(slot_ind);
+        bool commViaCpu = impl_->pdctx->gpuCommEnabledViaCpu();
+
+        t_ns start_tx = slot_map_dl->getSlotRefTs()
+            + t_ns(tti_ns * static_cast<int64_t>(cell->getSlotAhead()))
+            - t_ns(static_cast<int64_t>(cell->getT1aMaxUpNs()))
+            + t_ns(tai_offset);
+
+        const auto& eaxc_ids = cell->geteAxCIdsPdsch();
+        auto ret = fhproxy->setupUPlaneGpuComm(cell->getPeerId(), slot_oran_ind,
+            dlbuf->getTxMsgContainer(), cell->getDLGridSize(),
+            start_tx, commViaCpu, &partial_info,
+            &conv_params, eaxc_ids.data(),
+            static_cast<uint16_t>(eaxc_ids.size()));
+        if (ret == -1) {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                      "setupUPlaneGpuComm failed. ret:{}", ret);
+            return -1;
+        }
+    } else {
+        NVLOGW_FMT(TAG, "[DL_CP_SEND] cell_id={} dlbuf=NULL — setupUPlaneGpuComm SKIPPED", cell_id);
+    }
+
+    // convert_dl_cplane_to_uplane reads prepare_dl slot_data, not generated mbufs,
+    // so it can run before the send path is built.
+    //
+    // Do NOT call incUplanePrepDone() here. waitUplanePrepDone's target is
+    // getNumDlcTasks() (the C-plane *batch* count) and the matching increment is
+    // emitted once per batch by l1_signal_dl_cplane_batch_done. send_dl_cplane runs
+    // per cell, so incrementing here releases U-plane TX after the first cell of a
+    // multi-cell batch (4T4R packs ~10 cells per batch) while the remaining cells
+    // are still building C-plane.
+    if (partial_info) {
+        auto conv_result =
+            impl_->cplane_gen->convert_dl_cplane_to_uplane(tx_id, conv_params, *partial_info);
+        if (!conv_result) {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                "convert_dl_cplane_to_uplane failed: {}", conv_result.error().message());
+            reset_partial_uplane_preserving_modcomp_backing(partial_info);
+        } else if (dlbuf != nullptr) {
+            const bool dl_modcomp_enabled =
+                cell->getDLCompMeth() == static_cast<int>(
+                    aerial_fh::UserDataCompressionMethod::MODULATION_COMPRESSION);
+            const auto active_pdsch_antennas =
+                static_cast<std::uint16_t>(cell->geteAxCNumPdsch());
+            if (active_pdsch_antennas > API_MAX_ANTENNAS) {
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                    "[DL_CP_SEND] cell_id={} active_pdsch_antennas={} exceeds API_MAX_ANTENNAS={}",
+                    cell_id, active_pdsch_antennas, API_MAX_ANTENNAS);
+                reset_partial_uplane_preserving_modcomp_backing(partial_info);
+                static_cast<void>(clear_direct_modcomp_config(
+                    dl_modcomp_enabled, dlbuf->getModCompressionTempConfig()));
+            } else if (const auto modcomp_ec = fill_direct_modcomp_config(
+                           dl_modcomp_enabled,
+                           *conv_result,
+                           active_pdsch_antennas,
+                           dlbuf->getModCompressionTempConfig())) {
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                    "[DL_CP_SEND] cell_id={} modcomp adapter failed: {}",
+                    cell_id, modcomp_ec.message());
+                reset_partial_uplane_preserving_modcomp_backing(partial_info);
+                static_cast<void>(clear_direct_modcomp_config(
+                    dl_modcomp_enabled, dlbuf->getModCompressionTempConfig()));
+            }
+        }
     }
 
     const int nic_index = cell->getCplaneNicIndex();
@@ -1278,7 +2067,7 @@ int FrameworkCPlaneService::send_dl_cplane(const nv::phy_mac_msg_desc* const dl_
     std::size_t chain_mbufs_used = 0;
     if (pkt_count->num_chain_mbufs > 0 &&
         alloc_cplane_chain_mbufs(sender,
-                                 std::span<ran::oran::MBuf>{send_bufs.mbuf_wrappers.data(),
+                                 std::span<aerial::oran::MBuf>{send_bufs.mbuf_wrappers.data(),
                                                             send_bufs.mbuf_wrappers.size()},
                                  send_bufs.chain_mbufs,
                                  pkt_count->num_chain_mbufs,
@@ -1290,8 +2079,10 @@ int FrameworkCPlaneService::send_dl_cplane(const nv::phy_mac_msg_desc* const dl_
         return -1;
     }
 
+    peer_ready_guard.signal();
+
     auto prepared = impl_->cplane_gen->generate_dl_packets(
-        tx_id, std::span<ran::oran::MBuf>{send_bufs.mbuf_wrappers.data(),
+        tx_id, std::span<aerial::oran::MBuf>{send_bufs.mbuf_wrappers.data(),
                                           send_bufs.mbuf_wrappers.size()});
     if (!prepared) {
         free_cplane_send_buffers_on_error(sender, send_bufs);
@@ -1310,46 +2101,6 @@ int FrameworkCPlaneService::send_dl_cplane(const nv::phy_mac_msg_desc* const dl_
     // send() transferred chain-mbuf ownership to TX; drop our tracking handles.
     send_bufs.chain_mbufs.clear();
     const int send_ret = send_ec ? -send_ec.value() : 0;
-
-    if (send_ret == 0 && partial_info) {
-        const auto tx_id = ran::oran::CPlaneTransactionId{transaction_id};
-        auto conv_result =
-            impl_->cplane_gen->convert_dl_cplane_to_uplane(tx_id, conv_params, *partial_info);
-        if (!conv_result) {
-            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                "convert_dl_cplane_to_uplane failed: {}", conv_result.error().message());
-            reset_partial_uplane_preserving_modcomp_backing(partial_info);
-        } else if (dlbuf != nullptr) {
-            const bool dl_modcomp_enabled =
-                cell->getDLCompMeth() == static_cast<int>(
-                    aerial_fh::UserDataCompressionMethod::MODULATION_COMPRESSION);
-            const auto active_pdsch_antennas =
-                static_cast<std::uint16_t>(cell->geteAxCNumPdsch());
-            if (active_pdsch_antennas > API_MAX_ANTENNAS) {
-                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                    "[DL_CP_SEND] cell_id={} active_pdsch_antennas={} exceeds API_MAX_ANTENNAS={}",
-                    cell_id, active_pdsch_antennas, API_MAX_ANTENNAS);
-                reset_partial_uplane_preserving_modcomp_backing(partial_info);
-                static_cast<void>(clear_direct_modcomp_config(
-                    dl_modcomp_enabled, dlbuf->getModCompressionTempConfig()));
-            } else if (const auto modcomp_ec = fill_direct_modcomp_config(
-                           dl_modcomp_enabled,
-                           *conv_result,
-                           active_pdsch_antennas,
-                           dlbuf->getModCompressionTempConfig())) {
-                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                    "[DL_CP_SEND] cell_id={} modcomp adapter failed: {}",
-                    cell_id, modcomp_ec.message());
-                reset_partial_uplane_preserving_modcomp_backing(partial_info);
-                static_cast<void>(clear_direct_modcomp_config(
-                    dl_modcomp_enabled, dlbuf->getModCompressionTempConfig()));
-            }
-        }
-    } else if (partial_info) {
-        reset_partial_uplane_preserving_modcomp_backing(partial_info);
-    }
-
-    peer_ready_guard.signal();
     return send_ret;
 }
 
@@ -1364,8 +2115,6 @@ int FrameworkCPlaneService::send_ul_cplane(const nv::phy_mac_msg_desc* const ul_
                                            SlotMapUl* slot_map_ul)
 {
     const int early_cell_id = (ul_tti != nullptr) ? ul_tti->cell_id : -1;
-    NVLOGD_FMT(TAG, "[UL_CP_SEND] ENTER cell_id={} ul_tti={} slot_map={}",
-               early_cell_id, ul_tti ? "valid" : "NULL", slot_map_ul ? "valid" : "NULL");
 
     if ((ul_tti == nullptr) || !impl_->cplane_gen) {
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
@@ -1399,9 +2148,16 @@ int FrameworkCPlaneService::send_ul_cplane(const nv::phy_mac_msg_desc* const ul_
     }
     const auto it = impl_->cell_index_by_phy_id.find(cell->getIdx());
     if (it == impl_->cell_index_by_phy_id.end()) {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                   "[UL_CP_SEND] cell_id={} EARLY_EXIT cell_idx={} not in cell_index_by_phy_id map",
+                   cell_id, cell->getIdx());
         return -1;
     }
     const std::size_t cell_index = it->second;
+    const Impl::CellUseGuard cell_use{*impl_, cell_index};
+    if (!cell_use) {
+        return SEND_CPLANE_SKIPPED;
+    }
 
     int sm_pos = -1;
     {
@@ -1414,6 +2170,20 @@ int FrameworkCPlaneService::send_ul_cplane(const nv::phy_mac_msg_desc* const ul_
                 break;
             }
         }
+    }
+
+    // A released or never-initialized UL slot map has no cell entry and a
+    // zero slot reference. Window math then treats t=0 as a real TX time
+    // and the store-replay dispatcher counts the timing error as a failed
+    // send. Skip it; there is no packet to transmit.
+    if (sm_pos < 0 || slot_map_ul->getSlotRefTs().count() == 0) {
+        const auto ul_slot_ind = slot_map_ul->getSlot3GPP();
+        NVLOGW_FMT(TAG,
+                   "[UL_CP_SEND] sfn={} slot={} cell_id={} sm_pos={} slot_ref={} "
+                   "cell not in an initialized UL slot map; skipping",
+                   ul_slot_ind.sfn_, ul_slot_ind.slot_,
+                   cell_id, sm_pos, slot_map_ul->getSlotRefTs().count());
+        return SEND_CPLANE_SKIPPED;
     }
 
     const bool single_section_mode = (cell->getRUType() == ru_type::SINGLE_SECT_MODE);
@@ -1459,22 +2229,34 @@ int FrameworkCPlaneService::send_ul_cplane(const nv::phy_mac_msg_desc* const ul_
         cell->getT1aMaxCpUlNs(),
         cell->getT1aMinCpUlNs());
 
-    const ran::oran::OranTxWindows tx_windows{
+    const aerial::oran::OranTxWindows tx_windows{
         .tx_window_start = static_cast<uint64_t>(tx_win_start),
         .tx_window_bfw_start = static_cast<uint64_t>(tx_win_start) + bfw_stagger_ns,
         .tx_window_end = static_cast<uint64_t>(tx_win_end),
     };
-    const ran::oran::RuConfig ru_config{
-        .section_mode = single_section_mode ? ran::oran::RuSectionMode::SingleSection
-                                            : ran::oran::RuSectionMode::MultiSection,
+    const auto section_mode = single_section_mode ? aerial::oran::RuSectionMode::SingleSection
+                                                  : aerial::oran::RuSectionMode::MultiSection;
+    const auto section = aerial::oran::section_span_for_ru(
+        section_mode,
+        impl_->cplane_gen->tdd_pattern(cell_index),
+        slot_map_ul->getSlot3GPP().slot_,
+        aerial::oran::SectionDirection::Uplink);
+    const aerial::oran::RuConfig ru_config{
+        .section_mode = section_mode,
+        .section = section,
     };
 
     // mMIMO: bind the prior-slot UL BFW completions for this slot. 4T4R leaves
     // bfw_params default-empty (no dynamic BFW, no chaining), byte-identical.
-    ran::oran::BfwSlotParams bfw_params{};
+    // The CUDA completion events are indexed by µ=1 slot (SLOTS_PER_FRAME = 20).
+    aerial::oran::BfwSlotParams bfw_params{};
     DirectBfwRecordSlot* bfw_records = nullptr;
+    bool bfw_records_attached = false;
     if (impl_->pdctx->getmMIMO_enable()) {
-        impl_->cplane_gen->reset_bfw_sent_flags(cell_index);
+        if (impl_->cell_replace_[cell_index].bfw_reset_pending.exchange(
+                    false, std::memory_order_acq_rel)) {
+            impl_->cplane_gen->reset_bfw_sent_flags(cell_index);
+        }
         const auto ul_slot_ind = slot_map_ul->getSlot3GPP();
         const auto slots_per_frame = static_cast<uint16_t>(10U * (1U << cell->getMu()));
         const auto prev = previous_slot_point(ul_slot_ind.sfn_, ul_slot_ind.slot_, slots_per_frame);
@@ -1482,41 +2264,39 @@ int FrameworkCPlaneService::send_ul_cplane(const nv::phy_mac_msg_desc* const ul_
                                               direct_bfw_direction::ul, prev.sfn, prev.slot);
         uint16_t slot_dynamic_beam_id_start =
             static_cast<uint16_t>(slot_map_ul->getDynBeamIdOffset());
-        if (bfw_records != nullptr) {
-            // Only attach dynamic records if at least one coeff buffer is still
-            // BUSY (i.e. its weights are live). All-FREE means the producer's
-            // output was already reclaimed, so treat this slot as static-only.
-            bool any_busy = false;
-            for (auto* header : bfw_records->coeff_headers) {
-                if (header != nullptr && *header == slot_command_api::BFW_COFF_MEM_BUSY) {
-                    any_busy = true;
-                    break;
-                }
-            }
-            if (any_busy) {
-                bfw_params.completion_records =
-                    std::span<const ran::oran::DynamicBfwCompletionRecord>{
-                        bfw_records->completion_records.data(),
-                        bfw_records->completion_records.size()};
-                if (bfw_records->slot_dynamic_beam_id_start != 0) {
-                    slot_dynamic_beam_id_start = bfw_records->slot_dynamic_beam_id_start;
-                }
-            }
-        }
+        bfw_records_attached = attach_prior_slot_bfw_if_ready(
+            bfw_params,
+            slot_dynamic_beam_id_start,
+            bfw_records,
+            [&] {
+                return impl_->pdctx->waitUlBFWCompletion(
+                    prev.sfn, static_cast<int>(prev.slot),
+                    bfwWaitDeadline(
+                        t_ns(tx_win_start), t_ns(tai_offset),
+                        t_ns(impl_->pdctx->getSendCPlane_ulbfw_backoff_th_ns())));
+            },
+            "ULBFW",
+            ul_slot_ind.sfn_,
+            ul_slot_ind.slot_,
+            prev,
+            cell_id);
         bfw_params.slot_dynamic_beam_id_start = slot_dynamic_beam_id_start;
         bfw_params.chaining_enabled =
             impl_->pdctx->getFhProxy()->getBfwCPlaneChainingMode() !=
             aerial_fh::BfwCplaneChainingMode::NO_CHAINING;
     }
-    DirectBfwReleaseGuard bfw_guard{*impl_, direct_bfw_direction::ul, bfw_records};
+    DirectBfwReleaseGuard bfw_guard{
+        *impl_,
+        direct_bfw_direction::ul,
+        bfw_records_attached ? bfw_records : nullptr};
 
-    const auto tx_id = ran::oran::CPlaneTransactionId{transaction_id};
+    const auto tx_id = aerial::oran::CPlaneTransactionId{transaction_id};
     if (sm_pos >= 0) {
         slot_map_ul->timings.start_t_ul_cplane[sm_pos] = Time::nowNs();
     }
     auto pkt_count = impl_->cplane_gen->prepare_ul(
         tx_id,
-        ran::oran::CPlaneUlRequestView{
+        aerial::oran::CPlaneUlRequestView{
             .ul_tti = *ul_tti_msg,
             .body_len = stored_msg_body_len(ul_tti),
         },
@@ -1527,12 +2307,13 @@ int FrameworkCPlaneService::send_ul_cplane(const nv::phy_mac_msg_desc* const ul_
     if (!pkt_count) {
         const auto ec = pkt_count.error();
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                   "[UL_CP_SEND] cell_id={} EARLY_EXIT prepare_ul failed: value={} message={}",
-                   cell_id, ec.value(), ec.message());
+                   "[UL_CP_SEND] cell_id={} EARLY_EXIT prepare_ul failed: value={}",
+                   cell_id, ec.value());
         return -1;
     }
     if (pkt_count->num_packets == 0) {
         NVLOGW_FMT(TAG, "[UL_CP_SEND] cell_id={} EARLY_EXIT prepare_ul returned no packets", cell_id);
+        publish_ul_order_prbs(*impl_->cplane_gen, tx_id, *ul_tti_msg, *cell, cell_id, *slot_map_ul, sm_pos);
         return 0;
     }
 
@@ -1582,7 +2363,7 @@ int FrameworkCPlaneService::send_ul_cplane(const nv::phy_mac_msg_desc* const ul_
     std::size_t chain_mbufs_used = 0;
     if (pkt_count->num_chain_mbufs > 0 &&
         alloc_cplane_chain_mbufs(sender,
-                                 std::span<ran::oran::MBuf>{send_bufs.mbuf_wrappers.data(),
+                                 std::span<aerial::oran::MBuf>{send_bufs.mbuf_wrappers.data(),
                                                             send_bufs.mbuf_wrappers.size()},
                                  send_bufs.chain_mbufs,
                                  pkt_count->num_chain_mbufs,
@@ -1595,7 +2376,7 @@ int FrameworkCPlaneService::send_ul_cplane(const nv::phy_mac_msg_desc* const ul_
     }
 
     auto prepared = impl_->cplane_gen->generate_ul_packets(
-        tx_id, std::span<ran::oran::MBuf>{send_bufs.mbuf_wrappers.data(),
+        tx_id, std::span<aerial::oran::MBuf>{send_bufs.mbuf_wrappers.data(),
                                           send_bufs.mbuf_wrappers.size()});
     if (!prepared) {
         free_cplane_send_buffers_on_error(sender, send_bufs);
@@ -1614,6 +2395,9 @@ int FrameworkCPlaneService::send_ul_cplane(const nv::phy_mac_msg_desc* const ul_
     // send() transferred chain-mbuf ownership to TX; drop our tracking handles.
     send_bufs.chain_mbufs.clear();
     const int send_ret = send_ec ? -send_ec.value() : 0;
+    if (send_ret == 0) {
+        publish_ul_order_prbs(*impl_->cplane_gen, tx_id, *ul_tti_msg, *cell, cell_id, *slot_map_ul, sm_pos);
+    }
 
     if (sm_pos >= 0) {
         slot_map_ul->timings.end_t_ul_cplane[sm_pos] = Time::nowNs();
@@ -1634,7 +2418,7 @@ int FrameworkCPlaneService::convert_dl_cplane_to_uplane(
     if (!impl_->cplane_gen) {
         return -1;
     }
-    const auto tx_id = ran::oran::CPlaneTransactionId{transaction_id};
+    const auto tx_id = aerial::oran::CPlaneTransactionId{transaction_id};
     // convert_dl_cplane_to_uplane returns tl::expected; a missing value is the
     // error case (operator bool / has_value() is true on success).
     auto result = impl_->cplane_gen->convert_dl_cplane_to_uplane(tx_id, conv_params, partial_info);

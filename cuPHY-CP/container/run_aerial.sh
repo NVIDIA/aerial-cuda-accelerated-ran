@@ -48,6 +48,9 @@ OPTIONS:
     -p, --modify-prompt  Modify bash prompt inside container to show host SDK path
                          Adds "[host: /path/to/sdk]" prefix to PS1
 
+    --container-name-padding SUFFIX
+                         Append _SUFFIX to c_aerial_\$USER (e.g. cuphy or cumac)
+
     -h, --help           Display this help message and exit
 
 COMMAND:
@@ -87,6 +90,7 @@ EOF
 DETACHED_FLAG=""
 MODIFY_PROMPT_FLAG=""
 REMAINING_ARGS=()
+CONTAINER_NAME="c_aerial_$USER"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -102,6 +106,18 @@ while [[ $# -gt 0 ]]; do
             MODIFY_PROMPT_FLAG="1"
             echo "Prompt modification enabled"
             shift
+            ;;
+        --container-name-padding)
+            if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+                echo "Missing value for $1" >&2
+                exit 2
+            fi
+            if [[ ! "$2" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+                echo "Invalid container name suffix: $2" >&2
+                exit 2
+            fi
+            CONTAINER_NAME="c_aerial_${USER}_$2"
+            shift 2
             ;;
         *)
             REMAINING_ARGS+=("$1")
@@ -148,24 +164,24 @@ if [[ $server_id == "NVIDIA-P4242" ]]; then
     echo "Skipping gdrdrv check for DGX Spark"
 fi
 if has_docker_gpu; then
-  GPU_FLAG="--gpus all"
+  # NVIDIA_MIG_CONFIG_DEVICES lets nvidia-smi in the container create and remove MIG
+  # instances (Phase 4 MIG tests). Without it, some container toolkit setups refuse
+  # compute-instance creation with "Insufficient Permissions". Ignored without MIG.
+  GPU_FLAG="--gpus all -e NVIDIA_MIG_CONFIG_DEVICES=all"
   if [ "${AERIAL_CHECK_GDRDRV:-1}" -eq 1 ] && ! modinfo gdrdrv > /dev/null 2>&1; then
       echo ""
       echo "Please download and install from https://developer.nvidia.com/gdrcopy.  Or set AERIAL_CHECK_GDRDRV=0 and re-run"
       exit 1
-  else
+  fi
+  # Only map gdrdrv when the host device exists. With AERIAL_CHECK_GDRDRV=0
+  # on hosts without gdrcopy, keep GPU access and omit the device flag.
+  if [ -e /dev/gdrdrv ]; then
       GDRDRV_DEVICE_FLAG="--device=/dev/gdrdrv:/dev/gdrdrv"
   fi
 else
   echo This system has no GPU, running without --gpus all parameter
   echo Creating soft link for libcuda.so.1 for RU Emulator dependency
   CMDS="sudo ln -s /usr/local/cuda/compat/libcuda.so.1 /usr/lib/\$(arch)-linux-gnu/libcuda.so.1 && $CMDS"
-fi
-
-if [[ "$(arch)" == "aarch64" ]]; then
-    if [[ "$(lscpu | grep -s Cortex- )" == *"A78"* ]]; then
-        AERIAL_VERSION_TAG=${AERIAL_VERSION_TAG}-bf3
-    fi
 fi
 
 if [ -n "$MODIFY_PROMPT_FLAG" ]; then
@@ -189,16 +205,19 @@ else
     fi
 fi
 
-docker pull --platform=$AERIAL_PLATFORM $AERIAL_REPO$AERIAL_IMAGE_NAME:$AERIAL_VERSION_TAG
-if [[ "$?" != "0" ]]; then
-    echo "WARNING - The docker pull for $AERIAL_REPO$AERIAL_IMAGE_NAME:$AERIAL_VERSION_TAG with platform $AERIAL_PLATFORM FAILED"
-    echo "You may have an image locally that could be used. This may be stale."
-    read -p "Do you want to continue? y/n " ret
-    if [[ "$ret" == "y" ]]; then
-        echo "Continuing..."
-    else
-        echo "Exiting."
-        exit 1
+# An empty AERIAL_REPO names a locally built image, which is not pulled.
+if [[ -n "$AERIAL_REPO" ]]; then
+    docker pull --platform=$AERIAL_PLATFORM $AERIAL_REPO$AERIAL_IMAGE_NAME:$AERIAL_VERSION_TAG
+    if [[ "$?" != "0" ]]; then
+        echo "WARNING - The docker pull for $AERIAL_REPO$AERIAL_IMAGE_NAME:$AERIAL_VERSION_TAG with platform $AERIAL_PLATFORM FAILED"
+        echo "You may have an image locally that could be used. This may be stale."
+        read -p "Do you want to continue? y/n " ret
+        if [[ "$ret" == "y" ]]; then
+            echo "Continuing..."
+        else
+            echo "Exiting."
+            exit 1
+        fi
     fi
 fi
 docker run --platform=$AERIAL_PLATFORM \
@@ -206,9 +225,9 @@ docker run --platform=$AERIAL_PLATFORM \
     $DETACHED_FLAG $INTERACTIVE_FLAG --rm \
     $AERIAL_EXTRA_FLAGS \
     $GPU_FLAG \
-    --name c_aerial_$USER \
-    --hostname c_aerial_$USER \
-    --add-host c_aerial_$USER:127.0.0.1 \
+    --name $CONTAINER_NAME \
+    --hostname $CONTAINER_NAME \
+    --add-host $CONTAINER_NAME:127.0.0.1 \
     --network host --shm-size=4096m \
     $GDRDRV_DEVICE_FLAG \
     -u $USER_ID:$GROUP_ID \
@@ -229,8 +248,8 @@ RETVAL=$?
 
 if [ -n "$DETACHED_FLAG" ]; then
     echo ""
-    echo "Container started in detached mode: c_aerial_$USER"
-    echo "To exec shell:  docker exec -it c_aerial_$USER /bin/bash or use attach_aerial.sh"
-    echo "To stop:        docker stop c_aerial_$USER"
+    echo "Container started in detached mode: $CONTAINER_NAME"
+    echo "To exec shell:  docker exec -it $CONTAINER_NAME /bin/bash"
+    echo "To stop:        docker stop $CONTAINER_NAME"
 fi
 exit $RETVAL

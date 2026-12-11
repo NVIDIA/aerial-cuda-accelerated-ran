@@ -41,7 +41,7 @@ The driver walks `sc->cells`, builds per-cell channel aggregates (`Phy*Aggr`) an
 
 - `cuphydriver/include/cuphydriver_api.hpp` - PHY driver public API
 - `cuphydriver/include/context.hpp` - driver context / state management
-- `scfl2adapter/lib/scf_5g_fapi/scf_5g_fapi.cpp` - SCF FAPI adapter entry point
+- `scfl2adapter/lib/scf_5g_fapi/scf_5g_fapi_phy.cpp` - SCF FAPI PHY-side message dispatch (`phy::on_msg`); `scf_5g_fapi.cpp` is only the factory/registration file.
 - `gt_common_libs/slot_command/include/slot_command/slot_command.hpp` - slot
   command model
 - `cuphycontroller/include` - controller wiring
@@ -64,29 +64,52 @@ The driver walks `sc->cells`, builds per-cell channel aggregates (`Phy*Aggr`) an
 - Opaque-handle pattern: adapters hold `void*` (e.g. `PHYDriverProxy`), not the
   concrete `PhyDriverCtx*`. Adding `l1_*` functions to the C-style API is the
   correct extension point.
-- Interface classes (`IMPlaneConfigProvider`, `IBeamformingProvider`, etc.)
-  follow C++ Core Guidelines C.67: suppress public copy/move, `protected`
-  default constructor.
 
 ## Testing
 
-Run inside the Aerial container (launch with `cuPHY-CP/container/run_aerial.sh`). cuPHY-CP
+Run inside the Aerial container (launch with `cuPHY-CP/container/run_aerial.sh`; for a
+persistent detached container and attach workflow, see root `AGENTS.md` ->
+Container -> Detached mode). cuPHY-CP
 unit/integration tests carry the CTest label `cuphy-cp`. Configure a test
 preset, build, then run the lane:
 
 ```bash
 cmake --preset cicd-test-x86
-cmake --build build-cicd-test-x86 -- -j32
+cmake --build build-cicd-test-x86
 ctest --preset cicd-test-x86        # runs the `cuphy-cp`-labelled tests
 ```
 
 Sanitizer lanes (CPU-side: ASan/TSan) reuse the same label (`ctest --preset asan-x86-debug` /
 `tsan-x86-debug`). FAPI-macro coverage varies by preset: the plain
-`cicd-test-x86` / `-arm` presets build the SCF FAPI 10.04 macros OFF, but the
-perf preset (`cicd-test-arm-perf`) sets `SCF_FAPI_10_04=ON`. The perf preset is
-ARM-only - there is no x86 perf preset - so whether `#ifdef`-gated FAPI tests
-are exercised depends on the lane, and locally-green can differ from a given CI
-preset - see `scfl2adapter/lib/scf_5g_fapi/AGENTS.md` for the gating.
+`cicd-test-x86` / `-arm` presets build the SCF FAPI 10.04 macros OFF
+(`SCF_FAPI_10_04` defaults OFF in the root `CMakeLists.txt`), and the only
+*test* preset that turns them ON is `cicd-test-arm-perf` - which is ARM-only.
+On x86 the 10.04 tests are still exercised via the direct `phase4-perf-x86_64`
+preset (or any preset plus `-DSCF_FAPI_10_04=ON`): `ENABLE_TESTS` defaults ON,
+so `test_scfl2adapter` builds and registers with CTest there. Net effect:
+whether `#ifdef`-gated FAPI tests actually run depends on the lane, and
+locally-green can differ from a given CI preset - see
+`scfl2adapter/lib/scf_5g_fapi/AGENTS.md` for the gating.
+
+The C-Plane test bench has a dedicated ARM lane: build preset
+`cplane-test-bench-arm-perf` (configure preset `cicd-test-arm-perf`, target
+`cplane_test_bench`), then `ctest --preset cplane-test-bench-arm-perf` (name
+filter `^cplane_tb_`; `-4t4r` / `-mmimo` variants run one phase), or the
+one-shot workflow preset of the same name. Its `cplane_tb_*` tests are
+labelled `requires-tvs;cuphy-cp` and register in every `cicd-test-*` build
+tree (the gate is `ENABLE_TESTS` + `AERIAL_METRICS`, ON in all three;
+`ACAR_BUILD_ORAN_TESTS` is ARM-only but gates only `oran/`'s own unit
+tests, not this bench). Among the test presets, only `asan-arm-debug` /
+`tsan-arm-debug` exclude `requires-tvs`; `cicd-test-x86`, `cicd-test-arm`
+and `cicd-test-arm-perf` all pick the bench up via `cuphy-cp` - 2 h timeout
+each, test vectors required. The
+`cuphy_cp_ctest` CI job runs `cicd-test-arm-perf`, so the bench runs on
+merge trains. Pass `-LE requires-tvs` for a quick local run; that also skips
+`testmac_core.copy_tv` and `testmac_core.unit_tests` (label `cuphy-cp;requires-tvs`),
+so use `-R testmac_core` as the quick GPU check only with the full generated test
+vector set (`copy_testmac_ctest_tv.sh` copies launch patterns `60` and `66c` from
+`TESTVECTOR_DIR` or its default location). See
+`tests/cplane_test_bench/AGENTS.md`.
 
 ## Subdirectory guides
 
@@ -96,3 +119,48 @@ preset - see `scfl2adapter/lib/scf_5g_fapi/AGENTS.md` for the gating.
 - `data_lake/AGENTS.md`: telemetry capture + E3/dApp streaming; `e3::StreamType`
   and `SharedMemoryHeader` are a wire/ABI contract with an out-of-tree consumer
   and no in-tree test.
+- `e3agent-standalone/AGENTS.md`: standalone harness that runs the production
+  E3 agent (staged from `data_lake/` via the `AERIAL_DATA_LAKE_DIR` override
+  and a shadowing `data_lake.hpp` stub) without the RAN; synth vs replay data
+  sources, the Docker/compose run flow, and the `E3RT` replay trace format.
+- `gt_common_libs/README.md`: L2/MAC partner packaging guide for the nvIPC
+  library (`pack_nvipc.sh` source-tarball flow);
+  `gt_common_libs/nvIPC/AGENTS.md` documents the nvIPC shared-memory
+  transport contract (primary/secondary roles, memory pools, ring
+  semantics, message+data buffer split).
+- `aerial-fh-driver/AGENTS.md`: ORAN fronthaul driver (O-DU ↔ O-RU C/U-plane
+  data path); the `aerial-fh` shared library vs `fh_generator` app split,
+  the mandatory DOCA/DPDK dependencies, and why the `ut_rmax` target and the
+  unbuilt `aerial_fh_tests.cpp` are dormant (no live `cuphy-cp` coverage).
+- `ru-emulator/AGENTS.md`: O-RU emulator for end-to-end validation; the
+  normal/standalone/debug build variants, YAML configuration, and the
+  `cuphy-cp`-labeled `ru_emulator_test` lane.
+- `testMAC/AGENTS.md`: the `test_mac` L2 MAC emulator (SCF FAPI replay over
+  nvIPC, launch patterns, `test_mac` invocation, `scripts/run_mac.sh`
+  wrapper); test harness, not a production scheduler.
+- `cuphydriver/AGENTS.md`: the PHY driver that orchestrates all GPU/FH work;
+  the two caller paths into the `l1_*` API (`PHYDriverProxy` and the
+  controller app), where the per-slot task functions live, and the
+  `cuphydriver.unit_tests` lane.
+- `cuphycontroller/AGENTS.md`: the controller app hosting the
+  `cuphycontroller_scf` deployment artifact; `src/` compiled into three
+  targets, L2-adapter config selection via `l2adapter_filename`, and the
+  `test_cuphycontroller_config` tests that pin `ulpi_profiles.yaml`.
+- `tests/cplane_test_bench/AGENTS.md`: C-Plane test bench; the
+  fapi_source/testMAC + RU-emulator fixture stack, CSV pattern phases
+  registered as `cplane_tb_4t4r/mmimo/nrsim` (serialized by a resource lock,
+  labelled `requires-tvs`), and the `CPLANE_TB_SKIP_COPY` env knob.
+- `tests/dlc_test_bench/AGENTS.md`: DL C-plane send-path bench (sibling of
+  the C-Plane bench, with diverged forked helpers); not CTest-registered,
+  manual runs via `run_all_pattern_tests.sh`, whose cleanup `git restore`s
+  shared configs.
+- `oran/AGENTS.md`: ORAN C/U-plane message-generation library (`aerial::oran`);
+  FAPI->C-plane and C-plane->U-plane mapping, the bfw store, the PRIVATE DPDK
+  link pattern, and the `oran_fapi_tests` lane gated by
+  `ACAR_BUILD_ORAN_TESTS` (ARM presets only).
+- `cuphyoam/AGENTS.md`: OAM service library `cuphyoamlib`; the P9/SCF FAPI
+  gRPC contract in `proto/`, build-time proto codegen with system `protoc`,
+  and the `ENABLE_YANG_PARSER` libyang dependency.
+- `compression_decompression/AGENTS.md`: header-only `comp_decomp_lib` IQ
+  compression (block-FP, fixed-point, uLaw, QAM packing) consumed by
+  cuphydriver and the C-plane/order-kernel/DLC test benches.

@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -92,6 +92,10 @@ switch Chan.type
                 error('To simulate fading channel with sionna, SimCtrl.timeDomainSim must be set to 0.\n')
             elseif strcmp(Chan.model_source, 'custom')
                 rxSampSum = fadingChan(txSamp, Chan, SimCtrl, currentTime); % Chan.chanMatrix dim:
+                if gen_ChanMatrix_FD_oneSlot_flag
+                    Chan.chanMatrix_FD_oneSlot = genieChannel( ...
+                        Chan, SimCtrl, currentTime, carrier);
+                end
             else
                 error("Undefined!")
             end
@@ -140,10 +144,26 @@ switch Chan.type
                     rxSampSum = Chan.cdl(txSamp); % use MATLAB 5G toolbox
                 end
             elseif strcmp(Chan.model_source, 'custom')
-                rxSampSum = fadingChan(txSamp, Chan, SimCtrl, currentTime);
+                if isfield(Chan, 'CDL_updateRateType') && ...
+                        strcmp(Chan.CDL_updateRateType, 'perSymbol')
+                    rxSampSum = fadingChan( ...
+                        txSamp, Chan, SimCtrl, currentTime);
+                elseif isfield(Chan, 'CDL2_runtimeModel') && ...
+                        strcmp(Chan.CDL2_runtimeModel, 'continuous-rays')
+                    [rxSampSum, Chan] = fadingChanCDL2( ...
+                        txSamp, Chan, SimCtrl, currentTime);
+                else
+                    rxSampSum = fadingChan( ...
+                        txSamp, Chan, SimCtrl, currentTime);
+                end
+                if gen_ChanMatrix_FD_oneSlot_flag
+                    Chan.chanMatrix_FD_oneSlot = genieChannel( ...
+                        Chan, SimCtrl, currentTime, carrier);
+                end
             else
                 error("To simulate CDL fading channel in the time domain, you need to set Chan.model_source to 'MATLAB5Gtoolbox' or 'custom'! ")
             end
+            rxSampSum = rxSampSum * Chan.gain;
         else % in the freq domain
             if strcmp(Chan.model_source, 'MATLAB5Gtoolbox')
                 error('To simulate CDL fading channel with MATLAB 5G toolbox or custom models, SimCtrl.timeDomainSim must be set to 1.\n')

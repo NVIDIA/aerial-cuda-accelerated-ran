@@ -1,0 +1,1 @@
+--8<-- "THIRD_PARTY_NOTICES.md"

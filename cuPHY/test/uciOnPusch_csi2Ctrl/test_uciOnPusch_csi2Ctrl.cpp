@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -53,6 +53,31 @@ struct TestCsiConfig
     const char* description;
 };
 
+enum class DecodedCsiCase
+{
+    None,
+    IndexAtMapEnd,
+    IndexPastMap,
+    EmptyMap,
+    ZeroBufferCapacity,
+    StartAtBufferEnd,
+    StartPastBufferEnd,
+    WrappingMapStart,
+    EntryAtBufferEnd,
+    EntryPastBufferEnd,
+    ValidLastBufferEntry,
+    OversizedSpanSafeEntry,
+    InvalidFirstReport,
+    InvalidLastReport,
+    MapIndexAtEnd,
+    MapIndexPastEnd,
+    OversizedTotal,
+    WrappingTotal,
+    ValidPartialMap,
+    ValidLastEntry,
+    MaximumTotal
+};
+
 //=============================================================================
 // Test Data Generation Functions
 //=============================================================================
@@ -71,6 +96,7 @@ public:
 
         // Initialize cell static parameters
         memset(&cellStatPrms, 0, sizeof(cellStatPrms));
+        cellStatPrms.csi2MapBufferSize = 0;
         cellStatPrms.nCsirsPorts  = config.nCsirsPorts;
         cellStatPrms.N1           = config.N1;
         cellStatPrms.N2           = config.N2;
@@ -99,6 +125,7 @@ public:
         tbPrms.codeRate       = 0.5f;
         tbPrms.alpha          = 1.0f;
         tbPrms.qPrimeCsi1     = 50; // CSI-P1 rate matching
+        tbPrms.nBitsCsi1      = 256; // 32-byte CSI-P1 payload generated below
 
         // Special handling for high bit count tests to ensure large resource allocation
         if(config.forcedNumCsi2Bits >= 1013 || config.nBitsCsi2 >= 360)
@@ -191,6 +218,7 @@ private:
 
         cellStatPrms.pCsi2MapPrm    = &csi2MapPrm;
         cellStatPrms.pCsi2MapBuffer = csi2MapBuffer;
+        cellStatPrms.csi2MapBufferSize = 16;
     }
 
     static cuphyCalcCsi2SizePrm_t* createCsi2SizeParams(const TestCsiConfig& config)
@@ -228,7 +256,14 @@ protected:
         // Cleanup handled by unique_ptr
     }
 
-    bool runTestScenario(const TestCsiConfig& config)
+    /**
+     * Run and validate one CSI-P2 controller test scenario.
+     *
+     * @param[in] config Scenario configuration.
+     * @param[in] decodedCase Decoded CSI data case to exercise.
+     * @return true if scenario validation succeeds; false on validation failure or exception.
+     */
+    bool runTestScenario(const TestCsiConfig& config, DecodedCsiCase decodedCase = DecodedCsiCase::None)
     {
         try
         {
@@ -270,10 +305,13 @@ protected:
             cudaError_t        err;
             uint16_t*          pCsi2MapBufferGpu = nullptr;
             cuphyCsi2MapPrm_t* pCsi2MapPrmGpu    = nullptr;
+            cuphy::buffer<uint16_t, cuphy::device_alloc> csi2MapStorage;
             if(config.enableFapiv3)
             {
                 // Allocate GPU memory for CSI-P2 mapping
-                pCsi2MapBufferGpu = static_cast<uint16_t*>(pLinearAlloc->alloc(16 * sizeof(uint16_t)));
+                // A separate allocation lets memcheck detect a lookup past the map buffer.
+                csi2MapStorage = cuphy::buffer<uint16_t, cuphy::device_alloc>(16);
+                pCsi2MapBufferGpu = csi2MapStorage.addr();
                 pCsi2MapPrmGpu    = static_cast<cuphyCsi2MapPrm_t*>(pLinearAlloc->alloc(sizeof(cuphyCsi2MapPrm_t)));
 
                 // Create mapping data on CPU
@@ -282,7 +320,61 @@ protected:
                 {
                     csi2MapBufferCpu[i] = static_cast<uint16_t>(config.nBitsCsi2 + (i % 4));
                 }
-                cuphyCsi2MapPrm_t csi2MapPrmCpu = {0}; // Start index 0
+                cuphyCsi2MapPrm_t csi2MapPrmCpu = {16, 0};
+                if(decodedCase != DecodedCsiCase::None)
+                {
+                    // Caller metadata stays within supported counts and payload spans.
+                    // Only the decoded CSI1 bits select an unexpected map entry.
+                    csi2MapPrmCpu = {8, 4};
+                    auto& report = tbPrmsCpu.calcCsi2SizePrms[0];
+                    report.nPart1Prms = 1;
+                    report.prmSizes[0] = 6;
+                    report.prmOffsets[0] = 0;
+                    if(decodedCase == DecodedCsiCase::MapIndexAtEnd) report.csi2sizeMapIdx = 1;
+                    if(decodedCase == DecodedCsiCase::MapIndexPastEnd) report.csi2sizeMapIdx = 15;
+                    csi1Payload[0] = decodedCase == DecodedCsiCase::IndexAtMapEnd ? 0x04 :
+                                    decodedCase == DecodedCsiCase::ValidLastEntry ? 0x38 :
+                                    decodedCase == DecodedCsiCase::IndexPastMap ? 0x3f : 0x28;
+                    if(decodedCase == DecodedCsiCase::EmptyMap)
+                        csi2MapPrmCpu = {0, 16}; // No address in this map may be read.
+                    if(decodedCase == DecodedCsiCase::StartAtBufferEnd)
+                        csi2MapPrmCpu.csi2MapStartIdx = 16;
+                    if(decodedCase == DecodedCsiCase::StartPastBufferEnd)
+                        csi2MapPrmCpu.csi2MapStartIdx = 17;
+                    if(decodedCase == DecodedCsiCase::WrappingMapStart)
+                        csi2MapPrmCpu.csi2MapStartIdx = UINT32_MAX - 2U;
+                    if(decodedCase == DecodedCsiCase::EntryAtBufferEnd)
+                        csi2MapPrmCpu.csi2MapStartIdx = 11; // Decoded index 5 selects entry 16.
+                    if(decodedCase == DecodedCsiCase::EntryPastBufferEnd)
+                        csi2MapPrmCpu.csi2MapStartIdx = 12;
+                    if(decodedCase == DecodedCsiCase::ValidLastBufferEntry)
+                        csi2MapPrmCpu.csi2MapStartIdx = 10; // Decoded index 5 selects the last entry.
+                    if(decodedCase == DecodedCsiCase::OversizedSpanSafeEntry)
+                        csi2MapPrmCpu.csi2MapSize = UINT16_MAX;
+                    if(decodedCase == DecodedCsiCase::IndexAtMapEnd ||
+                       decodedCase == DecodedCsiCase::IndexPastMap)
+                        csi2MapPrmCpu.csi2MapStartIdx = 8; // Map ends at the allocation boundary.
+                    if(decodedCase == DecodedCsiCase::InvalidFirstReport ||
+                       decodedCase == DecodedCsiCase::InvalidLastReport)
+                    {
+                        tbPrmsCpu.nCsi2Reports = 2;
+                        tbPrmsCpu.calcCsi2SizePrms[1] = report;
+                        tbPrmsCpu.calcCsi2SizePrms[1].prmOffsets[0] = 8;
+                        // Six bits are read least-significant first: 0x28 -> 5, 0x04 -> 8.
+                        csi1Payload[0] = decodedCase == DecodedCsiCase::InvalidFirstReport ? 0x04 : 0x28;
+                        csi1Payload[1] = decodedCase == DecodedCsiCase::InvalidFirstReport ? 0x28 : 0x04;
+                    }
+                    if(decodedCase == DecodedCsiCase::OversizedTotal ||
+                       decodedCase == DecodedCsiCase::WrappingTotal ||
+                       decodedCase == DecodedCsiCase::MaximumTotal)
+                    {
+                        tbPrmsCpu.nCsi2Reports = 2;
+                        tbPrmsCpu.calcCsi2SizePrms[1] = report;
+                        for(auto& entry : csi2MapBufferCpu)
+                            entry = decodedCase == DecodedCsiCase::WrappingTotal ? 40000 :
+                                    decodedCase == DecodedCsiCase::MaximumTotal ? CUPHY_MAX_N_CSI2_WORDS * 16 : 1000;
+                    }
+                }
 
                 // Copy mapping data to GPU
                 err = cudaMemcpyAsync(pCsi2MapBufferGpu, csi2MapBufferCpu, 16 * sizeof(uint16_t), cudaMemcpyHostToDevice, cuStrmMain.handle());
@@ -296,6 +388,8 @@ protected:
                 // Update cell static parameters to point to GPU memory
                 cellStatPrms.pCsi2MapPrm    = pCsi2MapPrmGpu;
                 cellStatPrms.pCsi2MapBuffer = pCsi2MapBufferGpu;
+                cellStatPrms.csi2MapBufferSize = decodedCase == DecodedCsiCase::ZeroBufferCapacity ? 0U : 16U;
+                cellStatPrms.nCsi2Maps = 1;
             }
 
             // Copy data to GPU
@@ -414,7 +508,50 @@ protected:
             }
 
             // Validate results
-            bool validationResult = validateResults(config, pTbPrmsGpu, pNumCsi2Bits);
+            bool validationResult = false;
+            if(decodedCase != DecodedCsiCase::None)
+            {
+                PerTbParams result{};
+                uint16_t numBits = 99;
+                EXPECT_EQ(cudaMemcpy(&result, pTbPrmsGpu, sizeof(result), cudaMemcpyDeviceToHost), cudaSuccess);
+                EXPECT_EQ(cudaMemcpy(&numBits, pNumCsi2Bits, sizeof(numBits), cudaMemcpyDeviceToHost), cudaSuccess);
+                if(decodedCase == DecodedCsiCase::ValidPartialMap || decodedCase == DecodedCsiCase::ValidLastEntry ||
+                   decodedCase == DecodedCsiCase::ValidLastBufferEntry || decodedCase == DecodedCsiCase::OversizedSpanSafeEntry ||
+                   decodedCase == DecodedCsiCase::MaximumTotal)
+                {
+                    const uint16_t expected = decodedCase == DecodedCsiCase::MaximumTotal ?
+                        CUPHY_MAX_N_CSI2_WORDS * 32 :
+                        static_cast<uint16_t>(config.nBitsCsi2 +
+                            (decodedCase == DecodedCsiCase::ValidLastEntry || decodedCase == DecodedCsiCase::ValidLastBufferEntry ? 3 : 1));
+                    EXPECT_EQ(numBits, expected);
+                    EXPECT_EQ(result.nBitsCsi2, expected);
+                    EXPECT_GT(result.G_csi2, 0U);
+                }
+                else
+                {
+                    cuphyPolarUciSegPrm_t polarSeg{};
+                    cuphySimplexCwPrm_t simplex{};
+                    cuphyRmCwPrm_t rm{};
+                    cuphyPolarCwPrm_t polarCws[2]{};
+                    EXPECT_EQ(cudaMemcpy(&polarSeg, pCsi2PolSegPrmsGpu, sizeof(polarSeg), cudaMemcpyDeviceToHost), cudaSuccess);
+                    EXPECT_EQ(cudaMemcpy(&simplex, pCsi2SpxCwPrmsGpu, sizeof(simplex), cudaMemcpyDeviceToHost), cudaSuccess);
+                    EXPECT_EQ(cudaMemcpy(&rm, pCsi2RmCwPrmsGpu, sizeof(rm), cudaMemcpyDeviceToHost), cudaSuccess);
+                    EXPECT_EQ(cudaMemcpy(polarCws, pCsi2PolCwPrmsGpu, sizeof(polarCws), cudaMemcpyDeviceToHost), cudaSuccess);
+                    EXPECT_EQ(numBits, 0);
+                    EXPECT_EQ(result.nBitsCsi2, 0);
+                    EXPECT_EQ(result.G_csi2, 0U);
+                    EXPECT_EQ(result.G, 7000U);
+                    EXPECT_EQ(result.csi2Flag, 0);
+                    EXPECT_EQ(simplex.exitFlag, 1);
+                    EXPECT_EQ(rm.exitFlag, 1);
+                    EXPECT_EQ(polarSeg.exitFlag, 1);
+                    EXPECT_EQ(polarCws[0].exitFlag, 1);
+                    EXPECT_EQ(polarCws[1].exitFlag, 1);
+                }
+                validationResult = !HasFailure();
+            }
+            else
+                validationResult = validateResults(config, pTbPrmsGpu, pNumCsi2Bits);
 
             // Cleanup
             cuphyDestroyUciOnPuschCsi2Ctrl(csi2CtrlHndl);
@@ -512,6 +649,59 @@ private:
 //=============================================================================
 
 // Test: Original configuration (baseline)
+TEST_F(UciCsi2ControllerTest, RejectsUnexpectedDecodedCsiData)
+{
+    const TestCsiConfig config = {4, 4, 1, 1, 1, 100, 1, 0, 1, "Unexpected decoded CSI data"};
+    for(const auto scenario : {DecodedCsiCase::IndexAtMapEnd, DecodedCsiCase::IndexPastMap,
+                              DecodedCsiCase::EmptyMap, DecodedCsiCase::InvalidFirstReport,
+                              DecodedCsiCase::InvalidLastReport,
+                              DecodedCsiCase::OversizedTotal, DecodedCsiCase::WrappingTotal})
+    {
+        SCOPED_TRACE(static_cast<int>(scenario));
+        EXPECT_TRUE(runTestScenario(config, scenario));
+    }
+}
+
+TEST_F(UciCsi2ControllerTest, RejectsMapIdOutsideGpuCellConfiguration)
+{
+    const TestCsiConfig config{4, 2, 1, 1, 1, 32, 1, 0, 1, "Invalid CSI2 map ID"};
+    EXPECT_TRUE(runTestScenario(config, DecodedCsiCase::MapIndexAtEnd));
+    EXPECT_TRUE(runTestScenario(config, DecodedCsiCase::MapIndexPastEnd));
+}
+
+TEST_F(UciCsi2ControllerTest, RejectsZeroMapBufferCapacity)
+{
+    const TestCsiConfig config{4, 4, 1, 1, 1, 100, 1, 0, 1, "Zero CSI2 map capacity"};
+    EXPECT_TRUE(runTestScenario(config, DecodedCsiCase::ZeroBufferCapacity));
+}
+
+TEST_F(UciCsi2ControllerTest, RejectsSelectedEntriesOutsideMapBuffer)
+{
+    const TestCsiConfig config{4, 4, 1, 1, 1, 100, 1, 0, 1, "Unsafe CSI2 map offsets"};
+    for(const auto scenario : {DecodedCsiCase::StartAtBufferEnd, DecodedCsiCase::StartPastBufferEnd,
+                              DecodedCsiCase::WrappingMapStart, DecodedCsiCase::EntryAtBufferEnd,
+                              DecodedCsiCase::EntryPastBufferEnd})
+    {
+        SCOPED_TRACE(static_cast<int>(scenario));
+        EXPECT_TRUE(runTestScenario(config, scenario));
+    }
+}
+
+TEST_F(UciCsi2ControllerTest, PreservesInBoundsReadsFromOversizedMapSpans)
+{
+    const TestCsiConfig config{4, 4, 1, 1, 1, 100, 1, 0, 1, "Safe CSI2 map entries"};
+    EXPECT_TRUE(runTestScenario(config, DecodedCsiCase::ValidLastBufferEntry));
+    EXPECT_TRUE(runTestScenario(config, DecodedCsiCase::OversizedSpanSafeEntry));
+}
+
+TEST_F(UciCsi2ControllerTest, PreservesValidDecodedCsiData)
+{
+    const TestCsiConfig config = {4, 4, 1, 1, 1, 100, 1, 0, 1, "Valid decoded CSI data"};
+    EXPECT_TRUE(runTestScenario(config, DecodedCsiCase::ValidPartialMap));
+    EXPECT_TRUE(runTestScenario(config, DecodedCsiCase::ValidLastEntry));
+    EXPECT_TRUE(runTestScenario(config, DecodedCsiCase::MaximumTotal));
+}
+
 TEST_F(UciCsi2ControllerTest, OriginalConfiguration)
 {
     TestCsiConfig config = {4, 4, 1, 1, 1, 4, 0, 0, 0, "Legacy: 4 ports, rank 1, 4 bits (original)"};

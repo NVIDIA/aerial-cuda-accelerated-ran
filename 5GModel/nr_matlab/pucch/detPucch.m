@@ -1362,7 +1362,7 @@ function saveTV_pucch_cuphy(tvDirName, TVname, cellStatPrm, cuphyPucchDynPrms, X
     hdf5_write_nv_exp(h5File, 'pucchF234_refCsiPart2DetStatBuffer', uint8(pucchF234_refCsiPart2DetStatBuffer(:)));
     
     Xtf = reshape(fp16nv(real(Xtf), SimCtrl.fp16AlgoSel) + 1i*fp16nv(imag(Xtf), SimCtrl.fp16AlgoSel), [size(Xtf)]);
-    hdf5_write_nv(h5File, 'DataRx', complex(single(Xtf)));
+    hdf5_write_nv(h5File, 'DataRx', complex(single(Xtf)), 'fp16');
     % dump Tx X_tf
     
     if SimCtrl.enable_snapshot_gNB_UE_into_SimCtrl && SimCtrl.genTV.enable_logging_tx_Xtf

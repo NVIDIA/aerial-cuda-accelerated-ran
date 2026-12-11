@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -213,9 +213,12 @@ int main(int argc, char* argv[])
         //------------------------------------------------------------------
         // Pucch F2/3/4 UciSeg kernel descriptors
 
+        const uint16_t nF2MaxUcis = statPucchApiDataset.pucchStatPrms.nMaxF2Ucis;
+        const uint16_t nF3MaxUcis = statPucchApiDataset.pucchStatPrms.nMaxF3Ucis;
+
         // descriptors hold Kernel parameters in GPU
         size_t   dynDescrSizeBytes, dynDescrAlignBytes;
-        cuphyStatus_t statusGetWorkspaceSize = cuphyPucchF234UciSegGetDescrInfo(&dynDescrSizeBytes,
+        cuphyStatus_t statusGetWorkspaceSize = cuphyPucchF234UciSegGetDescrInfo(nF2MaxUcis, nF3MaxUcis, &dynDescrSizeBytes,
                                                                                 &dynDescrAlignBytes);
         if(CUPHY_STATUS_SUCCESS != statusGetWorkspaceSize) throw cuphy::cuphy_exception(statusGetWorkspaceSize);
 
@@ -226,7 +229,7 @@ int main(int argc, char* argv[])
         // Create Pucch F2/3/4 UciSeg kernel object
 
         cuphyPucchF234UciSegHndl_t pucchF234UciSegHndl;
-        cuphyStatus_t statusCreate = cuphyCreatePucchF234UciSeg(&pucchF234UciSegHndl);
+        cuphyStatus_t statusCreate = cuphyCreatePucchF234UciSeg(&pucchF234UciSegHndl, nF2MaxUcis, nF3MaxUcis);
 
         if(CUPHY_STATUS_SUCCESS != statusCreate) throw cuphy::cuphy_exception(statusCreate);
 

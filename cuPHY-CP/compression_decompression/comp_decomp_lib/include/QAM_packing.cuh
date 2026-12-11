@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,12 +20,33 @@
 #include <cstdint>
 #include <cuda_fp16.h>
 
-// Pack 4 REs (4 IQ pairs = 8 values) into 1, 2, 3 or 4 bytes, and write to global memory.
+// Pack 4 REs (4 IQ pairs = 8 values) into 1 through 5 bytes, and write to global memory.
 __host__ __host__ __device__ inline void packQamOutput_x4(uint8_t *output,   // Output address for the current thread
                                                           const int2 viq[4], // IQ values
-                                                          int compbits)      // Compressed bits per value BPSK=2, QPSK=1, QAM16=2, QAM64=3, QAM256=4
+                                                          int compbits)      // Compressed bits per value BPSK=2, QPSK=1, QAM16=2, QAM64=3, QAM256=4, QAM1024=5
 {
-    if (compbits == 4) // QAM256
+    if (compbits == 5) // QAM1024
+    {
+        // 5GModel txFhMsg packs I||Q per RE, first physical RE first (viq[3]
+        // after the compressor's 3-i reversal), MSB-first into bytes. 40 bits
+        // are not a native word, so store the bitfield most-significant byte
+        // first (same wire order as the QAM64 byte packer).
+        const uint64_t packed =
+            (static_cast<uint64_t>(viq[3].x & 0x1f) << 35) |
+            (static_cast<uint64_t>(viq[3].y & 0x1f) << 30) |
+            (static_cast<uint64_t>(viq[2].x & 0x1f) << 25) |
+            (static_cast<uint64_t>(viq[2].y & 0x1f) << 20) |
+            (static_cast<uint64_t>(viq[1].x & 0x1f) << 15) |
+            (static_cast<uint64_t>(viq[1].y & 0x1f) << 10) |
+            (static_cast<uint64_t>(viq[0].x & 0x1f) << 5) |
+            static_cast<uint64_t>(viq[0].y & 0x1f);
+        output[0] = static_cast<uint8_t>(packed >> 32);
+        output[1] = static_cast<uint8_t>(packed >> 24);
+        output[2] = static_cast<uint8_t>(packed >> 16);
+        output[3] = static_cast<uint8_t>(packed >> 8);
+        output[4] = static_cast<uint8_t>(packed);
+    }
+    else if (compbits == 4) // QAM256
     {
         uint32_t *out32 = reinterpret_cast<uint32_t *>(output);
         *out32 = ((viq[0].y & 0xf) << 24) | ((viq[0].x & 0xf) << 28) | // network order (big endian)
@@ -59,14 +80,31 @@ __host__ __host__ __device__ inline void packQamOutput_x4(uint8_t *output,   // 
     }
 }
 
-// Unpack 4 REs (4 IQ pairs = 8 values) from 1, 2, 3 or 4 bytes in global memory.
+// Unpack 4 REs (4 IQ pairs = 8 values) from 1 through 5 bytes in global memory.
 __host__ __host__ __device__ inline void unpackQamInput_x4(const uint8_t *input, // Input address for the current thread
                                                            int2 viq[4],          // IQ values
-                                                           int compbits)         // Compressed bits per value BPSK=2, QPSK=1, QAM16=2, QAM64=3, QAM256=4
+                                                           int compbits)         // Compressed bits per value BPSK=2, QPSK=1, QAM16=2, QAM64=3, QAM256=4, QAM1024=5
 {
     // While rebuilding the viq values, no need to mask out the higher bits
     // they will disappear in the next step with the left shift.
-    if (compbits == 4) // QAM256
+    if (compbits == 5) // QAM1024
+    {
+        const uint64_t packed =
+            (static_cast<uint64_t>(input[0]) << 32) |
+            (static_cast<uint64_t>(input[1]) << 24) |
+            (static_cast<uint64_t>(input[2]) << 16) |
+            (static_cast<uint64_t>(input[3]) << 8) |
+            static_cast<uint64_t>(input[4]);
+        viq[3].x = (packed >> 35) & 0x1f;
+        viq[3].y = (packed >> 30) & 0x1f;
+        viq[2].x = (packed >> 25) & 0x1f;
+        viq[2].y = (packed >> 20) & 0x1f;
+        viq[1].x = (packed >> 15) & 0x1f;
+        viq[1].y = (packed >> 10) & 0x1f;
+        viq[0].x = (packed >> 5) & 0x1f;
+        viq[0].y = packed & 0x1f;
+    }
+    else if (compbits == 4) // QAM256
     {
         uint32_t vin = *reinterpret_cast<const uint32_t *>(input);
         viq[0].y = (vin >> 24);

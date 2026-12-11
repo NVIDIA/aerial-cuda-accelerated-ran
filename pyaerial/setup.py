@@ -21,6 +21,7 @@ import setuptools
 
 EXT_SUFFIX = sysconfig.get_config_var("EXT_SUFFIX")
 PYCUPHY_DIR = Path(__file__).parent / "src" / "aerial" / "pycuphy"
+LIMITED_API = "cp312" if (PYCUPHY_DIR / "_pycuphy.abi3.so").is_file() else None
 
 if not EXT_SUFFIX:
     raise RuntimeError("EXT_SUFFIX is unavailable; cannot package _pycuphy extension")
@@ -29,7 +30,8 @@ if not PYCUPHY_DIR.is_dir():
 
 
 def _pycuphy_native_artifacts() -> list[str]:
-    core = PYCUPHY_DIR / f"_pycuphy{EXT_SUFFIX}"
+    suffix = ".abi3.so" if LIMITED_API else EXT_SUFFIX
+    core = PYCUPHY_DIR / f"_pycuphy{suffix}"
     if not core.is_file():
         raise FileNotFoundError(f"Missing native extension: {core}")
     return [core.name]
@@ -42,6 +44,10 @@ class BinaryDistribution(setuptools.Distribution):
         return True
 
 
+setup_options: dict[str, object] = {}
+if LIMITED_API:
+    setup_options["options"] = {"bdist_wheel": {"py_limited_api": LIMITED_API}}
+
 setuptools.setup(
     distclass=BinaryDistribution,
     package_data={
@@ -49,4 +55,5 @@ setuptools.setup(
         "aerial.pycuphy": _pycuphy_native_artifacts(),
     },
     zip_safe=False,
+    **setup_options,
 )

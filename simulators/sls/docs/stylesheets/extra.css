@@ -1,0 +1,280 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+:root > * {
+  --md-primary-fg-color: #41525d;
+  --md-primary-fg-color--light: #526671;
+  --md-primary-fg-color--dark: #31404a;
+  --md-primary-bg-color: #ffffff;
+  --md-primary-bg-color--light: rgb(255 255 255 / 70%);
+  --md-accent-fg-color: #4e7b00;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-accent-fg-color: #9bd33c;
+  --md-typeset-a-color: #9bd33c;
+}
+
+.sls-diagram-dark,
+[data-md-color-scheme="slate"] .sls-diagram-light {
+  display: none;
+}
+
+[data-md-color-scheme="slate"] .sls-diagram-dark {
+  display: block;
+}
+
+.glossary-jump {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 1rem 0 1.5rem;
+}
+
+.glossary-jump a {
+  align-items: center;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 999px;
+  display: inline-flex;
+  font-weight: 700;
+  height: 1.75rem;
+  justify-content: center;
+  min-width: 1.75rem;
+  padding: 0 0.45rem;
+}
+
+.glossary-jump a:focus,
+.glossary-jump a:hover {
+  background: var(--md-accent-fg-color--transparent);
+}
+
+.md-typeset h3 {
+  scroll-margin-top: 4.8rem;
+}
+
+.md-typeset .phy-mcs-table .md-typeset__table {
+  display: block;
+  width: 100%;
+}
+
+.md-typeset .phy-mcs-table table:not([class]) {
+  display: table;
+  width: 100%;
+}
+
+.md-typeset .phy-mcs-table table:not([class]) th,
+.md-typeset .phy-mcs-table table:not([class]) td {
+  min-width: 0;
+  padding-left: 0.6em;
+  padding-right: 0.6em;
+  white-space: nowrap;
+}
+
+.md-typeset .phy-config-table .md-typeset__table,
+.md-typeset .phy-resource-table .md-typeset__table {
+  display: block;
+  width: 100%;
+}
+
+.md-typeset .phy-config-table table:not([class]),
+.md-typeset .phy-resource-table table:not([class]) {
+  display: table;
+  width: 100%;
+}
+
+.md-typeset .phy-config-table table:not([class]) th:first-child,
+.md-typeset .phy-config-table table:not([class]) td:first-child {
+  width: 36%;
+  white-space: nowrap;
+}
+
+.md-typeset .phy-config-table table:not([class]) th:nth-child(2),
+.md-typeset .phy-config-table table:not([class]) td:nth-child(2) {
+  width: 10%;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.md-typeset .phy-resource-table table:not([class]) th:first-child,
+.md-typeset .phy-resource-table table:not([class]) td:first-child {
+  width: 20%;
+  white-space: nowrap;
+}
+
+.md-typeset .diagram-zoom {
+  background: none;
+  border: 0;
+  color: inherit;
+  display: block;
+  font: inherit;
+  padding: 0;
+  position: relative;
+  text-align: inherit;
+  width: 100%;
+}
+
+.md-typeset img[src$=".svg"] {
+  cursor: zoom-in;
+  display: block;
+  height: auto;
+  max-width: 100%;
+  min-width: 0;
+  width: 100%;
+}
+
+.md-typeset .diagram-zoom__icon {
+  align-items: center;
+  background: var(--md-default-bg-color);
+  border: 0.075rem solid var(--md-default-fg-color--lightest);
+  border-radius: 0.35rem;
+  color: var(--md-default-fg-color);
+  display: flex;
+  height: 1.7rem;
+  justify-content: center;
+  pointer-events: none;
+  position: absolute;
+  right: 0.6rem;
+  top: 0.6rem;
+  width: 1.7rem;
+}
+
+.md-typeset .diagram-zoom__glyph {
+  fill: currentcolor;
+  height: 1.25rem;
+  transform: translateX(0.06rem);
+  width: 1.25rem;
+}
+
+.md-typeset .diagram-zoom:focus-visible .diagram-zoom__icon,
+.md-typeset .diagram-zoom:hover .diagram-zoom__icon {
+  border-color: var(--md-accent-fg-color);
+  color: var(--md-accent-fg-color);
+}
+
+.diagram-lightbox {
+  background: var(--md-default-bg-color);
+  border: 0.075rem solid var(--md-default-fg-color--lightest);
+  border-radius: 0.5rem;
+  box-shadow: var(--md-shadow-z3);
+  box-sizing: border-box;
+  color: var(--md-default-fg-color);
+  max-height: 94vh;
+  max-width: 94vw;
+  overflow: auto;
+  padding: 1.25rem;
+  width: min(94vw, 90rem);
+}
+
+.diagram-lightbox::backdrop {
+  background: rgb(0 0 0 / 55%);
+}
+
+.diagram-lightbox__image {
+  display: block;
+  height: auto;
+  margin: auto;
+  max-height: calc(94vh - 2.5rem);
+  max-width: 100%;
+  object-fit: contain;
+  width: 100%;
+}
+
+.diagram-lightbox__close {
+  align-items: center;
+  background: var(--md-default-bg-color);
+  border: 0.075rem solid var(--md-default-fg-color--lightest);
+  border-radius: 50%;
+  color: var(--md-default-fg-color);
+  display: flex;
+  font-size: 1.2rem;
+  height: 1.8rem;
+  justify-content: center;
+  line-height: 1;
+  position: absolute;
+  right: 0.45rem;
+  top: 0.45rem;
+  width: 1.8rem;
+}
+
+.performance-slot-charts {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin: 1rem 0;
+}
+
+.performance-slot-charts > * {
+  min-width: 0;
+}
+
+.md-typeset .placement-workloads .md-typeset__table {
+  display: block;
+  width: 100%;
+}
+
+.md-typeset .placement-workloads table:not([class]) {
+  display: table;
+  table-layout: fixed;
+  width: 100%;
+}
+
+.md-typeset .placement-workloads table:not([class]) th,
+.md-typeset .placement-workloads table:not([class]) td {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: 0.6em 0.45em;
+}
+
+.md-typeset .placement-workloads table:not([class]) th:first-child,
+.md-typeset .placement-workloads table:not([class]) td:first-child {
+  width: 25%;
+}
+
+.md-typeset .doc-class > .doc-contents > .doc-children {
+  border-inline-start: 0.075rem solid var(--md-default-fg-color--lightest);
+  margin-block-start: 0.8rem;
+  margin-inline-start: 0.35rem;
+  padding-inline-start: 1rem;
+}
+
+.md-typeset .doc-class > .doc-contents > .doc-children > .doc-function {
+  border-inline-start: 0.05rem solid var(--md-default-fg-color--lightest);
+  margin-block: 1rem;
+  margin-inline-start: 0.3rem;
+  padding-inline-start: 0.8rem;
+}
+
+@media screen and (max-width: 44.984375em) {
+  .performance-slot-charts {
+    grid-template-columns: 1fr;
+  }
+
+  .md-typeset .doc-class > .doc-contents > .doc-children {
+    margin-inline-start: 0.15rem;
+    padding-inline-start: 0.6rem;
+  }
+
+  .md-typeset .doc-class > .doc-contents > .doc-children > .doc-function {
+    margin-inline-start: 0.1rem;
+    padding-inline-start: 0.45rem;
+  }
+}

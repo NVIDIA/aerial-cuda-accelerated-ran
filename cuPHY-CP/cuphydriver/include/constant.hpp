@@ -47,12 +47,7 @@ static constexpr uint32_t PRACH_MAX_OCCASIONS = slot_command_api::MAX_PRACH_OCCA
 static constexpr uint32_t PRACH_MAX_NUM_PREAMBLES = 64;             ///< Maximum number of PRACH preambles
 static constexpr uint32_t PHY_DLBFW_AGGR_X_CTX = 10;                ///< DL beamforming weight aggregation objects per context
 static constexpr uint32_t PHY_PDSCH_AGGR_X_CTX = 5;                ///< PDSCH aggregation objects per context
-static constexpr uint32_t PHY_PDCCH_DL_AGGR_X_CTX = 10;             ///< DL PDCCH aggregation objects per context
-#ifdef ENABLE_FAPI_STORE_REPLAY
-static constexpr uint32_t PHY_PDCCH_UL_AGGR_X_CTX = 10;             ///< UL PDCCH aggregation objects per context
-#else
-static constexpr uint32_t PHY_PDCCH_UL_AGGR_X_CTX = 0;              ///< UL PDCCH aggregation objects per context (unused)
-#endif
+static constexpr uint32_t PHY_PDCCH_DL_AGGR_X_CTX = 10;             ///< PDCCH aggregation objects per context
 static constexpr uint32_t PHY_PBCH_AGGR_X_CTX = 10;                 ///< PBCH aggregation objects per context
 static constexpr uint32_t PHY_CSIRS_AGGR_X_CTX = 10;                ///< CSI-RS aggregation objects per context
 
@@ -73,6 +68,7 @@ static constexpr uint32_t DL_OUTPUT_BUFFER_BUSY_NS = 500000 * 4;    ///< DL buff
                                                                     ///< Defines how long a DL output buffer remains busy after it was last used,
                                                                     ///< Specifically, for GPU initiated communications. 
 static constexpr uint32_t DL_HELPER_MEMSET_BUFFERS_PER_CTX = 4;     ///< Number of helper memset buffers per context (must be power of 2)
+static constexpr uint32_t DL_COMPRESSION_GRAPHS_PER_CTX = 4;        ///< Number of DL compression CUDA graphs per context (must be power of 2)
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 //// Antenna and Resource Configuration
@@ -119,6 +115,13 @@ static constexpr uint32_t GENERIC_WAIT_THRESHOLD_NS = 4000000;      ///< Generic
 static constexpr uint32_t ORDER_KERNEL_ENABLE_THRESHOLD = GENERIC_WAIT_THRESHOLD_NS; ///< Order kernel enable threshold: 4ms
                                                                                      ///< timeout threshold for task synchronization waits throughout the uplink and downlink processing pipelines.
 static constexpr uint32_t ORDER_ENTITY_NUM = 8;                     ///< Number of order kernel entities
+/// Size of the ULPI-A order-kernel stream pool. Only index 0 is used: every ULPI-A order kernel
+/// launches on one stream, as the ping-pong kernel does on stream_order_pd, because the
+/// kernel-to-kernel cursor handoff is correct only when kernel N finishes before N+1 starts
+/// (see OrderEntity::runOrderUlpia). An empty slot is kept from holding that stream by the
+/// short ULPI-A order timeouts, not by extra streams. The pool is kept for phase 1b, which may
+/// need concurrent kernels once the cursors are made per-slot.
+inline constexpr uint32_t ULPIA_ORDER_STREAM_NUM = 4;               ///< ULPI-A order kernel stream pool size
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////
 //// Uplink Task Timing Offsets - All offsets relative to T0 (slot boundary)
@@ -130,13 +133,12 @@ static constexpr uint32_t UL_TASK1_SRS_ORDER_LAUNCH_OFFSET_FROM_T0_NS=2500000;  
 static constexpr uint32_t UL_TASK1_PUCCH_LAUNCH_OFFSET_FROM_T0_NS=500000;           ///< PUCCH processing launch: T0 - 500us
 
 static constexpr uint32_t UL_TASK1_PUSCH_LAUNCH_OFFSET_FROM_T0_NS=400000;           ///< PUSCH processing launch: T0 - 400us
-static constexpr uint32_t UL_TASK3_EARLY_UCI_IND_TASK_LAUNCH_OFFSET_FROM_T0_NS=1500000; ///< Early UCI indication task: T0 + 1500us
+static constexpr uint32_t UL_TASK3_EARLY_UCI_IND_OFFSET_FROM_T0_NS=1500000; ///< Early UCI indication task: T0 + 1500us
 
 static constexpr uint32_t UL_TASK2_OFFSET_FROM_T0_NS=200000;                        ///< UL Task 2 (CPU init comms): T0 - 200us
 
-///< AGGR 3 Offset from T0 - Note that if running with only 2 UL cores+EH we cannot schedule this farther than 500us from early UCI aggr 3 task
-///<                        Otherwise UL cores are locked in with *4 and *5 slots, and each waits 8ms for early UCI aggr 3 task
-static constexpr uint32_t UL_TASK3_AGGR3_OFFSET_FROM_T0_NS=UL_TASK3_EARLY_UCI_IND_TASK_LAUNCH_OFFSET_FROM_T0_NS-490000; ///<(T0+UL_TASK3_EARLY_UCI_IND_TASK_LAUNCH_OFFSET_FROM_T0_NS)
+///< AGGR 3 offset from T0. This time is no longer tied to a separate early-UCI task. The early-UCI steps inside AGGR3 still use UL_TASK3_EARLY_UCI_IND_OFFSET_FROM_T0_NS.
+static constexpr uint32_t UL_TASK3_AGGR3_OFFSET_FROM_T0_NS=UL_TASK3_EARLY_UCI_IND_OFFSET_FROM_T0_NS-490000; ///<(T0+UL_TASK3_EARLY_UCI_IND_OFFSET_FROM_T0_NS)
 
 static constexpr uint32_t SRS_COMPLETION_TH_FROM_T0_NS=5500000;                     ///< SRS completion deadline: T0 + 5.5ms (11 slots)
 static constexpr uint32_t UL_TASK3_AGGR3_MAX_BACKOFF_FROM_SRS_COMPLETION_TH_NS=4000000; ///< SRS task 3 (AGGR3) max backoff from SRS completion deadline: 4ms
@@ -234,4 +236,30 @@ enum ul_status {
     UL_START,                                                        ///< Start state: Order kernel launched
     UL_ORDERED,                                                      ///< Ordered state: Packet ordering complete, RX queue unlocked
 };
+
+/**
+ * Fallback ULPI-A order-kernel GPU timeouts, used when ul_order_timeout_gpu_ulpia_ns /
+ * ul_order_timeout_first_pkt_gpu_ulpia_ns are absent from the controller YAML. They match the
+ * values the shipped controller configs set.
+ *
+ * No-packet (500 us, from launch): the kernel launches at T0 + 1000 us and Ta4_up closes at
+ * T0 + 1240 us, so an empty slot exits by T0 + 1500 us, when the next slot launches, instead
+ * of holding the single ULPI-A order stream. The legacy fallback (8 ms) would hold it for
+ * sixteen slots.
+ *
+ * First-packet (1 ms, from the first packet): on the first UL slot of each TDD burst the tail
+ * of the slot arrives more than 500 us after its first packet; 500 us stopped kernels at ~95%
+ * of their PRBs with every packet on time.
+ */
+inline constexpr uint32_t ULPIA_ORDER_KERNEL_WAIT_TIMEOUT_NS           = 500000;
+inline constexpr uint32_t ULPIA_ORDER_KERNEL_FIRST_PKT_TIMEOUT_NS      = 1000000;
+
+/**
+ * PDSCH TB H2D copy pacing slot selection: the pacing slot mask has one bit per
+ * slot % PDSCH_TB_H2D_PACE_SLOT_PERIOD, so bit k paces slots with slot % 10 == k
+ * and PDSCH_TB_H2D_PACE_SLOT_MASK_ALL (bits 0-9 set) paces every slot.
+ */
+inline constexpr std::uint32_t PDSCH_TB_H2D_PACE_SLOT_PERIOD   = 10;
+inline constexpr std::uint32_t PDSCH_TB_H2D_PACE_SLOT_MASK_ALL = (1U << PDSCH_TB_H2D_PACE_SLOT_PERIOD) - 1U;
+
 #endif

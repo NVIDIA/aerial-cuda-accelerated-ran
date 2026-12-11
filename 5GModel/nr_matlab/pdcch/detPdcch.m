@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -214,14 +214,13 @@ for idxPdu = 1:nPdu
         end
         x = mean(x_allAnt, 2);
 
-        % TBD: Need to replace 5GToolbox functions nrPDCCHDecode and nrDCIDecode
-        dcicw = nrPDCCHDecode(x(:),dmrsId,rntiBits);
+        dcicw = pdcchDecode(x(:),dmrsId,rntiBits);
         if testModel
             dcibits = (1-sign(dcicw))/2;
             mask = [];
         else
             L = 8;
-            [dcibits,mask] = nrDCIDecode(dcicw,Npayload,L,rntiCrc);
+            [dcibits,mask] = dciDecode(dcicw,Npayload,L,rntiCrc);
         end
         pdcch_payload{idxPdu}.DCI{idxDCI} = double(dcibits)';
         pdcch_payload{idxPdu}.err{idxDCI} = double(mask);

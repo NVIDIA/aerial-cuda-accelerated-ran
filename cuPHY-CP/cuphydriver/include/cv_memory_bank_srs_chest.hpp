@@ -21,6 +21,7 @@
 #include <unordered_map>
 #include <queue>
 #include <iostream>
+#include <atomic>
 #include <memory>
 #include <cstring>
 #include <typeinfo>
@@ -273,8 +274,8 @@ typedef struct _CVSrsChestBuff
 typedef struct _cellIdtoSrsBuffIndexMap
 {
     uint32_t                requestedBy;   ///< FAPI message type that requested this allocation (SCF_FAPI_CONFIG_REQUEST, CV_MEM_BANK_CONFIG_REQUEST, or SCF_FAPI_START_REQUEST)
-    uint32_t                mempoolSize;   ///< Number of buffers allocated to this cell
-    std::vector<uint32_t>   indexMap;      ///< Vector of buffer indices allocated from global pool
+    std::atomic<uint32_t>   mempoolSize{0}; ///< Number of buffers allocated to this cell; 0 = released. Atomic: cell stop writes it while UL workers read it
+    std::vector<uint32_t>   indexMap;      ///< Buffer indices from the global pool; sized to the pool max once, first mempoolSize entries valid
 }CellIdtoSrsBuffIndexMap;
 
 /**
@@ -341,9 +342,12 @@ class CvSrsChestMemoryBank
          * 
          * @param cell_id     Cell ID
          * @param buffer_idx  Buffer index
-         * @return slot_command_api::srsChestBuffState  Current buffer state
+         * @param[out] state  Current buffer state (SRS_CHEST_BUFF_NONE on error)
+         * @return int        0 on success, -ENOENT if the cell has no pool
+         *                    (e.g. released by cell stop while a slot is in flight),
+         *                    -1 if buffer_idx is outside the cell's pool
          */
-        slot_command_api::srsChestBuffState getSrsChestBufferState(uint32_t cell_id, uint16_t buffer_idx);
+        int getSrsChestBufferState(uint32_t cell_id, uint16_t buffer_idx, slot_command_api::srsChestBuffState& state);
         
         /**
          * @brief Update buffer usage counter

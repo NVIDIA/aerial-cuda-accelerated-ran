@@ -20,8 +20,7 @@
  * @brief TxDataSlotState and TxDataRingBuffer — cohesive ring-buffer for
  *        split-phase TX_DATA H2D staging state (Phase 1 Option A).
  *
- * Replaces five scattered per-ring arrays that were members of PHY_module:
- *   - tx_data_deferred_[]
+ * Replaces scattered per-ring arrays that were members of PHY_module:
  *   - expected_tx_data_count_[]
  *   - TxDataBatchState tx_batch_state_[]
  *   - txdata_staged_gpu_ptr_[][]
@@ -29,15 +28,16 @@
  *
  * Depends on compile-time constants:
  *   - MAX_CELLS_PER_SLOT  — maximum cell index (from cuphy.h or CMake definition)
- *   - SLOT_STORAGE_DEPTH  — ring depth (from nv_slot_task_pool.hpp or CMake definition)
  */
 
 #ifndef NV_TX_DATA_RING_BUFFER_HPP_
 #define NV_TX_DATA_RING_BUFFER_HPP_
 
+#include "nv_slot_ring_depth.hpp"  // SLOT_STORAGE_DEPTH
+
 #include <array>
-#include <atomic>
 #include <cstdint>
+#include <span>
 
 namespace nv
 {
@@ -61,31 +61,21 @@ struct alignas(k_cpu_cache_line_size) TxDataSlotState
     uint8_t                                     cell_count{};     //!< Cells staged via stage(); reset by reset().
     uint8_t                                     expected_cells{}; //!< Set by arm() on success; 0 after reset().
     std::array<uint8_t*, MAX_CELLS_PER_SLOT>    gpu_ptr{};        //!< GPU TB pointers indexed by cell_id.
+    std::array<const uint8_t*, MAX_CELLS_PER_SLOT> host_src{};     //!< Host TB source pointers indexed by cell_id.
+    std::array<uint32_t, MAX_CELLS_PER_SLOT>    nbytes{};         //!< Host TB lengths indexed by cell_id.
     std::array<const void*, MAX_CELLS_PER_SLOT> msg_buf{};        //!< TX_DATA FAPI msg_buf ptrs indexed by cell_id.
-
-    /// Deferred-release ownership for this ring slot's TX_DATA lane. Written once
-    /// per slot at arm time (set_deferred) on the message thread; read by both the
-    /// message thread (inline release) and the H2D-completion callback thread.
-    ///   true  — release owned by the tx_data_release_fn callback; inline skips.
-    ///   false — released inline by the message thread; callback does not fire.
-    /// Atomic (release store / acquire load) so the callback thread observes the
-    /// arming write. Deliberately NOT touched by reset() (which is staging-only):
-    /// the callback's staging reset must not flip ownership and let the message
-    /// thread re-release the same NVIPC buffer. Each new slot re-arms it via
-    /// set_deferred(); the abandon paths clear it via reset_txdata_h2d_state_for_ring.
-    std::atomic<bool> deferred{false};
 
     /**
      * Reset staging state to zero (cell_count, expected_cells, all pointers).
-     * Deliberately does NOT touch @c deferred — that is the cross-thread release
-     * ownership token, cleared only by set_deferred() at (re-)arm or on the
-     * enqueue-failure / collision abandon paths.
+     * Staging only: the TX_DATA nvIPC buffers are owned by the slot store.
      */
     void reset() noexcept
     {
         cell_count     = 0;
         expected_cells = 0;
         gpu_ptr.fill(nullptr);
+        host_src.fill(nullptr);
+        nbytes.fill(0);
         msg_buf.fill(nullptr);
     }
 
@@ -109,15 +99,29 @@ struct alignas(k_cpu_cache_line_size) TxDataSlotState
  */
 class TxDataRingBuffer {
 public:
+    /// One live TB H2D copy extracted from a sparse per-cell_id ring slot.
+    struct PackedH2dCopy final
+    {
+        uint8_t*       dst{}; //!< Device destination pointer.
+        const uint8_t* src{}; //!< Host source pointer.
+        uint32_t       len{}; //!< Copy length in bytes.
+    };
     /**
      * Stage one cell's GPU pointer and FAPI msg_buf for the given ring slot.
      *
      * @param[in] ring_idx  Ring slot index in [0, SLOT_STORAGE_DEPTH).
      * @param[in] cell_id   Physical cell ID; must be < MAX_CELLS_PER_SLOT.
      * @param[in] gpu       GPU TB pointer returned by l1_stage_tb_h2d().
+     * @param[in] host      Host TB source (nvipc data_buf); must remain valid until DMA completes.
+     * @param[in] len       Host TB length in bytes.
      * @param[in] fapi_msg  TX_DATA.req msg_buf pointer from the NVIPC descriptor.
      */
-    void stage(uint32_t ring_idx, uint32_t cell_id, uint8_t* gpu, const void* fapi_msg) noexcept
+    void stage(uint32_t        ring_idx,
+               uint32_t        cell_id,
+               uint8_t*        gpu,
+               const uint8_t*  host,
+               uint32_t        len,
+               const void*     fapi_msg) noexcept
     {
         // Bounds guard — out-of-range indices would silently corrupt adjacent
         // memory in the fixed-size ring_ / gpu_ptr / msg_buf arrays.
@@ -127,12 +131,14 @@ public:
         // Idempotent on duplicate cell_id: only bump cell_count on the
         // empty→non-empty transition so the count tracks DISTINCT cells.
         // A duplicate TX_DATA.req for the same cell_id silently overwrites
-        // the prior gpu_ptr/msg_buf (last-write-wins) without inflating
+        // the prior gpu/host/len/msg_buf (last-write-wins) without inflating
         // cell_count — keeps arm()'s `cell_count == expected_pdsch` check
         // honest even if upstream re-stages.
         const bool first_stage_for_cell = (s.gpu_ptr[cell_id] == nullptr);
-        s.gpu_ptr[cell_id] = gpu;
-        s.msg_buf[cell_id] = fapi_msg;
+        s.gpu_ptr[cell_id]  = gpu;
+        s.host_src[cell_id] = host;
+        s.nbytes[cell_id]   = len;
+        s.msg_buf[cell_id]  = fapi_msg;
         if (first_stage_for_cell)
         {
             ++s.cell_count;
@@ -164,29 +170,87 @@ public:
     }
 
     /**
-     * GPU TB pointer array for the slot; nullptr when not armed.
+     * GPU TB pointer view for the slot; empty when not armed.
      *
      * @param[in] ring_idx  Ring slot index.
-     * @return Pointer to the gpu_ptr[] array when is_valid(), nullptr otherwise.
+     * @return Span of gpu_ptr[] when is_valid(), empty otherwise.
      *         Return value must be checked.
      */
-    [[nodiscard]] uint8_t* const* gpu_ptrs(uint32_t ring_idx) const noexcept
+    [[nodiscard]] std::span<uint8_t* const> gpu_ptrs(uint32_t ring_idx) const noexcept
     {
-        const auto& s = ring_[ring_idx];
-        return s.valid() ? s.gpu_ptr.data() : nullptr;
+        return armed_span(ring_[ring_idx].gpu_ptr, ring_[ring_idx].valid());
     }
 
     /**
-     * TX_DATA msg_buf pointer array for the slot; nullptr when not armed.
+     * TX_DATA msg_buf view for the slot; empty when not armed.
      *
      * @param[in] ring_idx  Ring slot index.
-     * @return Pointer to the msg_buf[] array when is_valid(), nullptr otherwise.
+     * @return Span of msg_buf[] when is_valid(), empty otherwise.
      *         Return value must be checked.
      */
-    [[nodiscard]] const void* const* msg_bufs(uint32_t ring_idx) const noexcept
+    [[nodiscard]] std::span<const void* const> msg_bufs(uint32_t ring_idx) const noexcept
     {
+        return armed_span(ring_[ring_idx].msg_buf, ring_[ring_idx].valid());
+    }
+
+    /**
+     * Host TB source view for the slot; empty when not armed.
+     *
+     * @param[in] ring_idx  Ring slot index.
+     * @return Span of host_src[] when is_valid(), empty otherwise.
+     */
+    [[nodiscard]] std::span<const uint8_t* const> host_srcs(uint32_t ring_idx) const noexcept
+    {
+        return armed_span(ring_[ring_idx].host_src, ring_[ring_idx].valid());
+    }
+
+    /**
+     * Host TB length view for the slot; empty when not armed.
+     *
+     * @param[in] ring_idx  Ring slot index.
+     * @return Span of nbytes[] when is_valid(), empty otherwise.
+     */
+    [[nodiscard]] std::span<const uint32_t> nbytes(uint32_t ring_idx) const noexcept
+    {
+        return armed_span(ring_[ring_idx].nbytes, ring_[ring_idx].valid());
+    }
+
+    /**
+     * Pack live (gpu, host, len) triples into a dense copy list.
+     *
+     * Skips a cell_id when gpu, host, or len is empty. Unarmed slots write nothing.
+     * @p dest is a mutable std::array or std::span of aggregates with
+     * `{dst, src, len}` (PackedH2dCopy or l1_tb_h2d_copy).
+     *
+     * @param[in]  ring_idx  Ring slot index.
+     * @param[out] dest      Destination; writes at most dest.size() entries.
+     * @return Number of copies written.
+     */
+    template<typename Dest>
+    [[nodiscard]] std::size_t pack_h2d_copies(uint32_t ring_idx, Dest&& dest) const noexcept
+    {
+        auto        out = std::span{dest};
+        using Copy      = typename decltype(out)::element_type;
+        if(out.empty())
+        {
+            return 0;
+        }
         const auto& s = ring_[ring_idx];
-        return s.valid() ? s.msg_buf.data() : nullptr;
+        if(!s.valid())
+        {
+            return 0;
+        }
+        std::size_t n = 0;
+        for(std::size_t i = 0; i < MAX_CELLS_PER_SLOT && n < out.size(); ++i)
+        {
+            if(s.gpu_ptr[i] == nullptr || s.host_src[i] == nullptr || s.nbytes[i] == 0U)
+            {
+                continue;
+            }
+            out[n] = Copy{.dst = s.gpu_ptr[i], .src = s.host_src[i], .len = s.nbytes[i]};
+            ++n;
+        }
+        return n;
     }
 
     /**
@@ -205,7 +269,7 @@ public:
      * True after a successful arm(); false after construction, reset(), or failed arm().
      *
      * @param[in] ring_idx  Ring slot index.
-     * @return true when the slot is armed and gpu_ptrs()/msg_bufs() are valid.
+     * @return true when the slot is armed and gpu_ptrs()/msg_bufs() are non-empty.
      *         Return value must be checked.
      */
     [[nodiscard]] bool is_valid(uint32_t ring_idx) const noexcept
@@ -214,34 +278,7 @@ public:
     }
 
     /**
-     * True when TX_DATA release is deferred to the cuphydriver callback.
-     *
-     * @param[in] ring_idx  Ring slot index.
-     * @return true when deferred; false otherwise.
-     *         Return value must be checked.
-     */
-    [[nodiscard]] bool is_deferred(uint32_t ring_idx) const noexcept
-    {
-        return ring_[ring_idx].deferred.load(std::memory_order_acquire);
-    }
-
-    /**
-     * Set or clear the deferred-release ownership for the given slot.
-     *
-     * Written once per slot at (re-)arm time on the message thread, before either
-     * release path can run. The release-store pairs with is_deferred()'s
-     * acquire-load so the H2D-completion callback thread observes the value.
-     *
-     * @param[in] ring_idx  Ring slot index.
-     * @param[in] v         true => callback releases; false => inline release.
-     */
-    void set_deferred(uint32_t ring_idx, bool v) noexcept
-    {
-        ring_[ring_idx].deferred.store(v, std::memory_order_release);
-    }
-
-    /**
-     * Reset all fields in the given ring slot (valid, staged, deferred, pointers).
+     * Reset all staging fields in the given ring slot (valid, staged, pointers).
      *
      * @param[in] ring_idx  Ring slot index.
      */
@@ -251,6 +288,20 @@ public:
     }
 
 private:
+    /**
+     * Full array span when the slot is armed; empty otherwise.
+     *
+     * @param[in] a      Slot-state array to view.
+     * @param[in] valid  True when the ring slot is armed.
+     * @return Span over @p a if @p valid; empty span otherwise.
+     *         Return value must be checked.
+     */
+    template<typename T, std::size_t N>
+    [[nodiscard]] static std::span<const T> armed_span(const std::array<T, N>& a, bool valid) noexcept
+    {
+        return valid ? std::span<const T>{a} : std::span<const T>{};
+    }
+
     std::array<TxDataSlotState, SLOT_STORAGE_DEPTH> ring_{};
 };
 

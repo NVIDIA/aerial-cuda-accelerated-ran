@@ -73,5 +73,5 @@ Each subdirectory under `scripts/` contains a README with detailed guidance for 
 
 ## Requirements
 
-- Python 3.8+
+- Python 3.12 (Ubuntu 24.04)
 - See `requirements.txt` for Python package dependencies

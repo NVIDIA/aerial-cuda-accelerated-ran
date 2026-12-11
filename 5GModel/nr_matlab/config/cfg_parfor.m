@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,9 +14,16 @@
 % limitations under the License.
 
 function cfg_parfor(enable_parfor, numWorkers)
-    ps = parallel.Settings;
-    ps.Pool.AutoCreate = (enable_parfor == true);
-    if (enable_parfor)
-        ps.Pool.PreferredNumWorkers = numWorkers;
+    if enable_parfor
+        if isempty(gcp('nocreate'))
+            if nargin < 2 || isempty(numWorkers)
+                parpool("threads");            % auto-choose worker count
+            else
+                parpool("threads", numWorkers);
+            end
+        end
+    else
+        ps = parallel.Settings;
+        ps.Pool.AutoCreate = false;
     end
 end

@@ -22,24 +22,30 @@
 #undef SLOTS_PER_FRAME
 #endif
 
-#include "cplane_test_fixture.hpp"
-#include "cplane_test_bench.hpp"
-#include "ru_emulator_wrapper.hpp"
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <unistd.h>  // access()
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string_view>
+#include <vector>
+
 #include <rte_eal.h>
 #include <rte_errno.h>
 #include <rte_lcore.h>
 #include <rte_mbuf.h>
 #include <rte_mempool.h>
+#include <unistd.h> // access()
 
-#include "pcap_writer.h"
-
-#include "nvlog_fmt.hpp"
+#include <fmt/format.h>
 
 #include "aerial/casts/casts.hpp"
+#include "cplane_test_bench.hpp"
+#include "cplane_test_fixture.hpp"
+#include "nvlog_fmt.hpp"
 #include "oran/bfw_store.hpp"
 #include "oran/bfw_utils.hpp"
 #include "oran/cplane_generator.hpp"
@@ -49,28 +55,25 @@
 #include "oran/pmi_beam_utils.hpp"
 #include "oran/prach_utils.hpp"
 #include "oran/vec_buf.hpp"
-
-#include <cstdint>
-#include <optional>
-#include <span>
-#include <stdexcept>
-#include <vector>
-#include <fmt/format.h>
+#include "pcap_writer.h"
+#include "ru_emulator_wrapper.hpp"
 
 namespace cplane_tb {
 
 constexpr std::size_t kMtuSize = 9000;
 
 // Static member definitions
-std::unique_ptr<ran::oran::CPlaneGenerator> CPlaneTestFixture::generator_;
+std::unique_ptr<aerial::oran::CPlaneGenerator> CPlaneTestFixture::generator_;
 std::unique_ptr<FapiTestMacSource> CPlaneTestFixture::fapi_source_;
 void* CPlaneTestFixture::ru_emulator_{nullptr};
-std::vector<ran::oran::VecBuf> CPlaneTestFixture::packet_buffers_;
+std::vector<aerial::oran::VecBuf> CPlaneTestFixture::packet_buffers_;
 rte_mempool* CPlaneTestFixture::pcap_mbuf_pool_{nullptr};
-ran::oran::RuConfig CPlaneTestFixture::ru_config_;
-ran::oran::OranTxWindows CPlaneTestFixture::tx_windows_;
+aerial::oran::RuConfig CPlaneTestFixture::ru_config_;
+aerial::oran::OranTxWindows CPlaneTestFixture::tx_windows_;
 bool CPlaneTestFixture::mmimo_enabled_{false};
-ran::oran::BfwConfig CPlaneTestFixture::bfw_config_{};
+aerial::oran::BfwConfig CPlaneTestFixture::bfw_config_{};
+int CPlaneTestFixture::num_cells_{1};
+bool CPlaneTestFixture::observed_90646_csirs_mask_union_{false};
 
 // Reserve for per-transaction dynamic BFW descriptors (= CUPHY max UE groups).
 static constexpr std::size_t kMaxDynamicBfwGroupsPerSlot = 72;
@@ -78,11 +81,11 @@ static constexpr std::size_t kMaxDynamicBfwGroupsPerSlot = 72;
 // ---------------------------------------------------------------------------
 // Helper: parse eAxC IDs from YAML node into a vector of AntennaPortId
 // ---------------------------------------------------------------------------
-static std::vector<ran::common::AntennaPortId> parse_eaxc_ids(yaml::node node)
+static std::vector<aerial::oran::AntennaPortId> parse_eaxc_ids(yaml::node node)
 {
-    std::vector<ran::common::AntennaPortId> ids;
+    std::vector<aerial::oran::AntennaPortId> ids;
     for (size_t i = 0; i < node.length(); ++i) {
-        ids.push_back(ran::common::AntennaPortId{static_cast<uint16_t>(static_cast<int>(node[i]))});
+        ids.push_back(aerial::oran::AntennaPortId{static_cast<uint16_t>(static_cast<int>(node[i]))});
     }
     return ids;
 }
@@ -93,9 +96,25 @@ static std::vector<ran::common::AntennaPortId> parse_eaxc_ids(yaml::node node)
 // ---------------------------------------------------------------------------
 namespace {
 
+// nrSim 90646 launch-pattern slot 23 symbol 4 carries two standalone CSI-RS
+// resources (8-port and 32-port) on the same flow, symbol, and full 273-PRB
+// carrier with the same scaler. Their RE masks are 0x00C and 0xC00. Under modulation
+// compression each flow must get one U-plane message whose mask is the union
+// 0xC0C; two messages would share one compressor payload pointer and the RU
+// rejects the first.
+constexpr std::string_view kCsirsUnionPattern = "90646";
+constexpr std::size_t kCsirsUnionSlotIndex = 23;
+constexpr std::uint16_t kCsirsUnionSymbol = 4;
+constexpr std::uint16_t kCsirsUnionStartPrb = 0;
+constexpr std::uint16_t kCsirsUnionNumPrb = 273;
+constexpr std::uint16_t kCsirsUnionReMask = 0xC0C;
+constexpr std::uint16_t kCsirsSplitReMaskLow = 0x00C;
+constexpr std::uint16_t kCsirsSplitReMaskHigh = 0xC00;
+
 // Current-slot allocation identity used to bind a BFW PDU. ordinal counts only
-// PDSCH (DL) or PUSCH (UL) PDUs, matching the framework's pdu ordinal used for
-// dynamic-BFW completion-record matching.
+// PDSCH (DL) or PUSCH (UL) PDUs. The C-plane TB synthesizes completion records
+// with this ordinal; live CVI stores FAPI BFW pduIndex (UE-group order), so the
+// generator binds by RNTI + covering RB and uses the ordinal only to disambiguate.
 struct PduAlloc {
     std::uint16_t ordinal{};
     std::uint16_t rnti{};
@@ -159,14 +178,23 @@ bool bfw_covers_alloc(const ru_emulator_bfw_pdu_t& bfw, const PduAlloc& a)
                    (static_cast<int>(bfw.rb_start) + bfw.rb_size);
 }
 
-// Emit completion records for one BFW UE-group. A single BFW buffer is shared by
-// all co-scheduled UEs whose PRB range it covers (MU-MIMO): group_num_layers is
-// the sum of those UEs' layers, and each UE gets one record into the same buffer
-// at a running layer_base. ue_layer_indices map UE-local layers to the UE's
-// active-port slots (0..num_layers-1).
-void emit_group_records(const ru_emulator_bfw_pdu_t& bfw,
+void fill_record_geometry(const ru_emulator_bfw_pdu_t& bfw,
+                          aerial::oran::DynamicBfwCompletionRecord& rec)
+{
+    rec.rb_start = bfw.rb_start;
+    rec.rb_size = bfw.rb_size;
+    rec.num_prgs = bfw.num_prgs;
+    rec.prg_size = bfw.prg_size;
+    rec.host_bfws = bfw.host_bfws;
+    rec.num_antenna_ports = bfw.num_antenna_ports;
+    rec.bfw_iq_bitwidth = bfw.bfw_iq_bitwidth;
+}
+
+// PDSCH/PUSCH fallback when this buffer has no parsed BFW CVI. Identity layers
+// {0,1,…} and the data PDU's RNTI keep TVs without a CVI on the old path.
+void emit_alloc_records(const ru_emulator_bfw_pdu_t& bfw,
                         const std::vector<PduAlloc>& allocs,
-                        std::vector<ran::oran::DynamicBfwCompletionRecord>& out)
+                        std::vector<aerial::oran::DynamicBfwCompletionRecord>& out)
 {
     std::uint16_t group_num_layers = 0;
     for (const auto& a : allocs) {
@@ -183,44 +211,144 @@ void emit_group_records(const ru_emulator_bfw_pdu_t& bfw,
         if (!bfw_covers_alloc(bfw, a) || a.num_layers == 0) {
             continue;
         }
-        ran::oran::DynamicBfwCompletionRecord rec{};
+        aerial::oran::DynamicBfwCompletionRecord rec{};
         rec.target_pdu_index = a.ordinal;
         rec.rnti = a.rnti;
-        rec.rb_start = bfw.rb_start;
-        rec.rb_size = bfw.rb_size;
-        rec.num_prgs = bfw.num_prgs;
-        rec.prg_size = bfw.prg_size;
+        fill_record_geometry(bfw, rec);
         rec.layer_base = layer_base;
         rec.num_layers = a.num_layers;
         rec.group_num_layers = static_cast<std::uint8_t>(group_num_layers);
         for (std::uint8_t l = 0; l < a.num_layers && l < rec.ue_layer_indices.size(); ++l) {
             rec.ue_layer_indices[l] = l;
         }
-        rec.host_bfws = bfw.host_bfws;
-        rec.num_antenna_ports = bfw.num_antenna_ports;
-        rec.bfw_iq_bitwidth = bfw.bfw_iq_bitwidth;
         out.push_back(rec);
         layer_base = static_cast<std::uint8_t>(layer_base + a.num_layers);
+    }
+}
+
+// Emit completion records for one BFW UE-group. A single BFW buffer is shared by
+// the CVI UEs in that PRB range: group_num_layers is the sum of their antennas,
+// and each UE gets one record into the same buffer at a running layer_base.
+//
+// RNTI, pduIndex, and ue_layer_indices come from the BFW CVI, in TV UE order.
+// The data allocation is only the geometry fallback when no CVI UE matches this
+// buffer. nrSim 90138 keeps BFW RNTI 7 (pduIndex 3) beside PUSCH RNTI 8.
+void emit_group_records(const ru_emulator_bfw_pdu_t& bfw,
+                        const std::vector<PduAlloc>& allocs,
+                        const std::vector<BfwUeLayerEntry>& bfw_ues,
+                        std::vector<aerial::oran::DynamicBfwCompletionRecord>& out)
+{
+    std::vector<const BfwUeLayerEntry*> group_ues;
+    for (const auto& ue : bfw_ues) {
+        if (ue.num_ue_ants != 0 && ue.rb_start == bfw.rb_start && ue.rb_size == bfw.rb_size) {
+            group_ues.push_back(&ue);
+        }
+    }
+    if (group_ues.empty()) {
+        emit_alloc_records(bfw, allocs, out);
+        return;
+    }
+    std::ranges::sort(group_ues, [](const BfwUeLayerEntry* a, const BfwUeLayerEntry* b) {
+        return a->ue_order < b->ue_order;
+    });
+
+    std::uint16_t group_num_layers = 0;
+    for (const auto* ue : group_ues) {
+        group_num_layers = static_cast<std::uint16_t>(group_num_layers + ue->num_ue_ants);
+    }
+
+    std::uint8_t layer_base = 0;
+    for (const auto* ue : group_ues) {
+        aerial::oran::DynamicBfwCompletionRecord rec{};
+        rec.target_pdu_index = ue->pdu_index;
+        rec.rnti = ue->rnti;
+        fill_record_geometry(bfw, rec);
+        rec.layer_base = layer_base;
+        rec.num_layers = ue->num_ue_ants;
+        rec.group_num_layers = static_cast<std::uint8_t>(group_num_layers);
+        const auto n = std::min({static_cast<std::size_t>(ue->num_ue_ants),
+                                 ue->ue_layer_indices.size(),
+                                 rec.ue_layer_indices.size()});
+        for (std::size_t l = 0; l < n; ++l) {
+            rec.ue_layer_indices[l] = ue->ue_layer_indices[l];
+        }
+        out.push_back(rec);
+        layer_base = static_cast<std::uint8_t>(layer_base + ue->num_ue_ants);
     }
 }
 
 // Build per-slot dynamic-BFW completion records. The bench loads pre-parsed BFW
 // samples, so every loaded PDU is treated as already complete (no busy/
 // eligibility gating). PDUs with invalid metadata are skipped.
-std::vector<ran::oran::DynamicBfwCompletionRecord>
+std::vector<aerial::oran::DynamicBfwCompletionRecord>
 build_completion_records(const std::vector<ru_emulator_bfw_pdu_t>& bfws,
-                         const std::vector<PduAlloc>& allocs)
+                         const std::vector<PduAlloc>& allocs,
+                         const std::vector<BfwUeLayerEntry>& bfw_ues)
 {
-    std::vector<ran::oran::DynamicBfwCompletionRecord> records;
+    std::vector<aerial::oran::DynamicBfwCompletionRecord> records;
     for (const auto& bfw : bfws) {
         const bool valid_meta = bfw.host_bfws != nullptr && bfw.num_prgs != 0 &&
                                 bfw.prg_size != 0 && bfw.num_antenna_ports != 0 &&
                                 bfw.bfw_iq_bitwidth != 0;
         if (valid_meta) {
-            emit_group_records(bfw, allocs, records);
+            emit_group_records(bfw, allocs, bfw_ues, records);
         }
     }
     return records;
+}
+
+// Live CVI is the previous slot. Overlay this slot's CVI on that list so a
+// partial current-slot CVI does not drop previous-slot UEs.
+std::vector<BfwUeLayerEntry> pick_bfw_uei(const std::vector<BfwUeLayerEntry>& current,
+                                          const std::vector<BfwUeLayerEntry>& previous)
+{
+    if (current.empty()) {
+        return previous;
+    }
+    if (previous.empty()) {
+        return current;
+    }
+    auto merged = previous;
+    for (const auto& entry : current) {
+        const auto it = std::ranges::find_if(merged, [&](const BfwUeLayerEntry& old) {
+            return old.rnti == entry.rnti && old.pdu_index == entry.pdu_index &&
+                   old.rb_start == entry.rb_start && old.rb_size == entry.rb_size;
+        });
+        if (it == merged.end()) {
+            merged.push_back(entry);
+        } else {
+            *it = entry;
+        }
+    }
+    return merged;
+}
+
+// nrSim 90138: BFW CVI RNTI 7, pduIndex 3, shares the PRB allocation of PUSCH
+// RNTI 8. The record must keep the BFW identity so the PDU-index fallback binds
+// them.
+void expect_nrsim_90138_bfw_identity(
+        const std::vector<aerial::oran::DynamicBfwCompletionRecord>& records,
+        const std::vector<PduAlloc>& pusch_allocs)
+{
+    if (TestConfig::instance().pattern_number != "90138" || records.empty()) {
+        return;
+    }
+    EXPECT_EQ(records.size(), 4u);
+    const auto bfw = std::ranges::find_if(records, [](const auto& rec) {
+        return rec.rnti == 7;
+    });
+    EXPECT_NE(bfw, records.end());
+    if (bfw == records.end()) {
+        return;
+    }
+    EXPECT_EQ(bfw->target_pdu_index, 3);
+    const auto pusch = std::ranges::find_if(pusch_allocs, [&](const PduAlloc& alloc) {
+        return alloc.ordinal == bfw->target_pdu_index;
+    });
+    EXPECT_NE(pusch, pusch_allocs.end());
+    if (pusch != pusch_allocs.end()) {
+        EXPECT_EQ(pusch->rnti, 8);
+    }
 }
 
 // Write a 16-bit value little-endian (= host order on supported LE targets,
@@ -234,7 +362,7 @@ static void write_le16(std::vector<std::uint8_t>& buf, std::size_t at, std::uint
 // Populate mMIMO BFW config: beam-ID ranges + send policy from the controller
 // YAML, and static DBT payload from the launch pattern (4-byte header + per-beam
 // records, identical to the testMAC CONFIG.request DBT wire layout).
-void configure_mmimo_bfw(ran::oran::CPlaneGeneratorCellConfig& cell,
+void configure_mmimo_bfw(aerial::oran::CPlaneGeneratorCellConfig& cell,
                          yaml::node cuphy_cfg, launch_pattern* lp, int cell_idx)
 {
     auto read_u16 = [&](const char* key, std::uint16_t dflt) -> std::uint16_t {
@@ -276,7 +404,7 @@ void configure_mmimo_bfw(ran::oran::CPlaneGeneratorCellConfig& cell,
             off += 2;
         }
     }
-    cell.bfw_dbt_config.pdus.push_back(ran::oran::BfwDbtPduConfig{std::move(payload)});
+    cell.bfw_dbt_config.pdus.push_back(aerial::oran::BfwDbtPduConfig{std::move(payload)});
 }
 
 } // namespace
@@ -287,6 +415,7 @@ void configure_mmimo_bfw(ran::oran::CPlaneGeneratorCellConfig& cell,
 void CPlaneTestFixture::SetUpTestSuite()
 {
     auto& cfg = TestConfig::instance();
+    observed_90646_csirs_mask_union_ = false;
     NVLOGC_FMT(TAG_CPTB_COMMON, "=== C-Plane Test Bench SetUpTestSuite (pattern {}) ===", cfg.pattern_number);
 
     // -----------------------------------------------------------------------
@@ -349,16 +478,30 @@ void CPlaneTestFixture::SetUpTestSuite()
     mmimo_enabled_ = (root["cuphydriver_config"]["mMIMO_enable"].as<uint>() > 0);
     NVLOGC_FMT(TAG_CPTB_COMMON, "mMIMO_enable = {}", mmimo_enabled_);
 
-    ran::oran::CPlaneGeneratorConfig gen_config{};
-    const int num_cells = 1; // TODO: multi-cell support
+    aerial::oran::CPlaneGeneratorConfig gen_config{};
+    const int launch_cells = static_cast<int>(fapi_source_->get_num_cells());
+    const int yaml_cells = static_cast<int>(root["cuphydriver_config"]["cells"].length());
+    if (launch_cells <= 0 || yaml_cells <= 0) {
+        throw std::runtime_error("Invalid cell count in launch pattern or cuphycontroller YAML");
+    }
+    // nrSim controller YAMLs keep the template's unused cells. Run the launch
+    // pattern's cells. Fail only when the launch pattern names a cell the YAML
+    // does not list, which std::min used to skip.
+    if (launch_cells > yaml_cells) {
+        throw std::runtime_error(
+                fmt::format("Launch pattern cells ({}) exceed cuphycontroller cells ({})",
+                            launch_cells, yaml_cells));
+    }
+    const int num_cells = launch_cells;
+    num_cells_ = num_cells;
     // Captured from the cell config (gen_config is moved into the generator below)
     // to drive the per-call RuConfig modcomp method.
-    ran::oran::CompressionMethod dl_comp_method = ran::oran::CompressionMethod::None;
+    aerial::oran::CompressionMethod dl_comp_method = aerial::oran::CompressionMethod::None;
 
     for (int cell_idx = 0; cell_idx < num_cells; ++cell_idx) {
         yaml::node yaml_cell = root["cuphydriver_config"]["cells"][static_cast<size_t>(cell_idx)];
 
-        ran::oran::CPlaneGeneratorCellConfig cell{};
+        aerial::oran::CPlaneGeneratorCellConfig cell{};
 
         // MAC addresses — read from YAML if available, else use defaults
         // The DLC test bench hardcodes these; we do the same for now.
@@ -378,16 +521,19 @@ void CPlaneTestFixture::SetUpTestSuite()
 
         // ORAN parameters
         cell.mtu = 8192; // Match DLC test bench NIC MTU
-        cell.bandwidth_prbs = 273; // TODO: from config
-        cell.numerology = ran::oran::from_scs(ran::oran::SubcarrierSpacing::Scs30Khz);
-        cell.ssb_case = ran::oran::SsbCase::CaseC;
+        // Modcomp scaler is 1/sqrt(dlGridSize*12). The launch-pattern Cell_Config
+        // is the same grid the legacy fh path passes to getBwScaler.
+        const auto dl_grid = fapi_source_->get_launch_pattern()->get_cell_configs(cell_idx).dlGridSize;
+        cell.bandwidth_prbs = static_cast<std::uint16_t>(dl_grid);
+        cell.numerology = aerial::oran::from_scs(aerial::oran::SubcarrierSpacing::Scs30Khz);
+        cell.ssb_case = aerial::oran::SsbCase::CaseC;
         cell.ssb_l_max = 8;
 
         // Port mask config — per-channel port counts from each eAxC list size.
         // Cannot use make_uniform_port_mask_config(DL size) because some patterns
         // (e.g. nrSim 90045) have asymmetric DL/UL eAxC counts, and CPlaneGenerator
         // validates num_*_ports against cell.eaxc.*.size().
-        cell.port_mask_config = ran::oran::PortMaskConfig{
+        cell.port_mask_config = aerial::oran::PortMaskConfig{
             .bf_enabled        = false,  // overridden by l2_adapter YAML below
             .precoding_enabled = false,  // overridden by l2_adapter YAML below
             .num_ul_ports      = static_cast<std::uint16_t>(cell.eaxc.ul.size()),
@@ -401,11 +547,20 @@ void CPlaneTestFixture::SetUpTestSuite()
         // through to the F08 L2A yaml.
         {
             std::string l2a_yaml_name;
+            const std::string pattern_l2a =
+                "l2_adapter_config_nrSim_SCF_mu_1_" + cfg.pattern_number + ".yaml";
+            char pattern_l2a_path[MAX_PATH_LEN];
+            get_full_path_file(pattern_l2a_path, CONFIG_YAML_FILE_PATH,
+                               pattern_l2a.c_str(), CONFIG_CUBB_ROOT_DIR_RELATIVE_NUM);
             const std::string probe_nrsim_l2a = "l2_adapter_config_nrSim_SCF_CG1.yaml";
             char probe_l2a_path[MAX_PATH_LEN];
             get_full_path_file(probe_l2a_path, CONFIG_YAML_FILE_PATH,
                                probe_nrsim_l2a.c_str(), CONFIG_CUBB_ROOT_DIR_RELATIVE_NUM);
-            if (cfg.is_nrsim() || access(probe_l2a_path, R_OK) == 0) {
+            // The per-pattern file is what setup1_DU writes. The shared template
+            // can disagree (enable_precoding 0 vs 1), and that drops PDSCH.
+            if (access(pattern_l2a_path, R_OK) == 0) {
+                l2a_yaml_name = pattern_l2a;
+            } else if (cfg.is_nrsim() || access(probe_l2a_path, R_OK) == 0) {
                 l2a_yaml_name = probe_nrsim_l2a;
             } else {
                 l2a_yaml_name = "l2_adapter_config_F08_CG1.yaml";
@@ -435,7 +590,7 @@ void CPlaneTestFixture::SetUpTestSuite()
 
         // Compression method from YAML
         auto comp_meth = static_cast<int>(yaml_cell["dl_iq_data_fmt"]["comp_meth"]);
-        cell.dl_compression_method = static_cast<ran::oran::CompressionMethod>(comp_meth);
+        cell.dl_compression_method = static_cast<aerial::oran::CompressionMethod>(comp_meth);
         dl_comp_method = cell.dl_compression_method;
 
         // PMI config — populate from launch pattern precoding matrices
@@ -454,7 +609,7 @@ void CPlaneTestFixture::SetUpTestSuite()
             auto& prach_cfgs = lp->get_prach_configs(cell_idx);
             cell.prach_config.mu = prach_cfgs.prachSubCSpacing;
             cell.prach_config.num_prach_fd_occasions = prach_cfgs.numPrachFdOccasions;
-            for (uint8_t fd = 0; fd < prach_cfgs.numPrachFdOccasions && fd < ran::oran::MAX_PRACH_FD_OCCASIONS; ++fd) {
+            for (uint8_t fd = 0; fd < prach_cfgs.numPrachFdOccasions && fd < aerial::oran::MAX_PRACH_FD_OCCASIONS; ++fd) {
                 cell.prach_config.prach_freq_offsets[fd] = prach_cfgs.prachFdOccasions[fd].k1;
             }
             NVLOGC_FMT(TAG_CPTB_COMMON, "Cell {} PRACH config: mu={} fd_occasions={}",
@@ -464,7 +619,7 @@ void CPlaneTestFixture::SetUpTestSuite()
         // mMIMO: massive-MIMO port-mask policy + per-cell BFW beam-ID ranges and
         // static DBT. 
         if (mmimo_enabled_) {
-            cell.port_mask_config.mimo_mode = ran::oran::MimoMode::MassiveMimo;
+            cell.port_mask_config.mimo_mode = aerial::oran::MimoMode::MassiveMimo;
             configure_mmimo_bfw(cell, root["cuphydriver_config"], lp, cell_idx);
             bfw_config_ = cell.bfw_config;
             NVLOGC_FMT(TAG_CPTB_COMMON,
@@ -487,7 +642,7 @@ void CPlaneTestFixture::SetUpTestSuite()
     // -----------------------------------------------------------------------
     // 3. Create CPlaneGenerator
     // -----------------------------------------------------------------------
-    generator_ = std::make_unique<ran::oran::CPlaneGenerator>(std::move(gen_config));
+    generator_ = std::make_unique<aerial::oran::CPlaneGenerator>(std::move(gen_config));
     NVLOGC_FMT(TAG_CPTB_COMMON, "CPlaneGenerator created ({} cells)", num_cells);
 
     // -----------------------------------------------------------------------
@@ -497,16 +652,16 @@ void CPlaneTestFixture::SetUpTestSuite()
     // the SE5 (ext4/5) modcomp extension the RU emulator requires for modcomp
     // patterns. Other methods keep the bench's uncompressed DL behavior so the
     // non-modcomp 4T4R/nrSim paths are unchanged.
-    ru_config_ = ran::oran::RuConfig{
-        .section_mode = ran::oran::RuSectionMode::MultiSection,
+    ru_config_ = aerial::oran::RuConfig{
+        .section_mode = aerial::oran::RuSectionMode::MultiSection,
         .dl_compression_method =
-            (dl_comp_method == ran::oran::CompressionMethod::ModulationCompression)
+            (dl_comp_method == aerial::oran::CompressionMethod::ModulationCompression)
                 ? dl_comp_method
-                : ran::oran::CompressionMethod::None,
+                : aerial::oran::CompressionMethod::None,
     };
 
     // TX windows — use generous test values (not timing-critical in test bench)
-    tx_windows_ = ran::oran::OranTxWindows{
+    tx_windows_ = aerial::oran::OranTxWindows{
         .tx_window_start = 1000,
         .tx_window_bfw_start = 1000,
         .tx_window_end = 500000,
@@ -599,53 +754,72 @@ void CPlaneTestFixture::TearDownTestSuite()
     if (cfg.verify_cplane && ru_emulator_) {
         ru_emulator_finalize(ru_emulator_);
 
-        const int cell_idx = 0;
-
-        // Check slot counters against launch pattern expectations
-        ru_emulator_total_slot_counters_t counters{};
-        ru_emulator_get_total_slt_counters(ru_emulator_, cell_idx, counters);
-
         auto* lp = fapi_source_->get_launch_pattern();
-        const auto& expected = lp->get_expected_values().at(cell_idx);
+        uint64_t all_sections = 0;
+        uint64_t all_expected = 0;
 
-        NVLOGC_FMT(TAG_CPTB_COMMON, "Slot counters (expected:completed) [completed counts only error-free slots]:");
-        NVLOGC_FMT(TAG_CPTB_COMMON, "  [DL] PDSCH    {}:{}", expected.lp_slots[channel_type_t::PDSCH].load(), counters.pdsch);
-        NVLOGC_FMT(TAG_CPTB_COMMON, "  [DL] PDCCH_DL {}:{}", expected.lp_slots[channel_type_t::PDCCH_DL].load(), counters.pdcch_dl);
-        NVLOGC_FMT(TAG_CPTB_COMMON, "  [DL] PDCCH_UL {}:{}", expected.lp_slots[channel_type_t::PDCCH_UL].load(), counters.pdcch_ul);
-        NVLOGC_FMT(TAG_CPTB_COMMON, "  [DL] PBCH     {}:{}", expected.lp_slots[channel_type_t::PBCH].load(), counters.pbch);
-        NVLOGC_FMT(TAG_CPTB_COMMON, "  [DL] CSI_RS   {}:{}", expected.lp_slots[channel_type_t::CSI_RS].load(), counters.csi_rs);
-        NVLOGC_FMT(TAG_CPTB_COMMON, "  [DL] BFW_DL   {}:{}", expected.lp_slots[channel_type_t::BFW_DL].load(), counters.bfw_dl);
-        NVLOGC_FMT(TAG_CPTB_COMMON, "  [UL] PUSCH    {}:{}", expected.lp_slots[channel_type_t::PUSCH].load(), counters.pusch);
-        NVLOGC_FMT(TAG_CPTB_COMMON, "  [UL] PUCCH    {}:{}", expected.lp_slots[channel_type_t::PUCCH].load(), counters.pucch);
-        NVLOGC_FMT(TAG_CPTB_COMMON, "  [UL] PRACH    {}:{}", expected.lp_slots[channel_type_t::PRACH].load(), counters.prach);
-        NVLOGC_FMT(TAG_CPTB_COMMON, "  [UL] SRS      {}:{}", expected.lp_slots[channel_type_t::SRS].load(), counters.srs);
-        NVLOGC_FMT(TAG_CPTB_COMMON, "  [UL] BFW_UL   {}:{}", expected.lp_slots[channel_type_t::BFW_UL].load(), counters.bfw_ul);
+        for (int cell_idx = 0; cell_idx < num_cells_; ++cell_idx) {
+            ru_emulator_total_slot_counters_t counters{};
+            ru_emulator_get_total_slt_counters(ru_emulator_, cell_idx, counters);
 
-        // completed now counts only error-free slots, so a channel that suffered
-        // any section mismatch (modcomp SE4/SE5 or otherwise) shows completed < expected.
-        EXPECT_EQ(expected.lp_slots[channel_type_t::PDSCH].load(), counters.pdsch);
-        EXPECT_EQ(expected.lp_slots[channel_type_t::PDCCH_DL].load(), counters.pdcch_dl);
-        EXPECT_EQ(expected.lp_slots[channel_type_t::PDCCH_UL].load(), counters.pdcch_ul);
-        EXPECT_EQ(expected.lp_slots[channel_type_t::PBCH].load(), counters.pbch);
-        EXPECT_EQ(expected.lp_slots[channel_type_t::CSI_RS].load(), counters.csi_rs);
-        EXPECT_EQ(expected.lp_slots[channel_type_t::BFW_DL].load(), counters.bfw_dl);
+            const auto& expected = lp->get_expected_values().at(static_cast<size_t>(cell_idx));
+            const auto expected_slots = [&expected](channel_type_t channel) {
+                return expected.lp_slots[channel].load();
+            };
+            const uint64_t cell_expected =
+                expected_slots(channel_type_t::PDSCH) + expected_slots(channel_type_t::PDCCH_DL) +
+                expected_slots(channel_type_t::PDCCH_UL) + expected_slots(channel_type_t::PBCH) +
+                expected_slots(channel_type_t::CSI_RS) + expected_slots(channel_type_t::BFW_DL) +
+                expected_slots(channel_type_t::PUSCH) + expected_slots(channel_type_t::PUCCH) +
+                expected_slots(channel_type_t::PRACH) + expected_slots(channel_type_t::SRS) +
+                expected_slots(channel_type_t::BFW_UL);
+            all_expected += cell_expected;
 
-        // Check for C-Plane section errors (DL side only — UL section errors
-        // surface via separate channel counters upstream).
-        uint64_t err_sections = 0xFFF;
-        ru_emulator_get_cplane_err_sections(ru_emulator_, cell_idx, err_sections);
-        EXPECT_EQ(err_sections, 0u) << "RU emulator detected " << err_sections << " C-Plane section errors";
+            NVLOGC_FMT(TAG_CPTB_COMMON, "Cell {} slot counters (expected:completed) [completed counts only error-free slots]:", cell_idx);
+            NVLOGC_FMT(TAG_CPTB_COMMON, "  [DL] PDSCH    {}:{}", expected_slots(channel_type_t::PDSCH), counters.pdsch);
+            NVLOGC_FMT(TAG_CPTB_COMMON, "  [DL] PDCCH_DL {}:{}", expected_slots(channel_type_t::PDCCH_DL), counters.pdcch_dl);
+            NVLOGC_FMT(TAG_CPTB_COMMON, "  [DL] PDCCH_UL {}:{}", expected_slots(channel_type_t::PDCCH_UL), counters.pdcch_ul);
+            NVLOGC_FMT(TAG_CPTB_COMMON, "  [DL] PBCH     {}:{}", expected_slots(channel_type_t::PBCH), counters.pbch);
+            NVLOGC_FMT(TAG_CPTB_COMMON, "  [DL] CSI_RS   {}:{}", expected_slots(channel_type_t::CSI_RS), counters.csi_rs);
+            NVLOGC_FMT(TAG_CPTB_COMMON, "  [DL] BFW_DL   {}:{}", expected_slots(channel_type_t::BFW_DL), counters.bfw_dl);
+            NVLOGC_FMT(TAG_CPTB_COMMON, "  [UL] PUSCH    {}:{}", expected_slots(channel_type_t::PUSCH), counters.pusch);
+            NVLOGC_FMT(TAG_CPTB_COMMON, "  [UL] PUCCH    {}:{}", expected_slots(channel_type_t::PUCCH), counters.pucch);
+            NVLOGC_FMT(TAG_CPTB_COMMON, "  [UL] PRACH    {}:{}", expected_slots(channel_type_t::PRACH), counters.prach);
+            NVLOGC_FMT(TAG_CPTB_COMMON, "  [UL] SRS      {}:{}", expected_slots(channel_type_t::SRS), counters.srs);
+            NVLOGC_FMT(TAG_CPTB_COMMON, "  [UL] BFW_UL   {}:{}", expected_slots(channel_type_t::BFW_UL), counters.bfw_ul);
 
-        // Sanity check: at least some C-Plane traffic must have reached the RU
-        // emulator. Sum DL + UL so UL-only launch patterns (e.g. nrSim 90041)
-        // also clear the assertion.
-        uint64_t dl_sections = 0;
-        uint64_t ul_sections = 0;
-        ru_emulator_get_cplane_dl_sections(ru_emulator_, cell_idx, dl_sections);
-        ru_emulator_get_cplane_ul_sections(ru_emulator_, cell_idx, ul_sections);
-        EXPECT_GT(dl_sections + ul_sections, 0u) << "No C-Plane sections were processed";
-        NVLOGC_FMT(TAG_CPTB_COMMON, "C-Plane sections: DL={} UL={} (errors: {})",
-                   dl_sections, ul_sections, err_sections);
+            // completed now counts only error-free slots, so a channel that suffered
+            // any section mismatch (modcomp SE4/SE5 or otherwise) shows completed < expected.
+            EXPECT_EQ(expected_slots(channel_type_t::PDSCH), counters.pdsch) << "cell " << cell_idx;
+            EXPECT_EQ(expected_slots(channel_type_t::PDCCH_DL), counters.pdcch_dl) << "cell " << cell_idx;
+            EXPECT_EQ(expected_slots(channel_type_t::PDCCH_UL), counters.pdcch_ul) << "cell " << cell_idx;
+            EXPECT_EQ(expected_slots(channel_type_t::PBCH), counters.pbch) << "cell " << cell_idx;
+            EXPECT_EQ(expected_slots(channel_type_t::CSI_RS), counters.csi_rs) << "cell " << cell_idx;
+            EXPECT_EQ(expected_slots(channel_type_t::BFW_DL), counters.bfw_dl) << "cell " << cell_idx;
+            EXPECT_EQ(expected_slots(channel_type_t::PUSCH), counters.pusch) << "cell " << cell_idx;
+            EXPECT_EQ(expected_slots(channel_type_t::PUCCH), counters.pucch) << "cell " << cell_idx;
+            EXPECT_EQ(expected_slots(channel_type_t::PRACH), counters.prach) << "cell " << cell_idx;
+            EXPECT_EQ(expected_slots(channel_type_t::SRS), counters.srs) << "cell " << cell_idx;
+            EXPECT_EQ(expected_slots(channel_type_t::BFW_UL), counters.bfw_ul) << "cell " << cell_idx;
+
+            uint64_t err_sections = 0xFFF;
+            ru_emulator_get_cplane_err_sections(ru_emulator_, cell_idx, err_sections);
+            EXPECT_EQ(err_sections, 0u) << "cell " << cell_idx << " RU emulator detected " << err_sections << " C-Plane section errors";
+
+            uint64_t dl_sections = 0;
+            uint64_t ul_sections = 0;
+            ru_emulator_get_cplane_dl_sections(ru_emulator_, cell_idx, dl_sections);
+            ru_emulator_get_cplane_ul_sections(ru_emulator_, cell_idx, ul_sections);
+            all_sections += dl_sections + ul_sections;
+            NVLOGC_FMT(TAG_CPTB_COMMON, "Cell {} C-Plane sections: DL={} UL={} (errors: {})",
+                       cell_idx, dl_sections, ul_sections, err_sections);
+        }
+
+        // A cell whose launch pattern has no C-plane (ZP CSI-RS only) contributes
+        // nothing. The pattern still has to deliver traffic for the cells that do.
+        if (all_expected > 0) {
+            EXPECT_GT(all_sections, 0u) << "No C-Plane sections were processed";
+        }
     }
 
     // Cleanup
@@ -673,6 +847,12 @@ void CPlaneTestFixture::TearDownTestSuite()
 // ---------------------------------------------------------------------------
 void CPlaneTestFixture::RunSlotDl(size_t slot_index, size_t cell_index)
 {
+    // Snapshot previous-slot BFW CVI before get_slot() overwrites FAPI buffers.
+    std::vector<BfwUeLayerEntry> prev_dl_uei{};
+    if (mmimo_enabled_ && slot_index > 0) {
+        prev_dl_uei = fapi_source_->get_slot(slot_index - 1, cell_index).dl_bfw_ue_layers;
+    }
+
     auto slot_msgs = fapi_source_->get_slot(slot_index, cell_index);
 
     if (!slot_msgs.has_dl) {
@@ -691,19 +871,22 @@ void CPlaneTestFixture::RunSlotDl(size_t slot_index, size_t cell_index)
     // as previous-slot dynamic-BFW completions. The BFW for slot N is delivered
     // at N-1; in this single-threaded replay we build it inline before prepare.
     // Buffers (host_bfws) alias RU-emulator memory and outlive generate.
-    ran::oran::BfwSlotParams bfw_params{};
-    std::vector<ran::oran::DynamicBfwCompletionRecord> bfw_records;
+    aerial::oran::BfwSlotParams bfw_params{};
+    std::vector<aerial::oran::DynamicBfwCompletionRecord> bfw_records;
     if (mmimo_enabled_) {
         std::vector<ru_emulator_bfw_pdu_t> bfw_pdus;
         ru_emulator_construct_bfw_dl(ru_emulator_, slot_msgs.sfn, slot_msgs.slot,
                                      static_cast<int>(cell_index), bfw_pdus);
-        bfw_records = build_completion_records(bfw_pdus, collect_pdsch_allocs(dl_req));
+        bfw_records = build_completion_records(
+                bfw_pdus,
+                collect_pdsch_allocs(dl_req),
+                pick_bfw_uei(slot_msgs.dl_bfw_ue_layers, prev_dl_uei));
         bfw_params.completion_records = bfw_records;
         bfw_params.slot_dynamic_beam_id_start = bfw_config_.dynamic_beam_id_start;
         bfw_params.chaining_enabled = false; // host inline path (no NIC chaining in the bench)
     }
 
-    const auto tx_id = ran::oran::CPlaneTransactionId{0};
+    const auto tx_id = aerial::oran::CPlaneTransactionId{0};
     auto pkt_count = generator_->prepare_dl(tx_id,
                                             {dl_req, dl_body_len, ul_dci, ul_dci_body_len},
                                             cell_index,
@@ -715,6 +898,34 @@ void CPlaneTestFixture::RunSlotDl(size_t slot_index, size_t cell_index)
                    "prepare_dl failed for slot {}: {}", slot_index, pkt_count.error().message());
         FAIL() << "prepare_dl failed: " << pkt_count.error().message();
         return;
+    }
+
+    if (TestConfig::instance().pattern_number == kCsirsUnionPattern &&
+        slot_index == kCsirsUnionSlotIndex &&
+        ru_config_.dl_compression_method == aerial::oran::CompressionMethod::ModulationCompression) {
+        auto params = generator_->make_uplane_conversion_params(cell_index);
+        ASSERT_TRUE(params.has_value()) << params.error().message();
+
+        aerial::oran::PartialUplaneSlotBuffer partial_uplane{};
+        const auto entries =
+                generator_->convert_dl_cplane_to_uplane(tx_id, *params, partial_uplane.info);
+        ASSERT_TRUE(entries.has_value()) << entries.error().message();
+
+        const auto is_target_span = [](const auto &entry) {
+            return entry.symbol_id == kCsirsUnionSymbol &&
+                   entry.start_prbu == kCsirsUnionStartPrb && entry.num_prbu == kCsirsUnionNumPrb &&
+                   entry.rb == 0;
+        };
+        const auto union_count = std::ranges::count_if(*entries, [&](const auto &entry) {
+            return is_target_span(entry) && entry.re_mask_0 == kCsirsUnionReMask;
+        });
+        const auto split_count = std::ranges::count_if(*entries, [&](const auto &entry) {
+            return is_target_span(entry) && (entry.re_mask_0 == kCsirsSplitReMaskLow ||
+                                             entry.re_mask_0 == kCsirsSplitReMaskHigh);
+        });
+        EXPECT_GT(union_count, 0);
+        EXPECT_EQ(split_count, 0);
+        observed_90646_csirs_mask_union_ = true;
     }
 
     const auto num_packets = pkt_count->num_packets;
@@ -730,7 +941,7 @@ void CPlaneTestFixture::RunSlotDl(size_t slot_index, size_t cell_index)
     // Phase 2: generate DL packets into VecBuf
     auto gen_result = generator_->generate_dl_packets(
         tx_id,
-        std::span<ran::oran::VecBuf>{packet_buffers_.data(), num_packets});
+        std::span<aerial::oran::VecBuf>{packet_buffers_.data(), num_packets});
 
     if (!gen_result.has_value()) {
         NVLOGE_FMT(TAG_CPTB_COMMON, AERIAL_INVALID_PARAM_EVENT,
@@ -761,7 +972,7 @@ void CPlaneTestFixture::RunSlotDl(size_t slot_index, size_t cell_index)
 // Mirrors DLC test bench's MockPeer::capture_packets pattern so both benches share
 // the same pcap_writer library entry points.
 // ---------------------------------------------------------------------------
-void CPlaneTestFixture::capture_packets(const ran::oran::VecBuf* bufs, size_t num_packets)
+void CPlaneTestFixture::capture_packets(const aerial::oran::VecBuf* bufs, size_t num_packets)
 {
     if (!TestConfig::instance().enable_pcap || num_packets == 0 || pcap_mbuf_pool_ == nullptr) {
         return;
@@ -814,9 +1025,29 @@ TEST_F(CPlaneTestFixture, AllSlotsDlCplane)
     const size_t total_slots = fapi_source_->get_total_slots();
     NVLOGC_FMT(TAG_CPTB_COMMON, "Running {} DL slots through CPlaneGenerator -> RU Emulator", total_slots);
 
-    for (size_t slot = 0; slot < total_slots; ++slot) {
-        SCOPED_TRACE(fmt::format("slot_index={} SFN={} SLT={}", slot, slot / 20, slot % 20));
-        RunSlotDl(slot, 0);
+    for (int cell = 0; cell < num_cells_; ++cell) {
+        for (size_t slot = 0; slot < total_slots; ++slot) {
+            char trace[80];
+            std::snprintf(trace, sizeof(trace), "cell=%d slot_index=%zu SFN=%zu SLT=%zu",
+                          cell, slot, slot / 20, slot % 20);
+            SCOPED_TRACE(trace);
+            RunSlotDl(slot, static_cast<size_t>(cell));
+        }
+    }
+
+    if (TestConfig::instance().pattern_number == kCsirsUnionPattern) {
+        if (ru_config_.dl_compression_method ==
+            aerial::oran::CompressionMethod::ModulationCompression) {
+            EXPECT_TRUE(observed_90646_csirs_mask_union_)
+                    << "pattern 90646 never reached the overlapping CSI-RS slot under modulation "
+                       "compression";
+        } else {
+            NVLOGC_FMT(
+                    TAG_CPTB_COMMON,
+                    "Pattern {} runs without DL modulation compression; CSI-RS RE-mask union check "
+                    "skipped",
+                    kCsirsUnionPattern);
+        }
     }
 }
 
@@ -825,6 +1056,11 @@ TEST_F(CPlaneTestFixture, AllSlotsDlCplane)
 // ---------------------------------------------------------------------------
 void CPlaneTestFixture::RunSlotUl(size_t slot_index, size_t cell_index)
 {
+    std::vector<BfwUeLayerEntry> prev_ul_uei{};
+    if (mmimo_enabled_ && slot_index > 0) {
+        prev_ul_uei = fapi_source_->get_slot(slot_index - 1, cell_index).ul_bfw_ue_layers;
+    }
+
     auto slot_msgs = fapi_source_->get_slot(slot_index, cell_index);
 
     if (!slot_msgs.has_ul) {
@@ -836,19 +1072,26 @@ void CPlaneTestFixture::RunSlotUl(size_t slot_index, size_t cell_index)
     const size_t ul_body_len = slot_msgs.ul_body_len;
 
     // mMIMO: bind loaded UL BFW samples to this slot's PUSCH PDUs (see RunSlotDl).
-    ran::oran::BfwSlotParams bfw_params{};
-    std::vector<ran::oran::DynamicBfwCompletionRecord> bfw_records;
+    aerial::oran::BfwSlotParams bfw_params{};
+    std::vector<aerial::oran::DynamicBfwCompletionRecord> bfw_records;
     if (mmimo_enabled_) {
         std::vector<ru_emulator_bfw_pdu_t> bfw_pdus;
         ru_emulator_construct_bfw_ul(ru_emulator_, slot_msgs.sfn, slot_msgs.slot,
                                      static_cast<int>(cell_index), bfw_pdus);
-        bfw_records = build_completion_records(bfw_pdus, collect_pusch_allocs(ul_req));
+        const auto pusch_allocs = collect_pusch_allocs(ul_req);
+        bfw_records = build_completion_records(
+                bfw_pdus,
+                pusch_allocs,
+                pick_bfw_uei(slot_msgs.ul_bfw_ue_layers, prev_ul_uei));
+        if (cell_index == 0) {
+            expect_nrsim_90138_bfw_identity(bfw_records, pusch_allocs);
+        }
         bfw_params.completion_records = bfw_records;
         bfw_params.slot_dynamic_beam_id_start = bfw_config_.dynamic_beam_id_start;
         bfw_params.chaining_enabled = false;
     }
 
-    const auto tx_id = ran::oran::CPlaneTransactionId{0};
+    const auto tx_id = aerial::oran::CPlaneTransactionId{0};
     auto pkt_count = generator_->prepare_ul(tx_id,
                                             {ul_req, ul_body_len},
                                             cell_index,
@@ -875,7 +1118,7 @@ void CPlaneTestFixture::RunSlotUl(size_t slot_index, size_t cell_index)
     // Phase 2: generate UL packets into VecBuf
     auto gen_result = generator_->generate_ul_packets(
         tx_id,
-        std::span<ran::oran::VecBuf>{packet_buffers_.data(), num_packets});
+        std::span<aerial::oran::VecBuf>{packet_buffers_.data(), num_packets});
 
     if (!gen_result.has_value()) {
         NVLOGE_FMT(TAG_CPTB_COMMON, AERIAL_INVALID_PARAM_EVENT,
@@ -909,9 +1152,14 @@ TEST_F(CPlaneTestFixture, AllSlotsUlCplane)
     const size_t total_slots = fapi_source_->get_total_slots();
     NVLOGC_FMT(TAG_CPTB_COMMON, "Running {} UL slots through CPlaneGenerator -> RU Emulator", total_slots);
 
-    for (size_t slot = 0; slot < total_slots; ++slot) {
-        SCOPED_TRACE(fmt::format("slot_index={} SFN={} SLT={}", slot, slot / 20, slot % 20));
-        RunSlotUl(slot, 0);
+    for (int cell = 0; cell < num_cells_; ++cell) {
+        for (size_t slot = 0; slot < total_slots; ++slot) {
+            char trace[80];
+            std::snprintf(trace, sizeof(trace), "cell=%d slot_index=%zu SFN=%zu SLT=%zu",
+                          cell, slot, slot / 20, slot % 20);
+            SCOPED_TRACE(trace);
+            RunSlotUl(slot, static_cast<size_t>(cell));
+        }
     }
 }
 

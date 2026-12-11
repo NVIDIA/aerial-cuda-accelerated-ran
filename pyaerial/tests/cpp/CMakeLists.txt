@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,5 +21,5 @@ set(SOURCES
 add_executable(test_pusch_rx_main ${SOURCES})
 target_include_directories(test_pusch_rx_main PUBLIC
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../../cuPHY/examples/common
-                           ${CMAKE_CURRENT_SOURCE_DIR}/../../pybind11)
-target_link_libraries(test_pusch_rx_main pycuphycpp cuphy CUDA::cudart)
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../nanobind)
+target_link_libraries(test_pusch_rx_main pycuphycpp cuphy CUDA::cudart Python::Python)

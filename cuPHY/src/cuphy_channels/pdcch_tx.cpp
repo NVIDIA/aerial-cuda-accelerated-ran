@@ -868,6 +868,12 @@ cuphyStatus_t PdcchTx::setup(cuphyPdcchDynPrms_t* pDynPrms)
         {
             updateOffloadingDelayGraph();
         }
+
+        // Materialize the executable graph during setup, while the caller can
+        // synchronize the setup stream, instead of paying the one-time upload
+        // cost on the first latency-sensitive PDCCH launch.
+        MemtraceDisableScope md;
+        CU_CHECK_EXCEPTION(cuGraphUpload(m_graphExec, pDynPrms->cuStream));
     }
     return CUPHY_STATUS_SUCCESS;
 }

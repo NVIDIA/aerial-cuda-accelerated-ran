@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -170,10 +170,11 @@ int main(int argc, char* argv[])
 
         //------------------------------------------------------------------
         // Allocate F3 UCI output buffer in GPU memory
-        size_t max_mem = CUPHY_PUCCH_F3_MAX_UCI * CUPHY_PUCCH_F3_MAX_E * sizeof(__half);
+        const uint16_t nMaxUcis = statPucchApiDataset.pucchStatPrms.nMaxF3Ucis;
+        size_t max_mem = nMaxUcis * CUPHY_PUCCH_F3_MAX_E * sizeof(__half);
         cuphy::linear_alloc<128, cuphy::device_alloc> linearAlloc(max_mem);
-        std::vector<__half*>  descramLLRaddrsVecGPU(CUPHY_PUCCH_F3_MAX_UCI);
-        std::vector<__half*>  descramLLRaddrsVecCPU(CUPHY_PUCCH_F3_MAX_UCI);
+        std::vector<__half*>  descramLLRaddrsVecGPU(nMaxUcis);
+        std::vector<__half*>  descramLLRaddrsVecCPU(nMaxUcis);
 
         uint16_t* E_tot;
         uint16_t* E_seg1;
@@ -240,7 +241,7 @@ int main(int argc, char* argv[])
 
         // descriptors hold Kernel parameters in GPU
         size_t   dynDescrSizeBytes, dynDescrAlignBytes;
-        cuphyStatus_t statusGetWorkspaceSize = cuphyPucchF3SegLLRsGetDescrInfo(&dynDescrSizeBytes,
+        cuphyStatus_t statusGetWorkspaceSize = cuphyPucchF3SegLLRsGetDescrInfo(nMaxUcis, &dynDescrSizeBytes,
                                                                                &dynDescrAlignBytes);
         if(CUPHY_STATUS_SUCCESS != statusGetWorkspaceSize) throw cuphy::cuphy_exception(statusGetWorkspaceSize);
 
@@ -251,7 +252,7 @@ int main(int argc, char* argv[])
         // Create Pucch F3 SegLLRs kernel object
 
         cuphyPucchF3SegLLRsHndl_t pucchF3SegLLRsHndl;
-        cuphyStatus_t statusCreate = cuphyCreatePucchF3SegLLRs(&pucchF3SegLLRsHndl);
+        cuphyStatus_t statusCreate = cuphyCreatePucchF3SegLLRs(&pucchF3SegLLRsHndl, nMaxUcis);
 
         if(CUPHY_STATUS_SUCCESS != statusCreate) throw cuphy::cuphy_exception(statusCreate);
 

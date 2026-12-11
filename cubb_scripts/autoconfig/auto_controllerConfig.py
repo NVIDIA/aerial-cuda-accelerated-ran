@@ -24,11 +24,48 @@ import numpy as np
 import os
 import pdb
 import re
+import shutil
 import sys
 import yaml
 import traceback
 
 yaml.Dumper.ignore_aliases = lambda *args : True
+
+# Must match testMAC: CV_MEM_BANK_MAX_UES / 2 (launch_pattern.cpp), NUM_SUPPORTED_SRS_PDU and
+# MAX_NVIPC_FOR_MEM_BANK_CV_CONFIG_REQ (fapi_defines.hpp).
+CV_MEM_BANK_MAX_UES_PER_TV = 96
+CV_MEM_BANK_UES_PER_REQ = 2
+CV_MEM_BANK_MAX_REQS_PER_CELL = 96
+
+
+def get_cv_mem_bank_ue_bytes(parsed_testvector: h5.File) -> list[int]:
+    """Return the CV sample size in bytes of each UE that testMAC preloads from a BFW TV.
+
+    testMAC sends one CV_MEM_BANK_CONFIG.request UE entry per srsChEstInfo<i>/srsChEstHalf<i> pair
+    and copies srsChEstHalf<i> into the request's nvIPC data buffer.
+
+    Args:
+        parsed_testvector: Open HDF5 test vector. Only srsChEstInfo<i> and
+            srsChEstHalf<i> pairs with i below CV_MEM_BANK_MAX_UES_PER_TV are read.
+
+    Returns:
+        One byte count per CV UE, in dataset order. Empty when the file has no
+        matching pair.
+
+    Raises:
+        This function does not raise.
+
+    Examples:
+        ue_bytes = get_cv_mem_bank_ue_bytes(h5.File("TVnr_9382_gNB_FAPI_s0.h5", "r"))
+        # len(ue_bytes) == 72 and ue_bytes[0] == 70144 for TVnr_9382
+    """
+    ue_bytes = []
+    for i in range(CV_MEM_BANK_MAX_UES_PER_TV):
+        data_name = f'srsChEstHalf{i}'
+        if f'srsChEstInfo{i}' in parsed_testvector and data_name in parsed_testvector:
+            dset = parsed_testvector[data_name]
+            ue_bytes.append(int(dset.size * dset.dtype.itemsize))
+    return ue_bytes
 
 class TestVector:
     mappings = {
@@ -98,6 +135,9 @@ class TestVector:
         self.enable_dynamic_BF = None
         self.enable_static_dynamic_beamforming = None
         self.fh_msg_mode = 0 # fhMsgMode: 0 disabled, non-zero enables FH modulation compression mode(s)
+        self.has_bfw_dl = False
+        self.has_bfw_ul = False
+        self.cv_mem_bank_ue_bytes = []
         pass
 
     def get_prach_prb_stride(self,parsed_testvector):
@@ -477,6 +517,11 @@ class TestVector:
             chtype = parsed_testvector[dset]['type'][0]
             if chtype == 2 and parsed_testvector[dset]["dciUL"][0] == 1:
                 chtype = 10
+            elif chtype == 10:
+                if parsed_testvector[dset]["bfwUL"][0] == 1:
+                    self.has_bfw_ul = True
+                else:
+                    self.has_bfw_dl = True
             # get channel name
             chtypeStr = TestVector.mappings[(chtype)]
             if chtypeStr not in chList:
@@ -503,6 +548,9 @@ class TestVector:
             if chtype in TestVector.channel_tv_key_mapping:
                 tv_key = TestVector.channel_tv_key_mapping[chtype]
                 tv_val = f"TVnr_{out[0]}_gNB_FAPI_{out[1]}.h5"
+
+        if self.has_bfw_dl or self.has_bfw_ul:
+            self.cv_mem_bank_ue_bytes = get_cv_mem_bank_ue_bytes(parsed_testvector)
 
         #self.pusch_prb_stride = int(parsed_testvector['Cell_Config']['ulGridSize'][0])
         #self.prach_prb_stride = self.get_prach_prb_stride(parsed_testvector)
@@ -550,6 +598,50 @@ class LaunchPattern:
         self.special_l2adapter_config_file = None
         self.mus = None
         self.has_fh_msg_mode = False
+        self.cv_mem_bank_requests = 0
+        self.cv_mem_bank_max_req_bytes = 0
+
+    def set_cv_mem_bank_requirements(
+        self,
+        cv_dl_ue_bytes: list[list[int] | None],
+        cv_ul_ue_bytes: list[list[int] | None],
+    ) -> None:
+        """Count the CV_MEM_BANK_CONFIG.requests testMAC sends at cell init, over all cells.
+
+        testMAC appends each cell's first BFW_DL users and then its first BFW_UL
+        users into one list, then packs that combined list CV_MEM_BANK_UES_PER_REQ
+        users per request. Downlink and uplink are not batched separately.
+
+        Args:
+            cv_dl_ue_bytes: Per cell, CV UE sizes from the cell's first BFW_DL TV, or None.
+            cv_ul_ue_bytes: Per cell, CV UE sizes from the cell's first BFW_UL TV, or None.
+
+        Returns:
+            None. Stores the request total on cv_mem_bank_requests and the largest
+            request payload on cv_mem_bank_max_req_bytes.
+
+        Raises:
+            This function does not raise.
+
+        Examples:
+            lp.set_cv_mem_bank_requirements([[70144] * 72], [[70144] * 72])
+            # lp.cv_mem_bank_requests == 72
+            # lp.cv_mem_bank_max_req_bytes == 140288
+        """
+        for cell_index, (dl_ue_bytes, ul_ue_bytes) in enumerate(zip(cv_dl_ue_bytes, cv_ul_ue_bytes)):
+            dl_ue_bytes = dl_ue_bytes or []
+            ul_ue_bytes = ul_ue_bytes or []
+            ue_bytes = dl_ue_bytes + ul_ue_bytes
+            if not ue_bytes:
+                continue
+            req_bytes = [sum(ue_bytes[i:i + CV_MEM_BANK_UES_PER_REQ]) for i in range(0, len(ue_bytes), CV_MEM_BANK_UES_PER_REQ)]
+            print(f'LP {self.name_str} cell {cell_index}: {len(dl_ue_bytes)} BFW_DL + {len(ul_ue_bytes)} BFW_UL CV UEs '
+                  f'-> {len(req_bytes)} CV_MEM_BANK_CONFIG.request, max {max(req_bytes)} bytes each')
+            if len(req_bytes) > CV_MEM_BANK_MAX_REQS_PER_CELL:
+                print(f'Warning: LP {self.name_str} cell {cell_index} needs {len(req_bytes)} CV_MEM_BANK_CONFIG.request, '
+                      f'testMAC supports at most {CV_MEM_BANK_MAX_REQS_PER_CELL} and will not configure the cell')
+            self.cv_mem_bank_requests += len(req_bytes)
+            self.cv_mem_bank_max_req_bytes = max(self.cv_mem_bank_max_req_bytes, max(req_bytes))
 
     def parse_launch_pattern_file(self, lpname):
         if lpname == None or  type(lpname) != str:
@@ -584,6 +676,9 @@ class LaunchPattern:
             if tv_cfg.fh_msg_mode != 0:
                 self.has_fh_msg_mode = True
             self.cells[config_index]['dl_comp_meth'] = int(tv_cfg.dl_comp_meth)
+        # testMAC preloads each cell's CV memory bank from the first BFW_DL TV and the first BFW_UL TV in SCHED order
+        cv_dl_ue_bytes = [None] * num_cells
+        cv_ul_ue_bytes = [None] * num_cells
         for slotindex in range(len(celltvs)):
             cell_configs = celltvs[slotindex]['config']
             if cell_configs:
@@ -600,6 +695,11 @@ class LaunchPattern:
                         tv.parse_tv_string(abstvname, slotindex)
                         if tv.fh_msg_mode != 0:
                             self.has_fh_msg_mode = True
+                        channel_types = cell_configs[config_index].get('type') or []
+                        if tv.has_bfw_dl and cv_dl_ue_bytes[config_index] is None and (not channel_types or 'BFW_DL' in channel_types):
+                            cv_dl_ue_bytes[config_index] = tv.cv_mem_bank_ue_bytes
+                        if tv.has_bfw_ul and cv_ul_ue_bytes[config_index] is None and (not channel_types or 'BFW_UL' in channel_types):
+                            cv_ul_ue_bytes[config_index] = tv.cv_mem_bank_ue_bytes
                         self.mus.append(int(tv.mu))
                         for key,eaxc_channel_val in tv.eAxCList:
                             if key not in self.cells[config_index]["eAxCChList"]:
@@ -640,7 +740,8 @@ class LaunchPattern:
                     
                         # if tv.special_l2adapter_config_file:
                         #     special_l2a_file = True
-                            
+
+        self.set_cv_mem_bank_requirements(cv_dl_ue_bytes, cv_ul_ue_bytes)
         if len(self.mus) > 0:
             self.special_l2adapter_config_file = f"l2_adapter_config_nrSim_SCF_mu_{max(self.mus)}_{str(self.name).zfill(4)}.yaml"
             # print(self.special_l2adapter_config_file)
@@ -928,6 +1029,38 @@ class l2AdapterConfig:
         with open(file, 'w+') as stream:
             yaml.dump(self.yaml_file, stream, explicit_start=True, explicit_end=True, default_flow_style=None, width=float("inf"), sort_keys=False, default_style='')
 
+    def size_cpu_data_pool_for_cv_mem_bank(self, num_requests: int, max_req_bytes: int) -> None:
+        """Grow the nvIPC CPU_DATA pool so testMAC can send every CV_MEM_BANK_CONFIG.request.
+
+        With fapi_tb_loc 0/1 testMAC takes one CPU_DATA buffer per request for all cells before L1
+        frees any, and never sends CONFIG.request if an allocation fails. The template sizes are only
+        ever increased, since CPU_DATA also carries the per-slot FAPI data.
+
+        Args:
+            num_requests: Total CV_MEM_BANK_CONFIG.requests over all cells.
+            max_req_bytes: Largest CV payload of a single request, in bytes.
+
+        Returns:
+            None. Updates transport.shm_config.mempool_size.cpu_data in the loaded
+            template when num_requests or max_req_bytes exceed the template values.
+
+        Raises:
+            KeyError: The loaded l2 adapter template has no cpu_data mempool entry.
+
+        Examples:
+            cfg.size_cpu_data_pool_for_cv_mem_bank(72, 140288)
+            # cpu_data pool_len rises from 50 to 72; buf_size stays 576000
+        """
+        if num_requests == 0:
+            return
+        cpu_data = self.yaml_file['transport']['shm_config']['mempool_size']['cpu_data']
+        if num_requests > cpu_data['pool_len']:
+            print(f"Raising nvIPC cpu_data pool_len {cpu_data['pool_len']} -> {num_requests} for CV_MEM_BANK_CONFIG.request")
+            cpu_data['pool_len'] = num_requests
+        if max_req_bytes > cpu_data['buf_size']:
+            print(f"Raising nvIPC cpu_data buf_size {cpu_data['buf_size']} -> {max_req_bytes} for CV_MEM_BANK_CONFIG.request")
+            cpu_data['buf_size'] = max_req_bytes
+
     def write_special(self, mu_val, tv_name, additional_attributes):
 
         file = self.get_cfg_filename(mu_val, tv_name)
@@ -955,12 +1088,61 @@ def get_lp_name(file=None):
     else:
         return components[-2] + '_' + components[-1]
 
+def copy_ulpi_profiles_sidecar(
+    template_file: str,
+    output_dir: str,
+    yaml_file: dict | None,
+) -> None:
+    """Copy ulpi_profiles.yaml next to generated controller YAML.
+
+    CICD writes generated YAMLs under -b (e.g. /home/aerial). cuphycontroller
+    then loads ulpi_profiles_filename from that same folder.
+
+    Args:
+        template_file: Path to the controller YAML template. The profiles file
+            is resolved next to this path.
+        output_dir: Directory that receives generated controller YAML.
+        yaml_file: Parsed template mapping, or None. The copy runs only when
+            this mapping names ulpi_profiles_filename.
+
+    Returns:
+        None. No-op if the key is absent, yaml_file is None, or source and
+        destination are the same path.
+
+    Raises:
+        FileNotFoundError: The named profiles file is missing next to the
+            template.
+
+    Examples:
+        copy_ulpi_profiles_sidecar(
+            "config/cuphycontroller_nrSim_SCF.yaml",
+            "/home/aerial",
+            {"ulpi_profiles_filename": "ulpi_profiles.yaml"},
+        )
+    """
+    filename = yaml_file.get('ulpi_profiles_filename') if yaml_file else None
+    if not filename:
+        return
+    src = os.path.join(os.path.dirname(os.path.abspath(template_file)), filename)
+    dst = os.path.join(output_dir, os.path.basename(filename))
+    if not os.path.isfile(src):
+        raise FileNotFoundError(
+            f"ulpi_profiles_filename '{filename}' named by {template_file} was not found at {src}"
+        )
+    if os.path.realpath(src) == os.path.realpath(dst):
+        return
+    os.makedirs(output_dir, exist_ok=True)
+    shutil.copy2(src, dst)
+    print(f'Copied {src} to {dst}')
+
+
 def generate_controller_config_files(input_dir, output_dir, template_file, all_cells=False, test_case=None):
     launch_pattern = None
     tv_specific_l2adapter_files = {}
     lp_specific_l2adapter_files = {}
     cuphyConfig = CuphyConfiguration(template_file, output_dir)
     cuphyConfig.get_fresh_template()
+    copy_ulpi_profiles_sidecar(template_file, output_dir, cuphyConfig.yaml_file)
     l2_template_file = os.path.join(os.path.dirname(template_file), cuphyConfig.yaml_file['l2adapter_filename'])
 
     with open(os.path.join(output_dir, 'out.txt'), "w") as log_file:
@@ -978,7 +1160,8 @@ def generate_controller_config_files(input_dir, output_dir, template_file, all_c
                     print(f'Wrote {cuphyConfig.filename}')
                     log_file.write(f'{lp}\n')
                     if launch_pattern.special_l2adapter_config_file:
-                        lp_specific_l2adapter_files[launch_pattern.special_l2adapter_config_file] = (max(launch_pattern.mus), str(launch_pattern.name).zfill(4), launch_pattern.l2adapter_attributes)
+                        lp_specific_l2adapter_files[launch_pattern.special_l2adapter_config_file] = (max(launch_pattern.mus), str(launch_pattern.name).zfill(4), launch_pattern.l2adapter_attributes,
+                                                                                                     launch_pattern.cv_mem_bank_requests, launch_pattern.cv_mem_bank_max_req_bytes)
                 except KeyboardInterrupt:
                     raise
                 except Exception as x:
@@ -1003,9 +1186,10 @@ def generate_controller_config_files(input_dir, output_dir, template_file, all_c
 
                 # # write Launch pattern specific l2 adapter files
                 for l2adapter_filename,attributes_tuple in lp_specific_l2adapter_files.items():
-                    mu_val, lp_name, attributes_dict = attributes_tuple
+                    mu_val, lp_name, attributes_dict, cv_mem_bank_requests, cv_mem_bank_max_req_bytes = attributes_tuple
                     if test_case is None or test_case in lp_name:
                         try:
+                            l2AdapterCfg.size_cpu_data_pool_for_cv_mem_bank(cv_mem_bank_requests, cv_mem_bank_max_req_bytes)
                             l2AdapterCfg.write_special(mu_val, lp_name, attributes_dict)
                             print(f'Wrote {l2AdapterCfg.filename}')
                         except KeyboardInterrupt:

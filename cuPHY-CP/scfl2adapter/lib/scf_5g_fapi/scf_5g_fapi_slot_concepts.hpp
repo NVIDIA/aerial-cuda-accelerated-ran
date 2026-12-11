@@ -20,6 +20,7 @@
 
 #include <concepts>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 #include "scf_5g_fapi_slot_types.hpp"   // CellView, pm_weight_map_t, module_view_traits
@@ -45,6 +46,39 @@ enum class SrsChestBuffVerdict : uint8_t
     LookupFailed,      // l1_cv_mem_bank_get_buffer_state returned -1
     AlreadyRequested,  // chest buffer is already in REQUESTED state
 };
+
+/**
+ * PUSCH-only ULPI-A base-ueId allocation inputs for one cell (cubb-review §12.4).
+ *
+ * When @c enabled is false the parser skips the ueId capacity check and does not call
+ * the allocator. @c layer_bits 0 means "use the default L=2". @c max_num_ues 0
+ * skips the advertised-capacity check.
+ */
+struct PuschUlpiUeIdConfig final
+{
+    bool     enabled{};
+    uint8_t  layer_bits{};
+    uint16_t max_num_ues{};
+};
+
+/**
+ * Lvalue reference to the per-cell L1-limit counters a channel parser updates.
+ *
+ * Parsers touch only @c ssb_pbch_errors (SSB) and @c srs_errors (SRS), so views may
+ * return the task-owned @c nv::task_cell_limit_error_t or the full
+ * @c nv::slot_limit_cell_error_t (cubb-review §12.4, ISP).
+ */
+template<typename R>
+concept SsbSrsCellLimitCountersRef =
+    std::is_lvalue_reference_v<R> &&
+    requires(R counters)
+    {
+        // Named by member, not type: this header only forward-declares the nv limit types.
+        ++counters.ssb_pbch_errors.parsed;
+        ++counters.ssb_pbch_errors.errors;
+        ++counters.srs_errors.parsed;
+        ++counters.srs_errors.errors;
+    };
 
 // ---------------------------------------------------------------------------
 // Direction-specific module-view concepts
@@ -100,8 +134,8 @@ concept DlModuleView =
         // SSB/PBCH needs full cell PHY config for SSB case, Lmax, NID, nF, and
         // numerology-derived slot metadata.
         { v.phy_config(cell_id) }                    -> std::same_as<const nv::phy_config&>;
-        // PDCCH limit error reporting (DCI count overflow, etc.).
-        { v.get_cell_limit_errors(cell_id_u16) }     -> std::same_as<nv::slot_limit_cell_error_t&>;
+        // Per-cell L1-limit counters (SSB/PBCH count per slot).
+        { v.get_cell_limit_errors(cell_id_u16) }     -> SsbSrsCellLimitCountersRef;
         // Per-cell DL BWP PRB count (populates pdsch_fh_prepare_params::num_dl_prb).
         { v.num_dl_prb(cell_idx) }                   -> std::convertible_to<uint16_t>;
         // Runtime FH gate: when true, C-plane is created by other worker threads
@@ -159,7 +193,7 @@ concept UlModuleView =
         // SRS needs transport for IPC response path.
         { v.transport(cell_id_int) }     -> std::same_as<nv::phy_mac_transport&>;
         { v.phy_cell_id(cell_idx) }      -> std::convertible_to<uint16_t>;
-        { v.get_cell_limit_errors(static_cast<uint16_t>(cell_idx)) } -> std::same_as<nv::slot_limit_cell_error_t&>;
+        { v.get_cell_limit_errors(static_cast<uint16_t>(cell_idx)) } -> SsbSrsCellLimitCountersRef;
         { v.indication_instances_per_slot(cell_idx) } -> std::convertible_to<uint8_t>;
         { v.send_fapi_error_indication(cell_idx,
                                        std::declval<scf_fapi_message_id_e>(),
@@ -192,6 +226,9 @@ concept UlModuleView =
  *   - enable_weighted_avg_cfo() — PUSCH weighted-average CFO / LDPC extension gate
  *   - bfw_coeff_mem_info(idx, slot) — per-cell BFW coefficient memory for the
  *                                     PUSCH beamforming path
+ *   - pusch_ulpi_ueid_config(idx) — per-cell ULPI-A base-ueId allocation inputs
+ *                                   (disabled + zeros when ULPI-A is off)
+ *   - fapi_channel_check_enabled(channel) — cached FAPI field-check mask bit
  *
  * cell_stat_prm_idx(), carrier_id(), and ru() remain on the base UlModuleView
  * (other UL parsers need them); they are restated below so PuschPduParser
@@ -220,6 +257,9 @@ concept PuschModuleView =
         { v.enable_weighted_avg_cfo() }   -> std::convertible_to<bool>;
         { v.bfw_coeff_mem_info(cell_idx, slot_idx) }
                                           -> std::same_as<slot_command_api::bfw_coeff_mem_info_t*>;
+        { v.pusch_ulpi_ueid_config(cell_idx) } -> std::same_as<PuschUlpiUeIdConfig>;
+        { v.fapi_channel_check_enabled(slot_command_api::channel_type::PUSCH) }
+                                          -> std::convertible_to<bool>;
     };
 
 /**
@@ -255,7 +295,7 @@ concept PrachModuleView =
         { v.phy_config(cell_id) }         -> std::same_as<const nv::phy_config&>;
         { v.prach_addln_config(cell_id) } -> std::same_as<const nv::prach_addln_config_t&>;
         { v.get_cell_limit_errors(phys_cell_id) }
-                                          -> std::same_as<nv::slot_limit_cell_error_t&>;
+                                          -> SsbSrsCellLimitCountersRef;
         { v.is_fapi_to_cplane_direct() }  -> std::convertible_to<bool>;
     };
 

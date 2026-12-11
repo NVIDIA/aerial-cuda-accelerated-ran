@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -32,15 +32,18 @@ switch(mcsTable)
     case 2
         mcs_table = pdschTable.McsTable3;
     case 3
-        mcs_table = pdschTable.McsTable4;
+        mcs_table = pdschTable.McsTable4; % TS 38.214 Table 5.1.3.1-4
     case 4
         mcs_table = pdschTable.McsTable5;
+    case 5
+        mcs_table = pdschTable.McsTable6;
 end
 
 if mcs == 100
     qam = 2;
     codeRate = 1024;
-elseif (ismember(mcsTable, [1, 3, 4]) && mcs > 27) || ...
+elseif (mcsTable == 3 && mcs > 26) || ...
+        (ismember(mcsTable, [1, 4, 5]) && mcs > 27) || ...
         (ismember(mcsTable, [0, 2]) && mcs > 28)
     qam = pdu.qamModOrder;
     codeRate = pdu.targetCodeRate/10;
@@ -65,6 +68,8 @@ switch qam
         qamstr = '64QAM';
     case 8
         qamstr = '256QAM';
+    case 10
+        qamstr = '1024QAM';
 end
 
 coding.mcsTable = pdu.mcsTable;
@@ -120,7 +125,8 @@ else
     end
 end
 
-if (ismember(pdu.mcsTable, [1, 3, 4]) && pdu.mcsIndex > 27) || ...
+if (pdu.mcsTable == 3 && pdu.mcsIndex > 26) || ...
+        (ismember(pdu.mcsTable, [1, 4, 5]) && pdu.mcsIndex > 27) || ...
         (ismember(pdu.mcsTable, [0, 2]) && pdu.mcsIndex > 28)
     TBS = pdu.TBSize * 8;
 end

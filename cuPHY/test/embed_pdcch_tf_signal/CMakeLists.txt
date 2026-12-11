@@ -23,6 +23,7 @@ target_compile_options(test_embed_pdcch_tf_signal PRIVATE $<$<COMPILE_LANGUAGE:C
                        -lineinfo
                        >)
 add_test(NAME test_embed_pdcch_tf_signal COMMAND test_embed_pdcch_tf_signal)
+cuphy_label_gpu_tests(test_embed_pdcch_tf_signal)
 
 #                        --keep
 

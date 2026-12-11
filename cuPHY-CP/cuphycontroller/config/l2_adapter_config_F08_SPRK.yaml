@@ -1,0 +1,110 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+---
+aerial_sdk_version: 26-3-cubb
+msg_type: scf_5g_fapi
+phy_class: scf_5g_fapi
+slot_advance: 3
+tick_generator_mode: 1
+allowed_fapi_latency: 1
+allowed_tick_error: 10
+timer_thread_config: {name: timer_thread, cpu_affinity: 17, sched_priority: 99}
+message_thread_config: {name: msg_processing, cpu_affinity: 10, sched_priority: 95}
+mu_highest: 1
+dl_tb_loc: 1
+timer_thread_wakeup_threshold: 20000
+l2a_allowed_latency: 100000
+enableTickDynamicSfnSlot: 0
+staticPucchSlotNum: 0
+staticPuschSlotNum: 0
+staticPdcchSlotNum: 0
+staticPdschSlotNum: 0
+staticCsiRsSlotNum: 0
+staticSsbPcid: -1
+staticSsbSFN: -1
+ipc_sync_mode: 0
+cell_group: 1
+enable_precoding: 1
+enable_beam_forming: 1
+prepone_h2d_copy: 1
+pucch_dtx_thresholds: [-100.0, -100.0, 1.0, 1.0, -100.0]
+pusch_dtx_thresholds: 1.0
+duplicate_config_all_cells: 0
+instances:
+  - {name: scf_gnb_configure_module_0_instance_0}
+  - {name: scf_gnb_configure_module_0_instance_1}
+  - {name: scf_gnb_configure_module_0_instance_2}
+  - {name: scf_gnb_configure_module_0_instance_3}
+  - {name: scf_gnb_configure_module_0_instance_4}
+  - {name: scf_gnb_configure_module_0_instance_5}
+  - {name: scf_gnb_configure_module_0_instance_6}
+  - {name: scf_gnb_configure_module_0_instance_7}
+  - {name: scf_gnb_configure_module_0_instance_8}
+  - {name: scf_gnb_configure_module_0_instance_9}
+  - {name: scf_gnb_configure_module_0_instance_10}
+  - {name: scf_gnb_configure_module_0_instance_11}
+  - {name: scf_gnb_configure_module_0_instance_12}
+  - {name: scf_gnb_configure_module_0_instance_13}
+  - {name: scf_gnb_configure_module_0_instance_14}
+  - {name: scf_gnb_configure_module_0_instance_15}
+  - {name: scf_gnb_configure_module_0_instance_16}
+  - {name: scf_gnb_configure_module_0_instance_17}
+  - {name: scf_gnb_configure_module_0_instance_18}
+  - {name: scf_gnb_configure_module_0_instance_19}
+  - {name: scf_gnb_configure_module_0_instance_20}
+  - {name: scf_gnb_configure_module_0_instance_21}
+  - {name: scf_gnb_configure_module_0_instance_22}
+  - {name: scf_gnb_configure_module_0_instance_23}
+  - {name: scf_gnb_configure_module_0_instance_24}
+  - {name: scf_gnb_configure_module_0_instance_25}
+  - {name: scf_gnb_configure_module_0_instance_26}
+  - {name: scf_gnb_configure_module_0_instance_27}
+  - {name: scf_gnb_configure_module_0_instance_28}
+  - {name: scf_gnb_configure_module_0_instance_29}
+  - {name: scf_gnb_configure_module_0_instance_30}
+  - {name: scf_gnb_configure_module_0_instance_31}
+  - {name: scf_gnb_configure_module_0_instance_32}
+  - {name: scf_gnb_configure_module_0_instance_33}
+  - {name: scf_gnb_configure_module_0_instance_34}
+  - {name: scf_gnb_configure_module_0_instance_35}
+  - {name: scf_gnb_configure_module_0_instance_36}
+  - {name: scf_gnb_configure_module_0_instance_37}
+  - {name: scf_gnb_configure_module_0_instance_38}
+  - {name: scf_gnb_configure_module_0_instance_39}
+nvipc_config_file: 'null'
+transport:
+  type: shm
+  shm_config:
+    prefix: nvipc
+    cuda_device_id: 0
+    mempool_size:
+      cpu_msg: {buf_size: 15000, pool_len: 200}
+      cpu_data: {buf_size: 576000, pool_len: 50}
+      cpu_large: {buf_size: 4096000, pool_len: 16}
+      cuda_data: {buf_size: 307200, pool_len: 0}
+      gpu_data: {buf_size: 576000, pool_len: 0}
+  app_config:
+    grpc_forward: 0
+    debug_timing: 0
+    pcap_enable: 0
+    pcap_sync_save: 0
+    pcap_shm_caching_cpu_core: 11
+    pcap_file_saving_cpu_core: 11
+    pcap_cache_size_bits: 29
+    pcap_file_size_bits: 31
+    pcap_max_data_size: 8000
+    msg_filter: []
+    cell_filter: []

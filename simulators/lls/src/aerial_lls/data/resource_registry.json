@@ -1,0 +1,1020 @@
+{
+  "schema": "lls.package-resource-registry.v1",
+  "description": "Installed LLS resource inventory",
+  "resources": [
+    {
+      "key": "group3_mcs_table.md",
+      "path": "group3_mcs_table.md",
+      "category": "reference_docs",
+      "media_type": "text/markdown",
+      "content_schema": "lls.fixed-mcs-reference-table.v1",
+      "sha256": "0e1c2800670f714ed783ea866d54d58a731d9964ca4e07d421252afe4c1f3874",
+      "owner": "reference_docs",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "level1_acceptance_manifest.json.gz",
+      "path": "manifests/assurance/level1_acceptance_manifest.json.gz",
+      "category": "manifests/assurance",
+      "media_type": "application/json+gzip",
+      "content_schema": "lls.acceptance-manifest.v1",
+      "sha256": "813990cb3b3e38f5591aabd84682ed197f80e2b769e69670c258eb47b39a2e61",
+      "owner": "manifests",
+      "provenance": {
+        "source": "MATLAB Level-1 runRegression artifact inventory",
+        "generator": "tools/build_level1_acceptance_manifest.py"
+      }
+    },
+    {
+      "key": "pusch_level1_coverage.json",
+      "path": "manifests/assurance/pusch_level1_coverage.json",
+      "category": "manifests/assurance",
+      "media_type": "application/json",
+      "content_schema": "lls.pusch_level1_coverage.v1",
+      "sha256": "0b1d5e22eab927b7bdb816a962e4efd9be9e43ab4101a616ddc74057e83368cb",
+      "owner": "manifests",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "prach_logical_roots_139.txt",
+      "path": "receiver_tables/prach_logical_roots_139.txt",
+      "category": "receiver_tables",
+      "media_type": "text/plain",
+      "content_schema": "lls.numeric-text-table.v1",
+      "sha256": "c501e2a152327ac881f0c7bd7a36cbb54f1b35774df7cc79b0cda031f85e8e27",
+      "owner": "receiver_tables",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "prach_logical_roots_839.txt",
+      "path": "receiver_tables/prach_logical_roots_839.txt",
+      "category": "receiver_tables",
+      "media_type": "text/plain",
+      "content_schema": "lls.numeric-text-table.v1",
+      "sha256": "061b1d8035fc059721ed6c596abf8bd47dcf4222abc3a22236265b868ab66ba1",
+      "owner": "receiver_tables",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "prach_tables.json",
+      "path": "receiver_tables/prach_tables.json",
+      "category": "receiver_tables",
+      "media_type": "application/json",
+      "content_schema": "lls.packaged-json.prach-tables-json.v1",
+      "sha256": "b1cc6a07830826896ca07c595829b2be5ac839775930b0dd3c08f3c891979372",
+      "owner": "receiver_tables",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "pucch_tables.npz",
+      "path": "receiver_tables/pucch_tables.npz",
+      "category": "receiver_tables",
+      "media_type": "application/x-numpy-npz",
+      "content_schema": "lls.numpy-table-archive.v1",
+      "sha256": "ea6073086c6c9d49f2622d3c159e3efad222b79faaa6d74c3fc8023482927402",
+      "owner": "receiver_tables",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "pxsch_tables.json",
+      "path": "receiver_tables/pxsch_tables.json",
+      "category": "receiver_tables",
+      "media_type": "application/json",
+      "content_schema": "lls.packaged-json.pxsch-tables-json.v1",
+      "sha256": "cb142351fe93092238c692b53f3ead2193ac126b5f42685e1c5aa328f3192b07",
+      "owner": "receiver_tables",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "srs_receiver_tables.json",
+      "path": "receiver_tables/srs_receiver_tables.json",
+      "category": "receiver_tables",
+      "media_type": "application/json",
+      "content_schema": "lls.packaged-json.srs-receiver-tables-json.v1",
+      "sha256": "438b83cb32d95ec4ef323852e35899a264142763e0d48dd39339247238fab406",
+      "owner": "receiver_tables",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "srs_rkhs_r2024a.b64",
+      "path": "receiver_tables/srs_rkhs_r2024a.b64",
+      "category": "receiver_tables",
+      "media_type": "application/octet-stream+base64",
+      "content_schema": "lls.base64-binary.v1",
+      "sha256": "2af33694cee0ea7cfc11d9dbfe5eac9ecad30630c8c7a846fccd50aec7048b4f",
+      "owner": "receiver_tables",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "table_QAM16_LLR.txt",
+      "path": "receiver_tables/table_QAM16_LLR.txt",
+      "category": "receiver_tables",
+      "media_type": "text/plain",
+      "content_schema": "lls.numeric-text-table.v1",
+      "sha256": "9d7e8f1794e6280acf8607c293b6c3097d15ccd9c9efc789ca59b7d47ac73999",
+      "owner": "receiver_tables",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "table_QAM256_LLR.txt",
+      "path": "receiver_tables/table_QAM256_LLR.txt",
+      "category": "receiver_tables",
+      "media_type": "text/plain",
+      "content_schema": "lls.numeric-text-table.v1",
+      "sha256": "b542c4a0133d3d299aeb2163e62c253e85a0aaba737dba934d384141bd3fd176",
+      "owner": "receiver_tables",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "table_QAM4_LLR.txt",
+      "path": "receiver_tables/table_QAM4_LLR.txt",
+      "category": "receiver_tables",
+      "media_type": "text/plain",
+      "content_schema": "lls.numeric-text-table.v1",
+      "sha256": "9eabf53df233038f5ffe1e6df220ef9e6ea7747f41611f1e38a52c4b16b54088",
+      "owner": "receiver_tables",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "table_QAM64_LLR.txt",
+      "path": "receiver_tables/table_QAM64_LLR.txt",
+      "category": "receiver_tables",
+      "media_type": "text/plain",
+      "content_schema": "lls.numeric-text-table.v1",
+      "sha256": "e1d2cb1fd354bbad84160959a14471144bcff25bc35fd514640016427a59d4c7",
+      "owner": "receiver_tables",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "table_logIdx2u_139.txt",
+      "path": "receiver_tables/table_logIdx2u_139.txt",
+      "category": "receiver_tables",
+      "media_type": "text/plain",
+      "content_schema": "lls.numeric-text-table.v1",
+      "sha256": "c501e2a152327ac881f0c7bd7a36cbb54f1b35774df7cc79b0cda031f85e8e27",
+      "owner": "receiver_tables",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "table_logIdx2u_839.txt",
+      "path": "receiver_tables/table_logIdx2u_839.txt",
+      "category": "receiver_tables",
+      "media_type": "text/plain",
+      "content_schema": "lls.numeric-text-table.v1",
+      "sha256": "061b1d8035fc059721ed6c596abf8bd47dcf4222abc3a22236265b868ab66ba1",
+      "owner": "receiver_tables",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "tanner_bg1.json",
+      "path": "standards/ldpc/tanner_bg1.json",
+      "category": "standards/ldpc",
+      "media_type": "application/json",
+      "content_schema": "lls.packaged-json.tanner-bg1-json.v1",
+      "sha256": "e5b892754b333287629356c21005739d468b267c058718c5800c32d622e71f63",
+      "owner": "standards",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "tanner_bg2.json",
+      "path": "standards/ldpc/tanner_bg2.json",
+      "category": "standards/ldpc",
+      "media_type": "application/json",
+      "content_schema": "lls.packaged-json.tanner-bg2-json.v1",
+      "sha256": "d9cbf96aad8c5feb8ce1f0c68b4c4a531e86970c518a00b2c955a9cf122dcfd0",
+      "owner": "standards",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "perf_pattern_4tr.yaml",
+      "path": "perf_pattern/perf_pattern_4tr.yaml",
+      "category": "perf_pattern",
+      "media_type": "application/yaml",
+      "content_schema": "lls.perf-pattern-authored-source.v1",
+      "sha256": "a9b60d7b6643779ca2bd8dde5e9604ef54047e4b241551554fb0208672b91fde",
+      "owner": "perf_pattern",
+      "provenance": {
+        "source": "authored aerial_lls PERF-pattern declaration",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "perf_pattern_64tr.yaml",
+      "path": "perf_pattern/perf_pattern_64tr.yaml",
+      "category": "perf_pattern",
+      "media_type": "application/yaml",
+      "content_schema": "lls.perf-pattern-authored-source.v1",
+      "sha256": "b01f997ed3ae82424af09eb943e161b30a0aadc5838984da2ff1ad02bf310e07",
+      "owner": "perf_pattern",
+      "provenance": {
+        "source": "authored aerial_lls PERF-pattern declaration",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "perf_pattern_helper.yaml",
+      "path": "perf_pattern/perf_pattern_helper.yaml",
+      "category": "perf_pattern",
+      "media_type": "application/yaml",
+      "content_schema": "lls.perf-pattern-authored-source.v1",
+      "sha256": "04183ab31fa8a2eafa8af53ac8e49bc9557a462e0b9325c787b7c8a543ce5753",
+      "owner": "perf_pattern",
+      "provenance": {
+        "source": "authored aerial_lls PERF-pattern declaration",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "perf_pattern_legacy.yaml",
+      "path": "perf_pattern/perf_pattern_legacy.yaml",
+      "category": "perf_pattern",
+      "media_type": "application/yaml",
+      "content_schema": "lls.perf-pattern-authored-source.v1",
+      "sha256": "256a92b32f897d0c7b2da766e9e31ff26a713f848bfe110e038f1f878faf3bc6",
+      "owner": "perf_pattern",
+      "provenance": {
+        "source": "authored aerial_lls PERF-pattern declaration",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "UciOnPusch_pcap_example.txt",
+      "path": "runsim/UciOnPusch_pcap_example.txt",
+      "category": "runsim",
+      "media_type": "text/plain",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "03d110b36b60f3c38c583c9b7e7b24d116bab6bb5ab541276215a6f735c4ec24",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_HARQ_DLMIX_list.yaml",
+      "path": "runsim/cfg_HARQ_DLMIX_list.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "cb59987fe2fa8d595bb262333dbc7f82de9a2c3165cd6d26815eed440a1cbbef",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_HARQ_MIX_list.yaml",
+      "path": "runsim/cfg_HARQ_MIX_list.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "59bf499c4e5f68d8e4744f235fb10f7b197f6c41db4fa53e11e501b691cf6e20",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_HARQ_ULMIX_list.yaml",
+      "path": "runsim/cfg_HARQ_ULMIX_list.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "ceeef3e671408cbd4733596f6c402b951f640fe9956d23919b6319970f4d5dd5",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_UciOnPusch_pcap_example.yaml",
+      "path": "runsim/cfg_UciOnPusch_pcap_example.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "390ddb812085d614e608132bc104c2bd2aefba8d8ded37fc5a38ecbfaced3689",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_bug3862516.yaml",
+      "path": "runsim/cfg_bug3862516.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "323a0cb3981cc4eded2395ff46340417516f1ab1f1b14f982a34128a92b865a2",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_bug3901585.yaml",
+      "path": "runsim/cfg_bug3901585.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "d496a78cbb192b85aa21d572ec92953aadbd60b5e0aca4a4518e435845eb4f3a",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_bug3951344.yaml",
+      "path": "runsim/cfg_bug3951344.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "1eebf19a2ac666554b4fc2a2dbd7ec76e1b08b3c2109b312c536f371c31b9997",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_bug4011756_cell0.yaml",
+      "path": "runsim/cfg_bug4011756_cell0.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "e69af5911e06160e515b9ebf1da0b5d37f173dd524be7a98b803d2e757ebb8f0",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_bug4011756_cell2.yaml",
+      "path": "runsim/cfg_bug4011756_cell2.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "2e3c7b72e3c845a0ba9a08bd18a6be60c92a87febd7a0ea76b1f8c3d11bf5452",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_bug4011756_cell3.yaml",
+      "path": "runsim/cfg_bug4011756_cell3.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "5d9bcdba521c3410c62a9fcb83152f7bf2a500d9efad1d0f94882236a74ac92d",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_bug4185251.yaml",
+      "path": "runsim/cfg_bug4185251.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "fc2460db9bdc94006d400a103762ae12d80c663076a4edb109d7adb598d1ec23",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_bug5098017_PUSCH_sfn943_15.yaml",
+      "path": "runsim/cfg_bug5098017_PUSCH_sfn943_15.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "1dd14e149b414a17aa3027f9ba813cae1ebaf012a9df1d21af6d80bd605ba9be",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_bug5098017_PUSCH_sfn944_15.yaml",
+      "path": "runsim/cfg_bug5098017_PUSCH_sfn944_15.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "76c4f15c890412b74c001ae95071208522187e830c633cf05935c35b5f13348f",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_bug5486238.yaml",
+      "path": "runsim/cfg_bug5486238.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "b8bb01eab8cbafcd95aec0cb257941fb176d323b259b90a40e873c0551bccd8c",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_dl_s0.yaml",
+      "path": "runsim/cfg_dl_s0.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "03a9451bc44e5d571e8ece4a62ca0e8d0b7a34bf2064570070d5f284671f35dd",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_dl_s1.yaml",
+      "path": "runsim/cfg_dl_s1.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "0b4fa40b0c98f58db8b883db1f0a02288ef8c48da4aa83b766428c047f90889a",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_list.yaml",
+      "path": "runsim/cfg_list.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "d2f35b3f51746942065a38b1ca18142cc6d948723e9b71120301ba2139e4ef10",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_multiSlot_confTest_PDCCH_s1.yaml",
+      "path": "runsim/cfg_multiSlot_confTest_PDCCH_s1.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "354385c7c78d7aae9a0e15f123cf008ca2eb859ed23c0b55bfaf6011ebed4a46",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_multiSlot_confTest_PDSCH_s2.yaml",
+      "path": "runsim/cfg_multiSlot_confTest_PDSCH_s2.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "ec42d7b13f26fe9a95a2f9a705667d3ab3164497174e2b39e8d1fc6f45708a44",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_multiSlot_confTest_SSB_s0.yaml",
+      "path": "runsim/cfg_multiSlot_confTest_SSB_s0.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "8e8b4fc8f911a5a82f50def02c7e0043b4516ef10861b64b49fba1acb7322b8c",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_pdcch_pcap_example.yaml",
+      "path": "runsim/cfg_pdcch_pcap_example.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "40e147fbafa1170a25ebc2210c35526688ba8fcf271e557d4b88331ecc7e9683",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_pdsch_pcap_example.yaml",
+      "path": "runsim/cfg_pdsch_pcap_example.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "b767f60722d512582649cc638aa0cee6f484af4f149dccfbef915b827c4ec627",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_prach_pcap_example.yaml",
+      "path": "runsim/cfg_prach_pcap_example.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "a8677c6cdcf89a6043c5cc913776d5a2bf74ea39a6476f14d8363419f4e6d4ab",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_pusch_pcap_example.yaml",
+      "path": "runsim/cfg_pusch_pcap_example.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "9528f0e540e452b5b3319586f9c1efed39005b6480166261cde4c02dad899e9a",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_sfn_555_4_pusch_neg.yaml",
+      "path": "runsim/cfg_sfn_555_4_pusch_neg.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "b2f3c3cb50e0ca83dd9a36ca9fd4847c6496de6e63621875d4d4d391e151e176",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_ssb_pcap_example.yaml",
+      "path": "runsim/cfg_ssb_pcap_example.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "aded75cbf8447a0ed83638052314ee771e425140b1154573193c06c73a6a4751",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_ul_s1.yaml",
+      "path": "runsim/cfg_ul_s1.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "cc26d48d9a4de2a5812281456f0a9a50175948981e758dd9ffddfbd335172b95",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_ul_s2.yaml",
+      "path": "runsim/cfg_ul_s2.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "66d62ee3ded2cf060c6bcdb85283eca40b46387f49dc9e578fcc270fabe81abc",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "cfg_ul_s4.yaml",
+      "path": "runsim/cfg_ul_s4.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "0bb5e6960c069dfc8b658441da8f91911df87836b9a0021a16e79237f6afff44",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "demo_coreset0.yaml",
+      "path": "runsim/demo_coreset0.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "7cea42dbdcde2446518f4b125d0c637127ef97fa6a27478b2723678f207fb4d7",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "demo_msg1.yaml",
+      "path": "runsim/demo_msg1.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "dfea48994922145d10674f88abf902bd874b6d1e96a1626eb87244a1df9837e2",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "demo_msg2.yaml",
+      "path": "runsim/demo_msg2.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "d0fcb7af8f50f9598d3aedf7fefacf155ac5634422a8ce30c627ee711ae7e0bf",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "demo_msg2_fxn.yaml",
+      "path": "runsim/demo_msg2_fxn.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "240504ff92693a9223ed8f8eaefbb8597b4127bec44e5d56c45d1bca314544e3",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "demo_msg3.yaml",
+      "path": "runsim/demo_msg3.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "bde65dd2c76394833e22219fa614a0281fcceeda199efc7ef7d144d183412ebf",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "demo_msg3_fxn.yaml",
+      "path": "runsim/demo_msg3_fxn.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "4f56f9de37de3dd8c4b62f2885da42ceab4e0292cc0625e2da17b91c472d0002",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "demo_msg4.yaml",
+      "path": "runsim/demo_msg4.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "b93a9f7734fec6e1c12304bc3d3bea93c242f53ae7c1a21a9478a246726e31bf",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "demo_sib1_fxn.yaml",
+      "path": "runsim/demo_sib1_fxn.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "80d6db26cd2b85a5a4f09900e460ec6ed293da591c7b28bdeff2bc9ac41e5cb0",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "demo_ssb.yaml",
+      "path": "runsim/demo_ssb.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "3430824cc6b4d850f3cac8759611154b2ddd85c38eec326d2ff11b8f888b0c02",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "demo_ssb_fxn.yaml",
+      "path": "runsim/demo_ssb_fxn.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "6fabc2faca45440d478659fc7e720c634cb9199e5663176486ca528fe80905f1",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "e2e_cfm_sib1.yaml",
+      "path": "runsim/e2e_cfm_sib1.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "67467f925055ccabe678e768da5fddc3097949ceaad374843c42ca150d99d9a6",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "e2e_cfm_ssb.yaml",
+      "path": "runsim/e2e_cfm_ssb.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "946f1c75136dd1eab1077506f9e707fbf9fd2f249d6ae4d1baf00de41a453c69",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "e2e_cfm_ul_pdcch.yaml",
+      "path": "runsim/e2e_cfm_ul_pdcch.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "666e57761ccbf3eb2373a09cdb856f38facea479852299220f632fa8c19bad2e",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "pdcch_pcap_example.txt",
+      "path": "runsim/pdcch_pcap_example.txt",
+      "category": "runsim",
+      "media_type": "text/plain",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "cfcea8fb65f745bfa93f0ed751b5db08aa278a944bcf0387d015403d63f8226f",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "pdsch_pcap_example.txt",
+      "path": "runsim/pdsch_pcap_example.txt",
+      "category": "runsim",
+      "media_type": "text/plain",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "e00747bf2761d0d8f0f7fef5235acac70bd2873cb9ad78747f2650c5f76c59b1",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "prach_pcap_example.txt",
+      "path": "runsim/prach_pcap_example.txt",
+      "category": "runsim",
+      "media_type": "text/plain",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "37493036c50579c6f43c689fe5f340df5a11ec17257d202227f3f59df16bb25d",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "pusch_pcap_example.txt",
+      "path": "runsim/pusch_pcap_example.txt",
+      "category": "runsim",
+      "media_type": "text/plain",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "7375a8f66a17b944369b43cae7c249dd56e47e24cdc04de202b28e3160e8aef3",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "scenarios_conformance_sim_ch6and7.yaml",
+      "path": "runsim/scenarios_conformance_sim_ch6and7.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "93e907d1eadd2fcbef56062ec7dc907d5509332fa8dc27ee7213d35bdc2fce56",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "ssb_pcap_example.txt",
+      "path": "runsim/ssb_pcap_example.txt",
+      "category": "runsim",
+      "media_type": "text/plain",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "e01237be00db330f2914e604eaeaac00a0ce470869f0cb811312f726b4a40f58",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "tv_s_slot_dl.yaml",
+      "path": "runsim/tv_s_slot_dl.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "88f23c1689dcb544a1fc9ca91bb6745d0c03043cb2e5dcab9aff3c6506a4bc81",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "tv_s_slot_ul.yaml",
+      "path": "runsim/tv_s_slot_ul.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "3d81ee4ab5a56f04658c722c9efce7013e52499f5d138408a67b57d831b0a900",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "ul_harq2_tx0.yaml",
+      "path": "runsim/ul_harq2_tx0.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "e2f06258554a6d73ddc6cd3fcf6b02f7d507ba033cf0b01c9ed35109180a6535",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "ul_harq2_tx1.yaml",
+      "path": "runsim/ul_harq2_tx1.yaml",
+      "category": "runsim",
+      "media_type": "application/yaml",
+      "content_schema": "lls.runsim-regression-fixture.v1",
+      "sha256": "8eca3c38a380c03bbeeb1b720beec353ef28697c562ffa562e1c370fc2ccd48b",
+      "owner": "runsim",
+      "provenance": {
+        "source": "authored aerial_lls RUNSIM regression fixture",
+        "generator": "maintained as aerial_lls package data"
+      }
+    },
+    {
+      "key": "awgn_curves.json",
+      "path": "phy_abstraction/awgn_curves.json",
+      "category": "phy_abstraction",
+      "media_type": "application/json",
+      "content_schema": "lls.packaged-json.awgn-curves-json.v1",
+      "sha256": "63246429506971d5948c15017deca01ca269601e595aac4a36090b65bf33ac45",
+      "owner": "phy_abstraction",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "beta_tdl_a.json",
+      "path": "phy_abstraction/beta_tdl_a.json",
+      "category": "phy_abstraction",
+      "media_type": "application/json",
+      "content_schema": "lls.packaged-json.beta-tdl-a-json.v1",
+      "sha256": "576b1dbed08b930427290498f2b6a7539fc4a16d0de7ecd9052df01c78a2a34d",
+      "owner": "phy_abstraction",
+      "provenance": {
+        "source": "{'source_git_sha': '9fdfe38f8f'}",
+        "generator": "generator not recorded"
+      }
+    },
+    {
+      "key": "beta_uma.json",
+      "path": "phy_abstraction/beta_uma.json",
+      "category": "phy_abstraction",
+      "media_type": "application/json",
+      "content_schema": "lls.packaged-json.beta-uma-json.v1",
+      "sha256": "22feeffe7de6627e999b9a3cf6e224851c65066c3e7112d35dfcf3bb4d274a30",
+      "owner": "phy_abstraction",
+      "provenance": {
+        "source": "LLS packaged resource",
+        "generator": "generator not recorded"
+      }
+    }
+  ]
+}

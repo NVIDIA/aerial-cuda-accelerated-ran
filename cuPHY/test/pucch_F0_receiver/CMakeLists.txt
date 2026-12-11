@@ -22,6 +22,7 @@ target_compile_options(test_pucch_f0_receiver PRIVATE $<$<COMPILE_LANGUAGE:CUDA>
                        -lineinfo
                        >)
 add_test(NAME test_pucch_f0_receiver COMMAND test_pucch_f0_receiver)
+cuphy_label_gpu_tests(test_pucch_f0_receiver)
 
 #                        --keep
 

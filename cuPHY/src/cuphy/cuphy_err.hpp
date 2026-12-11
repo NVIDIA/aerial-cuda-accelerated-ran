@@ -70,6 +70,7 @@ public:
     }
     virtual ~cuda_driver_exception() = default;
     virtual const char* what() const noexcept { return m_dispStr.c_str(); }
+    [[nodiscard]] CUresult result() const noexcept { return m_result; }
 private:
     std::string m_dispStr;
     CUresult    m_result;
@@ -110,6 +111,10 @@ public:
     }
     virtual ~cuphy_fn_exception() = default;
     virtual const char* what() const noexcept { return desc_.c_str(); }
+    /**
+     * @return The cuphyStatus_t that caused this exception; callers must check this value.
+     */
+    [[nodiscard]] cuphyStatus_t status() const noexcept { return status_; }
 private:
     cuphyStatus_t status_;
     std::string   desc_;

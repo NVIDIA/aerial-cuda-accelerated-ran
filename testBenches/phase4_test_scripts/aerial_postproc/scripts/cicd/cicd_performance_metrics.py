@@ -29,16 +29,10 @@ import os
 import sys
 
 from functools import partial
+from typing import List, Set
 
 #Variable to reference our 3 slot advance, in usec (used for testmac STT calculation)
 L2_ADVANCE_TIME = 1500
-
-# Metrics whose source TI markers are architecturally absent on the framework C-plane path.
-# Soft-skipped only when caller passes --framework-cplane (explicit opt-in; without the flag,
-# an all-NaN column for any of these still hard-fails so legacy regressions stay loud).
-FRAMEWORK_CPLANE_SKIP_METRICS = {
-    'tick_to_fhcb_completion',
-}
 
 #Deadlines for DLU/DLC/ULC
 from aerial_postproc.logparse import getReceptionWindow, TrafficType, TestCaseType, SLOT_TIME
@@ -365,6 +359,28 @@ def add_ontime_fields(output_df, df_ontime, ontime_type, metric_name):
 
 
 
+def legacy_order_kernel_expected(df_ti: pd.DataFrame) -> bool:
+    """True when some slot in the log waits for the legacy (antenna-domain) order kernel.
+
+    A log without the ULPI-A order kernel uses the legacy kernel for every UL slot. In a ULPI-A
+    log, UL AGGR 3 waits for the legacy kernel in each slot with PUCCH or PRACH, and in a slot
+    with PUSCH and SRS; a slot whose only UL channel is ULPI-A PUSCH does not launch it.
+    "Callback SRS" is logged by UL AGGR 3 or, when SRS has its own task, by UL AGGR 3 SRS. An
+    SRS-only slot (no PUSCH) is not counted: UL AGGR 3 does not wait for an order kernel there.
+    """
+    if not (df_ti.task == 'UL Task ULPI-A Order Kernel').any():
+        return True
+
+    def slots_with(tasks: List[str], subtask: str) -> Set[int]:
+        return set(df_ti.t0_timestamp[df_ti.task.isin(tasks) & (df_ti.subtask == subtask)])
+
+    aggr3 = ['UL Task UL AGGR 3']
+    pucch_or_prach = slots_with(aggr3, 'Callback PUCCH') | slots_with(aggr3, 'Callback PRACH')
+    srs = slots_with(['UL Task UL AGGR 3', 'UL Task UL AGGR 3 SRS'], 'Callback SRS')
+    pusch_with_srs = slots_with(aggr3, 'Callback PUSCH') & srs
+    return bool(pucch_or_prach or pusch_with_srs)
+
+
 def main(args):
 
     tt1 = time.time()
@@ -421,13 +437,17 @@ def main(args):
         return
     
 
-    #Full list of non-GPU duration metrics
+    #Full list of non-GPU duration metrics.
+    # tick_to_fhcb_completion is omitted by default: store-replay does not emit
+    # DL Task FH Callback. Opt in with --include-fhcb-completion.
     metric_list = ["tick_to_l2_start","testmac_start_min","testmac_start_max","testmac_end_min", "testmac_end_max",
-                   "l2a_start_max", "l2a_end_max",
-                   "tick_to_fhcb_completion",
+                   "l2a_start_max", "l2a_end_max"]
+    if args.include_fhcb_completion:
+        metric_list.append("tick_to_fhcb_completion")
+    metric_list += [
                    "tick_to_dlu_completion", "tick_to_dlc_bfw_completion", "tick_to_dlc_nonbfw_completion", "tick_to_ulc_bfw_completion", "tick_to_ulc_nonbfw_completion",
                    "tick_to_ulbfw_completion", "tick_to_dlbfw_completion",
-                   "t0_to_order_kernel_completion",
+                   "t0_to_order_kernel_completion", "t0_to_ulpia_order_kernel_completion",
                    "t0_to_pucch_completion", "t0_to_pusch_eh_completion", "t0_to_pusch_completion", "t0_to_prach_completion","t0_to_srs_completion",
                    "dlu_headroom", "dlc_bfw_headroom", "dlc_nonbfw_headroom", "ulc_bfw_headroom", "ulc_nonbfw_headroom",
                    "ulbfw_headroom",
@@ -537,8 +557,9 @@ def main(args):
     #Populates: l2a_start_max, l2a_end_max, l2a_duration
     add_l2a_fields(merged_df, df_l2a, args.quantile)
 
-    #Add Fronthaul Callback timeline
-    add_ti_field(merged_df,'tick_to_fhcb_completion',df_ti,'DL Task FH Callback','Full Task','end_deadline',args.quantile, offset=L2_ADVANCE_TIME)
+    #Add Fronthaul Callback timeline (legacy C-plane path only)
+    if args.include_fhcb_completion:
+        add_ti_field(merged_df,'tick_to_fhcb_completion',df_ti,'DL Task FH Callback','Full Task','end_deadline',args.quantile, offset=L2_ADVANCE_TIME)
 
     #Add ULBFW/DLBFW fields
     if 'UL Task UL AGGR 3 ULBFW' in df_ti.task.unique():
@@ -556,8 +577,17 @@ def main(args):
     #Populates: tick_to_dlu_completion, dlu_headroom
     add_dlu_fields(merged_df, df_ti, df_l2a, args.quantile, args.legacy_enable, int(args.mmimo_enable))
 
-    #Add order kernel timeline
-    add_ti_field(merged_df,'t0_to_order_kernel_completion',df_ti,'UL Task UL AGGR 3','Wait Order','end_deadline', args.quantile)
+    # Mixed ULPI-A slots use both order kernels: the legacy kernel orders
+    # PUCCH/PRACH (and SRS), while the ULPI-A kernel orders PUSCH.
+    legacy_order_expected = legacy_order_kernel_expected(df_ti)
+    ulpia_order_expected = (
+        (df_ti.task=='UL Task ULPI-A Order Kernel').any()
+        or ((df_ti.task=='UL Task UL AGGR 3') & (df_ti.subtask=='Wait ULPI-A Order')).any()
+    )
+    add_ti_field(merged_df,'t0_to_order_kernel_completion',df_ti,
+                 'UL Task UL AGGR 3','Wait Order','end_deadline', args.quantile)
+    add_ti_field(merged_df,'t0_to_ulpia_order_kernel_completion',df_ti,
+                 'UL Task UL AGGR 3','Wait ULPI-A Order','end_deadline', args.quantile)
 
     #Add PUCCH timeline
     add_ti_field(merged_df,'t0_to_pucch_completion',df_ti,'UL Task UL AGGR 3','Callback PUCCH','end_deadline', args.quantile)
@@ -642,11 +672,6 @@ def main(args):
     all_valid = True
 
     for col in [aa for aa in merged_df.columns if aa not in ['slot']]:
-        # Framework C-plane path opt-in: caller has declared these metrics N/A on this path
-        if args.framework_cplane and col in FRAMEWORK_CPLANE_SKIP_METRICS:
-            print("Note: Skipping check on %s (framework C-plane mode: TI marker not produced by this path)"%col)
-            continue
-
         #Ignore tick_to_l2_start if ignore_ticks is enabled
         if args.ignore_ticks and col == 'tick_to_l2_start':
             print("Note: skipping check on %s (--ignore_ticks is enabled)"%col)
@@ -700,6 +725,22 @@ def main(args):
                     break
         
         if skip_bfw_check and all(np.isnan(merged_df[col])):
+            continue
+
+        # Each order-kernel column is checked only when its kernel is expected in this log.
+        # An expected kernel with no completion rows is a broken column and fails below.
+        if col == 't0_to_order_kernel_completion' and not legacy_order_expected:
+            print("Note: skipping check on %s (no legacy PUSCH/PUCCH/PRACH order kernel expected)"%col)
+            continue
+
+        if col == 't0_to_ulpia_order_kernel_completion' and not ulpia_order_expected:
+            print("Note: skipping check on %s (no ULPI-A order kernel expected)"%col)
+            continue
+
+        # ULPI-A runs can omit ULU TX PUSCH from FH.PACKET_SUMMARY. A missing
+        # value on a non-ULPI log is still a broken column.
+        if col == 'ulutx_pusch_ontime_percentage' and ulpia_order_expected and all(np.isnan(merged_df[col])):
+            print("Note: skipping check on %s (RU FH.PACKET_SUMMARY has no ULU TX PUSCH rows)"%col)
             continue
 
         if all(np.isnan(merged_df[col])):
@@ -806,7 +847,10 @@ if __name__ == "__main__":
         "-d", "--ignore_dl_channels", nargs="+", default=[], help="List of DL channels to ignore in validation (e.g., PDSCH PDCCH CSIRS PBCH COMPRESSION DLBFW). GPU duration metrics for specified channels will be skipped."
     )
     parser.add_argument(
-        "--framework-cplane", dest="framework_cplane", action="store_true", help="Framework C-plane mode. Soft-skip metrics in FRAMEWORK_CPLANE_SKIP_METRICS whose source TI markers are architecturally not produced by the framework C-plane path. Without this flag, all-NaN metrics hard-fail (legacy behavior, preserved)."
+        "--include-fhcb-completion", dest="include_fhcb_completion", action="store_true",
+        help="Include tick_to_fhcb_completion in perf.csv and require it to be populated. "
+             "Use on the legacy C-plane path that still emits DL Task FH Callback. "
+             "Omitted by default (store-replay does not produce that TI marker)."
     )
     args = parser.parse_args()
 

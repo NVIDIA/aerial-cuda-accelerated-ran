@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,7 +25,10 @@
 namespace AppUtils
 {
     const std::string rhocpApiPath = "/api/ocloudNotifications/v2/";
-    
+
+    /** pullEvents() return when system and NIC clocks are both locked. */
+    inline constexpr int kPtpEventsSyncedStatus = 0;
+
     bool publisherHealthCheck(const std::string& PTP_PUBLISHER, int retryDelaySeconds = 4);
     int pullEvents(const std::string& PTP_PUBLISHER, const std::string& PTP_NODE_NAME);
 

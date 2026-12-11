@@ -429,16 +429,16 @@ class cuMACTest:
             )
             self.logger.info(f"Parameters: {params}")
 
-            # Build cuMAC only if build folder doesn't exist
-            if not self.build_path.exists():
-                self.logger.info("Build folder not found, building cuMAC...")
+            test_executable = self.build_path / "cuMAC/examples/pfmSort/pfmSortTest"
+            if not test_executable.is_file() or not os.access(test_executable, os.X_OK):
+                self.logger.info("PFM sort executable not available, building cuMAC...")
                 if not self.build_cumac():
                     self.logger.error(
                         f"Failed to build cuMAC, please check the {self.log_file}"
                     )
                     return
             else:
-                self.logger.info("Build folder exists, skipping build step")
+                self.logger.info("PFM sort executable available, skipping build step")
 
             # Backup config file if not already backed up
             if not self.pfmsort_config_file_bak.exists() and os.path.exists(self.pfmsort_config_file):
@@ -468,16 +468,16 @@ class cuMACTest:
         if not os.path.exists(self.csv_filename):
             self.pfmsort_test_parameters_comb()
 
-        # Build cuMAC only once if build folder doesn't exist
-        if not self.build_path.exists():
-            self.logger.info("Build folder not found, building cuMAC...")
+        test_executable = self.build_path / "cuMAC/examples/pfmSort/pfmSortTest"
+        if not test_executable.is_file() or not os.access(test_executable, os.X_OK):
+            self.logger.info("PFM sort executable not available, building cuMAC...")
             if not self.build_cumac():
                 self.logger.error(
                     f"Failed to build cuMAC, please check the {self.log_file}"
                 )
                 return
         else:
-            self.logger.info("Build folder exists, skipping build step")
+            self.logger.info("PFM sort executable available, skipping build step")
 
         # Backup config file
         if not self.pfmsort_config_file_bak.exists() and os.path.exists(self.pfmsort_config_file):
@@ -1292,19 +1292,16 @@ class cuMACTest:
             help="If present, run smoke tests with reduced parameter combinations (e.g., fewer seeds for pfmsort tests)."
         )
         parser.add_argument("-g", "--gpu_id", help="GPU device ID")
-        parser.add_argument("-s", "--cubb_sdk", help="cuBB SDK folder")
+        parser.add_argument("-s", "--cubb_sdk", default="/opt/nvidia/cuBB", help="cuBB SDK folder")
 
         args = parser.parse_args()
         config = {
             "direction": args.direction if args.direction is not None else "DL",
             "antenna": args.antenna if args.antenna is not None else "4",
-            "cubb_sdk": (
-                args.cubb_sdk if args.cubb_sdk is not None else "/opt/nvidia/cuBB"
-            ),
+            "cubb_sdk": args.cubb_sdk,
             "cmake": (
                 args.cmake
                 if args.cmake is not None
-                # else "cmake -Bbuild -GNinja && cmake --build build"
                 else f"cmake -Bbuild -GNinja -DCMAKE_TOOLCHAIN_FILE={args.cubb_sdk}/cuPHY/cmake/toolchains/grace-cross -DNVIPC_FMTLOG_ENABLE=ON && cmake --build build --target cumac_examples"
             ),
             "log_folder": (

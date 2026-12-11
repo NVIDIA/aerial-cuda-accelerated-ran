@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -331,7 +331,8 @@ static int ipc_ring_open(priv_data_t* priv_data, const char* name)
         // Allocate normal memory for application internal use
         primary = 1;
         priv_data->shmpool = NULL;
-        if ((priv_data->header = malloc(shm_size)) == NULL) {
+        // Cache-line aligned: array_queue headers require it (aligned_alloc needs a size multiple of the alignment)
+        if ((priv_data->header = aligned_alloc(NVIPC_CACHE_LINE_SIZE, (shm_size + NVIPC_CACHE_LINE_SIZE - 1) & ~(size_t)(NVIPC_CACHE_LINE_SIZE - 1))) == NULL) {
             return -1;
         }
         break;

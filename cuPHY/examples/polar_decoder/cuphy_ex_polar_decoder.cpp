@@ -1058,7 +1058,7 @@ int main(int argc, char* argv[])
                     // the null stream, which would force a device-wide sync per segment. The host
                     // buffers are retained in hostOpLists until the post-loop stream sync.
                     const std::vector<uint8_t>& opList =
-                        hostOpLists.emplace_back(cuphy::polar::buildPolarOpList(hostTreeTypes.data(), N_cw));
+                        hostOpLists.emplace_back(cuphy::polar::buildPolarListOpList(hostTreeTypes.data(), N_cw));
                     CUDA_CHECK(cudaMemcpyAsync(cwTreeTypesGpuAddrVec[globalSegIdx] + cuphy::polar::PolarCwTreeLayout::scOpListOffset(N_cw), opList.data(), opList.size(), cudaMemcpyHostToDevice, cuStrmMain.handle()));
                     const std::vector<uint8_t>& fssOpList =
                         hostOpLists.emplace_back(cuphy::polar::buildPolarFssOpList(hostTreeTypes.data(), N_cw));

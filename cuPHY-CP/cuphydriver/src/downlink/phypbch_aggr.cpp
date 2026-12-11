@@ -169,7 +169,14 @@ int PhyPbchAggr::setup(const std::vector<DLOutputBuffer *>& aggr_dlbuf, const st
             }
         }
         if(!found_buf)
-            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,"NID = {}, SS block index = {} Output_buf not found",pbch_per_cell_data.NID, pbch_dyn_data.blockIndex);
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "SFN {}, slot {}: NID = {}, SS block index = {} Output_buf not found. Will not call cuphyRunSsbTx().",
+                       static_cast<unsigned>(aggr_slot_params->si->sfn_), static_cast<unsigned>(aggr_slot_params->si->slot_),
+                       pbch_per_cell_data.NID, pbch_dyn_data.blockIndex);
+            MemtraceDisableScope md;
+            CUDA_DRIVER_CHECK(cuEventRecord(end_setup, s_channel));
+            return -1;
+        }
     }
 
     ssbDynPrms.procModeBmsk = pdctx->getEnableDlCuphyGraphs() ? SSB_PROC_MODE_GRAPHS : SSB_PROC_MODE_STREAMS;

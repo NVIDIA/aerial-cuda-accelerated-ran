@@ -24,5 +24,6 @@ target_compile_options(test_ss PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:
                        -lineinfo
                        >)
 add_test(NAME test_ss COMMAND test_ss)
+cuphy_label_gpu_tests(test_ss)
 
 

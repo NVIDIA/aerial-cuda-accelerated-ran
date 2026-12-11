@@ -25,6 +25,7 @@ target_compile_options(test_pusch_noise_intf_est PRIVATE $<$<COMPILE_LANGUAGE:CU
                        -lineinfo
                        >)
 add_test(NAME test_pusch_noise_intf_est COMMAND test_pusch_noise_intf_est)
+cuphy_label_gpu_tests(test_pusch_noise_intf_est)
 
 #                        --keep
 

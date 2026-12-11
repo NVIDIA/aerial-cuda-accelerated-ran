@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -23,6 +23,7 @@
 #include "cuphy_hdf5.hpp"
 #include "cuphy.hpp"
 #include "pusch_rx.hpp"
+#include "pusch_graph_blueprint.hpp"
 #include "pusch_utils.hpp"
 #include "datasets.hpp"
 
@@ -185,13 +186,24 @@ int main(int argc, char* argv[])
         //------------------------------------------------------------------
         // Derive API parameters
 
-        PuschRx puschRx(&staticApiDataset.puschStatPrms, cuStrmMain.handle());
+        PuschRx puschRx(&staticApiDataset.puschStatPrms, cuStrmMain.handle(),
+                        PuschGraphBlueprint::from(staticApiDataset.puschStatPrms));
 
-        uint8_t enableRssiMeasurement = 0;
-        bool subSlotProcessingFrontLoadedDmrsEnabled = true;
-        uint8_t maxDmrsMaxLen = 1;
-        uint32_t maxNPrbAlloc = getMaxNPrbAlloc(&staticApiDataset.puschStatPrms);
-        puschRx.expandFrontEndParameters(&dynApiDataset.puschDynPrm, &staticApiDataset.puschStatPrms, drvdUeGrpPrmsCpuBuffer.addr(), subSlotProcessingFrontLoadedDmrsEnabled, maxDmrsMaxLen, enableRssiMeasurement, maxNPrbAlloc);
+        const uint8_t  enableRssiMeasurement = 0;
+        const uint32_t maxNPrbAlloc          = getMaxNPrbAlloc(&staticApiDataset.puschStatPrms);
+        // expandFrontEndParameters() updates the processing flags and maximum PRB count.
+        bool    subSlotProcessingFrontLoadedDmrsEnabled = true;
+        uint8_t maxDmrsMaxLen                           = 1;
+        uint32_t derivedMaxNPrb = 0;
+        const cuphyStatus_t frontEndStatus = puschRx.expandFrontEndParameters(&dynApiDataset.puschDynPrm,
+                                         &staticApiDataset.puschStatPrms,
+                                         drvdUeGrpPrmsCpuBuffer.addr(),
+                                         subSlotProcessingFrontLoadedDmrsEnabled,
+                                         maxDmrsMaxLen,
+                                         enableRssiMeasurement,
+                                         maxNPrbAlloc,
+                                         derivedMaxNPrb);
+        if(CUPHY_STATUS_SUCCESS != frontEndStatus) throw cuphy::cuphy_exception(frontEndStatus);
 
         //------------------------------------------------------------------
         // Allocate CfoTaEst output tensor arrays in device memory
@@ -240,8 +252,9 @@ int main(int argc, char* argv[])
             puschRx.copyTensorRef2Info(tRefTaInterCtaSyncCnt, drvdUeGrpPrmsCpu.tInfoTaEstInterCtaSyncCnt);
 #endif
 
-            // Construct channel estimation tensor
-            tHEstArray.push_back(cuphy::tensor_from_dataset(fInput.open_dataset("reference_H_est"), feCplxChannelType, cuphy::tensor_flags::align_default, cuStrmMain.handle()));
+            // Construct channel estimation tensor (per UE group gold)
+            const std::string hEstDs = "reference_H_est" + std::to_string(i);
+            tHEstArray.push_back(cuphy::tensor_from_dataset(fInput.open_dataset(hEstDs.c_str()), feCplxChannelType, cuphy::tensor_flags::align_default, cuStrmMain.handle()));
             tPrms.desc  = tHEstArray[i].desc().handle();
             tPrms.pAddr = tHEstArray[i].addr();
             copyTensorPrm2Info(tPrms, drvdUeGrpPrmsCpu.tInfoHEst);

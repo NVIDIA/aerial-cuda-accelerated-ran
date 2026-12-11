@@ -25,22 +25,29 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="${AERIAL_POSTPROC_VENV:-$HOME/.aerial_postproc_venv}"
 
-# Pinned dependencies require Python 3.8–3.10 (matches CI/CD containers on Ubuntu 22.04).
-# Override with: PYTHON=python3.10 ./venv_create.sh
+# Pinned dependencies require Python 3.12 (Ubuntu 24.04).
+# Override with: PYTHON=python3.12 ./venv_create.sh
+is_supported_python() {
+    "$1" -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 12))' >/dev/null 2>&1
+}
+
 if [ -z "$PYTHON" ]; then
-    for candidate in python3.10 python3.9 python3.8; do
-        if which "$candidate" >/dev/null 2>&1; then
+    for candidate in python3.12 python3; do
+        if which "$candidate" >/dev/null 2>&1 && is_supported_python "$candidate"; then
             PYTHON="$candidate"
             break
         fi
     done
+elif ! is_supported_python "$PYTHON"; then
+    echo "ERROR: $PYTHON is not a supported Python. Need Python 3.12."
+    exit 1
 fi
 
 if [ -z "$PYTHON" ]; then
-    echo "ERROR: No compatible Python (3.8–3.10) found on PATH."
-    echo "  macOS:         brew install python@3.10"
-    echo "  Ubuntu/Debian: sudo apt install python3.10"
-    echo "  Or specify directly: PYTHON=python3.10 $0"
+    echo "ERROR: No compatible Python (3.12) found on PATH."
+    echo "  macOS:         brew install python@3.12"
+    echo "  Ubuntu/Debian: sudo apt install python3.12"
+    echo "  Or specify directly: PYTHON=python3.12 $0"
     exit 1
 fi
 

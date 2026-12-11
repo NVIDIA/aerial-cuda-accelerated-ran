@@ -1,0 +1,136 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# PUSCH GPU run inplace optimization task
+#
+# Build context: cuBB SDK root (set by build_agent_container.sh)
+#
+# The benchmark harness and eval files are NOT baked into the image.
+# They are mounted at runtime by the orchestrator (same pattern as
+# existing extraction-based tasks). This means harness changes never
+# trigger an image rebuild.
+
+# Base image: the Aerial build devel container for this tree.
+# build_agent_container.sh passes it as BASE_IMAGE, resolved from
+# cuPHY-CP/container/setup.sh the same way run_aerial.sh resolves it, so this
+# file names no registry. BASE_IMAGE has no default (a default would duplicate
+# setup.sh's version), so BuildKit warns InvalidDefaultArgInFrom; the build
+# script always passes it.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+ARG BUILD_AERIAL_PARAMS
+
+ENV DEBIAN_FRONTEND=noninteractive
+USER root
+
+# ---------- Agent CLIs (Claude Code + Codex) + tools ----------
+
+RUN apt-get update && apt-get install -y \
+    python3-venv \
+    curl \
+    ripgrep \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV VIRTUAL_ENV=/opt/aslo-venv
+ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
+
+# mcp pin matches external/agent_wrappers/containers/versions.json in the ASLO
+# checkout.
+RUN python3 -m venv --system-site-packages "$VIRTUAL_ENV" \
+    && "$VIRTUAL_ENV/bin/pip" install --no-cache-dir "mcp[cli]==1.30.0" \
+    && "$VIRTUAL_ENV/bin/python" -c "from mcp.server.fastmcp import FastMCP"
+
+# Install Node, then Claude Code + Codex for in-container worker execution,
+# with auto-updates off so the pinned versions stay put. The Node tarball is
+# checksummed (values from nodejs.org/dist/v22.23.2/SHASUMS256.txt) so a
+# tampered or re-published download fails the build.
+# Pins match external/agent_wrappers/containers/versions.json in the ASLO
+# checkout.
+ENV DISABLE_AUTOUPDATER=1 \
+    DISABLE_UPDATES=1
+RUN case "$(dpkg --print-architecture)" in \
+        arm64) NODE_TARBALL=node-v22.23.2-linux-arm64.tar.gz \
+               NODE_SHA256=013b59cfd2819703a6f4a14ab891fc46fc2a4e3f5bcd92de3fb4929b43e35b30 ;; \
+        amd64) NODE_TARBALL=node-v22.23.2-linux-x64.tar.gz \
+               NODE_SHA256=b294a556e639d64338823920e5866c21c02741742d2e1529ee1a225c1ec9252a ;; \
+        *) echo "Unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/node.tar.gz "https://nodejs.org/dist/v22.23.2/$NODE_TARBALL" \
+    && echo "$NODE_SHA256  /tmp/node.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/node.tar.gz -C /usr/local --strip-components=1 --no-same-owner \
+    && rm /tmp/node.tar.gz \
+    && npm install -g @anthropic-ai/claude-code@2.1.322 @openai/codex@0.167.0
+
+# ---------- Source tree + test vectors ----------
+
+# Copies the build context as build_agent_container.sh filters it: what the SDK
+# root .dockerignore allows, without .git and the top-level build* folders, so
+# neither reaches any image layer. Build with that script, not docker build. Untracked files inside the allowed folders
+# (such as the generated test vectors) are copied.
+COPY . /opt/nvidia/cuBB/
+
+# Create a synthetic single-commit repo. The agent cannot browse history;
+# git diff HEAD produces clean patches. The ignore file keeps .git and
+# top-level build* folders out of the context; removing them here as well
+# keeps the synthetic baseline right under a builder that does not read
+# Dockerfile-specific ignore files. A host build tree committed into the
+# baseline would turn every rebuild into tracked changes in the patch, and the
+# image builds its own build.*/ below, so /build*/ (top level only) is also
+# excluded from the synthetic repo.
+RUN git config --system --add safe.directory /opt/nvidia/cuBB && \
+    git config --system user.email "agent@nvidia.com" && \
+    git config --system user.name "agent" && \
+    cd /opt/nvidia/cuBB && \
+    rm -rf .git build*/ && \
+    rm -f .gitattributes && \
+    git init && \
+    echo '/build*/' >> .git/info/exclude && \
+    git add -A && \
+    git commit -m "baseline"
+
+# ---------- Prebuild cuPHY ----------
+
+# Provide libcuda.so.1 for build-time code generators (genLUT, genPucchLUT).
+# These are pure-CPU tools that never call into the driver, but they link
+# transitively against libcuda via aerial_utils (a cuPHY build change pinned
+# CUDA::cuda_driver to the toolkit stub, adding a hard DT_NEEDED for
+# libcuda.so.1). During docker build there is no NVIDIA runtime to inject the
+# real driver, so we point at the compat stub instead.
+RUN ln -sf /usr/local/cuda/compat/libcuda.so.1 /usr/lib/$(uname -m)-linux-gnu/libcuda.so.1
+
+# Uses BUILD_AERIAL_PARAMS from phase 4 parse_test_config_params.sh
+# (e.g., "--preset perf --build_dir build.perf.aarch64 --cuda-archs 90").
+# Build artifacts land in build.*/, which the synthetic repo excludes.
+# build_aerial_sdk.sh checks for /.dockerenv; docker build doesn't create it
+RUN touch /.dockerenv && \
+    cd /opt/nvidia/cuBB && \
+    testBenches/phase4_test_scripts/build_aerial_sdk.sh $BUILD_AERIAL_PARAMS
+
+# build_aerial_sdk.sh builds core libraries but not example binaries.
+# Explicitly build the benchmark target so eval only does incremental rebuilds.
+RUN cd /opt/nvidia/cuBB && \
+    set -- build.*/ && \
+    if [ "$#" -ne 1 ] || [ ! -d "$1" ]; then \
+        echo "ERROR: Expected exactly one build.*/ directory, found: $*" >&2; exit 1; \
+    fi && \
+    cmake --build "$1" --target cuphy_ex_pusch_rx_multi_pipe
+
+# Make the entire source tree writable by the non-root agent user
+# provisioned at runtime by agent_wrappers.
+RUN chmod -R a+rwX /opt/nvidia/cuBB
+
+# Ensure /tmp is world-writable (nvlog writes /tmp/pusch.log at runtime).
+RUN chmod 1777 /tmp

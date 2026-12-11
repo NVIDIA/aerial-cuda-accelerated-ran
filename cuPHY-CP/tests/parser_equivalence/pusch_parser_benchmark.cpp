@@ -46,6 +46,7 @@
 #include "scf_5g_fapi_ul_slot_processor.hpp"
 
 #include "nv_fapi_pdu_utils.hpp"
+#include "slot_command/slot_command_test_layout.hpp"
 
 namespace cuphy_cp::tests
 {
@@ -149,7 +150,7 @@ void BM_PuschParserLegacyPath(benchmark::State& state)
     {
         for (const LegacyRequest& lr : in.requests)
         {
-            slot_command_api::cell_group_command grp{};
+            slot_command_api::cell_group_command grp{slot_command_api::make_test_slot_command_layout()};
             slot_command_api::cell_sub_command   cell{};
             run_legacy_pusch(*lr.req, lr.cell_id, grp, cell);
             benchmark::DoNotOptimize(grp);

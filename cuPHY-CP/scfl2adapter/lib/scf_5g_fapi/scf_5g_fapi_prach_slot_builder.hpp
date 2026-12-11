@@ -46,6 +46,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include <NamedType/named_type.hpp>
 #include <tl/expected.hpp>
 #include <wise_enum/wise_enum.h>
 
@@ -90,6 +91,12 @@ inline constexpr uint8_t  k_max_prach_format = 13u;
 inline constexpr uint8_t  k_max_num_ra =
     static_cast<uint8_t>(nv::NV_MAX_PRACH_FD_OCCASION_NUM - 1);
 
+/// Return whether the index selects a configured FD occasion within the root-sequence table.
+[[nodiscard]] constexpr bool is_valid_fd_occasion(uint32_t index, uint32_t configured_count) noexcept
+{
+    return index < configured_count && index <= k_max_num_ra;
+}
+
 /// PRACH format → filter index LUT (replaces the switch in
 /// scf_5g_slot_commands.cpp::update_fh_params_prach).
 inline constexpr std::array<uint8_t, k_max_prach_format + 1u>
@@ -133,7 +140,7 @@ WISE_ENUM_CLASS((PrachError, uint8_t),
     OutOfRangePhysCellId,        // pdu.phys_cell_id        >  k_max_phys_cell_id
     OutOfRangeNumPrachOcas,      // pdu.num_prach_ocas      >  k_max_num_prach_ocas
     OutOfRangePrachFormat,       // pdu.prach_format        >  k_max_prach_format
-    OutOfRangeNumRa,             // pdu.num_ra              >  k_max_num_ra
+    OutOfRangeNumRa,             // pdu.num_ra is outside the configured count or table capacity
     OutOfRangePrachStartSymbol,  // pdu.prach_start_symbol  >= k_ofdm_symbols_per_slot
     UnsupportedPrachFormat,      // LUT entry is 0 (reserved / unsupported)
     ZeroNumPrachOcas             // pdu.num_prach_ocas == 0 — caller should fast-skip
@@ -265,7 +272,7 @@ compute_prach_params(const scf_fapi_prach_pdu_t&     pdu,
     if (pdu.prach_format > k_max_prach_format) [[unlikely]] {
         return tl::unexpected{PrachError::OutOfRangePrachFormat};
     }
-    if (pdu.num_ra > k_max_num_ra) [[unlikely]] {
+    if (!is_valid_fd_occasion(pdu.num_ra, phy_cfg.prach_config_.num_prach_fd_occasions)) [[unlikely]] {
         return tl::unexpected{PrachError::OutOfRangeNumRa};
     }
     if (pdu.prach_start_symbol >= k_ofdm_symbols_per_slot) [[unlikely]] {
@@ -325,15 +332,93 @@ compute_prach_params(const scf_fapi_prach_pdu_t&     pdu,
 // FH/order metadata writes (sym_prb_info per-occasion fill) live further below.
 // ---------------------------------------------------------------------------
 
+/// Strong bool for the RU-side beamforming gate — prevents transposing the
+/// three same-typed `BuildContextFlags` constructor arguments.
+using BfEnabled = fluent::NamedType<bool, struct BfEnabledTag>;
+/// Strong bool for the mMIMO feature gate.
+using MmimoEnabled = fluent::NamedType<bool, struct MmimoEnabledTag>;
+/// Strong bool for the direct FAPI-to-C-plane gate.
+using FapiToCplaneDirect = fluent::NamedType<bool, struct FapiToCplaneDirectTag>;
+
+/**
+ * Compact feature gates for @ref BuildContext.
+ *
+ * Callers use named accessors; the packed representation remains private so
+ * no bit-mask operations leak into the slot-builder pipeline.
+ */
+class BuildContextFlags final
+{
+public:
+    /** Construct flags with every feature disabled. */
+    constexpr BuildContextFlags() noexcept = default;
+
+    /**
+     * Construct flags from the PRACH feature gates.
+     *
+     * @param[in] bf_enabled             RU-side beamforming gate.
+     * @param[in] mmimo_enabled          mMIMO feature gate.
+     * @param[in] fapi_to_cplane_direct  Direct FAPI-to-C-plane gate.
+     */
+    constexpr BuildContextFlags(const BfEnabled bf_enabled,
+                                const MmimoEnabled mmimo_enabled,
+                                const FapiToCplaneDirect fapi_to_cplane_direct) noexcept
+        : bits_{static_cast<uint8_t>((bf_enabled.get() ? BF_ENABLED : 0U)
+                                     | (mmimo_enabled.get() ? MMIMO_ENABLED : 0U)
+                                     | (fapi_to_cplane_direct.get() ? FAPI_TO_CPLANE_DIRECT : 0U))}
+    {
+    }
+
+    /**
+     * Check whether RU-side beamforming is enabled.
+     *
+     * @return true when RU-side beamforming is enabled; false otherwise.
+     */
+    [[nodiscard]] constexpr bool bf_enabled() const noexcept
+    {
+        return (bits_ & BF_ENABLED) != 0U;
+    }
+
+    /**
+     * Check whether mMIMO is enabled.
+     *
+     * @return true when mMIMO is enabled; false otherwise.
+     */
+    [[nodiscard]] constexpr bool mmimo_enabled() const noexcept
+    {
+        return (bits_ & MMIMO_ENABLED) != 0U;
+    }
+
+    /**
+     * Check whether direct FAPI-to-C-plane mode is enabled.
+     *
+     * @return true when direct FAPI-to-C-plane mode is enabled; false otherwise.
+     */
+    [[nodiscard]] constexpr bool fapi_to_cplane_direct() const noexcept
+    {
+        return (bits_ & FAPI_TO_CPLANE_DIRECT) != 0U;
+    }
+
+private:
+    static constexpr uint8_t BF_ENABLED            = uint8_t{1} << 0U;
+    static constexpr uint8_t MMIMO_ENABLED         = uint8_t{1} << 1U;
+    static constexpr uint8_t FAPI_TO_CPLANE_DIRECT = uint8_t{1} << 2U;
+
+    uint8_t bits_{};
+};
+
+static_assert(sizeof(BuildContextFlags) == 1U,
+              "BuildContextFlags must pack into one byte");
+static_assert(std::is_trivially_copyable_v<BuildContextFlags>,
+              "BuildContextFlags must remain trivially copyable");
+
 /**
  * Aggregate of references + scalars passed to @ref populate_slot_command.
  *
- * Layout: 6 × 8 B pointers/refs + 2 × 4 B (int32 + ru_type) + 3 × 1 B bools +
- * 5 B tail padding = exactly 64 B (one cache line on every cuBB target —
+ * Layout: 6 × 8 B pointers/refs + 2 × 4 B (int32 + ru_type) + 1 B flags +
+ * 7 B tail padding = exactly 64 B (one cache line on every cuBB target —
  * x86-64, ARM Neoverse V2, ARM A78). `alignas(64)` plus static_assert
  * guarantees the whole struct fits in a single line and starts on a line
- * boundary, eliminating cache-line-straddle stalls when the parser builds
- * the context on its stack.
+ * boundary.
  *
  * `slot_indication` is held by const-ref (not by value, 24 B) so the struct
  * doesn't spill into a second line. The caller's slot_indication must
@@ -354,9 +439,7 @@ struct alignas(64) BuildContext final
     nv::slot_detail_t*                       slot_detail;            //!< TDD slot detail (null in direct mode). TODO: consumed by PrachPduParser::parse for TDD symbol masking once the parser body lands.
     int32_t                                  cell_index;             //!< Logical cell index (carrier id).
     ru_type                                  ru;                     //!< Resource-unit class (SINGLE_SECT_MODE, OTHER_MODE).
-    bool                                     bf_enabled;             //!< RU-side beamforming enabled.
-    bool                                     mmimo_enabled;          //!< mMIMO feature gate.
-    bool                                     fapi_to_cplane_direct;  //!< Direct C-plane active; sym_prb_info still feeds UL Order.
+    BuildContextFlags                        flags;                  //!< Named feature gates packed into one byte.
 };
 
 static_assert(sizeof(BuildContext) <= 64u,
@@ -554,7 +637,7 @@ populate_slot_command(const BuildContext& ctx,
     const auto computed = compute_prach_params(pdu,
                                                ctx.phy_config,
                                                ctx.addln_config,
-                                               ctx.mmimo_enabled);
+                                               ctx.flags.mmimo_enabled());
     if (!computed.has_value()) [[unlikely]] {
         return false;
     }
@@ -570,7 +653,8 @@ populate_slot_command(const BuildContext& ctx,
     }
     return apply_prach_fh_to_sym_prb_info(*computed, *sym_prbs, pdu.beam_index,
                                           ctx.cell_index, ctx.ru,
-                                          ctx.bf_enabled, ctx.mmimo_enabled);
+                                          ctx.flags.bf_enabled(),
+                                          ctx.flags.mmimo_enabled());
 }
 
 } // namespace scf_5g_fapi::prach

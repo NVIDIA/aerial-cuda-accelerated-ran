@@ -17,6 +17,7 @@
 
 #include "pucch_F1_receiver.hpp"
 #include "descrambling.cuh"
+#include "static_coefficients.hpp"
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 #include <functional>
@@ -78,8 +79,19 @@ struct tensor_ref
 };
 /*VCAST_DONT_INSTRUMENT_END*/
 
-// Lookup tables in constant memory. Some of these are stored either transposed or the conjugate of the MATLAB version
-// since they're only used in that format.
+// Lookup tables. Some are stored either transposed or as the conjugate of the MATLAB version since
+// they are only used in that format.
+
+
+__device__ __forceinline__ __half2 pucchF1LoadHalf2(uint32_t bits)
+{
+    return *reinterpret_cast<const __half2*>(&bits);
+}
+
+__device__ __forceinline__ __half pucchF1LoadHalf(uint16_t bits)
+{
+    return *reinterpret_cast<const __half*>(&bits);
+}
 
 // use the inverse value to avoid division operation
 static __device__ __constant__ float d_DtxThrExp_inv[CUPHY_PUCCH_F1_MAX_UCI_PER_GRP] = {1.000000,0.738284,0.618357,0.545261,0.494686,0.456735,0.426667,0.402516,0.382375,0.365193,0.350205,0.337286,0.325493,0.315271,0.305854,0.297329,0.289593,0.282405,0.275714,0.269616,0.263918,0.258586,0.253717,0.249027,0.244508,0.240376,0.236380,0.232727,0.229185,0.225750,0.222609,0.219554,0.216582,0.213868,0.211047,0.208469,0.205953,0.203660,0.201258,0.199067,0.196923,0.194973,0.192916,0.191045,0.189069};
@@ -116,8 +128,7 @@ static __half2 rBase[30][12] = {{{-0.707031,0.707031},{0.707031,-0.707031},{-0.7
                                  {{0.707031,-0.707031},{0.707031,0.707031},{-0.707031,-0.707031},{0.707031,-0.707031},{0.707031,-0.707031},{0.707031,0.707031},{0.707031,0.707031},{0.707031,0.707031},{0.707031,-0.707031},{-0.707031,-0.707031},{-0.707031,0.707031},{0.707031,-0.707031}},
                                  {{-0.707031,0.707031},{-0.707031,-0.707031},{-0.707031,0.707031},{-0.707031,-0.707031},{-0.707031,0.707031},{-0.707031,0.707031},{-0.707031,-0.707031},{0.707031,0.707031},{0.707031,0.707031},{0.707031,-0.707031},{-0.707031,-0.707031},{-0.707031,0.707031}}};
                                  
-static __device__ __constant__ __half2 d_csPhaseRamp[12][12];
-static __half2 csPhaseRamp[12][12]   = {{{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000}},
+static constexpr cuda::std::complex<float> csPhaseRamp[12][12] = {{{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000},{1.000000,0.000000}},
                                        {{1.000000,0.000000},{0.866211,-0.500000},{0.500000,-0.866211},{0.000000,-1.000000},{-0.500000,-0.866211},{-0.866211,-0.500000},{-1.000000,0.000000},{-0.866211,0.500000},{-0.500000,0.866211},{0.000000,1.000000},{0.500000,0.866211},{0.866211,0.500000}},
                                        {{1.000000,0.000000},{0.500000,-0.866211},{-0.500000,-0.866211},{-1.000000,0.000000},{-0.500000,0.866211},{0.500000,0.866211},{1.000000,0.000000},{0.500000,-0.866211},{-0.500000,-0.866211},{-1.000000,0.000000},{-0.500000,0.866211},{0.500000,0.866211}},
                                        {{1.000000,0.000000},{0.000000,-1.000000},{-1.000000,0.000000},{0.000000,1.000000},{1.000000,0.000000},{0.000000,-1.000000},{-1.000000,0.000000},{0.000000,1.000000},{1.000000,0.000000},{0.000000,-1.000000},{-1.000000,0.000000},{0.000000,1.000000}},
@@ -129,6 +140,7 @@ static __half2 csPhaseRamp[12][12]   = {{{1.000000,0.000000},{1.000000,0.000000}
                                        {{1.000000,0.000000},{0.000000,1.000000},{-1.000000,0.000000},{0.000000,-1.000000},{1.000000,0.000000},{0.000000,1.000000},{-1.000000,0.000000},{0.000000,-1.000000},{1.000000,0.000000},{0.000000,1.000000},{-1.000000,0.000000},{0.000000,-1.000000}},
                                        {{1.000000,0.000000},{0.500000,0.866211},{-0.500000,0.866211},{-1.000000,0.000000},{-0.500000,-0.866211},{0.500000,-0.866211},{1.000000,0.000000},{0.500000,0.866211},{-0.500000,0.866211},{-1.000000,0.000000},{-0.500000,-0.866211},{0.500000,-0.866211}},
                                        {{1.000000,0.000000},{0.866211,0.500000},{0.500000,0.866211},{0.000000,1.000000},{-0.500000,0.866211},{-0.866211,0.500000},{-1.000000,0.000000},{-0.866211,-0.500000},{-0.500000,-0.866211},{0.000000,-1.000000},{0.500000,-0.866211},{0.866211,-0.500000}}};
+static __device__ __align__(16) const auto d_csPhaseRamp = cuphy::packHalf2(csPhaseRamp);
 
 
 //tOCC matrices:                                      
@@ -176,8 +188,7 @@ static __half2 tOCC_7[7][7] = {{{1.000000,0.000000},{1.000000,0.000000},{1.00000
                               {{1.000000,0.000000},{0.623535,0.781738},{-0.222534,0.975098},{-0.900879,0.433838},{-0.900879,-0.433838},{-0.222534,-0.975098},{0.623535,-0.781738}}};
 
 // frequency domain filter matrix
-static __device__ __constant__ __half d_Wf[12][12];
-static __half Wf[12][12] = {{0.052185, 0.053162, 0.053436, 0.053040, 0.051971, 0.050262, 0.034332, 0.029938, 0.025330, 0.020645, 0.015945, 0.011337},
+static constexpr float Wf[12][12] = {{0.052185, 0.053162, 0.053436, 0.053040, 0.051971, 0.050262, 0.034332, 0.029938, 0.025330, 0.020645, 0.015945, 0.011337},
                             {0.050598, 0.052185, 0.053162, 0.053436, 0.053040, 0.051971, 0.038483, 0.034332, 0.029938, 0.025330, 0.020645, 0.015945},
                             {0.048370, 0.050598, 0.052185, 0.053162, 0.053436, 0.053040, 0.042236, 0.038483, 0.034332, 0.029938, 0.025330, 0.020645},
                             {0.045563, 0.048370, 0.050598, 0.052185, 0.053162, 0.053436, 0.045563, 0.042236, 0.038483, 0.034332, 0.029938, 0.025330},
@@ -189,10 +200,11 @@ static __half Wf[12][12] = {{0.052185, 0.053162, 0.053436, 0.053040, 0.051971, 0
                             {0.020645, 0.025330, 0.029938, 0.034332, 0.038483, 0.042236, 0.053040, 0.053436, 0.053162, 0.052185, 0.050598, 0.048370},
                             {0.015945, 0.020645, 0.025330, 0.029938, 0.034332, 0.038483, 0.051971, 0.053040, 0.053436, 0.053162, 0.052185, 0.050598},
                             {0.011337, 0.015945, 0.020645, 0.025330, 0.029938, 0.034332, 0.050262, 0.051971, 0.053040, 0.053436, 0.053162, 0.052185}};
+static __device__ __align__(16) const auto d_Wf = cuphy::packHalf(Wf);
 
 // centering vector for dmrs                           
-static __device__ __constant__ __half2 d_s[12];
-static __half2 s[12] = {{1.000000,0.000000},{0.995562,0.094108},{0.982287,0.187381},{0.960294,0.278991},{0.929776,0.368125},{0.891007,0.453990},{0.844328,0.535827},{0.790155,0.612907},{0.728969,0.684547},{0.661312,0.750111},{0.587785,0.809017},{0.509041,0.860742}}; // use the same values as in 5GModel
+static constexpr cuda::std::complex<float> s[12] = {{1.000000,0.000000},{0.995562,0.094108},{0.982287,0.187381},{0.960294,0.278991},{0.929776,0.368125},{0.891007,0.453990},{0.844328,0.535827},{0.790155,0.612907},{0.728969,0.684547},{0.661312,0.750111},{0.587785,0.809017},{0.509041,0.860742}}; // use the same values as in 5GModel
+static __device__ __align__(16) const auto d_s = cuphy::packHalf2(s);
 
 // time domain filter matrices: (format: m dmrs symbos and n data symbols (n = m, m-1 or m+1) --> d_Wt_m_n)
 // We do not need to explicitly store d_Wt_1_1, d_Wt_1_2 and d_Wt_2_1 for the following reasons:
@@ -308,8 +320,7 @@ static constexpr uint32_t N_TONES_PER_PRB = 12;
 static constexpr uint32_t NOISE_FILT_LEN = 8;
 static constexpr uint32_t F1_MAX_CS_GOLD_WORDS = 4;  // ceil(F1_MAX_SYMS/4) = ceil(14/4) = 4
 
-static __device__ __constant__ __half d_W_noiseIso[NOISE_FILT_LEN][N_TONES_PER_PRB];
-static __half W_noiseIso[NOISE_FILT_LEN][N_TONES_PER_PRB] = {{0.377686,-0.291260,-0.370117,-0.152710, 0.127808, 0.309570, 0.309570, 0.127808,-0.152710,-0.370117,-0.291260, 0.377686},
+static constexpr float W_noiseIso[NOISE_FILT_LEN][N_TONES_PER_PRB] = {{0.377686,-0.291260,-0.370117,-0.152710, 0.127808, 0.309570, 0.309570, 0.127808,-0.152710,-0.370117,-0.291260, 0.377686},
                                   {-0.268066, 0.449219, 0.174561,-0.223267,-0.347656,-0.159058, 0.159058, 0.347656, 0.223267,-0.174561,-0.449219, 0.268066},
                                   {-0.168213, 0.464600,-0.156860,-0.373047,-0.063110, 0.296631, 0.296631,-0.063110,-0.373047,-0.156860, 0.464600,-0.168213},
                                   { 0.092529,-0.372070, 0.406250, 0.142944,-0.325684,-0.248169, 0.240601, 0.346680,-0.168335,-0.388916, 0.365723,-0.091492},
@@ -317,6 +328,7 @@ static __half W_noiseIso[NOISE_FILT_LEN][N_TONES_PER_PRB] = {{0.377686,-0.291260
                                   { 0.019623,-0.117859, 0.274170,-0.294678, 0.135010,-0.036469,-0.028397, 0.319580,-0.613770, 0.524902,-0.218384, 0.036285},
                                   { 0.003120,-0.045746, 0.214233,-0.454834, 0.394531, 0.137207,-0.545898, 0.282715, 0.223022,-0.341553, 0.160522,-0.027527},
                                   { 0.019958,-0.124451, 0.314453,-0.412842, 0.341553,-0.338867, 0.478271,-0.459229, 0.206421,-0.002653,-0.030899, 0.007957}};
+static __device__ __align__(16) const auto d_W_noiseIso = cuphy::packHalf(W_noiseIso);
 
  
 static constexpr uint32_t LOWER_BYTE_BMSK = 255;
@@ -364,8 +376,6 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
    int uci = blockIdx.z;
    if (uci < nUciInGrp)
    {
-       // cell idx
-       auto    cellIdx  = group_data->cellIdx;
        int16_t numRxAnt;
        if(pDynDescr->enableUlRxBf)
        {
@@ -373,7 +383,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
        }
        else
        {
-           numRxAnt = pDynDescr->pCellPrms[cellIdx].nRxAnt;
+           numRxAnt = group_data->cellPrm.nRxAnt;
        }
 
       // Cache frequently-accessed group descriptor fields in registers
@@ -428,8 +438,8 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
        // Populate group sequences using gold codes
        // CTA-cooperative: parallelize gold32n() calls across lanes instead of all threads computing redundantly
        {
-           uint16_t pucchHoppingId = pDynDescr->pCellPrms[cellIdx].pucchHoppingId;
-           uint16_t slotNum        = pDynDescr->pCellPrms[cellIdx].slotNum;
+           uint16_t pucchHoppingId = group_data->cellPrm.pucchHoppingId;
+           uint16_t slotNum        = group_data->cellPrm.slotNum;
 
            // Lane 0: computes gold32n for group hopping (38.211 6.3.2.2.1)
            // Lanes 1..numCsGoldCalls: compute gold32n for common cyclic shift (38.211 6.3.2.2.2)
@@ -486,7 +496,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
            tile.sync();
        }
 
-       tensor_ref<const __half2> tDataRx(pDynDescr->pCellPrms[cellIdx].tDataRx.pAddr, pDynDescr->pCellPrms[cellIdx].tDataRx.strides);
+       tensor_ref<const __half2> tDataRx(group_data->cellPrm.tDataRx.pAddr, group_data->cellPrm.tDataRx.strides);
 
        float rssi = 0;
        __half2 tmp;
@@ -511,15 +521,15 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
 
            __half2 rBase1_a  = d_rBase[u_hop1][scPair];
            __half2 rBase1_b  = d_rBase[u_hop1][scPair + 1];
-           __half2 rBase1s_a = complex_mul(rBase1_a, d_s[scPair]);
-           __half2 rBase1s_b = complex_mul(rBase1_b, d_s[scPair + 1]);
+           __half2 rBase1s_a = complex_mul(rBase1_a, pucchF1LoadHalf2(d_s.data[scPair]));
+           __half2 rBase1s_b = complex_mul(rBase1_b, pucchF1LoadHalf2(d_s.data[scPair + 1]));
 
            int firstHopScBase = (group_data->startCrb) * CUPHY_N_TONES_PER_PRB + scPair;
            if (group_data->freqHopFlag) {
                __half2 rBase2_a  = d_rBase[u_hop2][scPair];
                __half2 rBase2_b  = d_rBase[u_hop2][scPair + 1];
-               __half2 rBase2s_a = complex_mul(rBase2_a, d_s[scPair]);
-               __half2 rBase2s_b = complex_mul(rBase2_b, d_s[scPair + 1]);
+               __half2 rBase2s_a = complex_mul(rBase2_a, pucchF1LoadHalf2(d_s.data[scPair]));
+               __half2 rBase2s_b = complex_mul(rBase2_b, pucchF1LoadHalf2(d_s.data[scPair + 1]));
 
                for (int sym = group_data->startSym; sym < group_data->startSym + group_data->nSymFirstHop; sym++) {
                    // 64-bit vectorized global load: 2 adjacent subcarriers
@@ -646,7 +656,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                        group_dmrs_per_uci[scIdx * gd_nSym_dmrs * numRxAnt + sym * numRxAnt + antIdx] =
                            complex_mul(
                                complex_mul(tocc_tables[group_data->nSymDMRSFirstHop - 1][group_data->timeDomainOccIdx[uci] * group_data->nSymDMRSFirstHop + sym],
-                                           d_csPhaseRamp[scIdx][cs[2 * sym]]),
+                                           pucchF1LoadHalf2(d_csPhaseRamp.data[scIdx][cs[2 * sym]])),
                                group_dmrs_s[scIdx * numRxAnt * gd_nSym_dmrs + sym * numRxAnt + antIdx]);
                    }
 
@@ -655,7 +665,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                        group_data_per_uci[scIdx * gd_nSym_data * numRxAnt + sym * numRxAnt + antIdx] =
                            complex_mul(
                                complex_mul(tocc_tables[group_data->nSymDataFirstHop - 1][group_data->timeDomainOccIdx[uci] * group_data->nSymDataFirstHop + sym],
-                                           d_csPhaseRamp[scIdx][cs[2 * sym + 1]]),
+                                           pucchF1LoadHalf2(d_csPhaseRamp.data[scIdx][cs[2 * sym + 1]])),
                                group_data_s[scIdx * numRxAnt * gd_nSym_data + sym * numRxAnt + antIdx]);
                    }
 
@@ -664,7 +674,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                        group_dmrs_per_uci[scIdx * gd_nSym_dmrs * numRxAnt + sym * numRxAnt + antIdx] =
                            complex_mul(
                                complex_mul(tocc_tables[group_data->nSymDMRSSecondHop - 1][group_data->timeDomainOccIdx[uci] * group_data->nSymDMRSSecondHop + (sym - group_data->nSymDMRSFirstHop)],
-                                           d_csPhaseRamp[scIdx][cs[2 * sym]]),
+                                           pucchF1LoadHalf2(d_csPhaseRamp.data[scIdx][cs[2 * sym]])),
                                group_dmrs_s[scIdx * numRxAnt * gd_nSym_dmrs + sym * numRxAnt + antIdx]);
                    }
 
@@ -673,7 +683,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                        group_data_per_uci[scIdx * gd_nSym_data * numRxAnt + sym * numRxAnt + antIdx] =
                            complex_mul(
                                complex_mul(tocc_tables[group_data->nSymDataSecondHop - 1][group_data->timeDomainOccIdx[uci] * group_data->nSymDataSecondHop + (sym - group_data->nSymDataFirstHop)],
-                                           d_csPhaseRamp[scIdx][cs[2 * sym + 1]]),
+                                           pucchF1LoadHalf2(d_csPhaseRamp.data[scIdx][cs[2 * sym + 1]])),
                                group_data_s[scIdx * numRxAnt * gd_nSym_data + sym * numRxAnt + antIdx]);
                    }
                }
@@ -684,7 +694,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                        group_dmrs_per_uci[scIdx * gd_nSym_dmrs * numRxAnt + sym * numRxAnt + antIdx] =
                            complex_mul(
                                complex_mul(tocc_tables[gd_nSym_dmrs - 1][group_data->timeDomainOccIdx[uci] * gd_nSym_dmrs + sym],
-                                           d_csPhaseRamp[scIdx][cs[2 * sym]]),
+                                           pucchF1LoadHalf2(d_csPhaseRamp.data[scIdx][cs[2 * sym]])),
                                group_dmrs_s[scIdx * numRxAnt * gd_nSym_dmrs + sym * numRxAnt + antIdx]);
                    }
 
@@ -693,7 +703,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                        group_data_per_uci[scIdx * gd_nSym_data * numRxAnt + sym * numRxAnt + antIdx] =
                            complex_mul(
                                complex_mul(tocc_tables[gd_nSym_data - 1][group_data->timeDomainOccIdx[uci] * gd_nSym_data + sym],
-                                           d_csPhaseRamp[scIdx][cs[2 * sym + 1]]),
+                                           pucchF1LoadHalf2(d_csPhaseRamp.data[scIdx][cs[2 * sym + 1]])),
                                group_data_s[scIdx * numRxAnt * gd_nSym_data + sym * numRxAnt + antIdx]);
                    }
                }
@@ -714,7 +724,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                {
                    element = complex_add(element,
                                          __half22float2(
-                                             real_mul(group_dmrs_per_uci[sc * gd_nSym_dmrs * numRxAnt + sym * numRxAnt + a], d_W_noiseIso[b][sc])));
+                                             real_mul(group_dmrs_per_uci[sc * gd_nSym_dmrs * numRxAnt + sym * numRxAnt + a], pucchF1LoadHalf(d_W_noiseIso.data[b][sc]))));
                }
                noiseEngAccum += element.x * element.x + element.y * element.y;
            }
@@ -726,14 +736,14 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                int sc  = i / (gd_nSym_dmrs * numRxAnt);
                int sym = (i / numRxAnt) % gd_nSym_dmrs;
                int a   = i % numRxAnt;
-               avg_sc_corr += complex_conjmul(complex_conjmul(group_dmrs_per_uci[(sc + 1) * gd_nSym_dmrs * numRxAnt + sym * numRxAnt + a], d_s[sc + 1]),
-                                              complex_conjmul(group_dmrs_per_uci[sc * gd_nSym_dmrs * numRxAnt + sym * numRxAnt + a], d_s[sc]));
+               avg_sc_corr += complex_conjmul(complex_conjmul(group_dmrs_per_uci[(sc + 1) * gd_nSym_dmrs * numRxAnt + sym * numRxAnt + a], pucchF1LoadHalf2(d_s.data[sc + 1])),
+                                              complex_conjmul(group_dmrs_per_uci[sc * gd_nSym_dmrs * numRxAnt + sym * numRxAnt + a], pucchF1LoadHalf2(d_s.data[sc])));
            }
            tile.sync();
 
            avg_sc_corr            = cg::reduce(tile, avg_sc_corr, cg::plus<__half2>());
            float    angle         = atan2f(__half2float(avg_sc_corr.y), __half2float(avg_sc_corr.x));
-           uint32_t scs           = MU_0_HZ << pDynDescr->pCellPrms[cellIdx].mu;
+           uint32_t scs           = MU_0_HZ << group_data->cellPrm.mu;
            float    taEstMicroSec = -RAD_TO_USEC * angle / float(scs);
 
            float avgNoiseAndIntEnergy = cg::reduce(tile, noiseEngAccum, cg::plus<float>()) / (gd_nSym_dmrs * numRxAnt * NOISE_FILT_LEN);
@@ -794,7 +804,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                       {
                           temp_t_dmrs += group_dmrs_per_uci[lane * numRxAnt * gd_nSym_dmrs + sym * numRxAnt + antIdx];
                       }
-                      temp_t_dmrs = complex_conjmul(temp_t_dmrs, d_s[lane]);
+                      temp_t_dmrs = complex_conjmul(temp_t_dmrs, pucchF1LoadHalf2(d_s.data[lane]));
                   }
                   tile.sync();
                   temp_t_dmrs    = cg::reduce(tile, temp_t_dmrs, cg::plus<__half2>());
@@ -810,7 +820,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                       {
                           temp_t_dmrs += group_dmrs_per_uci[lane * numRxAnt * gd_nSym_dmrs + sym * numRxAnt + antIdx];
                       }
-                      temp_t_dmrs = complex_conjmul(temp_t_dmrs, d_s[lane]);
+                      temp_t_dmrs = complex_conjmul(temp_t_dmrs, pucchF1LoadHalf2(d_s.data[lane]));
                   }
                   tile.sync();
                   temp_t_dmrs    = cg::reduce(tile, temp_t_dmrs, cg::plus<__half2>());
@@ -892,7 +902,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                            #pragma unroll
                            for (int j = 0; j < N_TONES_PER_PRB; j++)
                                accum = __hfma2(group_dmrs_per_uci[j * numRxAnt * nSym_dmrs_total + sym * numRxAnt + w0_ant],
-                                              __half2half2(d_Wf[w0_sc][j]), accum);
+                                              __half2half2(pucchF1LoadHalf(d_Wf.data[w0_sc][j])), accum);
                            wf0_hop[sym] = accum;
                        }
                    }
@@ -902,7 +912,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                            #pragma unroll
                            for (int j = 0; j < N_TONES_PER_PRB; j++)
                                accum = __hfma2(group_dmrs_per_uci[j * numRxAnt * nSym_dmrs_total + sym * numRxAnt + w1_ant],
-                                              __half2half2(d_Wf[w1_sc][j]), accum);
+                                              __half2half2(pucchF1LoadHalf(d_Wf.data[w1_sc][j])), accum);
                            wf1_hop[sym] = accum;
                        }
                    }
@@ -915,7 +925,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                            __half2 h = __half2(0.0f, 0.0f);
                            for (int sym = 0; sym < nSymDMRSFirstHop; sym++)
                                h = __hfma2(wf0_hop[sym], __half2half2(Wt_table_h1[sym * nSymDataFirstHop + col]), h);
-                           group_h_est_iue[w0_sc * numRxAnt * nSymDataFirstHop + col * numRxAnt + w0_ant] = complex_conjmul(h, d_s[w0_sc]);
+                           group_h_est_iue[w0_sc * numRxAnt * nSymDataFirstHop + col * numRxAnt + w0_ant] = complex_conjmul(h, pucchF1LoadHalf2(d_s.data[w0_sc]));
                        }
                    }
                    if (w1 < total_sc_ant) {
@@ -923,7 +933,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                            __half2 h = __half2(0.0f, 0.0f);
                            for (int sym = 0; sym < nSymDMRSFirstHop; sym++)
                                h = __hfma2(wf1_hop[sym], __half2half2(Wt_table_h1[sym * nSymDataFirstHop + col]), h);
-                           group_h_est_iue[w1_sc * numRxAnt * nSymDataFirstHop + col * numRxAnt + w1_ant] = complex_conjmul(h, d_s[w1_sc]);
+                           group_h_est_iue[w1_sc * numRxAnt * nSymDataFirstHop + col * numRxAnt + w1_ant] = complex_conjmul(h, pucchF1LoadHalf2(d_s.data[w1_sc]));
                        }
                    }
                }
@@ -961,7 +971,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                            __half2 h = __half2(0.0f, 0.0f);
                            for (int sym = 0; sym < nSymDMRSSecondHop; sym++)
                                h = __hfma2(wf0_hop[sym + nSymDMRSFirstHop], __half2half2(Wt_table_h2[sym * nSymDataSecondHop + col]), h);
-                           group_h_est_iue[w0_sc * numRxAnt * nSymDataSecondHop + col * numRxAnt + w0_ant] = complex_conjmul(h, d_s[w0_sc]);
+                           group_h_est_iue[w0_sc * numRxAnt * nSymDataSecondHop + col * numRxAnt + w0_ant] = complex_conjmul(h, pucchF1LoadHalf2(d_s.data[w0_sc]));
                        }
                    }
                    const int w1 = lane + tile.size();
@@ -972,7 +982,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                            __half2 h = __half2(0.0f, 0.0f);
                            for (int sym = 0; sym < nSymDMRSSecondHop; sym++)
                                h = __hfma2(wf1_hop[sym + nSymDMRSFirstHop], __half2half2(Wt_table_h2[sym * nSymDataSecondHop + col]), h);
-                           group_h_est_iue[w1_sc * numRxAnt * nSymDataSecondHop + col * numRxAnt + w1_ant] = complex_conjmul(h, d_s[w1_sc]);
+                           group_h_est_iue[w1_sc * numRxAnt * nSymDataSecondHop + col * numRxAnt + w1_ant] = complex_conjmul(h, pucchF1LoadHalf2(d_s.data[w1_sc]));
                        }
                    }
                }
@@ -1010,7 +1020,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                       {
                           temp_t_dmrs += group_dmrs_per_uci[lane * numRxAnt * gd_nSym_dmrs + sym * numRxAnt + antIdx];
                       }
-                      temp_t_dmrs = complex_conjmul(temp_t_dmrs, d_s[lane]);
+                      temp_t_dmrs = complex_conjmul(temp_t_dmrs, pucchF1LoadHalf2(d_s.data[lane]));
                   }
                   tile.sync();
                   temp_t_dmrs    = cg::reduce(tile, temp_t_dmrs, cg::plus<__half2>());
@@ -1059,7 +1069,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                           #pragma unroll
                           for (int j = 0; j < N_TONES_PER_PRB; j++)
                               accum = __hfma2(group_dmrs_per_uci[j * numRxAnt * nSym_dmrs_local + sym * numRxAnt + w0_ant],
-                                             __half2half2(d_Wf[w0_sc][j]), accum);
+                                             __half2half2(pucchF1LoadHalf(d_Wf.data[w0_sc][j])), accum);
                           wf0[sym] = accum;
                       }
                   }
@@ -1070,7 +1080,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                           #pragma unroll
                           for (int j = 0; j < N_TONES_PER_PRB; j++)
                               accum = __hfma2(group_dmrs_per_uci[j * numRxAnt * nSym_dmrs_local + sym * numRxAnt + w1_ant],
-                                             __half2half2(d_Wf[w1_sc][j]), accum);
+                                             __half2half2(pucchF1LoadHalf(d_Wf.data[w1_sc][j])), accum);
                           wf1[sym] = accum;
                       }
                   }
@@ -1083,7 +1093,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                           __half2 h = __half2(0.0f, 0.0f);
                           for (int sym = 0; sym < nSym_dmrs_local; sym++)
                               h = __hfma2(wf0[sym], __half2half2(Wt_table_h1[sym * nSym_data_local + col]), h);
-                          group_h_est_iue[w0_sc * numRxAnt * nSym_data_local + col * numRxAnt + w0_ant] = complex_conjmul(h, d_s[w0_sc]);
+                          group_h_est_iue[w0_sc * numRxAnt * nSym_data_local + col * numRxAnt + w0_ant] = complex_conjmul(h, pucchF1LoadHalf2(d_s.data[w0_sc]));
                       }
                   }
                   if (w1 < total_sc_ant) {
@@ -1091,7 +1101,7 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
                           __half2 h = __half2(0.0f, 0.0f);
                           for (int sym = 0; sym < nSym_dmrs_local; sym++)
                               h = __hfma2(wf1[sym], __half2half2(Wt_table_h1[sym * nSym_data_local + col]), h);
-                          group_h_est_iue[w1_sc * numRxAnt * nSym_data_local + col * numRxAnt + w1_ant] = complex_conjmul(h, d_s[w1_sc]);
+                          group_h_est_iue[w1_sc * numRxAnt * nSym_data_local + col * numRxAnt + w1_ant] = complex_conjmul(h, pucchF1LoadHalf2(d_s.data[w1_sc]));
                       }
                   }
               }
@@ -1219,13 +1229,11 @@ void pucchF1RxKernel(pucchF1RxDynDescr_t* pDynDescr)
  using namespace pucch_F1;
 
 /**
- * Loads the rBase and csPhaseRamp tables into constant memory
+ * Loads the runtime-initialized lookup tables into constant memory
  */
 void pucchF1Rx::InitConstantMem(cudaStream_t strm)
 {
    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_rBase, rBase, sizeof(rBase), 0, cudaMemcpyHostToDevice, strm));
-   CUDA_CHECK(cudaMemcpyToSymbolAsync(d_csPhaseRamp, csPhaseRamp, sizeof(csPhaseRamp), 0, cudaMemcpyHostToDevice, strm));
-   CUDA_CHECK(cudaMemcpyToSymbolAsync(d_s, s, sizeof(s), 0, cudaMemcpyHostToDevice, strm));
    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_tOCC_1, tOCC_1, sizeof(tOCC_1), 0, cudaMemcpyHostToDevice, strm));
    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_tOCC_2, tOCC_2, sizeof(tOCC_2), 0, cudaMemcpyHostToDevice, strm));
    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_tOCC_3, tOCC_3, sizeof(tOCC_3), 0, cudaMemcpyHostToDevice, strm));
@@ -1233,8 +1241,7 @@ void pucchF1Rx::InitConstantMem(cudaStream_t strm)
    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_tOCC_5, tOCC_5, sizeof(tOCC_5), 0, cudaMemcpyHostToDevice, strm));
    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_tOCC_6, tOCC_6, sizeof(tOCC_6), 0, cudaMemcpyHostToDevice, strm));
    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_tOCC_7, tOCC_7, sizeof(tOCC_7), 0, cudaMemcpyHostToDevice, strm));
-   CUDA_CHECK(cudaMemcpyToSymbolAsync(d_Wf, Wf, sizeof(Wf), 0, cudaMemcpyHostToDevice, strm));
- 
+
    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_Wt_1_1, Wt_1_1, sizeof(Wt_1_1), 0, cudaMemcpyHostToDevice, strm));
    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_Wt1_2_2, Wt1_2_2, sizeof(Wt1_2_2), 0, cudaMemcpyHostToDevice, strm));
    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_Wt_1_2, Wt_1_2, sizeof(Wt_1_2), 0, cudaMemcpyHostToDevice, strm));
@@ -1253,10 +1260,9 @@ void pucchF1Rx::InitConstantMem(cudaStream_t strm)
    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_Wt_6_6, Wt_6_6, sizeof(Wt_6_6), 0, cudaMemcpyHostToDevice, strm));
    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_Wt_7_6, Wt_7_6, sizeof(Wt_7_6), 0, cudaMemcpyHostToDevice, strm));
    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_Wt_7_7, Wt_7_7, sizeof(Wt_7_7), 0, cudaMemcpyHostToDevice, strm));
-   CUDA_CHECK(cudaMemcpyToSymbolAsync(d_W_noiseIso, W_noiseIso, sizeof(W_noiseIso), 0, cudaMemcpyHostToDevice, strm));
 }
 
-pucchF1Rx::pucchF1Rx(cudaStream_t strm)
+pucchF1Rx::pucchF1Rx(uint16_t nMaxGrps, cudaStream_t strm) : m_nMaxGrps(nMaxGrps)
 {
    {
       std::lock_guard<std::mutex> lockGaurdConstMemInit(m_mutexConstMemInit);
@@ -1324,22 +1330,21 @@ void  pucchF1Rx::kernelSelect(uint32_t                   nUciGrps,
     kernelNodeParamsDriver.sharedMemBytes = dyn_shared_sz;
 }
 
-void pucchF1Rx::setup(cuphyTensorPrm_t*          pDataRx,                     // input slot buffer
-                      cuphyPucchF0F1UciOut_t*    pF1UcisOut,                  // pointer to output uci buffer
-                      uint16_t                   nCells,                      // number of cells
-                      uint16_t                   nF1Ucis,                     // number of F1 Ucis
-                      uint8_t                    enableUlRxBf,
-                      cuphyPucchUciPrm_t*        pF1UciPrms,                  // pointer to uci prm buffer
-                      cuphyPucchCellPrm_t*       pCmnCellPrms,                // number of antennas, slot number, hopping idx and input slot buffer
-                      bool                       enableCpuToGpuDescrAsyncCpy, // flag, indicates if descriptors copied to gpu at setup
-                      pucchF1RxDynDescr_t*       pCpuDynDesc,                 // pointer to descriptor in cpu
-                      void*                      pGpuDynDesc,                 // pointer to descriptor in gpu
-                      cuphyPucchF1RxLaunchCfg_t* pLaunchCfg,                  // pointer to launch configuration
-                      cudaStream_t               strm)                                      // stream to perform copy
+cuphyStatus_t pucchF1Rx::setup(cuphyTensorPrm_t*          pDataRx,                     // input slot buffer
+                               cuphyPucchF0F1UciOut_t*    pF1UcisOut,                  // pointer to output uci buffer
+                               uint16_t                   nCells,                      // number of cells
+                               uint16_t                   nF1Ucis,                     // number of F1 Ucis
+                               uint8_t                    enableUlRxBf,
+                               cuphyPucchUciPrm_t*        pF1UciPrms,                  // pointer to uci prm buffer
+                               cuphyPucchCellPrm_t*       pCmnCellPrms,                // number of antennas, slot number, hopping idx and input slot buffer
+                               bool                       enableCpuToGpuDescrAsyncCpy, // flag, indicates if descriptors copied to gpu at setup
+                               pucchF1RxDynDescr_t*       pCpuDynDesc,                 // pointer to descriptor in cpu
+                               void*                      pGpuDynDesc,                 // pointer to descriptor in gpu
+                               cuphyPucchF1RxLaunchCfg_t* pLaunchCfg,                  // pointer to launch configuration
+                               cudaStream_t               strm)                        // stream to perform copy
 {
    // Bin Ucis into groups based on start CRB and symbol:
    uint32_t nUciGrps = 0;
-   pCpuDynDesc->pCellPrms = pCmnCellPrms;
 
    for(int uciIdx = 0; uciIdx < nF1Ucis; ++uciIdx)
    {
@@ -1347,6 +1352,10 @@ void pucchF1Rx::setup(cuphyTensorPrm_t*          pDataRx,                     //
       uint16_t uciStartCrb = pF1UciPrms[uciIdx].startPrb + pF1UciPrms[uciIdx].bwpStart;
       uint8_t  uciStartSym = pF1UciPrms[uciIdx].startSym;
       uint16_t uciCellIdx  = pF1UciPrms[uciIdx].cellPrmDynIdx;
+      if(uciCellIdx >= nCells)
+      {
+         return CUPHY_STATUS_INVALID_ARGUMENT;
+      }
       float extDTXthreshold =  pF1UciPrms[uciIdx].DTXthreshold;
 
       for(int grpIdx = 0; grpIdx < nUciGrps; grpIdx++)
@@ -1383,9 +1392,9 @@ void pucchF1Rx::setup(cuphyTensorPrm_t*          pDataRx,                     //
 
       if(newGrpFlag == 1) 
       {
-         if(CUPHY_PUCCH_F1_MAX_GRPS <= nUciGrps)
+         if(m_nMaxGrps <= nUciGrps)
          {
-            NVLOGE_FMT(NVLOG_PUCCH, AERIAL_CUPHY_EVENT, "Number of PF1 UCI groups is more than max allocation ({}).  Dropping additional groups.",CUPHY_PUCCH_F1_MAX_GRPS);
+            NVLOGE_FMT(NVLOG_PUCCH, AERIAL_CUPHY_EVENT, "Number of PF1 UCI groups is more than max allocation ({}).  Dropping additional groups.",m_nMaxGrps);
             continue;
          }
          // uci group prms:
@@ -1411,6 +1420,8 @@ void pucchF1Rx::setup(cuphyTensorPrm_t*          pDataRx,                     //
 
          // cell index
          pCpuDynDesc->uciGrpPrms[nUciGrps].cellIdx = uciCellIdx;
+         pCpuDynDesc->uciGrpPrms[nUciGrps].cellPrm = pCmnCellPrms[uciCellIdx];
+         copyTensorPrm2Info(pDataRx[uciCellIdx], pCpuDynDesc->uciGrpPrms[nUciGrps].cellPrm.tDataRx);
 
          // uci specfic prms:
          pCpuDynDesc->uciGrpPrms[nUciGrps].bitLenHarq[0]       = pF1UciPrms[uciIdx].bitLenHarq;
@@ -1462,20 +1473,19 @@ void pucchF1Rx::setup(cuphyTensorPrm_t*          pDataRx,                     //
    pCpuDynDesc->maxNSymData = maxUCIshape.nSymData;
    pCpuDynDesc->maxNSymDmrs = maxUCIshape.nSymDmrs;
 
-   // parameters common to all uci groups:
-   for (uint16_t i = 0; i < nCells; i++)
-   {
-       copyTensorPrm2Info(pDataRx[i], pCpuDynDesc->pCellPrms[i].tDataRx);
-   }
    pCpuDynDesc->pF1UcisOut = pF1UcisOut;
 
    pucchF1KernelArgs_t& kernelArgs = m_kernelArgs;
    kernelArgs.pDynDescr = reinterpret_cast<pucchF1RxDynDescr_t*>(pGpuDynDesc);   
 
-   // Optional descriptor copy to GPU memory
+   // Optional descriptor copy to GPU memory. The FAM descriptor is copied as
+   // header + numUciGrps group entries (not sizeof(pucchF1RxDynDescr_t), which
+   // only covers the header).
    if(enableCpuToGpuDescrAsyncCpy)
    {
-      cudaMemcpyAsync(pGpuDynDesc, pCpuDynDesc, sizeof(pucchF1RxDynDescr_t), cudaMemcpyHostToDevice, strm);
+      const size_t descrBytes = offsetof(pucchF1RxDynDescr_t, uciGrpPrms) +
+                                static_cast<size_t>(nUciGrps) * sizeof(pucchF1UciGrpPrms_t);
+      CUDA_CHECK(cudaMemcpyAsync(pGpuDynDesc, pCpuDynDesc, descrBytes, cudaMemcpyHostToDevice, strm));
    }
 
    // select kernel (includes launch geometry). Populate launchCfg.
@@ -1483,10 +1493,11 @@ void pucchF1Rx::setup(cuphyTensorPrm_t*          pDataRx,                     //
    pLaunchCfg->kernelArgs[0] = &m_kernelArgs.pDynDescr;
    pLaunchCfg->kernelNodeParamsDriver.kernelParams   = &(pLaunchCfg->kernelArgs[0]);
 
+   return CUPHY_STATUS_SUCCESS;
 }
-
- void pucchF1Rx::getDescrInfo(size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)
- {
-    dynDescrSizeBytes  = sizeof(pucchF1RxDynDescr_t);
+void pucchF1RxGetDescrInfo(uint16_t nMaxGrps, size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)
+{
+    dynDescrSizeBytes  = offsetof(pucchF1RxDynDescr_t, uciGrpPrms) +
+                        static_cast<size_t>(nMaxGrps) * sizeof(pucchF1UciGrpPrms_t);
     dynDescrAlignBytes = alignof(pucchF1RxDynDescr_t);
- }
+}

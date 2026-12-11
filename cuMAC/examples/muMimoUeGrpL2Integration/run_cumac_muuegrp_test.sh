@@ -66,6 +66,11 @@ cd "${LOG_PATH}" || exit 1
 
 test_time=$(date -u "+%Y%m%d_%H%M%S")
 muUeGrp_config_file="${cuBB_SDK}/cuMAC/examples/muMimoUeGrpL2Integration/yamlConfigFiles/config.yaml"
+# Default slot interval: 1 s is enough for all cases except the heaviest one,
+# 6 cells / 64 ant / 256 UE, which takes ~1.3 s per slot and needs 2 s.
+DEFAULT_SLOT_INTERVAL_NS=1000000000
+DEFAULT_SLOT_INTERVAL_NS_HEAVY=2000000000
+test_wait_status=0                    # set to non-zero when the test processes hang (see wait_test_processes_exit)
 
 
 function usage() {
@@ -77,6 +82,11 @@ function usage() {
     echo ""
     echo "Example1: ./$script_name -c muUeGrp_L2_Integration -v 0001"
     echo "Example2: ./$script_name -c muUeGrp_L2_Integration -v 0385"
+    echo ""
+    echo "Environment:"
+    echo "    SLOT_INTERVAL_NS  Slot interval in nanoseconds (positive integer). Default: 1000000000,"
+    echo "                      or 2000000000 for 6 cells / 64 ant / 256 UE. Must exceed the per-slot"
+    echo "                      cuMAC processing time, otherwise slots are dropped and the test hangs."
 }
 
 
@@ -178,6 +188,40 @@ function muUeGrp_params_comb() {
     # Export the parameters so they're available globally
     export ENABLE_L1_L2_MEM_SHARING TDD_PATTERN NUM_TIME_SLOTS NUM_CELL NUM_BS_ANT_PORT NUM_SRS_UE_PER_CELL NUM_SUBBAND NUM_PRG_SAMP_PER_SUBBAND NUM_SRS_UE_PER_SLOT MAX_NUM_UE_SCHEDULED_PER_CELL_TTI MAX_NUM_UE_FOR_GRP_PER_CELL
 
+    # Slot interval must be longer than the cuMAC per-slot processing time (GPU pairing +
+    # CPU verification, ~1.3 s for 6 cells / 64 ant / 256 UE). Otherwise requests pile up in
+    # cuMAC, the L2->cuMAC NVIPC data pool (64 buffers) runs out, L2 drops slots, and L1/cuMAC
+    # wait forever for NUM_TIME_SLOTS slots. Override via the SLOT_INTERVAL_NS env variable
+    # (defaulted after the numeric validation below, since the default depends on NUM_CELL,
+    # NUM_BS_ANT_PORT and NUM_SRS_UE_PER_CELL).
+
+    # Validate before anything is written: these values are interpolated into yq expressions
+    # and bash arithmetic below (e.g. NUM_TIME_SLOTS). Reject leading zeros everywhere: bash would
+    # read "08" as an invalid octal number and abort after the test processes have started, and a
+    # hand-edited CSV can contain such values. SLOT_INTERVAL_NS comes from the caller's environment
+    # and must additionally be positive.
+    local numeric_var
+    for numeric_var in NUM_CELL NUM_BS_ANT_PORT NUM_SRS_UE_PER_CELL NUM_TIME_SLOTS NUM_SUBBAND \
+                       NUM_PRG_SAMP_PER_SUBBAND NUM_SRS_UE_PER_SLOT MAX_NUM_UE_SCHEDULED_PER_CELL_TTI \
+                       MAX_NUM_UE_FOR_GRP_PER_CELL; do
+        if [[ ! "${!numeric_var}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+            echo "Error: ${numeric_var} must be a non-negative integer without leading zeros, got '${!numeric_var}'" >&2
+            return 1
+        fi
+    done
+    if [[ -z "${SLOT_INTERVAL_NS:-}" ]]; then
+        if [[ "${NUM_CELL}" -eq 6 && "${NUM_BS_ANT_PORT}" -eq 64 && "${NUM_SRS_UE_PER_CELL}" -eq 256 ]]; then
+            SLOT_INTERVAL_NS=${DEFAULT_SLOT_INTERVAL_NS_HEAVY}
+        else
+            SLOT_INTERVAL_NS=${DEFAULT_SLOT_INTERVAL_NS}
+        fi
+    fi
+    export SLOT_INTERVAL_NS
+    if [[ ! "${SLOT_INTERVAL_NS}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Error: SLOT_INTERVAL_NS must be a positive integer (nanoseconds), got '${SLOT_INTERVAL_NS}'" >&2
+        return 1
+    fi
+
     # Update configuration file if provided
     if [[ -n "${config_file}" ]]; then
         echo "Updating configuration file: ${config_file}"
@@ -210,6 +254,9 @@ function muUeGrp_params_comb() {
             "MAX_NUM_UE_FOR_GRP_PER_CELL:MAX_NUM_UE_FOR_GRP_PER_CELL"
         )
 
+        # SLOT_INTERVAL_NS was defaulted and validated above
+        params+=("SLOT_INTERVAL_NS:SLOT_INTERVAL_NS")
+
         for param in "${params[@]}"; do
             var_name="${param%%:*}"
             yaml_key="${param##*:}"
@@ -223,6 +270,43 @@ function muUeGrp_params_comb() {
     fi
 
     return 0
+}
+
+# Wait until none of the given processes is running, or the timeout (seconds) expires.
+# Usage: wait_test_processes_exit <timeout_sec> <process_name>...
+# Processes are matched by name. This harness supports one run per host: the screen session
+# names, NVIPC shared-memory prefixes, LOG_PATH, config.yaml and the final "killall -9" by name
+# are all shared, so concurrent runs would already interfere with each other.
+function wait_test_processes_exit()
+{
+    local time_out=$1
+    shift
+    local start_time
+    start_time=$(date +%s)
+    local elapsed=0
+    local name
+
+    while [[ ${elapsed} -lt ${time_out} ]]; do
+        local running=""
+        for name in "$@"; do
+            # Match on the command line: the kernel truncates process names to 15 characters
+            if pgrep -f "/${name}\$" > /dev/null; then
+                running="${running} ${name}"
+            fi
+        done
+        if [[ -z "${running}" ]]; then
+            echo "All test processes exited after ${elapsed} seconds"
+            return 0
+        fi
+        if [[ $((elapsed % 20)) -eq 0 ]]; then
+            echo "Waiting for test processes to exit (${elapsed}/${time_out}s), still running:${running}"
+        fi
+        sleep 1
+        elapsed=$(($(date +%s) - start_time))
+    done
+
+    echo "Timeout: test processes did not exit within ${time_out}s"
+    return 1
 }
 
 function cumac_muuegrp_l2_integration_test(){
@@ -249,11 +333,27 @@ function cumac_muuegrp_l2_integration_test(){
      echo "Start l2_muUeGrp_test  ..."
      screen -L -t l2_muuegrp_test -dmS l2_muuegrp_test bash -c "$cmd3"
      sleep 5
-     ${cuBB_SDK}/cuMAC/scripts/getcore.sh > ${LOG_PATH}/gnb_core.log
-     sleep ${NUM_TIME_SLOTS}
+     ${cuBB_SDK}/cuPHY-CP/testMAC/scripts/getcore.sh > ${LOG_PATH}/gnb_core.log
 
-     #wait_test_completed "${LOG_PATH}" "cumac_muuegrp_test" "cuMAC RECV: time slot $((${NUM_TIME_SLOTS}-1)), received messages of ${NUM_CELL} cells"
-     sleep 10
+     # The per-slot processing time (GPU pairing + CPU verification in cuMAC) can exceed the
+     # slot interval for large configurations, so the run can take noticeably longer than
+     # NUM_TIME_SLOTS seconds. Wait for all test processes to exit instead of a fixed sleep.
+     # Slot interval in whole seconds, rounded up only when it is not an exact number of seconds
+     local slot_interval_ns=${SLOT_INTERVAL_NS:-${DEFAULT_SLOT_INTERVAL_NS}}
+     local slot_interval_sec=$(( (slot_interval_ns + 999999999) / 1000000000 ))
+     # A timeout means a test process hung (even if every success marker was printed, e.g. a hang
+     # during shutdown). Record it so copy_log fails the run; cleanup below still runs.
+     wait_test_processes_exit $((NUM_TIME_SLOTS * slot_interval_sec + 60)) l1_muUeGrp_test cumac_muUeGrp_test l2_muUeGrp_test
+     test_wait_status=$?
+
+     # screen closes (and flushes) a window's log when its command exits, so wait for the screen
+     # sessions to disappear (at most 10 s, e.g. after a hang) instead of a fixed sleep.
+     local flush_wait
+     for ((flush_wait = 0; flush_wait < 10; flush_wait++)); do
+         screen -ls 2>/dev/null | grep -qE '\.(l1|cumac|l2)_muuegrp_test[[:space:]]' || break
+         sleep 1
+     done
+     sleep 1
      screen -X -S l1_muuegrp_test quit
      screen -X -S cumac_muuegrp_test quit
      screen -X -S l2_muuegrp_test quit
@@ -304,7 +404,7 @@ function copy_log(){
      l1_recv_pass=$(echo "$all_log_content" | grep "L1-L2 RECV: test completed successfully")
 
      local pass_flag=0
-     if [[ -n "${l2_main_pass}" && -n "${l2_recv_pass}" && -n "${cumac_main_pass}" && -n "${cumac_cpu_verify_pass}" && -n "${cumac_recv_pass}" && -n "${l1_main_pass}" && -n "${l1_recv_pass}" ]]; then
+     if [[ -n "${l2_main_pass}" && -n "${l2_recv_pass}" && -n "${cumac_main_pass}" && -n "${cumac_cpu_verify_pass}" && -n "${cumac_recv_pass}" && -n "${l1_main_pass}" && -n "${l1_recv_pass}" && "${test_wait_status}" -eq 0 ]]; then
           new_log_folder="${log_folder}_PASS"
           echo "TEST PASSED: All 7 threads completed successfully."
           pass_flag=1
@@ -318,6 +418,7 @@ function copy_log(){
           [[ -z "${cumac_recv_pass}" ]]       && echo "  Missing: cuMAC-L2 RECV: test completed successfully"
           [[ -z "${l1_main_pass}" ]]          && echo "  Missing: L1-MAIN: test completed successfully"
           [[ -z "${l1_recv_pass}" ]]          && echo "  Missing: L1-L2 RECV: test completed successfully"
+          [[ "${test_wait_status}" -ne 0 ]]   && echo "  Timeout: test processes did not exit in time (hang), processes were killed"
      fi
      mv ${log_folder} ${new_log_folder}
      if [[ -n "${HTML_SERVER}" && -n "${HTML_SERVER_PASSWD}" ]]; then
@@ -379,6 +480,10 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     # Load parameters from CSV and update config
     if ! muUeGrp_params_comb "${TV_INDEX}" "${muUeGrp_config_file}"; then
         echo "Failed to load parameters from CSV for index ${TV_INDEX}"
+        # Restore the config snapshot so a failed run does not leave a stale config.yaml_ori behind
+        if [[ -f "${muUeGrp_config_file}_ori" ]]; then
+            mv -- "${muUeGrp_config_file}_ori" "${muUeGrp_config_file}"
+        fi
         exit 1
     fi
 

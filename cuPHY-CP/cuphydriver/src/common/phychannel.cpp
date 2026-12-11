@@ -143,24 +143,28 @@ bool PhyChannel::isActive()
     return active.load();
 }
 
-void PhyChannel::setSetupStatus(ch_setup_status_t status)
+void PhyChannel::setSetupStatus(const ch_setup_status_t status) noexcept
 {
-    setup_status = status;
+    // RELEASE: pairs with the acquire in getSetupStatus().
+    setup_status.store(status, std::memory_order_release);
 }
 
-void PhyChannel::setRunStatus(ch_run_status_t status)
+void PhyChannel::setRunStatus(const ch_run_status_t status) noexcept
 {
-    run_status = status;
+    // RELEASE: pairs with the acquire in getRunStatus().
+    run_status.store(status, std::memory_order_release);
 }
 
-ch_setup_status_t PhyChannel::getSetupStatus()
+ch_setup_status_t PhyChannel::getSetupStatus() const noexcept
 {
-    return setup_status;
+    // ACQUIRE: pairs with the release in setSetupStatus().
+    return setup_status.load(std::memory_order_acquire);
 }
 
-ch_run_status_t PhyChannel::getRunStatus()
+ch_run_status_t PhyChannel::getRunStatus() const noexcept
 {
-    return run_status;
+    // ACQUIRE: pairs with the release in setRunStatus().
+    return run_status.load(std::memory_order_acquire);
 }
 
 
@@ -179,8 +183,6 @@ static int get_channel_count(slot_params* params)
     if(params->slot_phy_prms.pbch != nullptr)
         channels++;
     if(params->slot_phy_prms.csi_rs != nullptr)
-        channels++;
-    if(params->slot_phy_prms.pucch != nullptr)
         channels++;
     if(params->slot_phy_prms.prach != nullptr)
         channels++;
@@ -205,6 +207,16 @@ int PhyChannel::setDynAggrParams(slot_params_aggr* _aggr_slot_params) //struct s
 
 void PhyChannel::cleanupDynParams()
 {
+    // PUSCH_ULPI has no slot_phy_prms entry of its own and does not own current_slot_params:
+    // the paired PUSCH PhyChannel allocates and frees it. If PUSCH cleaned up first the
+    // pointer is already dangling, so release the reference before anything dereferences it
+    // -- including the entry log below, which reads it via get_channel_count().
+    if(channel_type == slot_command_api::channel_type::PUSCH_ULPI)
+    {
+        current_slot_params = nullptr;
+        return;
+    }
+
     NVLOGD_FMT(TAG, "{}: {} count={} current_slot_params={}", __FUNCTION__, channel_name.c_str(), get_channel_count(current_slot_params), reinterpret_cast<void*>(current_slot_params));
     if(current_slot_params)
     {
@@ -227,9 +239,6 @@ void PhyChannel::cleanupDynParams()
             break;
         case slot_command_api::channel_type::CSI_RS:
             current_slot_params->slot_phy_prms.csi_rs = nullptr;
-            break;
-        case slot_command_api::channel_type::PUCCH:
-            current_slot_params->slot_phy_prms.pucch = nullptr;
             break;
         case slot_command_api::channel_type::PRACH:
             current_slot_params->slot_phy_prms.prach = nullptr;
@@ -352,21 +361,24 @@ int PhyChannel::waitEvent(cudaEvent_t event) {
     return 0;
 }
 
-// Non-blocking wait on externally specified CUDA event (cuEventQuery)
-// Returns 1 if run completion event has been triggered
+// Non-blocking wait on externally specified CUDA event (cuEventQuery).
+// Returns 1 only when cuEventQuery reports CUDA_SUCCESS. CUDA_ERROR_NOT_READY
+// and any other status return 0 so a query failure is not treated as complete.
+// run_completion is reused across slots; a non-success query must not look done.
 int PhyChannel::waitEventNonBlocking(cudaEvent_t event) {
-    CUresult cuStatus = cuEventQuery(event);
-
-    //While waiting for completion, call will return CUDA_ERROR_NOT_READY
-    if(cuStatus == CUDA_ERROR_NOT_READY) {
-        return 0;
+    const CUresult cuStatus = cuEventQuery(event);
+    if(cuStatus == CUDA_SUCCESS)
+    {
+        return 1;
     }
-
-    //Throw exception on non CUDA_SUCCESS value
-    CUDA_DRIVER_CHECK(cuStatus);
-
-    //Result must have been CUDA_SUCCESS
-    return 1;
+    if(cuStatus != CUDA_ERROR_NOT_READY)
+    {
+        const char* err = nullptr;
+        cuGetErrorString(cuStatus, &err);
+        NVLOGE_FMT(TAG, AERIAL_CUDA_API_EVENT, "cuEventQuery failed: {} ({})",
+                   static_cast<unsigned>(cuStatus), err != nullptr ? err : "");
+    }
+    return 0;
 }
 
 int PhyChannel::waitStartRunEvent()
@@ -392,8 +404,15 @@ int PhyChannel::signalRunCompletion()
     return 0;
 }
 
-//Signals the completion of the phychannel run through an event
-// Optionally also signals via host buffer write
+/**
+ * Record run_completion on the channel stream.
+ *
+ * Optionally also signals via host buffer write.
+ *
+ * @param[in] trigger_write_kernel When true, also write the host completion flag before the record
+ * @return 0 when cuEventRecord succeeds
+ * @return -1 when cuEventRecord fails. The previous record of run_completion stays in place.
+ */
 int PhyChannel::signalRunCompletionEvent(bool trigger_write_kernel)
 {
     setCtx();
@@ -402,14 +421,28 @@ int PhyChannel::signalRunCompletionEvent(bool trigger_write_kernel)
         launch_kernel_write(kernel_write_func_, s_channel, reinterpret_cast<uint32_t*>(channel_complete_h->addr()), 1);
     }
 
-    CUDA_DRIVER_CHECK(cuEventRecord(run_completion, s_channel));
-
+    const CUresult record = cuEventRecord(run_completion, s_channel);
+    if(record != CUDA_SUCCESS)
+    {
+        const char* err = nullptr;
+        cuGetErrorString(record, &err);
+        NVLOGE_FMT(TAG, AERIAL_CUDA_API_EVENT, "cuEventRecord(run_completion) failed: {} ({})",
+                   static_cast<unsigned>(record), err != nullptr ? err : "");
+        return -1;
+    }
     return 0;
 }
 
-//Signals the completion of the phychannel run through an event
-// Optionally also signals via host buffer write
-//Allows external specification of stream
+/**
+ * Record run_completion on the given stream.
+ *
+ * Optionally also signals via host buffer write.
+ *
+ * @param[in] stream_ Stream that records run_completion
+ * @param[in] trigger_write_kernel When true, also write the host completion flag before the record
+ * @return 0 when cuEventRecord succeeds
+ * @return -1 when cuEventRecord fails. The previous record of run_completion stays in place.
+ */
 int PhyChannel::signalRunCompletionEvent(cudaStream_t stream_, bool trigger_write_kernel)
 {
     setCtx();
@@ -418,8 +451,15 @@ int PhyChannel::signalRunCompletionEvent(cudaStream_t stream_, bool trigger_writ
         launch_kernel_write(kernel_write_func_, stream_, reinterpret_cast<uint32_t*>(channel_complete_h->addr()), 1);
     }
 
-    CUDA_DRIVER_CHECK(cuEventRecord(run_completion, stream_));
-
+    const CUresult record = cuEventRecord(run_completion, stream_);
+    if(record != CUDA_SUCCESS)
+    {
+        const char* err = nullptr;
+        cuGetErrorString(record, &err);
+        NVLOGE_FMT(TAG, AERIAL_CUDA_API_EVENT, "cuEventRecord(run_completion) failed: {} ({})",
+                   static_cast<unsigned>(record), err != nullptr ? err : "");
+        return -1;
+    }
     return 0;
 }
 
@@ -587,7 +627,7 @@ size_t PhyChannel::getGpuMemoryFootprint() {
     return (pCuphyTracker) ? pCuphyTracker->getGpuRegularSize() : 0;
 }
 
-void PhyChannel::checkPhyChannelObjCreationError(cuphyStatus_t errorStatus,std::string& phyChannelName)
+void PhyChannel::checkPhyChannelObjCreationError(cuphyStatus_t errorStatus, const std::string& phyChannelName)
 {    
     MemtraceDisableScope md;
     std::string error_msg;

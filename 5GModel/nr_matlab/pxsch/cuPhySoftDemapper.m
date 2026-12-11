@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,8 +22,12 @@ function out = cuPhySoftDemapper(in, T, QAM_bits, QAM_noise_var)
 
 % PAM noise is 1/2 QAM noise, assuming noise power is equally
 % distributed between the in-phase and quadrature components
-PAM_noise_var = QAM_noise_var / 2;
-num_symbols = size(in, 1);
+in = in(:);
+PAM_noise_var = reshape(QAM_noise_var,1,[]) / 2;
+if numel(PAM_noise_var) == 1
+    PAM_noise_var = repmat(PAM_noise_var,1,numel(in));
+end
+num_symbols = numel(in);
 out = zeros(num_symbols * QAM_bits, 1);
 
 %---------------------------------------------------------------------
@@ -55,27 +59,24 @@ end
 % end
 % LLR_mat = double(LLR_mat_fp16);
 
-out = 1/PAM_noise_var * LLR_mat(:);
+out = LLR_mat .* (1 ./ PAM_noise_var);
+out = out(:);
 
 return
 
 function out = linearInterp(x, y, in)
 
 Nx = length(x);
-idx = find(x  > in, 1);
+in = reshape(in,1,[]);
+% Match find(x > in,1) for every input, including both extrapolation ends.
+idx2 = sum(x(:) <= in,1) + 1;
+idx2 = min(Nx,max(2,idx2));
+idx1 = idx2 - 1;
 
-if isempty(idx)
-    idx1 = Nx-1;
-    idx2 = Nx;
-elseif idx == 1
-    idx1 = 1;
-    idx2 = 2;
-else
-    idx1 = idx - 1;
-    idx2 = idx;
-end
-
-out = (y(idx2)-y(idx1))/(x(idx2)-x(idx1))*(in-x(idx1)) + y(idx1);
+x1 = x(idx1).';
+x2 = x(idx2).';
+y1 = y(idx1).';
+y2 = y(idx2).';
+out = (y2-y1)./(x2-x1).*(in-x1) + y1;
 
 return
-

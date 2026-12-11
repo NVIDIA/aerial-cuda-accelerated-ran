@@ -41,6 +41,10 @@
 #define TAG (NVLOG_TAG_BASE_NVIPC + 16) // "NVIPC.SHMLOG"
 #define TAG_LOG_COLLECT (NVLOG_TAG_BASE_NVIPC + 16) // "NVIPC.SHMLOG"
 #define NV_PATH_MAX_LEN 512
+// Max bytes per write() when saving the SHM cache to file. The writer may share a
+// core with RT threads, and the kernel may not preempt it inside a write(), so
+// each write must copy in a few us (32 KB is ~5 us at ~6.7 GB/s).
+#define SHMLOG_FILE_WRITE_CHUNK (32UL << 10)
 
 shmlogger_t* shmlogger_default = NULL; // &default_logger;
 
@@ -185,7 +189,18 @@ static int save_half_shm_cache_to_file(shmlogger_t* logger, size_t size)
     char* start = logger->shmlog->shmbuf + (log_file_offset & (logger->config.shm_cache_size - 1));
     NVLOGI(TAG, "%s: fwrite start: size=0x%lX write_offset=0x%lX", __func__, size, log_file_offset);
 
-    size_t wrote = fwrite(start, 1, size, logger->logfile);
+    // Bounded chunks: the return from each write() lets a woken RT thread run.
+    size_t wrote = 0;
+    while(wrote < size)
+    {
+        size_t chunk = size - wrote < SHMLOG_FILE_WRITE_CHUNK ? size - wrote : SHMLOG_FILE_WRITE_CHUNK;
+        size_t n     = fwrite(start + wrote, 1, chunk, logger->logfile);
+        wrote += n;
+        if(n != chunk)
+        {
+            break;
+        }
+    }
     fflush(logger->logfile);
     if(wrote != size)
     {
@@ -318,6 +333,12 @@ static int log_file_open(shmlogger_t* logger, const char* name)
             return -1;
         }
 
+        // Unbuffered: each fwrite() chunk maps to one write() syscall regardless of st_blksize
+        if(setvbuf(logger->logfile, NULL, _IONBF, 0) != 0)
+        {
+            NVLOGW(TAG, "%s: setvbuf failed for %s", __func__, path);
+        }
+
         if(pthread_create(&logger->tid, NULL, log_file_save_thread, logger) != 0)
         {
             NVLOGE_NO(TAG, AERIAL_THREAD_API_EVENT, "%s: thread create failed", __func__);
@@ -340,6 +361,14 @@ static size_t shm_logger_round_save(shmlogger_t* logger, size_t total_offset, in
     if(size <= 0 || buf == NULL)
     {
         return total_offset;
+    }
+
+    // A single piece can never be larger than the cache, otherwise the wrap-around copy below writes past the end of shmbuf.
+    // Keep the returned offset consistent so callers still see the expected record size.
+    if((size_t)size > (size_t)logger->config.shm_cache_size)
+    {
+        NVLOGE_NO(TAG, AERIAL_NVIPC_API_EVENT, "%s: size=%d exceeds shm_cache_size=%lu, skip saving", __func__, size, (unsigned long)logger->config.shm_cache_size);
+        return total_offset + size;
     }
 
     size_t offset = total_offset & (logger->config.shm_cache_size - 1);
@@ -392,6 +421,14 @@ void shmlogger_save_ipc_msg(shmlogger_t* logger, nv_ipc_msg_t* msg, int32_t flag
     gettimeofday(&record.tv, NULL);
 
     int    record_size = get_record_size(&record);
+    // The record size derives from untrusted msg/data lengths: reject records that cannot fit in the SHM cache
+    // before reserving space, otherwise shm_logger_round_save() skips the oversized piece but still advances the
+    // offset, leaving a partial record in SHM.
+    if((size_t)record_size > (size_t)logger->config.shm_cache_size)
+    {
+        NVLOGE_NO(TAG, AERIAL_NVIPC_API_EVENT, "%s: record_size=%d exceeds shm_cache_size=%lu, drop record", __func__, record_size, (unsigned long)logger->config.shm_cache_size);
+        return;
+    }
     size_t shm_offset  = atomic_fetch_add(&logger->shmlog->offset, record_size);
     NVLOGV(TAG, "%s: offset=0x%lX record_size=%d msg_len=%d data_len=%d", __func__, shm_offset, record_size, msg->msg_len, msg->data_len);
 
@@ -439,6 +476,13 @@ void shmlogger_save_fh_buffer(shmlogger_t* logger, const char* buffer, int32_t s
     record.data_len = 0; // Not used
 
     int    record_size = get_record_size(&record);
+    // Reject records that cannot fit in the SHM cache before reserving space, otherwise
+    // shm_logger_round_save() skips the oversized piece but still advances the offset.
+    if((size_t)record_size > (size_t)logger->config.shm_cache_size)
+    {
+        NVLOGE_NO(TAG, AERIAL_NVIPC_API_EVENT, "%s: record_size=%d exceeds shm_cache_size=%lu, drop record", __func__, record_size, (unsigned long)logger->config.shm_cache_size);
+        return;
+    }
     size_t shm_offset  = atomic_fetch_add(&logger->shmlog->offset, record_size);
 
     NVLOGV(TAG, "%s: offset=0x%lX record_size=%d", __func__, shm_offset, record_size);
@@ -462,6 +506,12 @@ void shmlogger_save_buffer(shmlogger_t* logger, const char* buffer, int32_t size
     if(buffer == NULL || size <= 0)
     {
         NVLOGE_NO(TAG, AERIAL_NVIPC_API_EVENT, "%s: invalid parameters: buffer=%p size=%d", __func__, buffer, size);
+        return;
+    }
+    // The size can derive from untrusted FAPI headers: reject records that cannot fit in the SHM cache.
+    if((int64_t)size + (int64_t)sizeof(record_t) + (int64_t)sizeof(int32_t) > (int64_t)logger->config.shm_cache_size)
+    {
+        NVLOGE_NO(TAG, AERIAL_NVIPC_API_EVENT, "%s: size=%d is too large for shm_cache_size=%lu", __func__, size, (unsigned long)logger->config.shm_cache_size);
         return;
     }
     // Get the SHM buffer and copy to it
@@ -575,10 +625,32 @@ shmlogger_t* shmlogger_open(int primary, const char* name, shmlogger_config_t* c
     }
     else
     {
+        // The SHM segment is writable by other processes, so everything read back from it is untrusted.
+        // Validate the mapping is large enough before reading the config out of it: the secondary open
+        // path maps the current object size and does not enforce a minimum length, so a short SHM object
+        // would make the config memcpy below read past the mapping.
+        const int64_t shm_total = (int64_t)logger->shmpool->get_size(logger->shmpool);
+        if(shm_total <= (int64_t)sizeof(shmlogger_shm_t))
+        {
+            NVLOGE_NO(TAG, AERIAL_NVIPC_API_EVENT, "%s: invalid SHM size 0x%lX", __func__, (unsigned long)shm_total);
+            logger->shmpool->close(logger->shmpool);
+            free(logger);
+            return NULL;
+        }
+
         // Read the configurations from SHM
         memcpy(&logger->config, &logger->shmlog->config, sizeof(shmlogger_config_t));
 
-        logger->config.shm_cache_size = logger->shmpool->get_size(logger->shmpool) - sizeof(shmlogger_shm_t);
+        if(logger->config.max_msg_size < 0 || logger->config.max_data_size < 0 ||
+           logger->config.max_msg_size > INT32_MAX / 4 || logger->config.max_data_size > INT32_MAX / 4)
+        {
+            NVLOGE_NO(TAG, AERIAL_NVIPC_API_EVENT, "%s: invalid config in SHM: max_msg_size=%d max_data_size=%d", __func__, logger->config.max_msg_size, logger->config.max_data_size);
+            logger->shmpool->close(logger->shmpool);
+            free(logger);
+            return NULL;
+        }
+
+        logger->config.shm_cache_size = shm_total - (int64_t)sizeof(shmlogger_shm_t);
         logger->config.max_file_size  = atomic_load(&logger->shmlog->max_file_size);
         logger->file_blocks           = logger->config.max_file_size / logger->config.shm_cache_size;
     }
@@ -586,6 +658,7 @@ shmlogger_t* shmlogger_open(int primary, const char* name, shmlogger_config_t* c
     if(logger->file_blocks < 2)
     {
         NVLOGE_NO(TAG, AERIAL_NVIPC_API_EVENT, "%s: Error: max_file_size (0x%lX) has to be at lest 2 times large than shm_cache_size (0x%lX)", __func__, logger->config.max_file_size, logger->config.shm_cache_size);
+        logger->shmpool->close(logger->shmpool);
         free(logger);
         return NULL;
     }

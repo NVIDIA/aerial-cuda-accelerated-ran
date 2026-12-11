@@ -32,14 +32,6 @@ public:
     // Constructor
     reg_box_plus_fp8_fp_dp(ldpc::decoder& desc);
     //------------------------------------------------------------------
-    // decode()
-    virtual cuphyStatus_t decode(ldpc::decoder&                     dec,
-                                 LDPC_output_t&                     tDst,
-                                 const_tensor_pair&                 tLLR,
-                                 const cuphy_optional<tensor_pair>& optSoftOutputs,
-                                 const cuphyLDPCDecodeConfigDesc_t& config,
-                                 cudaStream_t                       strm) override;
-    //------------------------------------------------------------------
     // decode_tb()
     virtual cuphyStatus_t decode_tb(ldpc::decoder&               dec,
                                     const cuphyLDPCDecodeDesc_t& decodeDesc,

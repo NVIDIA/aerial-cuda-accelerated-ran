@@ -156,8 +156,11 @@ log_warning() {
 
 
 build() {
-    cd $cuBB_SDK
-    $cuBB_SDK/testBenches/phase4_test_scripts/build_aerial_sdk.sh --preset perf --targets dlc_test_bench
+    cd "$cuBB_SDK"
+    "$cuBB_SDK/testBenches/phase4_test_scripts/build_aerial_sdk.sh" \
+        --preset perf \
+        --build_dir "$BUILD_DIR" \
+        --targets dlc_test_bench
 }
 
 # Function to read patterns from file (skip comments and empty lines)
@@ -658,5 +661,3 @@ main() {
 
 # Run main function
 main "$@"
-
-

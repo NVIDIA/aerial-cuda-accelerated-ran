@@ -1,4 +1,6 @@
 * text=auto
+# Preserve upstream license notices verbatim, including their original whitespace.
+pyaerial/licenses/*.txt -text -whitespace
 NVIDIA[[:space:]]Aerial[[:space:]]License.pdf filter=lfs diff=lfs merge=lfs -text
 *.pkl filter=lfs diff=lfs merge=lfs -text
 *.parquet filter=lfs diff=lfs merge=lfs -text
@@ -7,4 +9,12 @@ cuPHY/examples/ch_est/channel_estimator.onnx filter=lfs diff=lfs merge=lfs -text
 cuPHY/examples/ch_est/ls_chs.npy filter=lfs diff=lfs merge=lfs -text
 cuPHY/examples/ch_est/model_SNR=20.0_3.path filter=lfs diff=lfs merge=lfs -text
 cuPHY/examples/ch_est/true_chs.npy filter=lfs diff=lfs merge=lfs -text
-5GModel/aerial_mcore/aerial_pkg/dist/aerial_mcore-0.20261.157096.157096-py3-none-any.whl filter=lfs diff=lfs merge=lfs -text
+cuPHY/src/cuphy/ml_chest/model/weights/**/params.bin filter=lfs diff=lfs merge=lfs -text
+simulators/lls/ml/chest/airan/*.pt filter=lfs diff=lfs merge=lfs -text
+simulators/lls/tests/fixtures/ml_chest/*.pt filter=lfs diff=lfs merge=lfs -text
+simulators/lls/tests/fixtures/tc7201/tc7201_lls_rx_trace.npz filter=lfs diff=lfs merge=lfs -text
+simulators/lls/tests/fixtures/tc7201/tc7201_lls_tx_trace.npz filter=lfs diff=lfs merge=lfs -text
+simulators/lls/ml/bf/m3/*.pt filter=lfs diff=lfs merge=lfs -text
+simulators/lls/ml/bf/m3/*.py text eol=lf
+simulators/lls/ml/bf/m3/model_kwargs.json text eol=lf
+5GModel/aerial_mcore/aerial_pkg/dist/aerial_mcore-0.20261.968576.968576-py3-none-any.whl filter=lfs diff=lfs merge=lfs -text

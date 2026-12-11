@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,6 +16,8 @@
 # Set name of excutable 
 set(TARGET cubb_gpu_test_bench)
 
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/SystemLink.cmake)
+
 # cuMAC compilation option (default enabled)
 option(ENABLE_CUMAC "Enable cuMAC support in cuBB GPU test bench" ON)
 
@@ -23,7 +25,7 @@ option(ENABLE_CUMAC "Enable cuMAC support in cuBB GPU test bench" ON)
 set(CUPHY_EXAMPLE_DIR ../../cuPHY/examples)
 set(CUMAC_DIR ../../cuMAC)
 
-set(SOURCES ${CUPHY_EXAMPLE_DIR}/common/util.cu ${CUPHY_EXAMPLE_DIR}/pusch_rx_multi_pipe/pusch_rx_test.cpp testbench_common.cpp cuphy_testWrkr.cpp cubb_gpu_test_bench.cpp ${CUPHY_EXAMPLE_DIR}/common/datasets.cpp)
+set(SOURCES ${CUPHY_EXAMPLE_DIR}/common/util.cu ${CUPHY_EXAMPLE_DIR}/pusch_rx_multi_pipe/pusch_rx_test.cpp setup_replay.cpp bfw_mi.cpp testbench_common.cpp timeline_ipc.cpp cuphy_testWrkr.cpp cubb_gpu_test_bench.cpp ${CUPHY_EXAMPLE_DIR}/common/datasets.cpp)
 
 # Conditionally add cuMAC sources and set compile definition
 if(ENABLE_CUMAC)
@@ -38,10 +40,11 @@ add_executable(${TARGET} ${SOURCES})
 if(ENABLE_CUMAC)
     target_include_directories(${TARGET} PRIVATE ${CUPHY_EXAMPLE_DIR}/pusch_rx_multi_pipe ${CUPHY_EXAMPLE_DIR}/pdsch_tx ${CUPHY_EXAMPLE_DIR}/common ${CUMAC_DIR}/src ${HDF5_CXX_INCLUDE_DIRS} ${CUMAC_DIR}/examples/tvLoadingTest)
     # set libraries with cuMAC                                           
-    target_link_libraries(${TARGET} PRIVATE cuphy_channels cuphy_hdf5 cuphy Threads::Threads yaml cumac ${HDF5_CXX_LIBRARIES})
+    target_link_libraries(${TARGET} PRIVATE cuphy_channels cuphy_hdf5 cuphy Threads::Threads yaml nvipc cumac ${HDF5_CXX_LIBRARIES})
 else()
     target_include_directories(${TARGET} PRIVATE ${CUPHY_EXAMPLE_DIR}/pusch_rx_multi_pipe ${CUPHY_EXAMPLE_DIR}/pdsch_tx ${CUPHY_EXAMPLE_DIR}/common ${HDF5_CXX_INCLUDE_DIRS})
     # set libraries without cuMAC
-    target_link_libraries(${TARGET} PRIVATE cuphy_channels cuphy_hdf5 cuphy Threads::Threads yaml ${HDF5_CXX_LIBRARIES})
+    target_link_libraries(${TARGET} PRIVATE cuphy_channels cuphy_hdf5 cuphy Threads::Threads yaml nvipc ${HDF5_CXX_LIBRARIES})
 endif()
+target_link_system_libraries(${TARGET} PRIVATE yaml-cpp)
 target_include_directories(${TARGET} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}> ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})

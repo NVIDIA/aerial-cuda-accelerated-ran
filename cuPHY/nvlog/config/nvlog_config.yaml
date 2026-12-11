@@ -17,7 +17,7 @@
 # log files stored at /tmp directory (default)
 # log file path can be customized using environment variable $AERIAL_LOG_PATH
 # Log levels: 0 - NONE, 1 - FATAL, 2 - ERROR, 3 - CONSOLE, 4 - WARNING, 5 - INFO, 6 - DEBUG, 7 - VERBOSE
-aerial_sdk_version: 26-2-cubb
+aerial_sdk_version: 26-3-cubb
 nvlog:
   shm_log_level: 4 # SHM log level
   max_file_size_bytes: 50000000000 # Size in bytes The rotating log files in /tmp (default)
@@ -276,6 +276,11 @@ nvlog:
     - 700: "COMP"       # compression_decompression
     - 701: "COMP.QAMTEST"
     - 702: "COMP.MODTEST"
+
+    - 750: "ORAN"       # cuPHY-CP/oran
+    - 751: "ORAN.CPLANE"
+    - 752: "ORAN.BUFFER"
+    - 753: "ORAN.FAPI"
 
     - 800: "OAM"              # cuphyoam
     - 801: "OAM.YMMGR"        # cuphyoam YANG Model Manager

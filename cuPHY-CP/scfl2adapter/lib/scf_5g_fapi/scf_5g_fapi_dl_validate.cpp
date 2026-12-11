@@ -17,9 +17,23 @@
 
 #include "scf_5g_fapi_dl_validate.hpp"
 #include <aerial/casts/casts.hpp>
+#include <algorithm>
+#include <bit>
+#include <iterator>
+#include <cstdint>
 #include <climits>
 
 #define TAG (NVLOG_TAG_BASE_SCF_L2_ADAPTER + 10) // "SCF.DL_FAPI_VALIDATE"
+
+// SCF FAPI DL PDSCH PDU nrOfCodewords range is [1:2].
+constexpr uint8_t MAX_PDSCH_CODEWORDS_PER_PDU = 2;
+
+// CSI-RS freqDensity values for density 0.5 on the even / odd RBs.
+constexpr uint8_t CSIRS_FREQ_DENSITY_DOT5_EVEN = 0;
+constexpr uint8_t CSIRS_FREQ_DENSITY_DOT5_ODD = 1;
+// RBs the CSI-RS RE-map builder drops when it moves a density 0.5 start RB to the matching parity.
+constexpr uint32_t CSIRS_DOT5_START_SHIFT_RBS = 1;
+constexpr uint32_t CSIRS_MIN_NUM_RBS = 1;
 
 static int validate_csirs_pdu(scf_fapi_csi_rsi_pdu_t csi_rs_pdu)
 {
@@ -406,6 +420,18 @@ static int validate_pdsch_pdu(scf_fapi_pdsch_pdu_t& pdu_info)
         return INVALID_FAPI_PDU;
     }
 
+    // BWP must fit in the carrier. FH setup indexes PRBs with
+    // startPrb = bwp_start (+ rb_start) and nPrb from this allocation.
+    if(static_cast<std::uint32_t>(pdu_info.bwp.bwp_start) + pdu_info.bwp.bwp_size > MAX_N_PRBS_SUPPORTED) [[unlikely]]
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                   "PDSCH BWP start={} size={} exceeds max PRBs={}",
+                   static_cast<int>(pdu_info.bwp.bwp_start),
+                   static_cast<int>(pdu_info.bwp.bwp_size),
+                   static_cast<int>(MAX_N_PRBS_SUPPORTED));
+        return INVALID_FAPI_PDU;
+    }
+
     // SubcarrierSpacing configuration index [3GPP TS 38.211 [2], sec 4.2],
     // values in range [0:4]
     // TODO: are all scs configurations supported?
@@ -445,25 +471,28 @@ static int validate_pdsch_pdu(scf_fapi_pdsch_pdu_t& pdu_info)
             return INVALID_FAPI_PDU;
         }
 
-        // 3GPP TS 38.214 section 5.1.3.1, qam mod can only take values [2,4,6,8]
-        uint8_t qam_mod = ptr_codeword[cw_idx].qam_mod_order;
-        if((qam_mod != CUPHY_QAM_4) && (qam_mod != CUPHY_QAM_16) && (qam_mod != CUPHY_QAM_64) && (qam_mod != CUPHY_QAM_256))
+        // 3GPP TS 38.214 section 5.1.3.1, qam mod can take values [2,4,6,8,10]
+        const uint8_t qam_mod = ptr_codeword[cw_idx].qam_mod_order;
+        if((qam_mod != CUPHY_QAM_4) && (qam_mod != CUPHY_QAM_16) && (qam_mod != CUPHY_QAM_64) &&
+           (qam_mod != CUPHY_QAM_256) && (qam_mod != CUPHY_QAM_1024))
         {
             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "PDSCH Codeword Idx={} PDSCH Invalid QAM mod order={}", static_cast<int>(cw_idx), static_cast<int>(qam_mod));
             return INVALID_FAPI_PDU;
         }
 
         // 3GPP TS 38.214 section 5.1.3.1, mcs index cannot be greater than 31
-        if(ptr_codeword[cw_idx].mcs_index > 31)
+        const uint8_t mcs_index = ptr_codeword[cw_idx].mcs_index;
+        if(mcs_index > 31)
         {
-            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "PDSCH Codeword Idx={} PDSCH Invalid MCS index={}", static_cast<int>(cw_idx), static_cast<int>(ptr_codeword[cw_idx].mcs_index));
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "PDSCH Codeword Idx={} PDSCH Invalid MCS index={}", static_cast<int>(cw_idx), static_cast<int>(mcs_index));
             return INVALID_FAPI_PDU;
         }
 
-        // 3GPP TS 38.214 section 5.1.3.1, there are 3 MCS tables indexed by [0:2]
-        if(ptr_codeword[cw_idx].mcs_table > 2)
+        // 3GPP TS 38.214 section 5.1.3.1, MCS tables indexed by [0:3] (table 3 is 1024-QAM)
+        const uint8_t mcs_table = ptr_codeword[cw_idx].mcs_table;
+        if(mcs_table > 3)
         {
-            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "PDSCH Codeword Idx={} PDSCH Invalid MCS table={}", static_cast<int>(cw_idx), static_cast<int>(ptr_codeword[cw_idx].mcs_index));
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "PDSCH Codeword Idx={} PDSCH Invalid MCS table={}", static_cast<int>(cw_idx), static_cast<int>(mcs_table));
             return INVALID_FAPI_PDU;
         }
 
@@ -574,16 +603,32 @@ static int validate_pdsch_pdu(scf_fapi_pdsch_pdu_t& pdu_info)
 
     //TODO: skipped rbBitmap checking. Is it needed?
 
-    if(end_cw->rb_start > (MAX_N_PRBS_SUPPORTED - 1))
+    // RA Type 0 (resource_alloc == 0) carries the allocation in rb_bitmap and
+    // leaves rb_start / rb_size unused. Contiguous-range checks apply only to
+    // Type 1. One absolute end check covers BWP containment and the 273-entry
+    // FH arrays (bfw_beam_id / bfw_seen) without extra happy-path branches.
+    if(end_cw->resource_alloc == 1)
     {
-        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "PDSCH Invalid rb start={}", static_cast<int>(end_cw->rb_start));
-        return INVALID_FAPI_PDU;
-    }
+        if(end_cw->rb_size < 1) [[unlikely]]
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "PDSCH Invalid rb size={}", static_cast<int>(end_cw->rb_size));
+            return INVALID_FAPI_PDU;
+        }
 
-    if((end_cw->rb_size < 1) || (end_cw->rb_size > MAX_N_PRBS_SUPPORTED))
-    {
-        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "PDSCH Invalid rb size={}", static_cast<int>(end_cw->rb_size));
-        return INVALID_FAPI_PDU;
+        const std::uint32_t rb_end =
+            static_cast<std::uint32_t>(end_cw->rb_start) + end_cw->rb_size;
+        const std::uint32_t abs_end =
+            static_cast<std::uint32_t>(pdu_info.bwp.bwp_start) + rb_end;
+        if(rb_end > pdu_info.bwp.bwp_size
+           || abs_end > MAX_N_PRBS_SUPPORTED) [[unlikely]]
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "PDSCH RB range bwp_start={} rb_start={} rb_size={} exceeds BWP/max PRBs",
+                       static_cast<int>(pdu_info.bwp.bwp_start),
+                       static_cast<int>(end_cw->rb_start),
+                       static_cast<int>(end_cw->rb_size));
+            return INVALID_FAPI_PDU;
+        }
     }
 
     // VRB-to-PRB-mapping [3GPP TS 38.211 [2], sec 7.3.1.6]. It can take values in [0:2]
@@ -602,10 +647,16 @@ static int validate_pdsch_pdu(scf_fapi_pdsch_pdu_t& pdu_info)
         return INVALID_FAPI_PDU;
     }
 
-    // Number of OFDM symbols per slot
-    if((end_cw->num_symbols < 1) || (end_cw->num_symbols > OFDM_SYMBOLS_PER_SLOT))
+    // Number of OFDM symbols per slot. The FH mMIMO path indexes a 14-row
+    // array with [start_sym_index, start_sym_index + num_symbols).
+    if((end_cw->num_symbols < 1)
+       || (static_cast<uint16_t>(end_cw->start_sym_index) + end_cw->num_symbols
+           > OFDM_SYMBOLS_PER_SLOT)) [[unlikely]]
     {
-        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "PDSCH Invalid number of symbols{}", static_cast<int>(end_cw->num_symbols));
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                   "PDSCH Invalid symbol range start={} num_symbols={}",
+                   static_cast<int>(end_cw->start_sym_index),
+                   static_cast<int>(end_cw->num_symbols));
         return INVALID_FAPI_PDU;
     }
 
@@ -687,6 +738,118 @@ int validate_dl_tti_req(scf_fapi_dl_tti_req_t& msg, uint64_t validate_mask, bool
     return ret;
 }
 
+int validate_dl_tti_pdu_size(const scf_fapi_generic_pdu_info_t& pdu)
+{
+    const std::uint16_t pdu_type = pdu.pdu_type;
+    const std::uint16_t pdu_size = pdu.pdu_size;
+    std::size_t min_pdu_size = sizeof(scf_fapi_generic_pdu_info_t);
+    switch(pdu_type)
+    {
+        case DL_TTI_PDU_TYPE_PDCCH:
+            min_pdu_size += sizeof(scf_fapi_pdcch_pdu_t);
+            break;
+        case DL_TTI_PDU_TYPE_SSB:
+            min_pdu_size += sizeof(scf_fapi_ssb_pdu_t);
+            break;
+        case DL_TTI_PDU_TYPE_CSI_RS:
+            min_pdu_size += sizeof(scf_fapi_csi_rsi_pdu_t);
+            break;
+        case DL_TTI_PDU_TYPE_PDSCH:
+            min_pdu_size += sizeof(scf_fapi_pdsch_pdu_t);
+            if(pdu_size >= min_pdu_size)
+            {
+                // The PDSCH tail follows num_codewords codewords.
+                const auto num_codewords = reinterpret_cast<const scf_fapi_pdsch_pdu_t*>(pdu.pdu_config)->num_codewords;
+                min_pdu_size += num_codewords * sizeof(scf_fapi_pdsch_codeword_t) + sizeof(scf_fapi_pdsch_pdu_end_t);
+            }
+            break;
+        default:
+            break;
+    }
+    if(pdu_size < min_pdu_size)
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "DL_TTI PDU type={} pdu_size={} smaller than its fixed fields {}", pdu_type, pdu_size, min_pdu_size);
+        return INVALID_FAPI_PDU;
+    }
+    return VALID_FAPI_PDU;
+}
+
+// Unlike validate_dl_tti_req, these run regardless of fapi_config_check_mask: the FH builders
+// index fixed per-cell PRB buffers (CSI-RS reMap, per-symbol rb_map) with the PDU's PRB range.
+int validate_pdsch_pdu_prb_range(const scf_fapi_pdsch_pdu_t& pdu_info, std::uint16_t pdu_size, std::uint16_t num_dl_prb)
+{
+    const auto limit = std::min<std::uint32_t>(num_dl_prb, MAX_N_PRBS_SUPPORTED);
+    // The PDU tail is located past num_codewords codewords; SCF allows 1 or 2.
+    const auto num_codewords = pdu_info.num_codewords;
+    if((num_codewords == 0) || (num_codewords > MAX_PDSCH_CODEWORDS_PER_PDU))
+    {
+        const uint16_t rnti = pdu_info.rnti;
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "PDSCH rnti={} invalid number of codewords={}", rnti, num_codewords);
+        return INVALID_FAPI_PDU;
+    }
+    // pdu_size includes the generic PDU header; the tail must lie inside the PDU.
+    const size_t min_pdu_size = sizeof(scf_fapi_generic_pdu_info_t) + sizeof(scf_fapi_pdsch_pdu_t) +
+                                num_codewords * sizeof(scf_fapi_pdsch_codeword_t) + sizeof(scf_fapi_pdsch_pdu_end_t);
+    if(pdu_size < min_pdu_size)
+    {
+        const uint16_t rnti = pdu_info.rnti;
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "PDSCH rnti={} pdu_size={} too small for {} codewords, need at least {}",
+            rnti, pdu_size, num_codewords, min_pdu_size);
+        return INVALID_FAPI_PDU;
+    }
+    auto end_cw = reinterpret_cast<const scf_fapi_pdsch_pdu_end_t*>(&pdu_info.codewords[num_codewords]);
+    const uint32_t bwp_start = pdu_info.bwp.bwp_start;
+    const uint32_t rb_start = end_cw->rb_start;
+    const uint32_t rb_size = end_cw->rb_size;
+    uint32_t end_prb = 0;
+    if(end_cw->resource_alloc != 0)
+    {
+        end_prb = bwp_start + rb_start + rb_size;
+    }
+    else
+    {
+        // RA type 0: bit i of rb_bitmap byte b is PRB 8*b + i from the BWP start.
+        // The bitmap is not sorted, so find the highest non-zero byte by scanning from the end.
+        const auto& rb_bitmap = end_cw->rb_bitmap;
+        const auto last = std::find_if(std::crbegin(rb_bitmap), std::crend(rb_bitmap), [](const std::uint8_t bits) { return bits != 0; });
+        if(last != std::crend(rb_bitmap))
+        {
+            const auto byte = static_cast<std::uint32_t>(std::distance(last, std::crend(rb_bitmap)) - 1);
+            end_prb = bwp_start + byte * 8U + static_cast<std::uint32_t>(std::bit_width(*last));
+        }
+    }
+
+    if(end_prb > limit)
+    {
+        const uint16_t rnti = pdu_info.rnti;
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "PDSCH rnti={} PRB range outside DL grid: resource_alloc={} bwp_start={} rb_start={} rb_size={} end_prb={} num_dl_prb={}",
+            rnti, static_cast<int>(end_cw->resource_alloc), bwp_start, rb_start, rb_size, end_prb, num_dl_prb);
+        return INVALID_FAPI_PDU;
+    }
+    return VALID_FAPI_PDU;
+}
+
+int validate_csirs_pdu_prb_range(const scf_fapi_csi_rsi_pdu_t& csi_rs_pdu, std::uint16_t num_dl_prb)
+{
+    const auto limit = std::min<std::uint32_t>(num_dl_prb, MAX_N_PRBS_SUPPORTED);
+    const uint32_t start_rb = csi_rs_pdu.start_rb;
+    const uint32_t num_of_rbs = csi_rs_pdu.num_of_rbs;
+    const uint8_t freq_density = csi_rs_pdu.freq_density;
+    // Mirrors the RE-map builder: density 0.5 on the even (0) or odd (1) RBs moves a
+    // mismatched start up one RB and drops one RB, which must leave at least one RB.
+    const bool start_odd = (start_rb & 1U) != 0;
+    const bool start_shifted = ((freq_density == CSIRS_FREQ_DENSITY_DOT5_ODD) && !start_odd) ||
+                               ((freq_density == CSIRS_FREQ_DENSITY_DOT5_EVEN) && start_odd);
+    const uint32_t min_num_of_rbs = CSIRS_MIN_NUM_RBS + (start_shifted ? CSIRS_DOT5_START_SHIFT_RBS : 0U);
+    if((num_of_rbs < min_num_of_rbs) || (start_rb + num_of_rbs > limit))
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "CSI-RS PRB range outside DL grid or empty: start_rb={} num_of_rbs={} freq_density={} num_dl_prb={}",
+            start_rb, num_of_rbs, freq_density, num_dl_prb);
+        return INVALID_FAPI_PDU;
+    }
+    return VALID_FAPI_PDU;
+}
+
 #ifdef ENABLE_L2_SLT_RSP
 // L1 limits validation for PDCCH PDU
 int validate_pdcch_pdu_l1_limits(const scf_fapi_pdcch_pdu_t& pdu, nv::pdcch_limit_error_t& error)
@@ -752,15 +915,22 @@ int validate_csirs_pdu_l1_limits(const scf_fapi_csi_rsi_pdu_t& pdu, nv::csirs_li
 // L1 limits validation for PDSCH PDU
 int validate_pdsch_pdu_l1_limits(const scf_fapi_pdsch_pdu_t& pdu, nv::pdsch_limit_error_t& error, nv::pdsch_pdu_error_ctxts_info_t& pdsch_pdu_error_contexts_info)
 {
-    // Check if PDSCH count is within limit
-    if (error.parsed < MAX_N_TBS_SUPPORTED) {
-        error.parsed++;
+    // Check if PDSCH count is within limit: the smaller of the slot command's PDSCH UE array and
+    // cuPHY's PDSCH_MAX_UES_PER_CELL_GROUP (cuphy.h), the same capacity PdschL1Limit uses.
+    constexpr int PDSCH_L1_CAPACITY = std::min<int>(MAX_PDSCH_UE_PER_TTI, PDSCH_MAX_UES_PER_CELL_GROUP);
+    if (error.accepted_count < PDSCH_L1_CAPACITY) {
+        error.accepted_count++;
     } else {
-        error.errors++;
-        if (nv::TxNotificationHelper::getEnableTxNotification() && !!error.errors) {
-            pdsch_pdu_error_contexts_info.pdsch_pdu_error_contexts[pdsch_pdu_error_contexts_info.pdsch_pdu_error_ctxt_num].rnti = pdu.rnti;
-            pdsch_pdu_error_contexts_info.pdsch_pdu_error_contexts[pdsch_pdu_error_contexts_info.pdsch_pdu_error_ctxt_num].pduIndex = pdu.pdu_index;
-            pdsch_pdu_error_contexts_info.pdsch_pdu_error_ctxt_num++;
+        error.rejected_count++;
+        if (nv::TxNotificationHelper::getEnableTxNotification() && !!error.rejected_count) {
+            auto& contexts = pdsch_pdu_error_contexts_info.pdsch_pdu_error_contexts;
+            if (pdsch_pdu_error_contexts_info.pdsch_pdu_error_ctxt_num <
+                static_cast<uint16_t>(contexts.size())) {
+                auto& context = contexts[pdsch_pdu_error_contexts_info.pdsch_pdu_error_ctxt_num];
+                context.rnti = pdu.rnti;
+                context.pduIndex = pdu.pdu_index;
+                pdsch_pdu_error_contexts_info.pdsch_pdu_error_ctxt_num++;
+            }
         }
         return INVALID_FAPI_PDU;
     }
@@ -792,8 +962,8 @@ error_pair check_dl_tti_l1_limit_errors(const nv::slot_limit_cell_error_t& cell_
     }
 
     // Check PDSCH errors
-    if (group_error.pdsch_errors.errors > 0) {
-        total_errors += group_error.pdsch_errors.errors;
+    if (group_error.pdsch_errors.rejected_count > 0) {
+        total_errors += group_error.pdsch_errors.rejected_count;
         error_mask |= SCF_FAPI_PDSCH_L1_LIMIT_EXCEEDED;
     }
 

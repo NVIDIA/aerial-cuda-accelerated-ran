@@ -529,6 +529,7 @@ cuphyStatus_t convert_tensor_layout(const tensor_desc& dstTensorDesc,
         {
         case CUPHY_C_16F: s = launch_convert<CUPHY_C_16F, CUPHY_C_16F>(kLayoutDst, dstAddr, kLayoutSrc, srcAddr, gridDim, blockDim, strm); break;
         case CUPHY_C_32F: s = launch_convert<CUPHY_C_16F, CUPHY_C_32F>(kLayoutDst, dstAddr, kLayoutSrc, srcAddr, gridDim, blockDim, strm); break;
+        case CUPHY_C_64F: s = launch_convert<CUPHY_C_16F, CUPHY_C_64F>(kLayoutDst, dstAddr, kLayoutSrc, srcAddr, gridDim, blockDim, strm); break;
         default:                                                                                                                           break;
         }
         break;

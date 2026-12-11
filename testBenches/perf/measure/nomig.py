@@ -14,10 +14,43 @@
 # limitations under the License.
 
 import os
-from cuda.bindings import runtime
+from uuid import UUID
+
+from cuda.bindings import driver, runtime
 
 from .FDD.run import run_FDD
 from .TDD.run import run_TDD
+from .gpu_selection import cuda_device_identity
+
+
+def _cuda_device_ordinal(args):
+    """Find the visible CUDA ordinal matching the selected physical GPU UUID."""
+    err, = driver.cuInit(0)
+    if err != driver.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"CUDA initialization failed: {err}")
+    err, device_count = driver.cuDeviceGetCount()
+    if err != driver.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(f"Failed to get device count: {err}")
+
+    # Preserve command-generation mode's existing ordinal handling.
+    if args.is_test:
+        return 0 if device_count == 1 else args.gpu
+
+    selected_uuid = cuda_device_identity(args)
+    expected = UUID(selected_uuid.removeprefix("GPU-")).bytes
+    for ordinal in range(device_count):
+        err, device = driver.cuDeviceGet(ordinal)
+        if err != driver.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"Failed to get device {ordinal}: {err}")
+        err, device_uuid = driver.cuDeviceGetUuid(device)
+        if err != driver.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"Failed to get UUID for device {ordinal}: {err}")
+        if device_uuid.bytes == expected:
+            return ordinal
+    raise RuntimeError(
+        f"Selected GPU {args.gpu} ({selected_uuid}) is not visible to CUDA. "
+        "Check CUDA_VISIBLE_DEVICES and the container GPU configuration."
+    )
 
 
 def measure(base, args):
@@ -27,16 +60,7 @@ def measure(base, args):
     else:
         sudo = "sudo "
 
-    # Get device count
-    err, device_count = runtime.cudaGetDeviceCount()
-    if err != runtime.cudaError_t.cudaSuccess:
-        raise RuntimeError(f"Failed to get device count: {err}")
-
-    # Determine which device to use
-    if device_count == 1:  # with CUDA_VISIBLE_DEVICES set, only 1 device is visible
-        device_id = 0
-    else:
-        device_id = args.gpu
+    device_id = _cuda_device_ordinal(args)
 
     # Set the device
     err = runtime.cudaSetDevice(device_id)
@@ -64,7 +88,7 @@ def measure(base, args):
             # quit MPS server
             os.system(
                 "if pgrep -f '(^|/)nvidia-cuda-mps-control -d$' >/dev/null; then "
-                f"echo quit | CUDA_VISIBLE_DEVICES={args.gpu} "
+                f"echo quit | CUDA_VISIBLE_DEVICES={cuda_device_identity(args)} "
                 "CUDA_MPS_PIPE_DIRECTORY=. CUDA_LOG_DIRECTORY=. "
                 "nvidia-cuda-mps-control; fi"
             )

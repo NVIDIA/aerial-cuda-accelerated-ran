@@ -67,25 +67,20 @@ cell_id_t ULInputBuffer::getCellId() const {
     return cell_id;
 }
 
+// active is the only state these two touch, so one atomic operation each replaces the mutex.
+// Slot map release returns dozens of buffers back to back, and the lock, store and unlock each
+// took the buffer's cache line from the core that last used it.
 int ULInputBuffer::reserve()
 {
-    int ret = 0;
-
-    mlock.lock();
-    if(active == true)
-        ret = -1;
-    else
-        active   = true;
-    mlock.unlock();
-
-    return ret;
+    bool expected = false;
+    // ACQ_REL: acquires the release store in release(), so the next owner sees the previous owner's writes.
+    return active.compare_exchange_strong(expected, true, std::memory_order_acq_rel, std::memory_order_acquire) ? 0 : -1;
 }
 
 void ULInputBuffer::release()
 {
-    mlock.lock();
-    active   = false;
-    mlock.unlock();
+    // RELEASE: pairs with the ACQ_REL compare-exchange in reserve().
+    active.store(false, std::memory_order_release);
 }
 
 void ULInputBuffer::cleanup(cudaStream_t stream)

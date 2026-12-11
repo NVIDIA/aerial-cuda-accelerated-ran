@@ -1,0 +1,159 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aerial-lls"
+version = "0.1.0"
+description = "GPU-native 5G NR link-level simulator"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # Simulation numerics
+    "numpy==2.2.6",
+    "torch==2.11.0",
+    "randomgen==2.3.0",  # MATLAB-compatible ThreeFry
+    "scipy==1.18.0",  # Channel filters, MAT files, and calibration
+
+    # Test vectors and configuration
+    "h5py==3.16.0",  # HDF5 test vectors
+    "PyYAML==6.0.3",  # Scenario and launch-pattern YAML
+
+    # Figures
+    "Pillow>=13,<14",  # Validation report PNGs
+    "matplotlib>=3.10,<4",  # Diagnostics and estimator plots
+]
+
+[project.scripts]
+aerial-lls-phy-abs = "aerial_lls.test.phy_abstraction:main"
+genCfgTemplate = "aerial_lls.test.genCfgTemplate:main"
+testCompGenTV_ssb = "aerial_lls.test.testCompGenTV_ssb:main"
+testCompGenTV_pdcch = "aerial_lls.test.testCompGenTV_pdcch:main"
+testCompGenTV_pdsch = "aerial_lls.test.testCompGenTV_pdsch:main"
+testCompGenTV_csirs = "aerial_lls.test.testCompGenTV_csirs:main"
+testCompGenTV_prach = "aerial_lls.test.testCompGenTV_prach:main"
+testPerformance_prach = "aerial_lls.test.testPerformance_prach:main"
+testCompGenTV_pucch = "aerial_lls.test.testCompGenTV_pucch:main"
+testPerformance_pucch = "aerial_lls.test.testPerformance_pucch:main"
+testCompGenTV_srs = "aerial_lls.test.testCompGenTV_srs:main"
+testPerformance_srs = "aerial_lls.test.testPerformance_srs:main"
+testCompGenTV_bfw = "aerial_lls.test.testCompGenTV_bfw:main"
+testCompGenTV_ulmix = "aerial_lls.test.testCompGenTV_ulmix:main"
+testCompGenTV_dlmix = "aerial_lls.test.testCompGenTV_dlmix:main"
+genPerfPattern = "aerial_lls.test.genPerfPattern:main"
+runSim = "aerial_lls.test.runSim:main"
+runSim_multiSlot = "aerial_lls.test.runSim_multiSlot:main"
+testCompGenTV_pusch = "aerial_lls.test.testCompGenTV_pusch:main"
+testPerformance_pusch = "aerial_lls.test.testPerformance_pusch:main"
+testPerformance_pdsch = "aerial_lls.test.testPerformance_pdsch:main"
+runRegression = "aerial_lls.test.runRegression:main"
+run_perfsim = "aerial_lls.test.run_perfsim:main"
+generate_group2_perfsim_report = "aerial_lls.test.generate_group2_perfsim_report:main"
+qualify_group2_graph = "aerial_lls.test.qualify_group2_graph:main"
+report_group2_graph_lifecycle = "aerial_lls.test.report_group2_graph_lifecycle:main"
+tune_prach_thr0 = "aerial_lls.test.tune_prach_thr0:main"
+validate_runregression = "aerial_lls.test.validate_runregression:main"
+
+[project.optional-dependencies]
+# XLSM performance configurations
+excel = [
+    "pandas==3.0.5",
+    "openpyxl==3.1.5",
+]
+uma = [
+    "gpu3gppchan==0.1.6; sys_platform == 'linux' or sys_platform == 'win32'",
+    "cupy-cuda13x==14.2.0; sys_platform == 'linux' or sys_platform == 'win32'",
+    "cuda-python>=13,<14; sys_platform == 'linux' or sys_platform == 'win32'",
+]
+dev = [
+    "pytest==9.1.1",
+]
+quality = [
+    "build==1.6.1",
+    "complexipy==8.0.1",
+    "coverage==7.16.2",
+    "deptry==0.25.1",
+    "ruff==0.16.9",
+    "ty==0.0.89",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+aerial_lls = [
+    "data/*.md",
+    "py.typed",
+    "data/*.json",
+    "data/catalogs/performance/*.json",
+    "data/perf_pattern/*.yaml",
+    "data/compatibility_overrides/*.json",
+    "data/manifests/assurance/*.json",
+    "data/manifests/assurance/*.json.gz",
+    "data/receiver_tables/*.json",
+    "data/receiver_tables/*.npz",
+    "data/receiver_tables/*.txt",
+    "data/receiver_tables/*.b64",
+    "data/runsim/*.txt",
+    "data/runsim/*.yaml",
+    "data/standards/ldpc/*.json",
+    "data/phy_abstraction/*.json",
+]
+"aerial_lls.compliance" = [
+    "matlab_refgen/*.m",
+    "matlab_refgen/pucch/*.m",
+    "matlab_refgen/standalone_uci_polar/*",
+    "matlab_refgen/pxsch/*.m",
+    "matlab_refgen/ssb/*.m",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib"
+markers = [
+    "gpu: tests requiring an available CUDA device",
+    "matlab: tests requiring a live MATLAB Engine installation",
+    "slow: tests excluded from the bounded fast quality gate",
+]
+
+[tool.coverage.run]
+source = ["aerial_lls"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+ignore = ["E731"]
+
+[tool.ruff.format]
+# Generated translations and vendor numerics retain compact layout; lint still applies.
+exclude = [
+    "src/aerial_lls/regression/launch_patterns/genLaunchPatternFile.py",
+    "src/aerial_lls/regression/launch_patterns/genLP_POC2.py",
+    "ml/chest/airan/vendor/[!_]*.py",
+    "ml/chest/airan/vendor/mxkn/[!_]*.py",
+]
+
+[tool.ty.environment]
+python-version = "3.12"
+root = ["./src"]

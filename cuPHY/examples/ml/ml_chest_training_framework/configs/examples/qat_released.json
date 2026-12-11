@@ -1,0 +1,159 @@
+{
+  "train": {
+    "log_name": "qat_released",
+    "output_dir": "experiments",
+    "seed": 911,
+    "device_index": 0,
+    "data_version": "uma",
+    "data_root": null,
+    "num_workers": 8,
+    "model_input_freq_len": 1638,
+    "normalize_input": true,
+    "batch_size": 128,
+    "accumulate_grad_batches": 4,
+    "epochs": 25,
+    "patience_epochs": 25,
+    "early_stop_min_delta": 0.0,
+    "clip_grad": 1.0,
+    "log_interval": 50,
+    "reload_dataloaders_every_n_epochs": 1,
+    "use_ema": true,
+    "ema_decay": 0.999,
+    "loss_name": "lognmse",
+    "loss_eps": 1e-08,
+    "loss_omega": 1.0,
+    "loss_nmse_add": 0.003,
+    "loss_log_weight": 0.005,
+    "fresh_param_lr_mult": 1.0,
+    "fresh_param_warmup_epochs": 0,
+    "random_freq_crop_min_prb": 1,
+    "random_freq_crop_max_prb": 273,
+    "random_freq_crop_align": 6,
+    "random_freq_crop_dist": "log_uniform",
+    "random_freq_crop_full_prob": 0.0,
+    "random_freq_crop_pad_mode": "replicate",
+    "random_freq_crop_batch_pad": true,
+    "random_freq_crop_batch_pad_mode": "strat4_exact",
+    "random_freq_crop_strat4_exact_k": [
+      0.4,
+      0.3,
+      0.2,
+      0.1
+    ],
+    "edge_ramp_tau": 8.0,
+    "val_masked_crop": true
+  },
+  "model": {
+    "num_signals": 4,
+    "embed_in_channels": 2,
+    "embed_freq_factor": 2,
+    "single_symbol": true,
+    "enc_channel_pattern": [
+      32,
+      64,
+      128
+    ],
+    "dec_channel_pattern": [
+      32,
+      64,
+      128
+    ],
+    "stage_downsample_factors": [
+      4,
+      4,
+      2
+    ],
+    "enc_block_type_pattern": [
+      "swin",
+      "conv_geglu",
+      "swin"
+    ],
+    "dec_block_type_pattern": [
+      "swin",
+      "conv_geglu",
+      "swin"
+    ],
+    "conv_geglu_kernel": 25,
+    "bottleneck_conv_geglu_kernel": 19,
+    "enc_num_heads_pattern": [
+      2,
+      2,
+      6
+    ],
+    "dec_num_heads_pattern": [
+      2,
+      2,
+      6
+    ],
+    "enc_head_dim_pattern": [
+      16,
+      16,
+      16
+    ],
+    "dec_head_dim_pattern": [
+      16,
+      16,
+      16
+    ],
+    "enc_window_h_pattern": [
+      16,
+      16,
+      16
+    ],
+    "dec_window_h_pattern": [
+      32,
+      32,
+      16
+    ],
+    "enc_ffn_pattern": [
+      "mlp",
+      "mlp",
+      "mlp"
+    ],
+    "dec_ffn_pattern": [
+      "mlp",
+      "mlp",
+      "geglu"
+    ],
+    "mlp_expansion": 2,
+    "pad_mode": "replicate",
+    "use_allocation_attention_mask": true,
+    "dec_feat_skip_mode": [
+      "concat_s2d4_bd16_k15_pwgate_bd32exp_coarse",
+      "concat_s2d4_bd16_rk33_geglu_coarse",
+      "concat_geglu_blockdense16_c3_k33_1tap"
+    ],
+    "legacy_rng_compat": true,
+    "pretrain_path": null,
+    "pretrain_use_ema": true,
+    "pretrain_reinit": null
+  },
+  "opt": {
+    "opt": "muon",
+    "weight_decay": 0.01,
+    "betas": [
+      0.9,
+      0.95
+    ],
+    "opt_eps": 1e-08
+  },
+  "sched": {
+    "sched": "cosine",
+    "lr": 0.0001,
+    "min_lr": 1e-06,
+    "warmup_epochs": 0,
+    "warmup_lr": 1e-05
+  },
+  "quant": {
+    "fp16_ops": "enc_stages.0.swin.block.window_attention.to_qkv,enc_stages.0.swin.block.window_attention.to_out,enc_stages.0.swin.block.feed_forward.net.0,enc_stages.0.swin.block.feed_forward.net.2,dec_stages.2.up.cg_reduce,dec_stages.2.up.cg_pw,dec_stages.2.up.cg_expand,dec_stages.2.swin.block.feed_forward.value_proj,dec_stages.2.swin.block.feed_forward.gate_proj,dec_stages.2.up.linear,dec_stages.1.up.cg_reduce,dec_stages.1.up.cg_geglu_pw,dec_stages.1.up.cg_expand,dec_stages.2.swin.block.feed_forward.fc2",
+    "boundary_modes": "S2:qop,PS0:qop,U0:pt,PS1:qop,PS2:qop",
+    "p2_fold": true,
+    "calibration_batches": 64,
+    "calibration_seed": 0,
+    "clamp_fit_steps": 600,
+    "learn_bounds": true,
+    "bounds_lr_mult": 1.0,
+    "bundle_dir": null,
+    "export": true
+  }
+}

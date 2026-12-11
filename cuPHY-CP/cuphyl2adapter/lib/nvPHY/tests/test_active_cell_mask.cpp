@@ -341,4 +341,122 @@ TEST(ActiveCellMask, ConcurrentStageProduceCommitConverges)
     EXPECT_EQ(m.committed() & ~(m.staged() & m.produced()), 0ULL); // (b) subset invariant
 }
 
+
+// ---------------------------------------------------------------------------
+// Slot payload ingest against the per-slot committed snapshot
+// ---------------------------------------------------------------------------
+
+// Mirrors store_slot_message over a run of slots: SLOT.IND commits and fixes the slot's
+// snapshot; each payload message is then dropped or stored, and marks its cell produced either
+// way.
+class SlotIngest final
+{
+public:
+    ActiveCellMask mask;
+    std::uint64_t  snapshot{}; //!< Committed mask fixed by the current slot's SLOT.IND.
+
+    void slotIndication() { snapshot = mask.commitStaged(); }
+
+    // @return True when the message is stored, false when it is dropped.
+    bool deliver(const std::uint16_t cell_id, const bool snapshot_final = true)
+    {
+        const bool drop = nv::uncommitted_cell_payload_must_drop(snapshot_final, snapshot, cell_id);
+        mask.markProduced(cell_id);
+        return !drop;
+    }
+};
+
+// START under live traffic: cells 0-3 run, cell 4 starts mid-slot and sends payload for that
+// slot. Only that first slot of cell 4 is dropped (no buffers are bound for it); the running
+// cells are untouched and cell 4 is stored from the next slot on.
+TEST(UncommittedCellPayload, JoinUnderTrafficDropsOnlyTheFirstSlot)
+{
+    SlotIngest ingest;
+    for(std::uint16_t c = 0; c < 4; ++c)
+    {
+        ingest.mask.stageStarted(c);
+        EXPECT_TRUE(ingest.deliver(c)); // startup: empty snapshot drops nothing
+    }
+    ingest.slotIndication();
+    ASSERT_EQ(ingest.snapshot, 0xFULL);
+
+    ingest.mask.stageStarted(4); // START lands inside slot N
+    for(std::uint16_t c = 0; c < 4; ++c)
+    {
+        EXPECT_TRUE(ingest.deliver(c));
+    }
+    EXPECT_FALSE(ingest.deliver(4)); // DL_TTI
+    EXPECT_FALSE(ingest.deliver(4)); // TX_DATA
+    EXPECT_FALSE(ingest.deliver(4)); // UL_DCI
+
+    ingest.slotIndication(); // slot N+1: the dropped payload still counted as produced
+    EXPECT_EQ(ingest.snapshot, 0x1FULL);
+    for(std::uint16_t c = 0; c < 5; ++c)
+    {
+        EXPECT_TRUE(ingest.deliver(c));
+    }
+}
+
+// Joins one after another (the OAM join run): every new cell loses exactly one slot, and the
+// snapshot grows by one cell per join.
+TEST(UncommittedCellPayload, SuccessiveJoinsEachLoseOneSlot)
+{
+    SlotIngest ingest;
+    ingest.mask.stageStarted(0);
+    EXPECT_TRUE(ingest.deliver(0));
+    ingest.slotIndication();
+
+    for(std::uint16_t joining = 1; joining < 20; ++joining)
+    {
+        ingest.mask.stageStarted(joining);
+        int dropped = 0;
+        for(int slot = 0; slot < 3; ++slot)
+        {
+            for(std::uint16_t c = 0; c <= joining; ++c)
+            {
+                if(!ingest.deliver(c))
+                {
+                    EXPECT_EQ(c, joining);
+                    ++dropped;
+                }
+            }
+            ingest.slotIndication();
+        }
+        EXPECT_EQ(dropped, 1) << "cell " << joining;
+        EXPECT_EQ(ingest.snapshot, bit(static_cast<std::uint16_t>(joining + 1)) - 1U);
+    }
+}
+
+// STOP under live traffic: the slot whose snapshot still holds the cell keeps its payload (the
+// cell finishes that slot); a straggler after the boundary is dropped and cannot pre-arm a
+// restart.
+TEST(UncommittedCellPayload, LeaveFinishesItsSlotThenDropsStragglers)
+{
+    SlotIngest ingest;
+    for(std::uint16_t c = 0; c < 4; ++c)
+    {
+        ingest.mask.stageStarted(c);
+        EXPECT_TRUE(ingest.deliver(c));
+    }
+    ingest.slotIndication();
+
+    ingest.mask.stageStopped(3); // STOP lands inside slot N
+    EXPECT_TRUE(ingest.deliver(3));
+
+    ingest.slotIndication(); // slot N+1
+    EXPECT_EQ(ingest.snapshot, 0x7ULL);
+    EXPECT_FALSE(ingest.deliver(3));
+    EXPECT_EQ(ingest.mask.produced() & bit(3), 0ULL);
+}
+
+// A provisional snapshot (payload that arrives ahead of its slot's SLOT.IND) and an
+// out-of-range cell id: the first is kept, the second never matches a snapshot bit.
+TEST(UncommittedCellPayload, ProvisionalSnapshotKeepsEarlyPayload)
+{
+    EXPECT_FALSE(nv::uncommitted_cell_payload_must_drop(false, 0xFULL, 4));
+    EXPECT_TRUE(nv::uncommitted_cell_payload_must_drop(true, 0xFULL, 4));
+    EXPECT_FALSE(nv::uncommitted_cell_payload_must_drop(true, 0ULL, 4));
+    EXPECT_TRUE(nv::uncommitted_cell_payload_must_drop(true, ~0ULL, ActiveCellMask::kMaxCells));
+}
+
 } // namespace

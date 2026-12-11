@@ -2,7 +2,7 @@
 
 Testing and benchmarking tools for the Aerial SDK (NVIDIA 5G PHY baseband,
 C++20/CUDA). This subsystem covers GPU-only latency/capacity benchmarking,
-3GPP channel models, end-to-end (CPU+GPU) Aerial System Benchmark test automation, and the
+end-to-end (CPU+GPU) Aerial System Benchmark test automation, and the
 CICD perf-case entry points. See `README.md` for full usage; this file is the
 orientation map for agents.
 
@@ -14,7 +14,6 @@ testBenches/
 ├── perf/                  # Python driver + analysis for cubb_gpu_test_bench
 │   ├── cicd_cases/        # 80000-series Aerial GPU Benchmark CICD perf cases
 │   └── nsys_analysis/     # Nsight trace parsing and local latency reports
-├── gpu3GPPChan/            # 3GPP 38.901 channel models (TDL/CDL, UMa/UMi/RMa)
 ├── phase4_test_scripts/   # End-to-end cuBB test automation (DU+RU emulators)
 ├── doca_samples/          # DOCA GPUNetIO sample
 ├── CMakeLists.txt         # project(testBenches), C++20, CUDA
@@ -34,8 +33,6 @@ testBenches/
   `confirm_cell_capacity.py` handle visualization and capacity confirmation.
   `copy_tvs_from_yaml.sh <yaml> <src> <dst>` copies the .h5 TVs named in the
   YAML from src to dst (it does not auto-discover or sync).
-- **gpu3GPPChan/**: 3GPP TR 38.901 channel-model library + example apps
-  (`sls_chan_ex`, `tdl_chan_ex`, `cdl_chan_ex`). Used by cuPHY/cuMAC sim.
 - **phase4_test_scripts/**: Orchestrates real end-to-end runs across DU and RU
   nodes (RU emulator + cuPHYcontroller + testMAC). See its own `README.md`.
 
@@ -45,9 +42,7 @@ testBenches/
   tests. `cicd_cases.json` (schema_version 2, per-GPU `gpu_configs`) is the
   source of truth for SM allocation, expected cell capacity, freq, and power.
   `run_cicd_cases.py` reads it, generates standalone per-case shell scripts
-  (`cubb_gpu_test_<case>.sh`, untracked), and runs them. Internal (NVIDIA CICD
-  only): `internal/` publishes results to OpenSearch/Grafana Aerial GPU Benchmark dashboards;
-  external users can ignore that directory.
+  (`cubb_gpu_test_<case>.sh`, untracked), and runs them.
 - **phase4_test_scripts/parse_test_config_params.{sh,py}** turns a test-case
   string (e.g. `F08_6C_79_MODCOMP_STT480000_EH_1P`) plus a host config
   (`CG1_R750`, `CG1_CG1`, `GL4_R750`) into a `test_params.sh` of env vars
@@ -65,8 +60,7 @@ testBenches/
 
 ## Build
 
-`cubb_gpu_test_bench` and channel-model examples build as part of the standard
-Aerial SDK. Preferred:
+`cubb_gpu_test_bench` builds as part of the standard Aerial SDK. Preferred:
 
 ```shell
 $cuBB_SDK/testBenches/phase4_test_scripts/build_aerial_sdk.sh
@@ -74,9 +68,16 @@ $cuBB_SDK/testBenches/phase4_test_scripts/build_aerial_sdk.sh
 $cuBB_SDK/testBenches/phase4_test_scripts/build_aerial_sdk.sh --targets cubb_gpu_test_bench
 ```
 
-Manual CMake target names: `testbenches_examples` (all), `cubb_gpu_test_bench`,
-`sls_chan_ex`, `tdl_chan_ex`, `cdl_chan_ex`. C++20 is required (set in
-`CMakeLists.txt`).
+For Phase4, `build_aerial_sdk.sh` owns execution details: it requires and
+executes in the Aerial container, handles stale CMake cache state, applies the
+real-time wrapper, implements `--build-only`, and forwards `--targets` to the
+build. `CMakePresets.json` owns the Phase4 profile and toolchain policy. The
+parser writes the selected profile into `BUILD_AERIAL_PARAMS`, which flows into
+the wrapper through its stable public `--preset <profile>` interface; do not
+substitute a CMake configure-preset name for that profile.
+
+Manual CMake target names: `testbenches_examples` and `cubb_gpu_test_bench`.
+C++20 is required (set in `CMakeLists.txt`).
 
 ## Python environment
 

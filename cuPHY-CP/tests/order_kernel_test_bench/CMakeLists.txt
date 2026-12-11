@@ -19,7 +19,7 @@ cmake_minimum_required(VERSION 3.25 FATAL_ERROR)
 # message("ORDER_KERNEL_TEST_BENCH Current CMakeLists.txt Directory: ${CMAKE_CURRENT_LIST_DIR}")
 
 # Print the root directory of the project
-# message("ORDER_KERNEL_TEST_BENCH Root Project Directory: ${CMAKE_SOURCE_DIR}")
+# message("ORDER_KERNEL_TEST_BENCH Root Project Directory: ${aerial_sdk_SOURCE_DIR}")
 
 set(ORDER_KERNEL_TEST_BENCH
     src/cuphycp_ex_order_kernel.cpp
@@ -63,12 +63,12 @@ target_link_libraries(${ORDER_KERNEL_TEST_BENCH_TARGET} PRIVATE CUDA::cudart CUD
 
 target_include_directories(${ORDER_KERNEL_TEST_BENCH_TARGET} PRIVATE ${DPDK_INCLUDE_DIRS})
 target_include_directories(${ORDER_KERNEL_TEST_BENCH_TARGET} PRIVATE /usr/local/gdrcopy/include)
-message(VERBOSE "Order Kernel test bench include: ${CUBB_HOME}/cuPHY-CP/scfl2adapter/lib/scf_5g_fapi")
-target_include_directories(${ORDER_KERNEL_TEST_BENCH_TARGET} PRIVATE ${CUBB_HOME}/cuPHY-CP/scfl2adapter/lib/scf_5g_fapi)
-message(VERBOSE "Order Kernel test bench include: ${CUBB_HOME}/cuPHY-CP/cuphydriver/include")
-target_include_directories(${ORDER_KERNEL_TEST_BENCH_TARGET} PRIVATE ${CUBB_HOME}/cuPHY-CP/cuphydriver/include)
-target_include_directories(${ORDER_KERNEL_TEST_BENCH_TARGET} PRIVATE ${CUBB_HOME}/cuPHY-CP/compression_decompression/comp_decomp_lib/include)
-target_include_directories(${ORDER_KERNEL_TEST_BENCH_TARGET} PRIVATE ${CUBB_HOME}/cuPHY-CP/ru-emulator/ru_emulator)
+message(VERBOSE "Order Kernel test bench include: ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/scfl2adapter/lib/scf_5g_fapi")
+target_include_directories(${ORDER_KERNEL_TEST_BENCH_TARGET} PRIVATE ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/scfl2adapter/lib/scf_5g_fapi)
+message(VERBOSE "Order Kernel test bench include: ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/cuphydriver/include")
+target_include_directories(${ORDER_KERNEL_TEST_BENCH_TARGET} PRIVATE ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/cuphydriver/include)
+target_include_directories(${ORDER_KERNEL_TEST_BENCH_TARGET} PRIVATE ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/compression_decompression/comp_decomp_lib/include)
+target_include_directories(${ORDER_KERNEL_TEST_BENCH_TARGET} PRIVATE ${aerial_sdk_SOURCE_DIR}/cuPHY-CP/ru-emulator/ru_emulator)
  
 #Link to DOCA shared libraries
 target_link_libraries(${ORDER_KERNEL_TEST_BENCH_TARGET} PRIVATE -L${DOCA_LIBRARY_DIRS} -ldoca_gpunetio -ldoca_gpunetio_device -ldoca_common -ldoca_argp -ldoca_eth)

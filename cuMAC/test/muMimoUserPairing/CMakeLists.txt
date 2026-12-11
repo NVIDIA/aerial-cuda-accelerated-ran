@@ -36,3 +36,4 @@ target_compile_options(test_muMimoUserPairing PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
 )
 add_test(NAME test_muMimoUserPairing COMMAND test_muMimoUserPairing)
+set_tests_properties(test_muMimoUserPairing PROPERTIES LABELS requires-gpu)

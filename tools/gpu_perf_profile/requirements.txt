@@ -1,0 +1,4 @@
+numpy>=1.22
+pandas>=1.4
+bokeh>=3.0
+PyYAML>=6.0

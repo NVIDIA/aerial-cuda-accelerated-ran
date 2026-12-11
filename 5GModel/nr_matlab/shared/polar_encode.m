@@ -15,6 +15,20 @@
 
 function [d,N,dbg] = polar_encode(c,K,E)
 
+persistent P_IL_max_cached Q_N_max_cached P_cached
+if isempty(P_IL_max_cached)
+    loadedTable = load('P_IL_max.mat');
+    P_IL_max_cached = loadedTable.P_IL_max;
+end
+if isempty(Q_N_max_cached)
+    loadedTable = load('Q_N_max.mat');
+    Q_N_max_cached = loadedTable.Q_N_max;
+end
+if isempty(P_cached)
+    loadedTable = load('P1.mat');
+    P_cached = loadedTable.P;
+end
+
 %function performs polar encoding
 
 %inputs:
@@ -56,7 +70,7 @@ N = 2^n;
 
 
 %compute interleaving indicies:
-load('P_IL_max.mat'); %table: 5.3.1.1-1
+P_IL_max = P_IL_max_cached; %table: 5.3.1.1-1
 K_max = 164;
 Pi_IL = zeros(K,1);
 k = 1;
@@ -89,7 +103,7 @@ end
 %ZERO PADDING
 
 % STEP1: load the polar sequence
-load('Q_N_max.mat');
+Q_N_max = Q_N_max_cached;
 
 
 % STEP2: remove indicies >= N, while maintaining order
@@ -100,7 +114,7 @@ Q_0N = Q_N_max(Q_N_max < N);
 Q_FN_temp = [];
 if (E < N)
 
-    load('P1.mat');
+    P = P_cached;
     J = zeros(N,1);
     for n = 0 : (N - 1)
         i = floor(32*n / N);

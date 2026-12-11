@@ -132,13 +132,6 @@ struct app_loc_address_gen_spec
     using bg_desc_t = null_BG_desc_t<BG>;
     //------------------------------------------------------------------
     // app_loc_address_gen_spec()
-    // Constructor using original LDPC_kernel_params struct
-    __device__
-    app_loc_address_gen_spec(const LDPC_kernel_params& params,
-                             const bg_desc_t&          /*bgd*/,
-                             unsigned int              t_idx) : tIdx_tIdx(h0_h0(t_idx))
-    {
-    }
     //------------------------------------------------------------------
     // app_loc_address_fp_desc()
     // Constructor using descriptor config struct

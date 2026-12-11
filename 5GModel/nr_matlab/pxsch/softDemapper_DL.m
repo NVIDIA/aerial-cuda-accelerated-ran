@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -65,36 +65,17 @@ pam = qam / 2; %number of bits in PAM constellations
 %compute LLRs:
 
 nQam = length(Qams_eq);
-LLRseq = [];
-for idxQam = 1:nQam    
-    x_est = Qams_eq(idxQam);        
-    % N0 = Ree(portIdx(s),freqIdx(f));
-    N0 = Ree;    
-    if SimCtrl.useCuphySoftDemapper == 0
-        %estimate real/imag pam llrs:
-        llr_real = max_pam_LLR(real(x_est),N0,d,pam);
-        llr_imag = max_pam_LLR(imag(x_est),N0,d,pam);
-        %combine into qam llrs:
-        llr_matlab = zeros(qam,1);
-        for j = 1 : pam
-            llr_matlab(2*(j-1) + 1) = llr_real(j);
-            llr_matlab(2*(j-1) + 2) = llr_imag(j);
-        end
-        llr = llr_matlab;
-    else
-        % Model for cuPHY soft demapper
-        llr_cuphy = cuPhySoftDemapper(x_est, T, qam, N0);
-        llr = llr_cuphy;
-    end    
-    % force NaN to 1
-    for j = 1:2*pam
-        if isnan(llr(j))
-            llr(j) = 1;
-        end
-    end    
-    LLRseq((idxQam-1)*qam+1:idxQam*qam) = real(llr);    
+symbols = reshape(Qams_eq,1,[]);
+if SimCtrl.useCuphySoftDemapper == 0
+    llr_real = max_pam_LLR(real(symbols),Ree,d,pam);
+    llr_imag = max_pam_LLR(imag(symbols),Ree,d,pam);
+    llr = zeros(qam,nQam);
+    llr(1:2:end,:) = llr_real;
+    llr(2:2:end,:) = llr_imag;
+else
+    llr = reshape(cuPhySoftDemapper(symbols,T,qam,Ree),qam,nQam);
 end
-
-LLRseq = LLRseq(:);
+llr(isnan(llr)) = 1;
+LLRseq = real(llr(:));
 
 return

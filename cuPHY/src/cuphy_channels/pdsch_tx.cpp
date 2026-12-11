@@ -18,6 +18,7 @@
 #include "pdsch_tx.hpp"
 #include "utils.cuh"
 #include "cuphy_internal.h"
+#include "crc/crc.hpp" // for PDSCH_TB_WORDS_PER_THREAD, asserted against below
 
 #define DBG_PDSCH_CRC 0
 #define PRINT_CONFIG 0
@@ -353,6 +354,13 @@ cuphyStatus_t CUPHYWINAPI cuphyCreatePdschTx(cuphyPdschTxHndl_t* pPdschTxHndl, c
                    (pStatPrms == nullptr) ? nullptr: static_cast<void*>(pStatPrms->pDbg));
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
+    if (pStatPrms->nMaxUesPerCellGroup > PDSCH_MAX_UES_PER_CELL_GROUP)
+    {
+        NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT,
+                   "cuphyCreatePdschTx: nMaxUesPerCellGroup is {} but the supported maximum is {}.",
+                   pStatPrms->nMaxUesPerCellGroup, PDSCH_MAX_UES_PER_CELL_GROUP);
+        return CUPHY_STATUS_INVALID_ARGUMENT;
+    }
 
     return cuphy::tryCallableAndCatch([&]
     {
@@ -527,6 +535,8 @@ cuphyStatus_t CUPHYWINAPI cuphyRunPdschTx(cuphyPdschTxHndl_t pdschTxHndl, uint64
             NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "PDSCH: Cannot switch graph mode between setup and run!");
             return CUPHY_STATUS_INVALID_ARGUMENT;
         }
+        // Cover the complete PDSCH run, including the optional artificial
+        // post-FEC accelerator delay and the following processing graph.
         PUSH_RANGE("cuphyRunPdschTx", 1);
 
         pipeline_ptr->setProcMode(new_graph_mode);
@@ -588,6 +598,11 @@ PdschTx::PdschTx(const cuphyPdschStatPrms_t* cfg_static_params, cudaStream_t cfg
     NVLOGD_FMT(NVLOG_PDSCH, "max CBs per TB {} nMaxCBsPerTB {} and MAX_N_CBS_PER_TB_SUPPORTED {}", max_CBs_per_TB, static_params->nMaxCBsPerTB, MAX_N_CBS_PER_TB_SUPPORTED);
     NVLOGD_FMT(NVLOG_PDSCH, "max PRB_BWP {}",max_PRB_BWP);*/
 
+    if (!CRC_KERNELS_ALIGN_NON_TM_TBS)
+    {
+        NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "PDSCH: CRC_KERNELS_ALIGN_NON_TM_TBS = false is not a supported configuration.");
+        throw std::runtime_error("PDSCH: CRC_KERNELS_ALIGN_NON_TM_TBS = false is not a supported configuration");
+    }
     if (max_cells > PDSCH_MAX_CELLS_PER_CELL_GROUP)
     {
         NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "PDSCH: max cells is {} but PDSCH_MAX_CELLS_PER_CELL_GROUP is {}.", max_cells, PDSCH_MAX_CELLS_PER_CELL_GROUP);
@@ -595,10 +610,6 @@ PdschTx::PdschTx(const cuphyPdschStatPrms_t* cfg_static_params, cudaStream_t cfg
     if (per_cell_group_max_TBs > PDSCH_MAX_UES_PER_CELL_GROUP)
     {
         NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "PDSCH: max TBs per cell group is {} but PDSCH_MAX_UES_PER_CELL_GROUP is {}", per_cell_group_max_TBs, PDSCH_MAX_UES_PER_CELL_GROUP);
-    }
-    if (per_cell_group_max_TBs > 256) {
-        NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "Currently up to 256 TBs in cell group supported.");
-        //Should change TB_idxs FROM LDPC_batch_info data type to uint16_t from uint8_t.
     }
     if (max_CBs_per_TB > MAX_N_CBS_PER_TB_SUPPORTED)
     {
@@ -711,8 +722,8 @@ void PdschTx::print_csv_friendly_config()
     std::cout << "layer_map,Er_min,Er_max(if applicable),CB_split (if applicable),Xtf dims(TVs),start PRB,num_PRBs,start Sym,nSym,targetCodeRate,qamModOrder,DMRS_max_length,";
     std::cout << "# cells, dyn.cell Id, total UE groups,total UEs,total CWs,# UEs (for this group),#CWs (for this UE)\n";
 
-    using tensor_pinned_C_64F = typed_tensor<CUPHY_C_64F, pinned_alloc>;
-    tensor_pinned_C_64F pdsch_tx_ref_output = typed_tensor_from_dataset<CUPHY_C_64F, pinned_alloc>((*per_cell_input_file[0]).open_dataset("Xtf"));
+    using tensor_pinned_C_16F = typed_tensor<CUPHY_C_16F, pinned_alloc>;
+    tensor_pinned_C_16F pdsch_tx_ref_output = typed_tensor_from_dataset<CUPHY_C_16F, pinned_alloc>((*per_cell_input_file[0]).open_dataset("Xtf"));
     uint32_t total_layers    = pdsch_tx_ref_output.layout().dimensions()[2]; // data_tx_tensor is overprovisioned in terms of # layers
     int      num_REs   = pdsch_tx_ref_output.layout().dimensions()[0];
 
@@ -879,12 +890,16 @@ void PdschTx::allocateBuffers()
     CRC_dst_offset.resize(per_cell_group_max_TBs);
     LDPC_dst_offset.resize(per_cell_group_max_TBs);
     LDPC_batches.resize(per_cell_group_max_TBs);
+    const int reserved_tb_capacity{std::min(per_cell_group_max_TBs, PDSCH_MAX_UES_PER_CELL_GROUP)};
+    for (auto& batch : LDPC_batches)
+    {
+        batch.TB_idxs.reserve(reserved_tb_capacity);
+    }
     LDPC_input_addr.resize(per_cell_group_max_TBs);
     LDPC_output_addr.resize(per_cell_group_max_TBs);
 
     // Resize vectors used only in prepareCRC or prepareCRCMultipleCells.
     // In the single cell per cell group case, only N_MAX_TBS_SUPPORTED will be used.
-    total_CB_byte_sizes.resize(per_cell_group_max_TBs);
     CB_data_byte_sizes.resize(per_cell_group_max_TBs);
     tb_size.resize(per_cell_group_max_TBs);
     padding_bytes.resize(per_cell_group_max_TBs);
@@ -899,9 +914,8 @@ void PdschTx::allocateBuffers()
     // For CRC
     max_per_cell_CB_CRCs_elements = per_cell_max_TBs * max_CBs_per_TB;
     max_per_cell_code_blocks_bytes = per_cell_max_TBs * max_CBs_per_TB * div_round_up<uint32_t>(max_K_per_CB, 8);
-    max_per_cell_crc_workspace_elements = 2 * div_round_up<uint32_t>(max_per_cell_code_blocks_bytes, sizeof(uint32_t)); //double as temp fix.
 
-    // CRC/code-block related buffers (d_TB_CRCs, d_CB_CRCs, d_code_blocks, d_crc_workspace, d_prepare_crc_input_buffer)
+    // CRC/code-block related buffers (d_TB_CRCs, d_CB_CRCs, d_code_blocks, d_prepare_crc_input_buffer)
     // are not allocated in post-FEC mode; they default to nullptr on construction
     if(!post_fec_processing)
     {
@@ -920,7 +934,6 @@ void PdschTx::allocateBuffers()
             CUDA_CHECK(cudaMemset(d_code_blocks.get(), 0xff, max_cells * max_per_cell_code_blocks_bytes * sizeof(uint8_t)));
         }
         // PdschPerTbParams allocated in allocateDescr()
-        d_crc_workspace = make_unique_device<uint32_t>(max_cells * max_per_cell_crc_workspace_elements, &memory_footprint);
         if (REVERT_TO_ASYNC_COPIES == 1) { // Allocate buffer used to copy PDSCH TB input
             d_prepare_crc_input_buffer = make_unique_device<uint8_t>(max_cells * max_per_cell_code_blocks_bytes, &memory_footprint);
         }
@@ -1352,12 +1365,13 @@ cuphyStatus_t PdschTx::prepareCRC_step2MultipleCells(cudaStream_t cuda_strm)
     cuphyStatus_t status = cuphySetupPrepareCRCEncode(
             m_prepare_crc_encode_launch_cfg.get(),
             pdsch_data_in_is_gpu_buffer ? nullptr : ((REVERT_TO_ASYNC_COPIES == 1) ? (uint32_t*) d_prepare_crc_input_buffer.get() : nullptr), // if nullptr the tbStartAddr from d_tbPrmsArray will be used
-            (uint32_t*)cell_group_crc_d_in_tensor_ref.addr(),
+            nullptr,
             (uint32_t*)d_ldpc_workspace_ptr,
             d_tbPrmsArray,
             num_TBs, // total number of TBs across all cells
             cell_max_CBs, // max # CBs per TB across all cells
             std::max(max_tb_size_bytes, cell_CRC_max_TB_padded_bytes),
+            CRC_KERNELS_ALIGN_NON_TM_TBS ? 1u : 0u, // prepareTestModelTbsOnly
             static_cast<void*>(m_component_descrs.getCpuStartAddrs()[PDSCH_CRC_PREP]), //CPU desc
             static_cast<void*>(m_component_descrs.getGpuStartAddrs()[PDSCH_CRC_PREP]), //GPU desc
             (!bulk_desc_async_copy),
@@ -1367,6 +1381,9 @@ cuphyStatus_t PdschTx::prepareCRC_step2MultipleCells(cudaStream_t cuda_strm)
 
 cuphyStatus_t PdschTx::prepareCRCMultipleCells(cudaStream_t cuda_strm)
 {
+    static_assert(crcOutputStepIsGroupAligned(), "paddedTbOutputWords must return a multiple of TB_OUTPUT_ALIGNMENT_WORDS");
+    static_assert(TB_OUTPUT_ALIGNMENT_WORDS == crc::PDSCH_TB_WORDS_PER_THREAD, "TB output alignment must equal crc.cu's WORDS_PER_GRP");
+
     if(dynamic_params == nullptr)
     {
         NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "dynamic parameters nullptr or input file not nullptr");
@@ -1406,10 +1423,9 @@ cuphyStatus_t PdschTx::prepareCRCMultipleCells(cudaStream_t cuda_strm)
         }*/
         uint32_t total_CB_byte_size = div_round_up<uint32_t>(kernel_params[i].K, 8); // K in bytes (includes CRC and filler bits)
         CB_data_byte_sizes[i] = total_CB_byte_size - per_CB_crc_byte_size - div_round_up<uint32_t>(kernel_params[i].F, 8);
-        // LDPC expects each K to start at a 32-bit aligned boundary
-        total_CB_byte_sizes[i] = div_round_up<uint32_t>(kernel_params[i].K, BITS_PER_U32) * sizeof(uint32_t);
 
-        per_cell_CRC_output_bytes[dyn_cell] += (total_CB_byte_sizes[i] * kernel_params[i].num_CBs); // K * num_CBs in bytes
+        per_cell_CRC_output_bytes[dyn_cell] +=
+            paddedTbOutputWords(kernel_params[i].K, kernel_params[i].num_CBs) * sizeof(uint32_t);
 
         TB_padded_byte_sizes[i] = CB_data_byte_sizes[i] * kernel_params[i].num_CBs; // includes per-TB CRC
         if (kernel_params[i].testModel == 0)
@@ -1449,7 +1465,7 @@ cuphyStatus_t PdschTx::prepareCRCMultipleCells(cudaStream_t cuda_strm)
         //kernel_params[i].paddingBytes = padding_bytes[i];
         kernel_params[i].cumulativeTbSizePadding = ((i == 0) ? 0 : kernel_params[i-1].cumulativeTbSizePadding) +  kernel_params[i].tbSize + padding_bytes[i];
         per_cell_max_tb_size_bytes[dyn_cell]            = std::max(per_cell_max_tb_size_bytes[dyn_cell], kernel_params[i].tbSize);
-        
+
         //int dbg_case = kernel_params[i].cumulativeTbSizePadding - ((i == 0) ? 0 : kernel_params[i-1].cumulativeTbSizePadding);
         //NVLOGC_FMT(NVLOG_PDSCH, "TB {} dbg-case {} vs. tb size {} = {}", i, dbg_case, kernel_params[i].tbSize, dbg_case - kernel_params[i].tbSize);
 
@@ -1461,29 +1477,42 @@ cuphyStatus_t PdschTx::prepareCRCMultipleCells(cudaStream_t cuda_strm)
         uint32_t TB_ldpc_signature = LDPC_signature(kernel_params[i].bg, kernel_params[i].Zc, kernel_params[i].num_CBs); // Having grouping include #CBs simplifies LDPC work iff configs grouped are not contiguous.
         //NVLOGC_FMT(NVLOG_PDSCH, "TB {} has signature {:#x}, BG {}, Zc {}, num_CBs {}", i, TB_ldpc_signature, kernel_params[i].bg, kernel_params[i].Zc, kernel_params[i].num_CBs); //WIP intention is to keep on grouping, across cells too, as long as the signature is identical.
         bool found = (kernel_params[i].testModel != 0); // if TB is in testing mode,  set found variable to true so this TB doesn't contribute to an LDPC kernel config
-        
+
         for (int cfg = 0; (cfg < total_LDPC_kernel_configs) && !found; cfg++) {
             if (LDPC_batches[cfg].signature== TB_ldpc_signature) {
-                LDPC_batches[cfg].TB_idxs[LDPC_batches[cfg].num_TBs] = i; // TB_idxs contains the TB identifier not on a per-cell basis but across all cells in the group
-                LDPC_batches[cfg].num_TBs += 1;
+                LDPC_batches[cfg].TB_idxs.push_back(static_cast<uint16_t>(i)); // TB_idxs contains the TB identifier not on a per-cell basis but across all cells in the group
                 found = true;
             }
         }
         if (!found) {
-            LDPC_batches[total_LDPC_kernel_configs].signature = TB_ldpc_signature;
-            LDPC_batches[total_LDPC_kernel_configs].num_TBs = 1;
-            LDPC_batches[total_LDPC_kernel_configs].TB_idxs[0] = i;
+            auto& new_batch = LDPC_batches[total_LDPC_kernel_configs];
+            new_batch.signature = TB_ldpc_signature;
+            new_batch.TB_idxs.clear();
+            new_batch.TB_idxs.push_back(static_cast<uint16_t>(i));
             total_LDPC_kernel_configs += 1;
 
         }
 
-        CRC_dst_offset[i] = (i == 0) ? 0 : (CRC_dst_offset[i-1] + (((kernel_params[i-1].K + 31) >> 5)* sizeof(uint32_t) * kernel_params[i-1].num_CBs)); // in bytes for now.
+        if(i == 0) {
+            CRC_dst_offset[i] = 0;
+        } else {
+            const PdschPerTbParams& prevTb = kernel_params[i - 1];
+            CRC_dst_offset[i] = CRC_dst_offset[i - 1] + paddedTbOutputWords(prevTb.K, prevTb.num_CBs) * sizeof(uint32_t);
+        }
+        kernel_params[i].crcOutputWordOffset = CRC_dst_offset[i] / sizeof(uint32_t);
         //NB: the LDPC_dst_offset should match what the fused rate matching + modulation kernel expects
-        uint32_t additional_TM_offset = ((kernel_params[i-1].tbSize*8 + 31) >> 5)*sizeof(uint32_t); //in bytes for now or divide by BITS_PER_U32 instead
-
-        LDPC_dst_offset[i] = (i == 0) ? 0 : (LDPC_dst_offset[i-1] + \
-                                            ((kernel_params[i-1].testModel == 0) ? (((kernel_params[i-1].N + 31) >> 5)* sizeof(uint32_t) * kernel_params[i-1].num_CBs) : \
-                                            additional_TM_offset)); //in bytes for now or divide by BITS_PER_U32 instead
+        if(i == 0) {
+            LDPC_dst_offset[i] = 0;
+        } else {
+            const PdschPerTbParams& prevTb = kernel_params[i - 1];
+            // TM TBs carry a PN sequence sized from tbSize, non-TM TBs the encoded N per CB. Both in bytes.
+            const uint32_t tmOffsetBytes = div_round_up<uint32_t>(prevTb.tbSize * 8, BITS_PER_U32) * sizeof(uint32_t);
+            const uint32_t prevTbBytes =
+                (prevTb.testModel == 0)
+                    ? div_round_up<uint32_t>(prevTb.N, BITS_PER_U32) * sizeof(uint32_t) * prevTb.num_CBs
+                    : tmOffsetBytes;
+            LDPC_dst_offset[i] = LDPC_dst_offset[i - 1] + prevTbBytes;
+        }
 
         // Need to populate an offset array for TM TBs, since the PN sequence payload should be copied during the prepare CRC step
         // to a different destination buffer (LDPC's output/rate-matching+modulation input) than the TB payload of non TM TBs.
@@ -1502,10 +1531,10 @@ cuphyStatus_t PdschTx::prepareCRCMultipleCells(cudaStream_t cuda_strm)
 #if 0
     for (int cfg = 0; cfg < total_LDPC_kernel_configs; cfg++) {
         std::stringstream ldpc_batch_tbs_info;
-        for (int idx = 0; idx < LDPC_batches[cfg].num_TBs; idx++) {
+        for (std::size_t idx = 0; idx < LDPC_batches[cfg].TB_idxs.size(); idx++) {
             ldpc_batch_tbs_info << std::to_string(LDPC_batches[cfg].TB_idxs[idx]) << " ";
         }
-        NVLOGC_FMT(NVLOG_PDSCH, "LDPC cfg {} has signature {}, TBs {} and TB_idxs = {{{}}}", cfg, LDPC_batches[cfg].signature, LDPC_batches[cfg].num_TBs, ldpc_batch_tbs_info.str().c_str());
+        NVLOGC_FMT(NVLOG_PDSCH, "LDPC cfg {} has signature {}, TBs {} and TB_idxs = {{{}}}", cfg, LDPC_batches[cfg].signature, LDPC_batches[cfg].TB_idxs.size(), ldpc_batch_tbs_info.str().c_str());
     }
 #endif
 
@@ -1537,6 +1566,18 @@ cuphyStatus_t PdschTx::prepareCRCMultipleCells(cudaStream_t cuda_strm)
         }
 
         cell_CRC_max_TB_padded_bytes = std::max( cell_CRC_max_TB_padded_bytes,  per_cell_CRC_max_TB_padded_bytes[cell]);
+
+        // Padding grows each TB's output. This check is to ensure the existing reservation is enough.
+        // - It cannot fire today: the reservation is set at Zc=384, whose 264 words per CB is a
+        //   multiple of 4, incurring no padding. Zc=352 does trigger padding, but the padding is
+        //   never big enough to reach a reservation based on Zc=384.
+        // - We keep this check now in case the reservation is tightened in the future.
+        if(per_cell_CRC_output_bytes[cell] > max_per_cell_code_blocks_bytes) {
+            NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT,
+                       "Cell {} needs {} bytes of code-block output but d_code_blocks reserves {} bytes per cell",
+                       cell, per_cell_CRC_output_bytes[cell], max_per_cell_code_blocks_bytes);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
         cell_group_CRC_output_bytes += per_cell_CRC_output_bytes[cell];
 
         int rounded_up_per_cell_pipeline_input_padding_size_bytes = round_up_to_next<int>(per_cell_pipeline_input_padding_size_bytes[cell], sizeof(uint32_t));
@@ -1621,13 +1662,10 @@ cuphyStatus_t PdschTx::prepareCRCMultipleCells(cudaStream_t cuda_strm)
     }
 
 
-    cell_group_crc_d_in_tensor_ref.desc().set(CUPHY_BIT,
-                                              2 * cell_group_crc_h_in_tensor_bytes * 8,
-                                              cuphy::tensor_flags::align_tight);
-    cell_group_crc_d_in_tensor_ref.set_addr(d_crc_workspace.get());
-
-    //NB: The call to cuphyPrepareCRCEncode happens in expandParametersMultipleCells(),
+    //NB: cuphySetupPrepareCRCEncode is called afterwards, from prepareCRC_step2MultipleCells(),
     //as it requires the descr. bulk async copy to happen first.
+    const uint32_t* d_directTbInput =
+        pdsch_data_in_is_gpu_buffer ? nullptr : ((REVERT_TO_ASYNC_COPIES == 1) ? (const uint32_t*)d_prepare_crc_input_buffer.get() : nullptr);
     cuphyStatus_t status = cuphySetupCrcEncode(m_crc_encode_launch_cfg.get(),
 #if DBG_PDSCH_CRC
                                                d_CB_CRCs.get(), // output CB CRCs
@@ -1637,7 +1675,8 @@ cuphyStatus_t PdschTx::prepareCRCMultipleCells(cudaStream_t cuda_strm)
                                                /* Hardcode cell 0 to see if TB CRCs are computed by cuPHY or read. Assuming similar across all cells*/
                                                h_per_cell_pipeline_input_tb_crcs[0] ? d_TB_CRCs.get() : \
                                                           (uint32_t*)m_component_descrs.getGpuStartAddrs()[PDSCH_TB_CRCS], // output TB CRCs
-                                               (const uint32_t*)cell_group_crc_d_in_tensor_ref.addr(),
+                                               d_directTbInput, // If nullptr: per-TB tbStartAddr is used
+                                               CRC_KERNELS_ALIGN_NON_TM_TBS ? 0u : 1u,
                                                (uint8_t*)d_code_blocks.get(), // output code blocks
                                                d_tbPrmsArray,
                                                num_TBs, //per_cell_num_TBs[0],
@@ -1660,8 +1699,12 @@ cuphyStatus_t PdschTx::prepareCRCMultipleCells(cudaStream_t cuda_strm)
 
 void PdschTx::runCRCMultipleCells(cudaStream_t cuda_strm, bool ref_check)
 {
-    // Run prepare-crc kernel
-    CUresult status_prepare = launch_kernel(m_prepare_crc_encode_launch_cfg.get()->m_kernelNodeParams, cuda_strm);
+    // Non-TM TBs get the word-aligned, bit-reversed CBs directly from the TB kernel;
+    // TM TBs need the prepare kernel.
+    CUresult status_prepare =
+        has_cells_in_TM
+            ? launch_kernel(m_prepare_crc_encode_launch_cfg.get()->m_kernelNodeParams, cuda_strm)
+            : CUDA_SUCCESS;
     if(status_prepare != CUDA_SUCCESS)
     {
        throw std::runtime_error("Prepare CRC Encode error(s)");
@@ -1748,7 +1791,6 @@ int PdschTx::refCheckCRCMultipleCells(cudaStream_t cuda_strm)
             if (cell_not_in_testing_mode) crc_ref_output   = typed_tensor_from_dataset<CUPHY_R_8U, pinned_alloc>((*per_cell_input_file[cell]).open_dataset(ref_dataset_name.c_str()));
 
             int K       = kernel_params[overall_TB_id].K;
-            int rounded_up_K = round_up_to_next(K, BITS_PER_U32);
             int num_CBs = kernel_params[overall_TB_id].num_CBs;
 
             uint32_t K_mask = (1 << (K % BITS_PER_U32)) - 1; // Mask to apply if K not evenly divisible by BITS_PER_U32
@@ -1770,7 +1812,7 @@ int PdschTx::refCheckCRCMultipleCells(cudaStream_t cuda_strm)
                             ref_bits |= (bit << offset);
                         }
                     }
-                    int      GPU_index  = per_TB_offset + (rounded_up_K / BITS_PER_U32) * CB + (k_element_start / BITS_PER_U32);
+                    int      GPU_index  = per_TB_offset + cbOutputWords(K) * CB + (k_element_start / BITS_PER_U32);
                     uint32_t GPU_bits   = h_CRC_output[GPU_index];
                     int      element_id = k_element_start / BITS_PER_U32;
                     if(k_element_start + BITS_PER_U32 > K)
@@ -1787,7 +1829,7 @@ int PdschTx::refCheckCRCMultipleCells(cudaStream_t cuda_strm)
                 }
             }
             error_cnt += per_TB_error_cnt;
-            per_TB_offset += ((num_CBs * rounded_up_K) / BITS_PER_U32); // should be incremented even for TBs whose cells are in testing mode,
+            per_TB_offset += paddedTbOutputWords(K, num_CBs); // should be incremented even for TBs whose cells are in testing mode,
                                                                         // as a mix of cells in testing and regual mode is possible
         }
 
@@ -1830,9 +1872,9 @@ cuphyStatus_t PdschTx::prepareLDPCBatching(cudaStream_t cuda_strm)
     //Future TODO If it is just one config, it's special case and we don't need to worry about reordering, addr. offsets etc.
     for (int LDPC_cfg = 0; LDPC_cfg < total_LDPC_kernel_configs; LDPC_cfg++) {
         int first_TB_idx = LDPC_batches[LDPC_cfg].TB_idxs[0];
-        int TBs_in_batch = LDPC_batches[LDPC_cfg].num_TBs;
+        const int tbs_in_batch{static_cast<int>(LDPC_batches[LDPC_cfg].TB_idxs.size())};
         int CBs_in_batch = kernel_params[first_TB_idx].num_CBs; //all TBs have same # CBs
-        //NVLOGC_FMT(NVLOG_PDSCH, "LDPC kernel batch {}: first_TB_idx {}, TBs_in_batch {}, CBs_in_batch {}", LDPC_cfg, first_TB_idx, TBs_in_batch, CBs_in_batch);
+        //NVLOGC_FMT(NVLOG_PDSCH, "LDPC kernel batch {}: first_TB_idx {}, tbs_in_batch {}, CBs_in_batch {}", LDPC_cfg, first_TB_idx, tbs_in_batch, CBs_in_batch);
 
         if(LDPC_cfg == 0)
         {
@@ -1855,7 +1897,7 @@ cuphyStatus_t PdschTx::prepareLDPCBatching(cudaStream_t cuda_strm)
 
         //Populate input/output addresses
         int max_rv = 0;
-        for (int cnt = 0; cnt < TBs_in_batch; cnt++) {
+        for (int cnt = 0; cnt < tbs_in_batch; cnt++) {
             LDPC_input_addr[cumulative_TBs + cnt] = (post_fec_processing) ? nullptr : d_code_blocks.get() + CRC_dst_offset[LDPC_batches[LDPC_cfg].TB_idxs[cnt]];
             LDPC_output_addr[cumulative_TBs + cnt] = (uint8_t*)d_ldpc_workspace_ptr + LDPC_dst_offset[LDPC_batches[LDPC_cfg].TB_idxs[cnt]];
             /* NVLOGC_FMT(NVLOG_PDSCH, "LDPC kernel batch {}, global TB idx {}, parity nodes {}",
@@ -1864,8 +1906,8 @@ cuphyStatus_t PdschTx::prepareLDPCBatching(cudaStream_t cuda_strm)
             max_rv = std::max(max_rv, (int) kernel_params[LDPC_batches[LDPC_cfg].TB_idxs[cnt]].rv);
         }
 
-        int per_TB_ldpc_in_dims[2]             = {round_up_to_next((int)kernel_params[first_TB_idx].K, BITS_PER_U32), CBs_in_batch /** TBs_in_batch*/};
-        int per_TB_ldpc_out_dims[2]            = {round_up_to_next((int)kernel_params[first_TB_idx].N, BITS_PER_U32), CBs_in_batch /** TBs_in_batch*/};
+        int per_TB_ldpc_in_dims[2]             = {round_up_to_next((int)kernel_params[first_TB_idx].K, BITS_PER_U32), CBs_in_batch /** tbs_in_batch*/};
+        int per_TB_ldpc_out_dims[2]            = {round_up_to_next((int)kernel_params[first_TB_idx].N, BITS_PER_U32), CBs_in_batch /** tbs_in_batch*/};
         single_TB_d_ldpc_in_tensor_desc[first_TB_idx].set(CUPHY_BIT, per_TB_ldpc_in_dims);
         single_TB_d_ldpc_out_tensor_desc[first_TB_idx].set(CUPHY_BIT, per_TB_ldpc_out_dims);
 
@@ -1873,7 +1915,7 @@ cuphyStatus_t PdschTx::prepareLDPCBatching(cudaStream_t cuda_strm)
             int N_max = div_round_up<uint32_t>(kernel_params[first_TB_idx].N, BITS_PER_U32) * BITS_PER_U32;
             d_ldpc_out_tensor_ref.desc().set(CUPHY_BIT,
                                              N_max,
-                                             CBs_in_batch * TBs_in_batch,
+                                             CBs_in_batch * tbs_in_batch,
                                              cuphy::tensor_flags::align_tight);
             d_ldpc_out_tensor_ref.set_addr(d_ldpc_workspace_ptr);
         }
@@ -1892,7 +1934,7 @@ cuphyStatus_t PdschTx::prepareLDPCBatching(cudaStream_t cuda_strm)
                                                     max_ldpc_parity_nodes[first_TB_idx], /* the parity nodes for all TBs in an LDPC cfg was updated in prepareRateMatchingMultipleCells()*/
                                                     max_rv, //kernel_params[first_TB_idx].rv, //currently set to non-zero if at least one TB in batch has non zero rv
                                                     1, /* batching enabled */
-                                                    TBs_in_batch,
+                                                    tbs_in_batch,
                                                     LDPC_input_addr.data() + cumulative_TBs,
                                                     LDPC_output_addr.data() + cumulative_TBs,
                                                     h_ldpc_w_ptr + cumulative_TBs * ldpc_workspace_offset,
@@ -1909,7 +1951,7 @@ cuphyStatus_t PdschTx::prepareLDPCBatching(cudaStream_t cuda_strm)
             }
         }
 
-        cumulative_TBs += TBs_in_batch;
+        cumulative_TBs += tbs_in_batch;
     }
     return CUPHY_STATUS_SUCCESS;
 
@@ -2277,9 +2319,9 @@ cuphyStatus_t PdschTx::prepareRateMatchingMultipleCells(cudaStream_t cuda_strm)
     int num_cfgs = total_LDPC_kernel_configs;
     for (int cfg = 0; cfg < num_cfgs; cfg++) {
         uint32_t per_cell_Emax        = 0;
-        int TBs_in_cfg = LDPC_batches[cfg].num_TBs;
+        const int tbs_in_cfg{static_cast<int>(LDPC_batches[cfg].TB_idxs.size())};
         uint32_t max_F = 0;
-        for (int cnt = 0; cnt < TBs_in_cfg; cnt++) {
+        for (int cnt = 0; cnt < tbs_in_cfg; cnt++) {
             int i = LDPC_batches[cfg].TB_idxs[cnt];
            //FIXME this was already computed in setup, could just copy back that value directly
             uint32_t Er_CB = Er[i * 2 + 1] + (((kernel_params[per_cell_TB_params_offset[cell] + i].num_CBs - 1) < Er[i * 2]) ? 0 : kernel_params[per_cell_TB_params_offset[cell] + i].Nl * kernel_params[per_cell_TB_params_offset[cell] + i].Qm);
@@ -2289,7 +2331,7 @@ cuphyStatus_t PdschTx::prepareRateMatchingMultipleCells(cudaStream_t cuda_strm)
         per_cell_Emax = round_up_to_next((int) per_cell_Emax, BITS_PER_U32);
         cell_group_Emax = std::max(cell_group_Emax, (int)per_cell_Emax);
 
-        for (int cnt = 0; cnt < TBs_in_cfg; cnt++) {
+        for (int cnt = 0; cnt < tbs_in_cfg; cnt++) {
             int i = LDPC_batches[cfg].TB_idxs[cnt];
             i += per_cell_TB_params_offset[0];
             /* NB The TB_idxs, when inter-cell batching is enabled, are with respect to all TBs in the cell group.
@@ -2387,9 +2429,9 @@ int PdschTx::refCheckModulationMultipleCells(cudaStream_t cuda_strm)
         // All UE group parameters
         CUDA_CHECK(cudaMemcpyAsync(h_ue_grp_params, d_ue_grp_params,  dynamic_params->pCellGrpDynPrm->nUeGrps * sizeof(PdschUeGrpParams), cudaMemcpyDeviceToHost, cuda_strm));
 
-        using tensor_pinned_C_64F               = typed_tensor<CUPHY_C_64F, pinned_alloc>;
+        using tensor_pinned_C_16F               = typed_tensor<CUPHY_C_16F, pinned_alloc>;
         std::string         ref_dataset_name    = "Xtf";
-        tensor_pinned_C_64F pdsch_tx_ref_output = typed_tensor_from_dataset<CUPHY_C_64F, pinned_alloc>((*per_cell_input_file[cell]).open_dataset(ref_dataset_name.c_str()));
+        tensor_pinned_C_16F pdsch_tx_ref_output = typed_tensor_from_dataset<CUPHY_C_16F, pinned_alloc>((*per_cell_input_file[cell]).open_dataset(ref_dataset_name.c_str()));
 
         #if 0 // In multi-cell test benches it's possible tensor allocation is max and so can't rely on tensor descriptor dims.
         int num_dims;
@@ -2418,7 +2460,6 @@ int PdschTx::refCheckModulationMultipleCells(cudaStream_t cuda_strm)
 
         uint16_t static_cell = dynamic_params->pCellGrpDynPrm->pCellPrms[cell].cellPrmStatIdx;
         int      num_BWP_PRBs    = static_params->pCellStatPrms[static_cell].nPrbDlBwp; // cell vs. static_cell
-        using tensor_pinned_C_64F = typed_tensor<CUPHY_C_64F, pinned_alloc>;
 
         uint32_t gpu_mismatch    = 0;
         uint32_t symbols_checked = 0;
@@ -2436,7 +2477,7 @@ int PdschTx::refCheckModulationMultipleCells(cudaStream_t cuda_strm)
 #endif
 
             std::string         modulation_dataset_name = "tb" + std::to_string(cell_TB_id) + "_qams";
-            tensor_pinned_C_64F output_data             = typed_tensor_from_dataset<CUPHY_C_64F, pinned_alloc>((*per_cell_input_file[cell]).open_dataset(modulation_dataset_name.c_str()));
+            tensor_pinned_C_16F output_data             = typed_tensor_from_dataset<CUPHY_C_16F, pinned_alloc>((*per_cell_input_file[cell]).open_dataset(modulation_dataset_name.c_str()));
             const int           ref_qam_elements        = output_data.layout().dimensions()[0];
             int qam_elements      = ref_qam_elements;
 
@@ -2687,9 +2728,9 @@ int PdschTx::refCheckDmrsMultipleCells(cudaStream_t cuda_strm)
             return -1;
         }
 
-        using tensor_pinned_C_64F               = typed_tensor<CUPHY_C_64F, pinned_alloc>;
+        using tensor_pinned_C_16F               = typed_tensor<CUPHY_C_16F, pinned_alloc>;
         std::string         ref_dataset_name    = "Xtf";
-        tensor_pinned_C_64F pdsch_tx_ref_output = typed_tensor_from_dataset<CUPHY_C_64F, pinned_alloc>((*per_cell_input_file[cell]).open_dataset(ref_dataset_name.c_str()));
+        tensor_pinned_C_16F pdsch_tx_ref_output = typed_tensor_from_dataset<CUPHY_C_16F, pinned_alloc>((*per_cell_input_file[cell]).open_dataset(ref_dataset_name.c_str()));
 
         int num_dims;
         int dims[3];
@@ -2800,9 +2841,9 @@ int PdschTx::refCheckTxDataMultipleCells(cudaStream_t cuda_strm)
             return -1;
         }
 
-        using tensor_pinned_C_64F               = typed_tensor<CUPHY_C_64F, pinned_alloc>;
+        using tensor_pinned_C_16F               = typed_tensor<CUPHY_C_16F, pinned_alloc>;
         std::string         ref_dataset_name    = "Xtf";
-        tensor_pinned_C_64F pdsch_tx_ref_output = typed_tensor_from_dataset<CUPHY_C_64F, pinned_alloc>((*per_cell_input_file[cell]).open_dataset(ref_dataset_name.c_str()));
+        tensor_pinned_C_16F pdsch_tx_ref_output = typed_tensor_from_dataset<CUPHY_C_16F, pinned_alloc>((*per_cell_input_file[cell]).open_dataset(ref_dataset_name.c_str()));
 
         /*int num_dims;
         int dims[3];
@@ -2946,9 +2987,9 @@ cuphyStatus_t PdschTx::RunMultipleCells(const cudaStream_t& cuda_strm, bool ref_
 
     if(post_fec_processing)
     {
-        // Launch single thread block delay kernel to model the delay of the accelerator, if specified delay is non-zero.
-        // This delay kernel is purposefully not part of the PDSCH graph (even if graphs mode is enabled).
-        if(fec_delay_usec != 0)
+        // Stream mode launches the artificial accelerator delay directly.
+        // Graph mode includes the same kernel as the graph's first node.
+        if((fec_delay_usec != 0) && !graph_mode)
         {
             CU_CHECK_EXCEPTION(launch_kernel(m_delayKernelParamsDriver, cuda_strm));
         }
@@ -3025,6 +3066,12 @@ cuphyStatus_t PdschTx::RunMultipleCells(const cudaStream_t& cuda_strm, bool ref_
 void PdschTx::createAndInstantiateGraph()
 {
     CU_CHECK_EXCEPTION(cuGraphCreate(&m_graph, 0));
+
+    if(post_fec_processing && (fec_delay_usec != 0))
+    {
+        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_delayNode, m_graph, nullptr, 0, &m_delayKernelParamsDriver));
+    }
+
     // Set empty graph kernel node with a single argument (a pointer) to avoid dynamic
     // memory allocation during graph kernel node update. All PDSCH kernels have a single kernel argument.
     // Use of CUPHY_CHECK(cuphySetEmptyKernelNodeParams(&m_emptyNode0paramDriver)) would only be applicable if
@@ -3100,9 +3147,12 @@ void PdschTx::createAndInstantiateGraph()
     if(!post_fec_processing)
     {
         disableLDPCNodesMultipleCells();
+        CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(
+            exec_graph, m_prepareCRCEncodeNodeMultipleCells[0], 0));
     }
     disableCsirsPrepNodesMultipleCells();
     prev_had_CSIRS_params = false;
+    prev_had_cells_in_TM  = false;
     total_LDPC_kernel_configs = 0; // reset to 0 before first setup is called
 }
 
@@ -3157,7 +3207,19 @@ void PdschTx::updateNodeParamsMultipleCells()
     if(!post_fec_processing)
     {
         // Update CRC nodes
-        CU_CHECK_EXCEPTION_W_TAG(NVLOG_PDSCH, cuGraphExecKernelNodeSetParams(exec_graph, m_prepareCRCEncodeNodeMultipleCells[0], &(m_prepare_crc_encode_launch_cfg.get()->m_kernelNodeParams)));
+        // Only toggle on a change.
+        if(has_cells_in_TM != prev_had_cells_in_TM)
+        {
+            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(
+                exec_graph,
+                m_prepareCRCEncodeNodeMultipleCells[0],
+                has_cells_in_TM ? 1 : 0));
+            prev_had_cells_in_TM = has_cells_in_TM;
+        }
+        if(has_cells_in_TM)
+        {
+            CU_CHECK_EXCEPTION_W_TAG(NVLOG_PDSCH, cuGraphExecKernelNodeSetParams(exec_graph, m_prepareCRCEncodeNodeMultipleCells[0], &(m_prepare_crc_encode_launch_cfg.get()->m_kernelNodeParams)));
+        }
 
         if(!read_TB_CRC)
         {
@@ -3217,6 +3279,10 @@ void PdschTx::addDependenciesMultipleCells()
 {
     if(post_fec_processing)
     {
+        if(fec_delay_usec != 0)
+        {
+            CU_CHECK_EXCEPTION(addDependenciesHelper(m_graph, &m_delayNode, &m_csirsPrepNodesMultipleCells[2], 1));
+        }
         CU_CHECK_EXCEPTION(addDependenciesHelper(m_graph, &m_csirsPrepNodesMultipleCells[2], &m_csirsPrepNodesMultipleCells[0], 1));
         CU_CHECK_EXCEPTION(addDependenciesHelper(m_graph, &m_csirsPrepNodesMultipleCells[0], &m_csirsPrepNodesMultipleCells[1], 1));
         CU_CHECK_EXCEPTION(addDependenciesHelper(m_graph, &m_csirsPrepNodesMultipleCells[1], &m_rmNodesMultipleCells[0], 1));

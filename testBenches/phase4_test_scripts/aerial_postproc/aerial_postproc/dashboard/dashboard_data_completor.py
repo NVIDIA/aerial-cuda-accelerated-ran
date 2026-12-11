@@ -173,8 +173,8 @@ class DashboardDataCompletor:
                 # group by symbol first
                 gb_symbol = current_data.groupby(['t0_timestamp', 'symbol'])
                 current_data = current_data.assign(
-                    start_min_symbol=gb_symbol['start_offset'].transform(min),
-                    end_max_symbol  =gb_symbol['end_offset'].transform(max)
+                    start_min_symbol=gb_symbol['start_offset'].transform("min"),
+                    end_max_symbol  =gb_symbol['end_offset'].transform("max")
                 )
                 current_data['duration_symbol'] = current_data['end_max_symbol'] - current_data['start_min_symbol']
                 gb_symbol = current_data.groupby(['slot', 'symbol'])
@@ -365,6 +365,7 @@ class DashboardDataCompletor:
 
         if len(df_ti) > 0:
             self.create_bboxplot_from_df_mask(df_ti, ('UL Task UL AGGR 3', 'Wait Order'), 'end_deadline', 'Order Kernel Completion Times')
+            self.create_bboxplot_from_df_mask(df_ti, ('UL Task UL AGGR 3', 'Wait ULPI-A Order'), 'end_deadline', 'ULPI-A Order Kernel Completion Times (PUSCH)')
             self.create_bboxplot_from_df_mask(df_ti, ('UL Task UL AGGR 3', 'Callback PUSCH'), 'end_deadline', 'PUSCH Completion Times')
             self.create_bboxplot_from_df_mask(df_ti, ('UL Task UL AGGR 3', 'Started PUSCH'), 'start_deadline', 'PUSCH Started Times')
             self.create_bboxplot_from_df_mask(df_ti, ('UL Task UL AGGR 3', 'Callback PUCCH'), 'end_deadline', 'PUCCH Completion Times')

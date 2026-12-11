@@ -262,10 +262,10 @@ int main(int argc, char* argv[])
 
   // Initialize traffic service
   TrafficType basic_traffic(data_rate, 0, 1);
-  TrafficConfig traf_cfg(basic_traffic,totNumUesConst*percent_ue_traffic/100.0);
+  TrafficConfig traf_cfg(basic_traffic,totNumActiveUesConst*percent_ue_traffic/100.0);
   //TrafficType low_traffic(100, 0, 1);
   //traf_cfg.AddFlows(low_traffic,totNumUesConst/2);
-  std::unique_ptr<TrafficService> trafSvc = std::make_unique<TrafficService>(traf_cfg,net->cellGrpUeStatusCpu.get(),net->cellGrpUeStatusGpu.get());
+  std::unique_ptr<TrafficService> trafSvc = std::make_unique<TrafficService>(traf_cfg,net->cellGrpUeStatusCpu.get(),net->getGpuBufferSize());
 
   // determine the number of interfering cells
   uint16_t nInterfCell = net->simParam.get()->totNumCell - net->cellGrpPrmsGpu.get()->nCell;

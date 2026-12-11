@@ -44,30 +44,37 @@ source "$_VERSIONS_SCRIPT_DIR/setup.sh"
 # Common software versions
 # =============================================================================
 
-MANIFEST_VERSION="v26_2"
-DOCA_VERSION="3.3.0"
-DOCA_BUILD="088000-26.01"
-DOCA_OFED_VERSION="OFED-internal-26.01-1.0.0"
+MANIFEST_VERSION="v26_3"
+DOCA_VERSION="3.5.0"
+DOCA_BUILD="082000-26.07"
+DOCA_OFED_VERSION="OFED-internal-26.07-0.7.7"
 NVIDIA_CONTAINER_TOOLKIT_VERSION="1.19.1"
 NVIDIA_CONTAINER_TOOLKIT_VERSION_SUFFIX="${NVIDIA_CONTAINER_TOOLKIT_VERSION_SUFFIX:--1}"
-MFT_VERSION="4.35.0-159"
-MLNX_FW_UPDATER_VERSION="26.01-1.0.0.0"
-DOCKER_VERSION="29.1.5"
-GPU_DRIVER_VERSION="610.57.04"
+MFT_VERSION="4.37.0-154"
+GPU_DRIVER_VERSION="620.70.06"
 GPU_DRIVER_ARCH="aarch64"
-CUDA_VERSION="13.3.0"
-CUDA_RUN_FILE_NAME="cuda_${CUDA_VERSION}_${GPU_DRIVER_VERSION}_linux_sbsa.run"
+CUDA_VERSION="13.5.0"
 GDRDRV_VERSION="2.6-1"
 GDRDRV_CUDA_VERSION="13.0"
 GDRCOPY_UBUNTU_VER="ubuntu24_04"
 LINUXPTP_VERSION="4.2"
-YQ_VERSION="${YQ_VERSION:-4.50.1}"
+YQ_VERSION="${YQ_VERSION:-4.54.1}"
+# SHA-256 of the uncompressed Linux binaries from the yq v4.54.1 release.
+# A version override must also supply the matching architecture's checksum.
+# https://github.com/mikefarah/yq/releases/tag/v4.54.1
+if [[ "$YQ_VERSION" == "4.54.1" ]]; then
+    YQ_SHA256_AMD64="${YQ_SHA256_AMD64:-8e34fc298390875de416e6a4afcb8cabeceb25d9aa8506c1a2f9353cf702ea5f}"
+    YQ_SHA256_ARM64="${YQ_SHA256_ARM64:-189088da0c6429ec5178dfaab1a114805f6cab0b61b165ab236efedf1d57a71b}"
+else
+    YQ_SHA256_AMD64="${YQ_SHA256_AMD64:-}"
+    YQ_SHA256_ARM64="${YQ_SHA256_ARM64:-}"
+fi
 
 # =============================================================================
 # Container build versions
 # =============================================================================
 
-CONTAINER_CUDA_IMAGE="nvcr.io/nvidia/cuda:13.3.0-devel-ubuntu24.04"
+CONTAINER_CUDA_IMAGE="nvcr.io/nvidia/cuda:13.5.0-devel-ubuntu24.04"
 CONTAINER_UBUNTU_DISTRO="ubuntu24"
 CONTAINER_DOCA_UBUNTU_VERSION="ubuntu2404"
 CONTAINER_GDRCOPY_VERSION="2.6"
@@ -75,10 +82,10 @@ MATHDX_VERSION="26.03.0"
 MATHDX_CUDA_VERSION="cuda13"
 TENSORRT_VERSION="10.14.1.48"
 TENSORRT_CUDA_VERSION="13.0"
-DOCA_FOR_AERIAL_VERSION="26-2"
-LDPC_DECODER_CUBIN_VERSION="c3e5b9"
-DOCA_TAG="3.3.0109-1"
-DOCA_HASH="461bb22fcb0488faf14ee7b9758928ba58118e8f"
+DOCA_FOR_AERIAL_VERSION="26-3"
+DOCA_TAG="3.5.0098-1"
+DOCA_HASH="bea051d5e95be102d102d08c42645ad7399ba383"
+DPDK_TAG=""
 
 export_container_build_versions() {
     export CONTAINER_CUDA_IMAGE
@@ -91,10 +98,13 @@ export_container_build_versions() {
     export MATHDX_CUDA_VERSION
     export TENSORRT_VERSION
     export TENSORRT_CUDA_VERSION
+    export YQ_VERSION
+    export YQ_SHA256_AMD64
+    export YQ_SHA256_ARM64
     export DOCA_TAG
     export DOCA_HASH
     export DOCA_FOR_AERIAL_VERSION
-    export LDPC_DECODER_CUBIN_VERSION
+    export DPDK_TAG
 }
 
 # =============================================================================
@@ -119,6 +129,8 @@ if [[ -z "${PLATFORM_ID:-}" ]]; then
         Supermicro_Family_ARS-111GL-NHR_G1SMH-G) PLATFORM_ID="SMC-GraceHopper" ;;
         NVIDIA_DGX_Spark_NVIDIA_DGX_Spark_P4242) PLATFORM_ID="DGX-Spark" ;;
         *_MGX_QuantaEdge_EGN77C-2U_QuantaEdge_EGN77C-2U) PLATFORM_ID="MGX-ARC-Pro" ;;
+        # CR boards report an HPM board name, and the product name carries a per-unit suffix.
+        *_MGX_QuantaEdge_EGN77C-2U_*_HPM) PLATFORM_ID="MGX-ARC-Pro-CR" ;;
         Dell_Inc._PowerEdge_PowerEdge_R750_*) PLATFORM_ID="Dell-R750" ;;
         *) PLATFORM_ID="$_vb" ;;
     esac
@@ -143,11 +155,12 @@ case "$PLATFORM" in
         HUGEPAGE_SIZE="1G"
         NIC_DEV="/dev/mst/mt4129_pciconf0"
         NIC_DEVICE_TYPE="ConnectX7"
-        NIC_FW_VERSION="28.47.1088"
-        NIC_PSID="NVD0000000087"
-        # The DOCA 3.3 updater does not carry an image for this PSID.
-        NIC_FW_FILE="fw-ConnectX7-rel-28_47_1088-cx7_P4242_HORIZON_PK_Ax-UEFI-14.40.10-FlexBoot-3.8.201.signed.bin"
-        NIC_FW_URL="https://nbu-nfs.gtm.nvidia.com/auto/host_fw_release/fw-4129/fw-4129-rel-28_47_1088-build-001/etc/bin/signed/${NIC_FW_FILE}"
+        NIC_FW_VERSION="28.51.1002"
+        NIC_FW_FILE_NVD0000000087="fw-ConnectX7-rel-28_51_1002-cx7_P4242_HORIZON_PK_Ax-UEFI-14.43.19-FlexBoot-3.9.101.signed.bin"
+        # Public download (a zip holding the image above). The installer checks the sha256 of the zip.
+        NIC_FW_URL_NVD0000000087="https://www.mellanox.com/downloads/firmware/${NIC_FW_FILE_NVD0000000087}.zip"
+        NIC_FW_SHA256_NVD0000000087="4bec6efb4e21c05f2cecc2954a76150481fffdffb9be2c2e57f355540fef67f3"
+        NIC_FW_EULA_URL="https://networking-docs.nvidia.com/hostnicfweula"
         NIC_FW_DEVICES="$NIC_DEV"
         EXPECTED_AERIAL_INTERFACES="4"
         ISOLCPUS="4-19"
@@ -170,15 +183,28 @@ case "$PLATFORM" in
 
         HUGEPAGES="48"
         HUGEPAGE_SIZE="512M"
-        BFB_VERSION="3.3.0-202_26.01-prod"
+        BFB_VERSION="3.5.0-89_26.07-prod"
         BFB_RSHIMS="0 1"
         BFB_WAIT_SECONDS="120"
         NIC_DEV="/dev/mst/mt41692_pciconf0"
         NIC_CONFIG_DEVICES="/dev/mst/mt41692_pciconf0 /dev/mst/mt41692_pciconf1"
         NIC_DEVICE_TYPE="BlueField3"
-        NIC_FW_VERSION="32.48.1000"
+        NIC_FW_VERSION="32.50.1002"
         NIC_PSID="MT_0000000884"
         EXPECTED_AERIAL_INTERFACES="4"
+        # Keep the documented two-card default; single-card hosts select one topology.
+        case "${AERIAL_BF3_COUNT:-2}" in
+            1)
+                BFB_RSHIMS="0"
+                NIC_CONFIG_DEVICES="$NIC_DEV"
+                EXPECTED_AERIAL_INTERFACES="2"
+                ;;
+            2) ;;
+            *)
+                echo "[ERROR] AERIAL_BF3_COUNT must be 1 or 2 for $PLATFORM" >&2
+                exit 1
+                ;;
+        esac
         ISOLCPUS="4-64"
         IRQ_AFFINITY_CPUS="0-3"
         GRUB_PLATFORM_SPECIFIC_PARAMS=(
@@ -196,7 +222,7 @@ case "$PLATFORM" in
         NVIDIA_MODULE_OPTIONS='options nvidia NVreg_RegistryDwords="RMNvLinkDisableLinks=0x3FFFF;"'
         ;;
 
-    "MGX-ARC-Pro")
+    "MGX-ARC-Pro"|"MGX-ARC-Pro-CR")
         KERNEL_VERSION="6.17.0-1018-nvidia-64k"
         UBUNTU_VERSION="ubuntu2404"
         ARCH="arm64"
@@ -225,14 +251,17 @@ case "$PLATFORM" in
         AERIAL_NET_EXPECTED_COUNT="2"
         AERIAL_FH_INTERFACES="aerial00 aerial01"
 
-        # QP firmware for EVT systems. DVT/PVT systems require the signed PK image.
-        NIC_FW_VERSION="40.97.5452"
-        NIC_FW_FILE="fw-ConnectX8-rel-40_97_5452-cx8_P4180_MGX_ARC_QP_Ax-UEFI-14.41.14-FlexBoot-3.9.101.bin"
-        NIC_FW_URL="https://nbu-nfs.gtm.nvidia.com/auto/host_fw_release/fw-4131/fw-4131-rel-40_97_5452-build-001/etc/bin/${NIC_FW_FILE}"
+        # Different NICs have different PSIDs; each PSID requires its matching firmware file.
+        NIC_FW_VERSION="40.97.5572"
+        NIC_FW_FILE_NVD0000000141="fw-ConnectX8-rel-40_97_5572-cx8_P4180_MGX_ARC_PK_Ax-UEFI-14.43.10-FlexBoot-3.9.101.signed.bin"
         NIC_FW_DEVICES="/dev/mst/mt4131_pciconf0 /dev/mst/mt4131_pciconf1 /dev/mst/mt4131_pciconf2"
 
         PCI_CONFIG_ACS='xx000x0@0000:00:00.0;xx000x0@0002:00:00.0;xx000x0@0002:02:00.0;xx000x0@0002:02:01.0;xx000x0@0002:02:03.0;xx000x0@0002:05:00.0;xx000x0@0002:08:00.0;xx000x0@0002:08:08.0;xx000x0@0004:00:00.0;xx000x0@0005:00:00.0;xx000x0@0006:00:00.0;xx000x0@0009:00:00.0'
-        NVIDIA_MODULE_OPTIONS='options nvidia NVreg_RegistryDwords="RMNvLinkDisableLinks=0x3FFFF;"'
+        # NVreg_EnablePCIERelaxedOrderingMode=1 sets the Relaxed Ordering attribute on
+        # GPU-originated outbound Memory Write TLPs for every GPU the nvidia driver manages.
+        # It is an MGX ARC Pro-specific workaround; it does not touch the CX8 driver or the
+        # PCIe switch. The driver reads it at load time, so a reboot applies it.
+        NVIDIA_MODULE_OPTIONS='options nvidia NVreg_RegistryDwords="RMNvLinkDisableLinks=0x3FFFF;" NVreg_EnablePCIERelaxedOrderingMode=1'
         ;;
 
     "Dell-R750")
@@ -242,13 +271,13 @@ case "$PLATFORM" in
 
         HUGEPAGES="16"
         HUGEPAGE_SIZE="1G"
-        BFB_VERSION="3.3.0-202_26.01-prod"
+        BFB_VERSION="3.5.0-89_26.07-prod"
         BFB_RSHIMS="0"
         BFB_WAIT_SECONDS="600"
         NIC_DEV="/dev/mst/mt41692_pciconf0"
         NIC_CONFIG_DEVICES="$NIC_DEV"
         NIC_DEVICE_TYPE="BlueField3"
-        NIC_FW_VERSION="32.48.1000"
+        NIC_FW_VERSION="32.50.1002"
         NIC_PSID="MT_0000000884"
         EXPECTED_AERIAL_INTERFACES="2"
         ISOLCPUS="4-47"
@@ -282,6 +311,8 @@ case "$PLATFORM" in
             echo "           Supermicro_Family_ARS-111GL-NHR_G1SMH-G"
             echo "        MGX-ARC-Pro:"
             echo "           unknown_MGX_QuantaEdge_EGN77C-2U_QuantaEdge_EGN77C-2U"
+            echo "        MGX-ARC-Pro-CR:"
+            echo "           <vendor>_MGX_QuantaEdge_EGN77C-2U_<unit suffix>_HPM"
             echo "        Dell-R750:"
             echo "           Dell_Inc._PowerEdge_PowerEdge_R750_<board>"
             exit 1
@@ -336,7 +367,6 @@ PTP_INTERFACE_DEFAULT="${PTP_INTERFACE_DEFAULT:-aerial00}"
 # Derived host install values
 # =============================================================================
 
-NVIDIA_CUDA_BASE_URL="https://developer.download.nvidia.com/compute/cuda/"
 NVIDIA_TESLA_DRIVER_BASE_URL="https://us.download.nvidia.com/tesla"
 
 if [[ "$HOST_PLATFORM_SUPPORTED" == "1" ]]; then
@@ -346,7 +376,6 @@ if [[ "$HOST_PLATFORM_SUPPORTED" == "1" ]]; then
     if [[ "$INSTALL_GPU" == "1" ]]; then
         GPU_DRIVER_FILE="NVIDIA-Linux-${GPU_DRIVER_ARCH}-${GPU_DRIVER_VERSION}.run"
         GPU_DRIVER_URL="${NVIDIA_TESLA_DRIVER_BASE_URL}/${GPU_DRIVER_VERSION}/${GPU_DRIVER_FILE}"
-        GPU_DRIVER_DOWNLOAD_FILE="$GPU_DRIVER_FILE"
 
         _gdrcopy_label="${GDRCOPY_UBUNTU_VER^}"
         GDRDRV_FILE="gdrdrv-dkms_${GDRDRV_VERSION}_${ARCH}.${_gdrcopy_label}.deb"
@@ -366,10 +395,8 @@ show_versions() {
     echo "  DOCA:         $DOCA_VERSION"
     echo "  DOCA Build:   $DOCA_BUILD"
     echo "  DOCA/OFED:    $DOCA_OFED_VERSION"
-    echo "  Docker:       $DOCKER_VERSION"
     echo "  NCT:          ${NVIDIA_CONTAINER_TOOLKIT_VERSION}${NVIDIA_CONTAINER_TOOLKIT_VERSION_SUFFIX}"
     echo "  MFT:          $MFT_VERSION"
-    echo "  MLNX FW:      $MLNX_FW_UPDATER_VERSION"
     echo "  GPU Driver:   $GPU_DRIVER_VERSION"
     echo "  CUDA:         $CUDA_VERSION"
     echo "  GDRCopy:      $GDRDRV_VERSION (CUDA $GDRDRV_CUDA_VERSION)"
@@ -385,7 +412,6 @@ show_versions() {
     echo "  DOCA Ubuntu:  $CONTAINER_DOCA_UBUNTU_VERSION"
     echo "  TensorRT:     $TENSORRT_VERSION (CUDA $TENSORRT_CUDA_VERSION)"
     echo "  DOCA Aerial:  $DOCA_FOR_AERIAL_VERSION"
-    echo "  LDPC Cubin:   $LDPC_DECODER_CUBIN_VERSION"
     echo ""
 
     if [[ "$HOST_PLATFORM_SUPPORTED" != "1" ]]; then
@@ -414,16 +440,11 @@ show_versions() {
     echo "  DOCA URL:     $DOCA_URL"
     echo "  GPU File:     $GPU_DRIVER_FILE"
     echo "  GPU URL:      $GPU_DRIVER_URL"
-    if [[ "$GPU_DRIVER_DOWNLOAD_FILE" == "$CUDA_RUN_FILE_NAME" ]]; then
-        echo "  CUDA Run:     $CUDA_RUN_FILE_NAME (extract then run $GPU_DRIVER_FILE)"
-    else
-        echo "  CUDA Run:     not used (standalone driver download)"
-    fi
-    echo "  Download as:  $GPU_DRIVER_DOWNLOAD_FILE"
     echo "  GDRDRV File:  $GDRDRV_FILE"
     echo "  GDRDRV URL:   $GDRDRV_URL"
     echo "  BFB File:     ${BFB_FILE:-not set (non-Supermicro platform)}"
-    echo "  NIC FW File:  ${NIC_FW_FILE:-not set}"
+    echo "  NIC FW files: ${NIC_FW_FILE_NVD0000000087:-} ${NIC_FW_FILE_NVD0000000141:-}"
+    echo "  NIC FW URL:   ${NIC_FW_URL_NVD0000000087:-}"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

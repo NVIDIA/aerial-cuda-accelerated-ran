@@ -77,6 +77,9 @@ void fill_csirs_rrc_dyn_from_fapi(const scf_fapi_csi_rsi_pdu_t& msg,
  * Does not populate csirs_params->pcAndBf (legacy beam-list / FH only; see file comment).
  * @p has_pdsch_pdus replaces the legacy pdsch_exist flag; use DL_TTI
  * nPDUsOfEachType[DL_TTI_NPDUS_IDX_PDSCH] > 0 when SCF_FAPI_10_04 is enabled.
+ * A PDU that does not fit the slot command's CSI-RS parameter lists (the
+ * PDSCH-side list, and the CSI-RS list for non-zero-power CSI-RS) is logged and
+ * dropped whole.
  *
  * @param[in,out] cell_grp_cmd          Cell-group slot command being built for the slot.
  * @param[in,out] cell_cmd              Per-cell sub-command for @p cell_index.

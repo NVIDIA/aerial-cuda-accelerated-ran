@@ -17,6 +17,9 @@
 
 #include "scf_5g_slot_commands.hpp"
 #include "scf_5g_fapi_phy.hpp"
+#include "scf_5g_fapi_bfw_snr_mapping.hpp"
+#include "scf_5g_fapi_srs_pdu_checks.hpp"
+#include "ulpi_profile.hpp"
 #include "cuphy_internal.h"
 #include "cuphy.h"
 #include "memtrace.h"
@@ -24,8 +27,10 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <exception>
 #include <limits>
 #include <span>
+#include <utility>
 #include <math.h>
 using namespace slot_command_api;
 
@@ -100,10 +105,6 @@ namespace scf_5g_fapi
     static bool cell_grp_reset = false;
     static constexpr int MAX_MIB_BITS = 24;
 
-    static constexpr uint8_t srs_ant_idx_to_port[]={1,2,4};
-    static constexpr uint8_t srs_symb_idx_to_numSymb[]={1,2,4};
-    static constexpr uint8_t srs_rep_factor_idx_to_numRepFactor[]={1,2,4};
-    static constexpr uint8_t srs_comb_idx_to_combSize[]={2,4,8};
 
     inline void update_fh_params_pusch(cuphyPuschUeGrpPrm_t& grp, bool is_new_grp, cuphyPuschUePrm_t& ue, const scf_fapi_rx_beamforming_t& pmi_bf_pdu, const scf_fapi_pusch_pdu_t& msg, cell_sub_command& cell_cmd, bfw_coeff_mem_info_t *bfwCoeff_mem_info, bool bf_enabled = false, enum ru_type ru = OTHER_MODE, bool mmimo_enabled=0, nv::slot_detail_t* slot_detail = nullptr, uint32_t bfwUeGrpIndex = 0, int32_t cell_index = 0, uint16_t ul_bandwidth = MAX_N_PRBS_SUPPORTED);
     inline void update_fh_params_pucch(cuphyPucchUciPrm_t& uci_info, uint16_t prb_size, const scf_fapi_rx_beamforming_t& pmi_bf_pdu, cell_sub_command& cmd, bool bf_enabled = false, enum ru_type ru = OTHER_MODE, nv::slot_detail_t* slot_detail = nullptr, bool mmimo_enabled=0, int32_t cell_index = 0, uint16_t ul_bandwidth = MAX_N_PRBS_SUPPORTED);
@@ -120,6 +121,80 @@ namespace scf_5g_fapi
         {
             mib[i] = bchPayload >> ((MAX_MIB_BITS / 8 - i - 1) * 8);
         }
+    }
+
+    /**
+     * True when this coefficient store can accept a BFW PDU for the given slot.
+     *
+     * @param[in] mem_info Coefficient store header and slot ownership.
+     * @param[in] slot Current slot indication.
+     * @return True if the store is FREE or already BUSY for this SFN/slot.
+     *         False if the header pointer is null. Return value must be checked.
+     */
+    [[nodiscard]] static bool bfw_coeff_store_available_for_slot(
+            const bfw_coeff_mem_info_t& mem_info, const slot_indication& slot)
+    {
+        if (mem_info.header == nullptr) {
+            return false;
+        }
+        const bool slot_matches = mem_info.slotIndex == (slot.slot_ % MAX_BFW_COFF_STORE_INDEX);
+        const bool owns_current_slot =
+            (*mem_info.header == BFW_COFF_MEM_BUSY) &&
+            (mem_info.sfn == slot.sfn_) &&
+            (mem_info.slot == slot.slot_);
+
+        return slot_matches && ((*mem_info.header == BFW_COFF_MEM_FREE) || owns_current_slot);
+    }
+
+    /**
+     * True when another BFW UE group fits in both the kernel and per-cell tables.
+     *
+     * @param[in] params BFW dynamic group counts.
+     * @param[in] cell_index Cell index for the per-cell group table.
+     * @return True if both group tables have a free entry.
+     *         Return value must be checked.
+     */
+    [[nodiscard]] static bool bfw_group_capacity_available(
+            const bfw_params& params, const int32_t cell_index)
+    {
+        if (std::cmp_less(cell_index, 0) ||
+            std::cmp_greater_equal(cell_index, MAX_CELLS_MU_MIMO_ENABLE))
+        {
+            return false;
+        }
+
+        // Kernel BFW groups are global (CUPHY_BFW_COEF_COMP_N_MAX_USER_GRPS).
+        // Per-cell chunk arrays are sized to MAX_DL_UL_BF_UE_GROUPS.
+        return params.bfw_dyn_info.nUeGrps < CUPHY_BFW_COEF_COMP_N_MAX_USER_GRPS &&
+               params.nue_grps_per_cell[cell_index] < MAX_DL_UL_BF_UE_GROUPS;
+    }
+
+    /**
+     * Record pduIndex and RNTI for one UE in the per-cell BFW identity table.
+     *
+     * @param[in,out] mem_info Coefficient store that holds pdu_idx_rnti_list.
+     * @param[in] cell_grp_idx Per-cell group index into that table.
+     * @param[in] pdu_idx FAPI PDU index for this UE.
+     * @param[in] rnti UE RNTI.
+     * @return True if both indexes are in range and the identity was stored.
+     *         False does not drop the UE from BFW aggregation; callers still
+     *         add layers. Return value must be checked.
+     */
+    [[nodiscard]] static bool record_bfw_pdu_identity(
+            bfw_coeff_mem_info_t& mem_info,
+            const uint16_t cell_grp_idx,
+            const uint16_t pdu_idx,
+            const uint16_t rnti)
+    {
+        if (std::cmp_greater_equal(cell_grp_idx, MAX_DL_UL_BF_UE_GROUPS) ||
+            std::cmp_greater_equal(pdu_idx, MAX_BFW_PDU_IDENTITY_PER_GROUP))
+        {
+            return false;
+        }
+
+        mem_info.pdu_idx_rnti_list[cell_grp_idx][pdu_idx].pdu_idx = pdu_idx;
+        mem_info.pdu_idx_rnti_list[cell_grp_idx][pdu_idx].rnti = rnti;
+        return true;
     }
 
     inline uint8_t get_addl_pos(uint8_t dmrsType, uint8_t numSym, uint16_t dmrsSymLocBmsk, uint8_t dmrsMaxLength)
@@ -166,6 +241,15 @@ namespace scf_5g_fapi
             //NVLOGD_FMT(TAG, "PUSCH new cell cell_index {} cellPrmStatIdx={} cellPrmDynIdx={}", cell_index, cell_stat_prm_idx,  cell_info.cellPrmDynIdx);
         }
 
+        if (info->cell_grp_info.nUes >= static_cast<uint16_t>(MAX_PUSCH_UE_PER_TTI))
+        {
+            const auto rnti = msg.rnti;
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "PUSCH rnti=0x{:04X} nUes={} >= MAX_PUSCH_UE_PER_TTI={}; dropping PDU",
+                       rnti, info->cell_grp_info.nUes, MAX_PUSCH_UE_PER_TTI);
+            return;
+        }
+
         auto pusch_ue_idx = info->cell_grp_info.nUes;
         info->scf_ul_tti_handle_list.push_back(msg.handle);
         auto&  ue = info->ue_info[pusch_ue_idx];
@@ -178,6 +262,37 @@ namespace scf_5g_fapi
         ue.rnti             = msg.rnti;
         ue.dataScramId      = msg.data_scrambling_id;
         ue.nUeLayers        = msg.num_of_layers;
+        try
+        {
+            auto& mplane = nv::PHYDriverProxy::getInstance().getMPlaneConfig(cell_index);
+            if (mplane.ulpi_flags != ULPI_FLAGS_DISABLED && mplane.ulpi_profile.has_value())
+            {
+                const auto& profile = *mplane.ulpi_profile;
+                const auto allocated = try_allocate_ulpi_base_ue_id(
+                        pusch_ue_idx,
+                        profile.ueid_layer_bits_configured,
+                        profile.max_num_ues_supported);
+                if (!allocated.has_value())
+                {
+                    const auto rnti       = msg.rnti;
+                    const auto ue_index   = pusch_ue_idx;
+                    const auto layer_bits = profile.ueid_layer_bits_configured;
+                    const auto max_ues    = profile.max_num_ues_supported;
+                    NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                               "PUSCH rnti=0x{:04X} ULPI-A base ueId allocation failed "
+                               "(ue_index={} layer_bits={} max_num_ues={}); dropping PDU",
+                               rnti, ue_index, layer_bits, max_ues);
+                    info->scf_ul_tti_handle_list.pop_back();
+                    return;
+                }
+            }
+        }
+        catch (const std::exception& ex)
+        {
+            NVLOGW_FMT(TAG,
+                       "PUSCH ULPI-A ueId: getMPlaneConfig(cell_index={}) failed — skipping the ueId capacity check: {}",
+                       cell_index, ex.what());
+        }
         ue.targetCodeRate   = msg.target_code_rate;
         ue.pUciPrms         = nullptr;
         ue.qamModOrder      = msg.qam_mod_order;
@@ -208,13 +323,23 @@ namespace scf_5g_fapi
                     e.nPrb ==  msg.rb_size);
         };
 
-        auto iter = std::find_if(info->ue_grp_info + info->cell_ue_group_idx_start[cell_index], info->ue_grp_info + MAX_PUSCH_UE_GROUPS, found);
+        const auto grp_end = info->ue_grp_info + info->cell_grp_info.nUeGrps;
+        auto iter = std::find_if(info->ue_grp_info + info->cell_ue_group_idx_start[cell_index], grp_end, found);
         std::size_t ueGrpIndex;
-        uint32_t bfwUeGrpIndex;
+        uint32_t bfwUeGrpIndex = 0;
         bool newUeGrp = false;
-        if (iter != std::end(info->ue_grp_info))
+        if (iter != grp_end)
         {
             ueGrpIndex = std::distance(info->ue_grp_info, iter);
+            if (info->ue_grp_info[ueGrpIndex].nUes >= static_cast<uint16_t>(MAX_PUSCH_UES_PER_GROUP))
+            {
+                const auto rnti = msg.rnti;
+                NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                           "PUSCH rnti=0x{:04X} grp={} nUes={} >= MAX_PUSCH_UES_PER_GROUP={}; dropping PDU",
+                           rnti, ueGrpIndex, info->ue_grp_info[ueGrpIndex].nUes, MAX_PUSCH_UES_PER_GROUP);
+                info->scf_ul_tti_handle_list.pop_back();
+                return;
+            }
         }
         else
         {
@@ -739,6 +864,17 @@ int update_cell_command(cell_group_command* cell_grp_cmd, cell_sub_command& cell
         return  SRS_PDU_INVALID_NUM_ANT_PORTS; /* ERROR */
     }
 
+    // Every field below indexes a fixed-size L1 table or per-symbol array, and calc_start_prb
+    // divides by T_SRS; reject before any write.
+    if(const auto fields = check_srs_pdu_index_fields(msg).and_then([&msg] { return check_srs_pdu_period(msg); }); !fields)
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                   "SRS PDU error!! {} out of range: num_symbols={} num_repetitions={} comb_size={} config_index={} bandwidth_index={} time_start_position={} resource_type={} t_srs={}",
+                   wise_enum::to_string(fields.error()), msg.num_symbols, msg.num_repetitions, msg.comb_size, msg.config_index, msg.bandwidth_index, msg.time_start_position,
+                   msg.resource_type, static_cast<uint16_t>(msg.t_srs));
+        return  SRS_PDU_INVALID_PARAM; /* ERROR */
+    }
+
 #ifdef SCF_FAPI_10_04_SRS
     const uint8_t* next = &msg.payload[0];
     /* It is optional for L2 to encode Rx Beamforming PDU, so L1 needs to check if it's present and if present then decode it */
@@ -782,10 +918,25 @@ int update_cell_command(cell_group_command* cell_grp_cmd, cell_sub_command& cell
         return  SRS_PDU_NO_SRS_CMD; /* ERROR */
     }
 
+    // ue_info / srs_chest_buffer are sized for the whole cell group; the per-cell L1 limit does not bound their sum.
+    if(srs_params->cell_grp_info.nSrsUes >= MAX_SRS_UE_PER_TTI * MAX_CELLS_PER_CELL_GROUP)
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "SRS PDU error!! nSrsUes={} reached cell group capacity {}",
+                   srs_params->cell_grp_info.nSrsUes, MAX_SRS_UE_PER_TTI * MAX_CELLS_PER_CELL_GROUP);
+        return  SRS_PDU_L1_LIMIT_ERROR; /* ERROR */
+    }
+
     bool newCell = false;
     auto it = std::find(srs_params->cell_index_list.begin(), srs_params->cell_index_list.end(), cell_index);
     if(it == srs_params->cell_index_list.end())
     {
+        // cell_dyn_info and the per-cell SRS.IND arrays hold MAX_CELLS_PER_CELL_GROUP entries.
+        if(srs_params->cell_grp_info.nCells >= MAX_CELLS_PER_CELL_GROUP)
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "SRS PDU error!! nCells={} reached cell group capacity {}",
+                       srs_params->cell_grp_info.nCells, MAX_CELLS_PER_CELL_GROUP);
+            return  SRS_PDU_L1_LIMIT_ERROR; /* ERROR */
+        }
         srs_params->cell_index_list.push_back(cell_index);
         srs_params->phy_cell_index_list.push_back(cell_sub_cmd.cell);
         ++srs_params->cell_grp_info.nCells;
@@ -849,7 +1000,7 @@ int update_cell_command(cell_group_command* cell_grp_cmd, cell_sub_command& cell
     uint16_t num_prg_l2 = (nHops * srs_rb_info[0].num_srs_prbs)/prgSizeL2;
     uint16_t num_prg = (nHops * srs_rb_info[0].num_srs_prbs)/prgSize;
 
-    if((srs_params->srs_indications[srs_params->cell_grp_info.nCells-1][*p_srs_ind_index].data_len + (sizeof(scf_fapi_norm_ch_iq_matrix_info_t) + (srs_ant_idx_to_port[msg.num_ant_ports] * num_prg_l2 * cell_params.nRxAntSrs * IQ_REPR_32BIT_NORMALIZED_IQ_SIZE_4))) >= nvIpcAllocBuffLen)
+    if((srs_params->srs_indications[srs_params->cell_grp_info.nCells-1][*p_srs_ind_index].data_len + (sizeof(scf_fapi_norm_ch_iq_matrix_info_t) + (detail::srs_ant_idx_to_port[msg.num_ant_ports] * num_prg_l2 * cell_params.nRxAntSrs * IQ_REPR_32BIT_NORMALIZED_IQ_SIZE_4))) >= nvIpcAllocBuffLen)
     {
         /* FAPI 10.04 supports splitting of SRS reports to L2 into multiple SRS IND's. 
          * Incase the mutiple SRS IND's is configured by L2 in Cell Config PDU then L1 will send multiple SRS IND's for the SRS_PDU's requested by L2 in UL_TTI.request. 
@@ -888,10 +1039,10 @@ int update_cell_command(cell_group_command* cell_grp_cmd, cell_sub_command& cell
     }
 
     ue.cellIdx = cell_info->cellPrmDynIdx;
-    ue.nAntPorts = srs_ant_idx_to_port[msg.num_ant_ports];
-    ue.nSyms = srs_symb_idx_to_numSymb[msg.num_symbols];
-    ue.nRepetitions = srs_rep_factor_idx_to_numRepFactor[msg.num_repetitions];
-    ue.combSize = srs_comb_idx_to_combSize[msg.comb_size];
+    ue.nAntPorts = detail::srs_ant_idx_to_port[msg.num_ant_ports];
+    ue.nSyms = detail::srs_symb_idx_to_num_symb[msg.num_symbols];
+    ue.nRepetitions = detail::srs_rep_factor_idx_to_num_rep_factor[msg.num_repetitions];
+    ue.combSize = detail::srs_comb_idx_to_comb_size[msg.comb_size];
     ue.startSym = msg.time_start_position;
     ue.sequenceId = msg.sequenceId;
     ue.configIdx = msg.config_index;
@@ -1071,6 +1222,59 @@ struct PendingDirectBfwCviRecord {
 };
 
 /**
+ * First BFW group of a slot takes a FREE coeff buffer and marks it BUSY.
+ * Later groups in the same (sfn,slot) reuse that buffer (next chunk) — nrSim
+ * 90190 has two DL BFW PDUs with disjoint RB ranges in one slot. A BUSY
+ * buffer from a different (sfn,slot) is still held by C-plane.
+ *
+ * @param[in,out] info Coefficient buffer header and chunk addresses.
+ * @param[in,out] params Slot BFW params; receives pBfwCoefH/D for this group.
+ * @param[in] cell_index Cell index into params.nue_grps_per_cell.
+ * @param[in] bfw_ue_grp_idx Index into pBfwCoefH/D for this UE group.
+ * @param[in] sfn Frame number of this BFW request.
+ * @param[in] slot Slot number of this BFW request.
+ * @param[in] n_gnb_ant Number of gNB antennas stamped onto the buffer header.
+ * @return true if this group was assigned a coefficient chunk; false if the
+ *         header is missing, the slot index does not match, the buffer is BUSY
+ *         for a different (sfn,slot), or the per-cell group cap is exceeded.
+ *         The [[nodiscard]] result must be checked.
+ */
+[[nodiscard]] bool try_assign_bfw_coeff_output(
+    bfw_coeff_mem_info_t& info,
+    bfw_params& params,
+    const int32_t cell_index,
+    const uint32_t bfw_ue_grp_idx,
+    const uint16_t sfn,
+    const uint16_t slot,
+    const uint16_t n_gnb_ant) noexcept
+{
+    if (info.header == nullptr) {
+        return false;
+    }
+    if (info.slotIndex != static_cast<uint8_t>(slot % MAX_BFW_COFF_STORE_INDEX)) {
+        return false;
+    }
+    const bool header_free = (*info.header == BFW_COFF_MEM_FREE);
+    const bool same_slot_busy = (*info.header == BFW_COFF_MEM_BUSY) &&
+                                (info.sfn == sfn) && (info.slot == slot);
+    if (!header_free && !same_slot_busy) {
+        return false;
+    }
+    const auto chunk_idx = params.nue_grps_per_cell[cell_index];
+    if (chunk_idx >= static_cast<uint16_t>(MAX_DL_UL_BF_UE_GROUPS)) {
+        return false;
+    }
+    params.pBfwCoefH[bfw_ue_grp_idx] = info.buff_addr_chunk_h[chunk_idx];
+    params.pBfwCoefD[bfw_ue_grp_idx] = info.buff_addr_chunk_d[chunk_idx];
+    info.num_buff_chunk_busy = static_cast<uint8_t>(chunk_idx + 1);
+    *info.header = BFW_COFF_MEM_BUSY;
+    info.nGnbAnt = n_gnb_ant;
+    info.sfn = sfn;
+    info.slot = slot;
+    return true;
+}
+
+/**
  * Record direct BFW CVI entries collected from one BFW PDU.
  *
  * Shared by both BFW slot-command producers (legacy serial update_cell_command and offload-aggr
@@ -1184,13 +1388,42 @@ void update_cell_command(cell_group_command* cell_grp_cmd,
         return;
     }
 
+    if (!bfw_group_capacity_available(*bfw_params, cell_index))
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                   "{} line {}: {} BFW UE group capacity exhausted cell_index={} nUeGrps={} nue_grps_per_cell={} max_kernel_groups={} max_groups_per_cell={}",
+                   __FUNCTION__, __LINE__,
+                   (bfwType == slot_command_api::UL_BFW) ? "UL" : "DL",
+                   cell_index, bfw_params->bfw_dyn_info.nUeGrps,
+                   (std::cmp_greater_equal(cell_index, 0) &&
+                    std::cmp_less(cell_index, MAX_CELLS_MU_MIMO_ENABLE))
+                       ? bfw_params->nue_grps_per_cell[cell_index]
+                       : 0,
+                   CUPHY_BFW_COEF_COMP_N_MAX_USER_GRPS,
+                   MAX_DL_UL_BF_UE_GROUPS);
+        droppedBFWPdu++;
+        return;
+    }
+
+    if (bfwCoeff_mem_info == nullptr ||
+        !bfw_coeff_store_available_for_slot(*bfwCoeff_mem_info, cell_grp_cmd->slot.slot_3gpp))
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{} line {}: SFN {}.{} memory not available for storing bfwCoeff",
+            __FUNCTION__, __LINE__, cell_grp_cmd->slot.slot_3gpp.sfn_, cell_grp_cmd->slot.slot_3gpp.slot_);
+        droppedBFWPdu++;
+        return;
+    }
+
     auto bfw_ue_grp_idx = bfw_params->bfw_dyn_info.nUeGrps;
+    const auto cell_grp_idx = bfw_params->nue_grps_per_cell[cell_index];
     cuphyBfwUeGrpPrm_t& ue = bfw_params->ue_grp_info[bfw_ue_grp_idx];
+    ue.nBfLayers = 0;
 
     ue.startPrbGrp = (bfw_msg.dl_bfw_cvi_config.rb_start/bfw_msg.dl_bfw_cvi_config.prg_size);
     ue.nPrbGrp = bfw_msg.dl_bfw_cvi_config.num_prgs;
     //ue.nRxAnt = NUM_GNB_TX_RX_ANT_PORTS; //TODO: How to read from the cuPhyDriver.
     ue.nRxAnt = cell_params.nRxAntSrs;
+    ue.nRxAntSrs = cell_params.nRxAntSrs;
 
     bfw_params->dl_ul_bwp_max_prg[cell_index] = ROUND_UP(cell_params.nPrbDlBwp,bfw_msg.dl_bfw_cvi_config.prg_size);
     bfw_params->nGnbAnt = cell_params.nRxAntSrs;
@@ -1217,7 +1450,8 @@ void update_cell_command(cell_group_command* cell_grp_cmd,
                           slot_command_api::MAX_DL_UL_BF_UE_GROUPS> pending_direct_bfw_records;
 
     uint16_t srsChestBufferIndexL2 = 0;
-    uint32_t aggr_ue_cnt = 0;
+    DenseBfwSnrWriter snrWriter{
+        std::span<float>{bfw_params->ue_snr_db}, bfw_params->prevUeGrpChEstInfoBufIdx};
     for(ueIdx = 0; ueIdx < bfw_msg.dl_bfw_cvi_config.nUes; ueIdx++)
     {
         uint8_t  srsPrgSize     = 0;
@@ -1244,11 +1478,12 @@ void update_cell_command(cell_group_command* cell_grp_cmd,
                        static_cast<uint8_t>(bfw_config_start.num_ue_ants));
             return;
         }
-        srsChestBufferIndexL2 = static_cast<uint16_t>((bfw_config_start.handle >> 8) & 0xFFFF);
+        const uint32_t handle = bfw_config_start.handle;
+        srsChestBufferIndexL2 = static_cast<uint16_t>((handle >> 8U) & 0xFFFFU);
         cuphyTensorDescriptor_t srsDescr = NULL;
 
         //Check for valid buffer
-        uint16_t rnti = bfw_config_start.rnti;        
+        uint16_t rnti = bfw_config_start.rnti;
         slot_command_api::srsChestBuffState srsChestBuffState = slot_command_api::SRS_CHEST_BUFF_NONE;
         nv::PHYDriverProxy& phyDriver = nv::PHYDriverProxy::getInstance();
         int retVal = phyDriver.l1_cv_mem_bank_get_buffer_state(cell_index,srsChestBufferIndexL2,&srsChestBuffState);
@@ -1274,15 +1509,26 @@ void update_cell_command(cell_group_command* cell_grp_cmd,
         }
 
         NVLOGD_FMT(TAG, "cell_sub_cmd.cell={}, cell_index={}",cell_sub_cmd.cell, cell_index);
+        const auto mappedSnr = snrWriter.append(
+            handle, bfwType == slot_command_api::DL_BFW
+                ? BfwSnrDirection::downlink : BfwSnrDirection::uplink);
+        if(!mappedSnr)
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "{} BFW target-SNR storage exhausted for cell {}",
+                       (bfwType == slot_command_api::UL_BFW) ? "UL" : "DL", cell_index);
+            return;
+        }
+        const uint16_t ch_est_info_idx = mappedSnr->index;
         if (!(phyDriver.l1_cv_mem_bank_retrieve_buffer(cell_index, bfw_config_start.rnti, srsChestBufferIndexL2, report_type, &srsPrgSize, &srsStartPrg, &srsStartValidPrg, &srsNValidPrg, &srsDescr, &ptr)))
         {
-            bfw_params->chEstInfo[ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx].startPrbGrp         = srsStartPrg;
-            bfw_params->chEstInfo[ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx].tChEstBuffer.desc   = srsDescr;
-            bfw_params->chEstInfo[ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx].tChEstBuffer.pAddr  = ptr;
-            bfw_params->chEstInfo[ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx].srsPrbGrpSize       = srsPrgSize;
-            bfw_params->chEstInfo[ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx].startValidPrg       = srsStartValidPrg;
-            bfw_params->chEstInfo[ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx].nValidPrg           = srsNValidPrg;
-            NVLOGD_FMT(TAG, "BFW-SRS retrieved CV buffer cell {} rnti {} srsStartPrg {} srsPrgSize {} srsStartValidPrg {}, srsNValidPrg {}, srsChestBufferIndexL2 {} chEstInfo_Index {} chEstInfo_ptr {}", cell_sub_cmd.cell, static_cast<uint16_t>(bfw_config_start.rnti), srsStartPrg,srsPrgSize, srsStartValidPrg, srsNValidPrg, srsChestBufferIndexL2, ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx, static_cast<void *>(ptr));
+            bfw_params->chEstInfo[ch_est_info_idx].startPrbGrp         = srsStartPrg;
+            bfw_params->chEstInfo[ch_est_info_idx].tChEstBuffer.desc   = srsDescr;
+            bfw_params->chEstInfo[ch_est_info_idx].tChEstBuffer.pAddr  = ptr;
+            bfw_params->chEstInfo[ch_est_info_idx].srsPrbGrpSize       = srsPrgSize;
+            bfw_params->chEstInfo[ch_est_info_idx].startValidPrg       = srsStartValidPrg;
+            bfw_params->chEstInfo[ch_est_info_idx].nValidPrg           = srsNValidPrg;
+            NVLOGD_FMT(TAG, "BFW-SRS retrieved CV buffer cell {} rnti {} srsStartPrg {} srsPrgSize {} srsStartValidPrg {}, srsNValidPrg {}, srsChestBufferIndexL2 {} chEstInfo_Index {} chEstInfo_ptr {} targetSnrDb {}", cell_sub_cmd.cell, static_cast<uint16_t>(bfw_config_start.rnti), srsStartPrg,srsPrgSize, srsStartValidPrg, srsNValidPrg, srsChestBufferIndexL2, ch_est_info_idx, static_cast<void *>(ptr), mappedSnr->value);
         }
         else
         {
@@ -1313,12 +1559,18 @@ void update_cell_command(cell_group_command* cell_grp_cmd,
             return;
         }
 
-        bfwCoeff_mem_info->pdu_idx_rnti_list[bfw_ue_grp_idx][pduIdx].pdu_idx = pduIdx;
-        bfwCoeff_mem_info->pdu_idx_rnti_list[bfw_ue_grp_idx][pduIdx].rnti = rnti;
-
-        NVLOGD_FMT(TAG,"slotIndex={} bfw_ue_grp_idx={} PDSCH Idx={} CVI RNTI={}", bfwCoeff_mem_info->slotIndex, bfw_ue_grp_idx,
-                        static_cast<uint16_t>(bfwCoeff_mem_info->pdu_idx_rnti_list[bfw_ue_grp_idx][pduIdx].pdu_idx),
-                        static_cast<uint16_t>(bfwCoeff_mem_info->pdu_idx_rnti_list[bfw_ue_grp_idx][pduIdx].rnti));
+        if (!record_bfw_pdu_identity(*bfwCoeff_mem_info, cell_grp_idx, pduIdx, rnti))
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "BFW pdu identity out of range cell={} cell_grp_idx={} pduIdx={}; still aggregating UE layers",
+                       cell_index, cell_grp_idx, pduIdx);
+        }
+        else
+        {
+            NVLOGD_FMT(TAG,"slotIndex={} bfw_ue_grp_idx={} cell_grp_idx={} PDSCH Idx={} CVI RNTI={}", bfwCoeff_mem_info->slotIndex, bfw_ue_grp_idx, cell_grp_idx,
+                            static_cast<uint16_t>(bfwCoeff_mem_info->pdu_idx_rnti_list[cell_grp_idx][pduIdx].pdu_idx),
+                            static_cast<uint16_t>(bfwCoeff_mem_info->pdu_idx_rnti_list[cell_grp_idx][pduIdx].rnti));
+        }
 
         PendingDirectBfwCviRecord* pending = nullptr;
         if (direct_cplane) {
@@ -1331,7 +1583,7 @@ void update_cell_command(cell_group_command* cell_grp_cmd,
         const uint8_t* ue_ant_idx = &bfw_config_start.payload[0];
         for (ueAntIdx = 0; ueAntIdx < bfw_config_start.num_ue_ants; ueAntIdx++)
         {
-            bfw_params->pBfLayerPrm[bfw_params->prevUeGrpPerLayerInfoBufIdx + ue.nBfLayers].chEstInfoBufIdx = ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx;
+            bfw_params->pBfLayerPrm[bfw_params->prevUeGrpPerLayerInfoBufIdx + ue.nBfLayers].chEstInfoBufIdx = ch_est_info_idx;
             bfw_params->pBfLayerPrm[bfw_params->prevUeGrpPerLayerInfoBufIdx + ue.nBfLayers].ueLayerIndex = *(ue_ant_idx+ueAntIdx);
             NVLOGD_FMT(TAG, "chEstInfoBufIdx={}, ueLayerIndex={} ue.nBfLayers={} Index={}",bfw_params->pBfLayerPrm[bfw_params->prevUeGrpPerLayerInfoBufIdx + ue.nBfLayers].chEstInfoBufIdx, *(ue_ant_idx+ueAntIdx), ue.nBfLayers,bfw_params->prevUeGrpPerLayerInfoBufIdx);
             if (pending != nullptr) {
@@ -1341,56 +1593,67 @@ void update_cell_command(cell_group_command* cell_grp_cmd,
         }
         next += ue_config_bytes;
         remaining_bytes -= ue_config_bytes;
-        aggr_ue_cnt++;
     }
 
-    if(aggr_ue_cnt > 0)
+    if(snrWriter.size() > 0)
     {
-        bfw_params->prevUeGrpChEstInfoBufIdx += aggr_ue_cnt;
-        bfw_params->bfw_cvi_type = ((bfwType == UL_BFW) ? UL_BFW : DL_BFW);
-
         ue.coefBufIdx = bfw_ue_grp_idx;
         ue.startPrb         = bfw_msg.dl_bfw_cvi_config.rb_start;
         ue.bfwPrbGrpSize    = bfw_msg.dl_bfw_cvi_config.prg_size;
         ue.nPrbGrp          = bfw_msg.dl_bfw_cvi_config.num_prgs;
-
-        NVLOGD_FMT(TAG,"Cell_Idx {} UL:{} DL:{} BFW: startPrb {} bfwPrbGrpSize {} nPrbGrp {} prevUeGrpChEstInfoBufIdx={} ueIdx={} aggr_ue_cnt={} sfn={} slot={}", 
+        NVLOGD_FMT(TAG,"Cell_Idx {} UL:{} DL:{} BFW: startPrb {} bfwPrbGrpSize {} nPrbGrp {} prevUeGrpChEstInfoBufIdx={} ueIdx={} aggr_ue_cnt={} sfn={} slot={}",
             cell_index,
             (bfwType == slot_command_api::UL_BFW)?1:0,
             (bfwType == slot_command_api::DL_BFW)?1:0,
             ue.startPrb,ue.bfwPrbGrpSize,ue.nPrbGrp,
             bfw_params->prevUeGrpChEstInfoBufIdx,
             ueIdx,
-            aggr_ue_cnt,
+            snrWriter.size(),
             cell_grp_cmd->slot.slot_3gpp.sfn_,
             cell_grp_cmd->slot.slot_3gpp.slot_);
 
-        bool coeff_output_assigned = false;
-        if ((*bfwCoeff_mem_info->header == BFW_COFF_MEM_FREE) &&
-            (bfwCoeff_mem_info->slotIndex == (cell_grp_cmd->slot.slot_3gpp.slot_ % MAX_BFW_COFF_STORE_INDEX)))
+        const auto grp = cell_grp_idx;
+        auto& dst_h = bfw_params->pBfwCoefH[bfw_ue_grp_idx];
+        auto& dst_d = bfw_params->pBfwCoefD[bfw_ue_grp_idx];
+        bool coeff_output_assigned = try_assign_bfw_coeff_output(
+            *bfwCoeff_mem_info,
+            *bfw_params,
+            cell_index,
+            bfw_ue_grp_idx,
+            cell_grp_cmd->slot.slot_3gpp.sfn_,
+            cell_grp_cmd->slot.slot_3gpp.slot_,
+            cell_params.nRxAntSrs);
+        if (coeff_output_assigned)
         {
-            //memset(bfwCoeff_mem_info->buff_addr_chunk_h[bfw_ue_grp_idx], 0, (MAX_MU_MIMO_LAYERS * MAX_NUM_PRGS_DBF * NUM_GNB_TX_RX_ANT_PORTS * IQ_REPR_FP32_COMPLEX * sizeof(uint32_t)));
-            bfw_params->pBfwCoefH[bfw_ue_grp_idx] = bfwCoeff_mem_info->buff_addr_chunk_h[bfw_params->nue_grps_per_cell[cell_index]];
-            bfw_params->pBfwCoefD[bfw_ue_grp_idx] = bfwCoeff_mem_info->buff_addr_chunk_d[bfw_params->nue_grps_per_cell[cell_index]];
-            NVLOGD_FMT(TAG, "{} bfwCoeff_mem_info={} bfw_params->pBfwCoefH[{}]:{} bfw_params->pBfwCoefD[{}]:{}",__func__, reinterpret_cast<void*>(bfwCoeff_mem_info), 
-                                bfw_params->nue_grps_per_cell[cell_index],reinterpret_cast<void*>(bfw_params->pBfwCoefH[bfw_ue_grp_idx]), bfw_params->nue_grps_per_cell[cell_index],reinterpret_cast<void*>(bfw_params->pBfwCoefD[bfw_ue_grp_idx]));
-            bfwCoeff_mem_info->num_buff_chunk_busy = bfw_params->nue_grps_per_cell[cell_index] + 1;
-            *bfwCoeff_mem_info->header = BFW_COFF_MEM_BUSY;
-            bfwCoeff_mem_info->nGnbAnt = cell_params.nRxAntSrs;
-            bfwCoeff_mem_info->sfn = cell_grp_cmd->slot.slot_3gpp.sfn_;
-            bfwCoeff_mem_info->slot = cell_grp_cmd->slot.slot_3gpp.slot_;
-            coeff_output_assigned = true;
+            NVLOGD_FMT(TAG, "{} bfwCoeff_mem_info={} bfw_params->pBfwCoefH[{}]:{} bfw_params->pBfwCoefD[{}]:{}",__func__,
+                                reinterpret_cast<void*>(bfwCoeff_mem_info),
+                                grp, reinterpret_cast<void*>(dst_h),
+                                grp, reinterpret_cast<void*>(dst_d));
         }
         else
         {
             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{} line {}: SFN {}.{} memory not available for storing bfwCoeff",
                 __FUNCTION__, __LINE__, cell_grp_cmd->slot.slot_3gpp.sfn_, cell_grp_cmd->slot.slot_3gpp.slot_);
+            droppedBFWPdu++;
+            return;
         }
 
-        if (direct_cplane && coeff_output_assigned) {
+        if(!snrWriter.commitGroup(ue.nBfUes, ue.pUeSnrDb,
+                                  bfw_params->prevUeGrpChEstInfoBufIdx))
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "BFW group SNR/ChEst binding failed: cell={} sfn={} slot={}",
+                       cell_index, cell_grp_cmd->slot.slot_3gpp.sfn_,
+                       cell_grp_cmd->slot.slot_3gpp.slot_);
+            droppedBFWPdu++;
+            return;
+        }
+        bfw_params->bfw_cvi_type = ((bfwType == UL_BFW) ? UL_BFW : DL_BFW);
+
+        if (direct_cplane) {
             try_record_direct_bfw_cvi_records(
                 bfw_msg, slotinfo, *bfwCoeff_mem_info, bfwType, cell_index,
-                bfw_params->pBfwCoefH[bfw_ue_grp_idx], bfw_params->pBfwCoefD[bfw_ue_grp_idx],
+                dst_h, dst_d,
                 static_cast<uint16_t>(ue.beamIdOffset >= 0 ? ue.beamIdOffset : 0),
                 static_cast<uint8_t>(ue.nBfLayers),
                 std::span<const PendingDirectBfwCviRecord>{
@@ -1403,12 +1666,6 @@ void update_cell_command(cell_group_command* cell_grp_cmd,
         bfw_params->dataOutD.pBfwCoef = bfw_params->pBfwCoefD;
         bfw_params->bfw_dyn_info.nUeGrps++;
         bfw_params->nue_grps_per_cell[cell_index]++;
-        if(bfw_params->nue_grps_per_cell[cell_index] > CUPHY_BFW_COEF_COMP_N_MAX_USER_GRPS)
-        {
-            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{} line {}: bfw_params->nue_grps_per_cell[{}]:{} > CUPHY_BFW_COEF_COMP_N_MAX_USER_GRPS:{}",
-                __FUNCTION__, __LINE__, cell_index, bfw_params->nue_grps_per_cell[cell_index], CUPHY_BFW_COEF_COMP_N_MAX_USER_GRPS);
-            return;
-        }
     }
 }
 
@@ -1465,12 +1722,40 @@ static void update_bfw_cell_command_impl(cell_group_command* cell_grp_cmd,
         return;
     }
 
+    if (!bfw_group_capacity_available(*bfw_params, cell_index))
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                   "{} line {}: {} BFW UE group capacity exhausted cell_index={} nUeGrps={} nue_grps_per_cell={} max_kernel_groups={} max_groups_per_cell={}",
+                   function_name, __LINE__, bfw_label,
+                   cell_index, bfw_params->bfw_dyn_info.nUeGrps,
+                   (std::cmp_greater_equal(cell_index, 0) &&
+                    std::cmp_less(cell_index, MAX_CELLS_MU_MIMO_ENABLE))
+                       ? bfw_params->nue_grps_per_cell[cell_index]
+                       : 0,
+                   CUPHY_BFW_COEF_COMP_N_MAX_USER_GRPS,
+                   MAX_DL_UL_BF_UE_GROUPS);
+        droppedBFWPdu++;
+        return;
+    }
+
+    if (bfwCoeff_mem_info == nullptr ||
+        !bfw_coeff_store_available_for_slot(*bfwCoeff_mem_info, cell_grp_cmd->slot.slot_3gpp))
+    {
+        NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{} line {}: SFN {}.{} memory not available for storing {} bfwCoeff",
+            function_name, __LINE__, cell_grp_cmd->slot.slot_3gpp.sfn_, cell_grp_cmd->slot.slot_3gpp.slot_, bfw_label);
+        droppedBFWPdu++;
+        return;
+    }
+
     auto bfw_ue_grp_idx = bfw_params->bfw_dyn_info.nUeGrps;
+    const auto cell_grp_idx = bfw_params->nue_grps_per_cell[cell_index];
     cuphyBfwUeGrpPrm_t& ue = bfw_params->ue_grp_info[bfw_ue_grp_idx];
+    ue.nBfLayers = 0;
 
     ue.startPrbGrp = (bfw_msg.dl_bfw_cvi_config.rb_start/bfw_msg.dl_bfw_cvi_config.prg_size);
     ue.nPrbGrp = bfw_msg.dl_bfw_cvi_config.num_prgs;
     ue.nRxAnt = cell_params.nRxAntSrs;
+    ue.nRxAntSrs = cell_params.nRxAntSrs;
 
     bfw_params->dl_ul_bwp_max_prg[cell_index] = ROUND_UP(cell_params.nPrbDlBwp,bfw_msg.dl_bfw_cvi_config.prg_size);
     bfw_params->nGnbAnt = cell_params.nRxAntSrs;
@@ -1494,7 +1779,8 @@ static void update_bfw_cell_command_impl(cell_group_command* cell_grp_cmd,
                           slot_command_api::MAX_DL_UL_BF_UE_GROUPS> pending_direct_bfw_records;
 
     uint16_t srsChestBufferIndexL2 = 0;
-    uint32_t aggr_ue_cnt = 0;
+    DenseBfwSnrWriter snrWriter{
+        std::span<float>{bfw_params->ue_snr_db}, bfw_params->prevUeGrpChEstInfoBufIdx};
     for(ueIdx = 0; ueIdx < bfw_msg.dl_bfw_cvi_config.nUes; ueIdx++)
     {
         uint8_t  srsPrgSize     = 0;
@@ -1519,7 +1805,8 @@ static void update_bfw_cell_command_impl(cell_group_command* cell_grp_cmd,
                        static_cast<uint8_t>(bfw_config_start.num_ue_ants));
             return;
         }
-        srsChestBufferIndexL2 = static_cast<uint16_t>((bfw_config_start.handle >> 8) & 0xFFFF);
+        const uint32_t handle = bfw_config_start.handle;
+        srsChestBufferIndexL2 = static_cast<uint16_t>((handle >> 8U) & 0xFFFFU);
         cuphyTensorDescriptor_t srsDescr = NULL;
 
         uint16_t rnti = bfw_config_start.rnti;
@@ -1542,17 +1829,26 @@ static void update_bfw_cell_command_impl(cell_group_command* cell_grp_cmd,
             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "l1_cv_mem_bank_get_buffer_state() returned -1. cellid {} rnti {} srsChestBufferIndex {} in {}_BFW {}",cell_index,rnti, srsChestBufferIndexL2,bfw_label,function_name);
             return;
         }
+        const auto mappedSnr = snrWriter.append(
+            handle, is_ul_bfw ? BfwSnrDirection::uplink : BfwSnrDirection::downlink);
+        if(!mappedSnr)
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "{} BFW target-SNR storage exhausted for cell {}", bfw_label, cell_index);
+            return;
+        }
+        const uint16_t ch_est_info_idx = mappedSnr->index;
 
         NVLOGD_FMT(TAG, "cell_sub_cmd.cell={}, cell_index={}",cell_sub_cmd.cell, cell_index);
         if (!(phyDriver.l1_cv_mem_bank_retrieve_buffer(cell_index, bfw_config_start.rnti, srsChestBufferIndexL2, report_type, &srsPrgSize, &srsStartPrg, &srsStartValidPrg, &srsNValidPrg, &srsDescr, &ptr)))
         {
-            bfw_params->chEstInfo[ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx].startPrbGrp         = srsStartPrg;
-            bfw_params->chEstInfo[ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx].tChEstBuffer.desc   = srsDescr;
-            bfw_params->chEstInfo[ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx].tChEstBuffer.pAddr  = ptr;
-            bfw_params->chEstInfo[ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx].srsPrbGrpSize       = srsPrgSize;
-            bfw_params->chEstInfo[ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx].startValidPrg       = srsStartValidPrg;
-            bfw_params->chEstInfo[ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx].nValidPrg           = srsNValidPrg;
-            NVLOGD_FMT(TAG, "{} BFW-SRS retrieved CV buffer cell {} rnti {} srsStartPrg {} srsPrgSize {} srsStartValidPrg {}, srsNValidPrg {}, srsChestBufferIndexL2 {} chEstInfo_Index {} chEstInfo_ptr {}", bfw_label, cell_sub_cmd.cell, static_cast<uint16_t>(bfw_config_start.rnti), srsStartPrg,srsPrgSize, srsStartValidPrg, srsNValidPrg, srsChestBufferIndexL2, ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx, static_cast<void *>(ptr));
+            bfw_params->chEstInfo[ch_est_info_idx].startPrbGrp         = srsStartPrg;
+            bfw_params->chEstInfo[ch_est_info_idx].tChEstBuffer.desc   = srsDescr;
+            bfw_params->chEstInfo[ch_est_info_idx].tChEstBuffer.pAddr  = ptr;
+            bfw_params->chEstInfo[ch_est_info_idx].srsPrbGrpSize       = srsPrgSize;
+            bfw_params->chEstInfo[ch_est_info_idx].startValidPrg       = srsStartValidPrg;
+            bfw_params->chEstInfo[ch_est_info_idx].nValidPrg           = srsNValidPrg;
+            NVLOGD_FMT(TAG, "{} BFW-SRS retrieved CV buffer cell {} rnti {} srsStartPrg {} srsPrgSize {} srsStartValidPrg {}, srsNValidPrg {}, srsChestBufferIndexL2 {} chEstInfo_Index {} chEstInfo_ptr {} targetSnrDb {}", bfw_label, cell_sub_cmd.cell, static_cast<uint16_t>(bfw_config_start.rnti), srsStartPrg,srsPrgSize, srsStartValidPrg, srsNValidPrg, srsChestBufferIndexL2, ch_est_info_idx, static_cast<void *>(ptr), mappedSnr->value);
         }
         else
         {
@@ -1572,12 +1868,18 @@ static void update_bfw_cell_command_impl(cell_group_command* cell_grp_cmd,
 
         auto pduIdx = bfw_config_start.pduIndex;
 
-        bfwCoeff_mem_info->pdu_idx_rnti_list[bfw_ue_grp_idx][pduIdx].pdu_idx = pduIdx;
-        bfwCoeff_mem_info->pdu_idx_rnti_list[bfw_ue_grp_idx][pduIdx].rnti = rnti;
-
-        NVLOGD_FMT(TAG,"slotIndex={} bfw_ue_grp_idx={} PDSCH Idx={} CVI RNTI={}", bfwCoeff_mem_info->slotIndex, bfw_ue_grp_idx,
-                        static_cast<uint16_t>(bfwCoeff_mem_info->pdu_idx_rnti_list[bfw_ue_grp_idx][pduIdx].pdu_idx),
-                        static_cast<uint16_t>(bfwCoeff_mem_info->pdu_idx_rnti_list[bfw_ue_grp_idx][pduIdx].rnti));
+        if (!record_bfw_pdu_identity(*bfwCoeff_mem_info, cell_grp_idx, pduIdx, rnti))
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "{} BFW pdu identity out of range cell={} cell_grp_idx={} pduIdx={}; still aggregating UE layers",
+                       bfw_label, cell_index, cell_grp_idx, pduIdx);
+        }
+        else
+        {
+            NVLOGD_FMT(TAG,"slotIndex={} bfw_ue_grp_idx={} cell_grp_idx={} PDSCH Idx={} CVI RNTI={}", bfwCoeff_mem_info->slotIndex, bfw_ue_grp_idx, cell_grp_idx,
+                            static_cast<uint16_t>(bfwCoeff_mem_info->pdu_idx_rnti_list[cell_grp_idx][pduIdx].pdu_idx),
+                            static_cast<uint16_t>(bfwCoeff_mem_info->pdu_idx_rnti_list[cell_grp_idx][pduIdx].rnti));
+        }
 
         // Stash this UE group now; the actual recording happens after the coeff
         // buffer is BUSY-marked below (we need its host/device pointers first).
@@ -1601,7 +1903,7 @@ static void update_bfw_cell_command_impl(cell_group_command* cell_grp_cmd,
         const uint8_t* ue_ant_idx = &bfw_config_start.payload[0];
         for (ueAntIdx = 0; ueAntIdx < bfw_config_start.num_ue_ants; ueAntIdx++)
         {
-            bfw_params->pBfLayerPrm[bfw_params->prevUeGrpPerLayerInfoBufIdx + ue.nBfLayers].chEstInfoBufIdx = ueIdx + bfw_params->prevUeGrpChEstInfoBufIdx;
+            bfw_params->pBfLayerPrm[bfw_params->prevUeGrpPerLayerInfoBufIdx + ue.nBfLayers].chEstInfoBufIdx = ch_est_info_idx;
             bfw_params->pBfLayerPrm[bfw_params->prevUeGrpPerLayerInfoBufIdx + ue.nBfLayers].ueLayerIndex = *(ue_ant_idx+ueAntIdx);
             NVLOGD_FMT(TAG, "chEstInfoBufIdx={}, ueLayerIndex={} ue.nBfLayers={} Index={}",bfw_params->pBfLayerPrm[bfw_params->prevUeGrpPerLayerInfoBufIdx + ue.nBfLayers].chEstInfoBufIdx, *(ue_ant_idx+ueAntIdx), ue.nBfLayers,bfw_params->prevUeGrpPerLayerInfoBufIdx);
             if (pending != nullptr) {
@@ -1611,19 +1913,14 @@ static void update_bfw_cell_command_impl(cell_group_command* cell_grp_cmd,
         }
         next += ue_config_bytes;
         remaining_bytes -= ue_config_bytes;
-        aggr_ue_cnt++;
     }
 
-    if(aggr_ue_cnt > 0)
+    if(snrWriter.size() > 0)
     {
-        bfw_params->prevUeGrpChEstInfoBufIdx += aggr_ue_cnt;
-        bfw_params->bfw_cvi_type = BfwType;
-
         ue.coefBufIdx = bfw_ue_grp_idx;
         ue.startPrb         = bfw_msg.dl_bfw_cvi_config.rb_start;
         ue.bfwPrbGrpSize    = bfw_msg.dl_bfw_cvi_config.prg_size;
         ue.nPrbGrp          = bfw_msg.dl_bfw_cvi_config.num_prgs;
-
         NVLOGD_FMT(TAG,"Cell_Idx {} UL:{} DL:{} BFW: startPrb {} bfwPrbGrpSize {} nPrbGrp {} prevUeGrpChEstInfoBufIdx={} ueIdx={} aggr_ue_cnt={} sfn={} slot={}",
             cell_index,
             is_ul_bfw ? 1 : 0,
@@ -1631,35 +1928,52 @@ static void update_bfw_cell_command_impl(cell_group_command* cell_grp_cmd,
             ue.startPrb,ue.bfwPrbGrpSize,ue.nPrbGrp,
             bfw_params->prevUeGrpChEstInfoBufIdx,
             ueIdx,
-            aggr_ue_cnt,
+            snrWriter.size(),
             cell_grp_cmd->slot.slot_3gpp.sfn_,
             cell_grp_cmd->slot.slot_3gpp.slot_);
 
-        bool coeff_output_assigned = false;
-        if ((*bfwCoeff_mem_info->header == BFW_COFF_MEM_FREE) &&
-            (bfwCoeff_mem_info->slotIndex == (cell_grp_cmd->slot.slot_3gpp.slot_ % MAX_BFW_COFF_STORE_INDEX)))
+        const auto grp = cell_grp_idx;
+        auto& dst_h = bfw_params->pBfwCoefH[bfw_ue_grp_idx];
+        auto& dst_d = bfw_params->pBfwCoefD[bfw_ue_grp_idx];
+        bool coeff_output_assigned = try_assign_bfw_coeff_output(
+            *bfwCoeff_mem_info,
+            *bfw_params,
+            cell_index,
+            bfw_ue_grp_idx,
+            cell_grp_cmd->slot.slot_3gpp.sfn_,
+            cell_grp_cmd->slot.slot_3gpp.slot_,
+            cell_params.nRxAntSrs);
+        if (coeff_output_assigned)
         {
-            bfw_params->pBfwCoefH[bfw_ue_grp_idx] = bfwCoeff_mem_info->buff_addr_chunk_h[bfw_params->nue_grps_per_cell[cell_index]];
-            bfw_params->pBfwCoefD[bfw_ue_grp_idx] = bfwCoeff_mem_info->buff_addr_chunk_d[bfw_params->nue_grps_per_cell[cell_index]];
-            NVLOGD_FMT(TAG, "{} bfwCoeff_mem_info={} bfw_params->pBfwCoefH[{}]:{} bfw_params->pBfwCoefD[{}]:{}",function_name, reinterpret_cast<void*>(bfwCoeff_mem_info),
-                                bfw_params->nue_grps_per_cell[cell_index],reinterpret_cast<void*>(bfw_params->pBfwCoefH[bfw_ue_grp_idx]), bfw_params->nue_grps_per_cell[cell_index],reinterpret_cast<void*>(bfw_params->pBfwCoefD[bfw_ue_grp_idx]));
-            bfwCoeff_mem_info->num_buff_chunk_busy = bfw_params->nue_grps_per_cell[cell_index] + 1;
-            *bfwCoeff_mem_info->header = BFW_COFF_MEM_BUSY;
-            bfwCoeff_mem_info->nGnbAnt = cell_params.nRxAntSrs;
-            bfwCoeff_mem_info->sfn = cell_grp_cmd->slot.slot_3gpp.sfn_;
-            bfwCoeff_mem_info->slot = cell_grp_cmd->slot.slot_3gpp.slot_;
-            coeff_output_assigned = true;
+            NVLOGD_FMT(TAG, "{} bfwCoeff_mem_info={} bfw_params->pBfwCoefH[{}]:{} bfw_params->pBfwCoefD[{}]:{}",function_name,
+                                reinterpret_cast<void*>(bfwCoeff_mem_info),
+                                grp, reinterpret_cast<void*>(dst_h),
+                                grp, reinterpret_cast<void*>(dst_d));
         }
         else
         {
             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{} line {}: SFN {}.{} memory not available for storing {} bfwCoeff",
                 function_name, __LINE__, cell_grp_cmd->slot.slot_3gpp.sfn_, cell_grp_cmd->slot.slot_3gpp.slot_, bfw_label);
+            droppedBFWPdu++;
+            return;
         }
 
-        if (direct_cplane && coeff_output_assigned) {
+        if(!snrWriter.commitGroup(ue.nBfUes, ue.pUeSnrDb,
+                                  bfw_params->prevUeGrpChEstInfoBufIdx))
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "BFW group SNR/ChEst binding failed: cell={} sfn={} slot={}",
+                       cell_index, cell_grp_cmd->slot.slot_3gpp.sfn_,
+                       cell_grp_cmd->slot.slot_3gpp.slot_);
+            droppedBFWPdu++;
+            return;
+        }
+        bfw_params->bfw_cvi_type = BfwType;
+
+        if (direct_cplane) {
             try_record_direct_bfw_cvi_records(
                 bfw_msg, slotinfo, *bfwCoeff_mem_info, BfwType, cell_index,
-                bfw_params->pBfwCoefH[bfw_ue_grp_idx], bfw_params->pBfwCoefD[bfw_ue_grp_idx],
+                dst_h, dst_d,
                 static_cast<uint16_t>(ue.beamIdOffset >= 0 ? ue.beamIdOffset : 0),
                 static_cast<uint8_t>(ue.nBfLayers),
                 std::span<const PendingDirectBfwCviRecord>{
@@ -1672,12 +1986,6 @@ static void update_bfw_cell_command_impl(cell_group_command* cell_grp_cmd,
         bfw_params->dataOutD.pBfwCoef = bfw_params->pBfwCoefD;
         bfw_params->bfw_dyn_info.nUeGrps++;
         bfw_params->nue_grps_per_cell[cell_index]++;
-        if(bfw_params->nue_grps_per_cell[cell_index] > CUPHY_BFW_COEF_COMP_N_MAX_USER_GRPS)
-        {
-            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{} line {}: bfw_params->nue_grps_per_cell[{}]:{} > CUPHY_BFW_COEF_COMP_N_MAX_USER_GRPS:{}",
-                function_name, __LINE__, cell_index, bfw_params->nue_grps_per_cell[cell_index], CUPHY_BFW_COEF_COMP_N_MAX_USER_GRPS);
-            return;
-        }
     }
 }
 
@@ -2200,8 +2508,8 @@ void update_ul_bfw_cell_command(cell_group_command* cell_grp_cmd,
         uint16_t PI_b = 0;
         uint16_t PI_bm1 = 0;
         uint16_t Fb = 0;
-        uint16_t nSyms = srs_symb_idx_to_numSymb[msg.num_symbols];
-        uint16_t nRepetitions = srs_rep_factor_idx_to_numRepFactor[msg.num_repetitions];
+        uint16_t nSyms = detail::srs_symb_idx_to_num_symb[msg.num_symbols];
+        uint16_t nRepetitions = detail::srs_rep_factor_idx_to_num_rep_factor[msg.num_repetitions];
         uint16_t frequencyShift = msg.frequency_shift;
         uint16_t bandwidthIdx = msg.bandwidth_index;
         uint16_t configIdx = msg.config_index;

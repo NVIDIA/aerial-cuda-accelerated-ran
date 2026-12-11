@@ -517,7 +517,9 @@ enum oran_cmsg_section_type
     ORAN_CMSG_SECTION_TYPE_3 = 3,
     ORAN_CMSG_SECTION_TYPE_5 = 5,
     ORAN_CMSG_SECTION_TYPE_6 = 6,
-    ORAN_CMSG_SECTION_TYPE_7 = 7
+    ORAN_CMSG_SECTION_TYPE_7 = 7,
+    ORAN_CMSG_SECTION_TYPE_9 = 9,   //!< O-RU -> O-DU: post-equalization SINR (DMRS-BF-EQ)
+    ORAN_CMSG_SECTION_TYPE_10 = 10  //!< O-RU -> O-DU: RRM measurement reports
 };
 
 enum oran_cmsg_section_ext_type
@@ -545,6 +547,22 @@ enum oran_cmsg_section_ext_type
     ORAN_CMSG_SECTION_EXT_TYPE_20 = 20,
     ORAN_CMSG_SECTION_EXT_TYPE_21 = 21,
     ORAN_CMSG_SECTION_EXT_TYPE_22 = 22,
+    ORAN_CMSG_SECTION_EXT_TYPE_23 = 23,
+    ORAN_CMSG_SECTION_EXT_TYPE_24 = 24,
+};
+
+enum oran_cmsg_sect_ext_type_10_beam_group_type
+{
+    ORAN_CMSG_SECT_EXT_TYPE_10_BEAM_GROUP_TYPE_10 = 0b10,
+    ORAN_CMSG_SECT_EXT_TYPE_10_BEAM_GROUP_TYPE_11 = 0b11,
+};
+
+enum oran_cmsg_sect_ext_type_24_entry_type
+{
+    ORAN_CMSG_SECT_EXT_TYPE_24_ENTRY_TYPE_0 = 0,
+    ORAN_CMSG_SECT_EXT_TYPE_24_ENTRY_TYPE_1 = 1,
+    ORAN_CMSG_SECT_EXT_TYPE_24_ENTRY_TYPE_2 = 2,
+    ORAN_CMSG_SECT_EXT_TYPE_24_ENTRY_TYPE_3 = 3,
 };
 
 
@@ -1187,6 +1205,96 @@ struct oran_cmsg_sect_ext_type_5
     uint16_t extra_zero_padding;
 } __attribute__((__packed__));
 
+#define ORAN_SECT_EXT_10_ALIGNMENT 4
+
+/*
+ * C-message Section Extension 10 common fields.
+ * A numPortc value of zero encodes 64 ports.
+ */
+struct oran_cmsg_sect_ext_type_10
+{
+    uint8_t extLen;
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 2> beamGroupType;
+        Bitfield<uint8_t, 2, 6> numPortc;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 6> numPortc;
+        Bitfield<uint8_t, 6, 2> beamGroupType;
+    };
+#endif
+    uint8_t body[0];
+} __attribute__((__packed__));
+
+/*
+ * Section Extension 10 beamGroupType 10b member.
+ * The body contains numPortc members; the representative port identifier
+ * is carried by the section description.
+ */
+struct oran_cmsg_sect_ext_type_10_bgt10_member
+{
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 1>  reserved;
+        Bitfield<uint16_t, 1, 15> beamIdOrUeId;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 15> beamIdOrUeId;
+        Bitfield<uint16_t, 15, 1> reserved;
+    };
+#endif
+} __attribute__((__packed__));
+
+/*
+ * Section Extension 10 beamGroupType 11b member.
+ */
+struct oran_cmsg_sect_ext_type_10_bgt11_member
+{
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 1>  reserved;
+        Bitfield<uint16_t, 1, 15> beamIdOrUeId;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 15> beamIdOrUeId;
+        Bitfield<uint16_t, 15, 1> reserved;
+    };
+#endif
+    uint8_t portListIndex;
+} __attribute__((__packed__));
+
+/*
+ * Section Extension 10 beamGroupType 11b body.
+ * firstPortListIndex identifies the port for the identifier in the section
+ * description. The body then contains numPortc - 1 additional members.
+ */
+struct oran_cmsg_sect_ext_type_10_bgt11
+{
+    uint8_t firstPortListIndex;
+    struct oran_cmsg_sect_ext_type_10_bgt11_member members[0];
+} __attribute__((__packed__));
+
+static_assert(sizeof(struct oran_cmsg_sect_ext_type_10) == 2, "SE10 common fields must occupy two octets");
+static_assert(
+    sizeof(struct oran_cmsg_sect_ext_type_10_bgt10_member) == 2,
+    "SE10 beamGroupType 10b member must occupy two octets");
+static_assert(
+    sizeof(struct oran_cmsg_sect_ext_type_10_bgt11_member) == 3,
+    "SE10 beamGroupType 11b member must occupy three octets");
+static_assert(
+    sizeof(struct oran_cmsg_sect_ext_type_10_bgt11) == 1,
+    "SE10 beamGroupType 11b body prefix must occupy one octet");
+
 #define ORAN_SECT_EXT_11_ALIGNMENT 4
 static constexpr int ORAN_SECT_EXT_11_L_TRX = 64;
 
@@ -1345,6 +1453,403 @@ struct oran_cmsg_sect_ext_type_11_disableBFWs_1
     sizeof(struct oran_cmsg_sect_ext_type_11_disableBFWs_0_bfwCompParam))
 
 #define ORAN_CMSG_SECT_EXT11_DISABLEBFW1_HDR ORAN_CMSG_SECT_EXT11_HDR
+
+#define ORAN_SECT_EXT_24_ALIGNMENT 4
+
+/*
+ * C-message Section Extension 24 header fields.
+ */
+struct oran_cmsg_sect_ext_type_24
+{
+    uint8_t extLen;
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 1> aIpnPerSym;
+        Bitfield<uint8_t, 1, 1> antDmrsSnr;
+        Bitfield<uint8_t, 2, 1> reserved;
+        Bitfield<uint8_t, 3, 5> userGroupSize;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 5> userGroupSize;
+        Bitfield<uint8_t, 5, 1> reserved;
+        Bitfield<uint8_t, 6, 1> antDmrsSnr;
+        Bitfield<uint8_t, 7, 1> aIpnPerSym;
+    };
+#endif
+    uint8_t userGroupId;
+    uint8_t body[0];
+} __attribute__((__packed__));
+
+/*
+ * Section Extension 24 entryType 0 or 1.
+ */
+struct oran_cmsg_sect_ext_type_24_entry_type_0_1
+{
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 3> entryType;
+        Bitfield<uint8_t, 3, 5> dmrsPortNumber;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 5> dmrsPortNumber;
+        Bitfield<uint8_t, 5, 3> entryType;
+    };
+#endif
+} __attribute__((__packed__));
+
+/*
+ * Section Extension 24 entryType 2: transform precoding disabled.
+ */
+struct oran_cmsg_sect_ext_type_24_entry_type_2
+{
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 3> entryType;
+        Bitfield<uint8_t, 3, 5> dmrsPortNumber;
+    };
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 1>  ueIdReset;
+        Bitfield<uint16_t, 1, 1>  posMeas;
+        Bitfield<uint16_t, 2, 14> dmrsSymbolMask;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 5> dmrsPortNumber;
+        Bitfield<uint8_t, 5, 3> entryType;
+    };
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 14> dmrsSymbolMask;
+        Bitfield<uint16_t, 14, 1> posMeas;
+        Bitfield<uint16_t, 15, 1> ueIdReset;
+    };
+#endif
+    uint16_t scrambling;
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 1> nscid;
+        Bitfield<uint16_t, 1, 1> dType;
+        Bitfield<uint16_t, 2, 2> cdmWithoutData;
+        Bitfield<uint16_t, 4, 2> lambda;
+        Bitfield<uint16_t, 6, 9> firstPrb;
+        Bitfield<uint16_t, 15, 1> lastPrbHigh;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 1>  lastPrbHigh;
+        Bitfield<uint16_t, 1, 9>  firstPrb;
+        Bitfield<uint16_t, 10, 2> lambda;
+        Bitfield<uint16_t, 12, 2> cdmWithoutData;
+        Bitfield<uint16_t, 14, 1> dType;
+        Bitfield<uint16_t, 15, 1> nscid;
+    };
+#endif
+    uint8_t lastPrbLow;
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 4> reservedNumUeSym;
+        Bitfield<uint8_t, 4, 4> numUeSym;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 4> numUeSym;
+        Bitfield<uint8_t, 4, 4> reservedNumUeSym;
+    };
+#endif
+    uint8_t reservedTail;
+} __attribute__((__packed__));
+
+/*
+ * Section Extension 24 entryType 3: transform precoding enabled.
+ */
+struct oran_cmsg_sect_ext_type_24_entry_type_3
+{
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 3> entryType;
+        Bitfield<uint8_t, 3, 5> dmrsPortNumber;
+    };
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 1>  ueIdReset;
+        Bitfield<uint16_t, 1, 1>  posMeas;
+        Bitfield<uint16_t, 2, 14> dmrsSymbolMask;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 5> dmrsPortNumber;
+        Bitfield<uint8_t, 5, 3> entryType;
+    };
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 14> dmrsSymbolMask;
+        Bitfield<uint16_t, 14, 1> posMeas;
+        Bitfield<uint16_t, 15, 1> ueIdReset;
+    };
+#endif
+    uint16_t scrambling;
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 1> nscid;
+        Bitfield<uint16_t, 1, 1> reservedConfig;
+        Bitfield<uint16_t, 2, 2> lowPaprType;
+        Bitfield<uint16_t, 4, 2> hoppingMode;
+        Bitfield<uint16_t, 6, 9> firstPrb;
+        Bitfield<uint16_t, 15, 1> lastPrbHigh;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 1>  lastPrbHigh;
+        Bitfield<uint16_t, 1, 9>  firstPrb;
+        Bitfield<uint16_t, 10, 2> hoppingMode;
+        Bitfield<uint16_t, 12, 2> lowPaprType;
+        Bitfield<uint16_t, 14, 1> reservedConfig;
+        Bitfield<uint16_t, 15, 1> nscid;
+    };
+#endif
+    uint8_t lastPrbLow;
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 4> reservedNumUeSym;
+        Bitfield<uint8_t, 4, 4> numUeSym;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 4> numUeSym;
+        Bitfield<uint8_t, 4, 4> reservedNumUeSym;
+    };
+#endif
+    uint8_t reservedTail;
+} __attribute__((__packed__));
+
+static_assert(sizeof(struct oran_cmsg_sect_ext_type_24) == 3, "SE24 header fields must occupy three octets");
+static_assert(
+    sizeof(struct oran_cmsg_sect_ext_type_24_entry_type_0_1) == 1,
+    "SE24 entryType 0/1 entry must occupy one octet");
+static_assert(
+    sizeof(struct oran_cmsg_sect_ext_type_24_entry_type_2) == 10,
+    "SE24 entryType 2 entry must occupy ten octets");
+static_assert(
+    sizeof(struct oran_cmsg_sect_ext_type_24_entry_type_3) == 10,
+    "SE24 entryType 3 entry must occupy ten octets");
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+//// UL C-plane from the O-RU: Section Type 9 (post-equalization SINR) and Section Type 10 (RRM measurements)
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+/*
+ * Section Type 10 measurement report types (measTypeId, O-RAN CUS 7.4.12): values 1 to 5 only.
+ */
+enum oran_cmsg_meas_type_id
+{
+    ORAN_CMSG_MEAS_TYPE_UE_TAE         = 1, //!< UE timing advance error, one value per UE
+    ORAN_CMSG_MEAS_TYPE_UE_LAYER_POWER = 2, //!< UE signal power, one value per layer
+    ORAN_CMSG_MEAS_TYPE_UE_FREQ_OFFSET = 3, //!< UE frequency offset, one value per UE
+    ORAN_CMSG_MEAS_TYPE_IPN_ALLOC      = 4, //!< Interference plus noise, one value per allocated PRB
+    ORAN_CMSG_MEAS_TYPE_IPN_UNALLOC    = 5, //!< Interference plus noise, one value per unallocated PRB
+};
+
+#define ORAN_CMSG_MEAS_VALUE_INVALID INT16_MIN     //!< 0x8000: "invalid measurement result" in the ST10 measurement values
+#define ORAN_CMSG_MEAS_DATA_SIZE_UNIT 4            //!< measDataSize counts 4-byte words, report header included
+#define ORAN_CMSG_MEAS_DATA_SIZE_MAX 0x3FFF        //!< Largest measDataSize; 0 and 0x4000-0xFFFF are reserved
+#define ORAN_CMSG_SECT9_SINR_UNCOMPRESSED_SIZE 2   //!< One uncompressed (16-bit) sinrValue, in bytes
+
+/*
+ * C-message Section Type 9 common header fields.
+ * radioAppHdr.startSymbolId carries the ST9 symbolId. Section Type 9 has no 4-byte alignment:
+ * sections and PRBs follow each other with no padding between them.
+ */
+struct oran_cmsg_sect9_common_hdr
+{
+    struct oran_cmsg_radio_app_hdr radioAppHdr;
+/*
+    BIG ENDIAN FORMAT (8 bits):
+    --------------------------------------------
+    | numSinrPerPrb | oruControlSinrSlotMaskId |
+    --------------------------------------------
+    |       3       |            5             |
+    --------------------------------------------
+*/
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 3> numSinrPerPrb;
+        Bitfield<uint8_t, 3, 5> oruControlSinrSlotMaskId;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 5> oruControlSinrSlotMaskId;
+        Bitfield<uint8_t, 5, 3> numSinrPerPrb;
+    };
+#endif
+    uint8_t reserved;
+} __attribute__((__packed__));
+
+/*
+ * C-message Section Type 9 section fields: the U-plane data section header (sectionId, rb, symInc,
+ * startPrbu, numPrbu), which Section Type 9 shares (O-RAN CUS 7.4.11). The SINR data follows: for
+ * each PRB, sinrCompParam (block floating point only) and then the PRB's sinrValues. numPrbu = 0
+ * means all PRBs of the carrier; the receiver then ignores startPrbu.
+ */
+using oran_cmsg_sect9 = oran_u_section_uncompressed;
+
+/*
+ * C-message Section Type 10 common header fields. radioAppHdr.filterIndex is reserved in
+ * Section Type 10.
+ */
+struct oran_cmsg_sect10_common_hdr
+{
+    struct oran_cmsg_radio_app_hdr radioAppHdr;
+    uint16_t                       reserved;
+} __attribute__((__packed__));
+
+/*
+ * C-message Section Type 10 section fields. Section extensions (ef = 1) and then one or more
+ * measurement reports follow.
+ */
+struct oran_cmsg_sect10
+{
+/*
+    BIG ENDIAN FORMAT (32 bits):
+    ----------------------------------------------------
+    | Section ID | RB | reserved | startPrbc | numPrbc |
+    ----------------------------------------------------
+    |     12     | 1  |    1     |    10     |    8    |
+    ----------------------------------------------------
+*/
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint32_t, 0, 12>  sectionId;
+        Bitfield<uint32_t, 12, 1>  rb;
+        Bitfield<uint32_t, 13, 1>  reserved;
+        Bitfield<uint32_t, 14, 10> startPrbc;
+        Bitfield<uint32_t, 24, 8>  numPrbc;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint32_t, 0, 8>   numPrbc;
+        Bitfield<uint32_t, 8, 10>  startPrbc;
+        Bitfield<uint32_t, 18, 1>  reserved;
+        Bitfield<uint32_t, 19, 1>  rb;
+        Bitfield<uint32_t, 20, 12> sectionId;
+    };
+#endif
+/*
+    BIG ENDIAN FORMAT (16 bits):
+    ----------------------
+    | reMask | numSymbol |
+    ----------------------
+    |   12   |     4     |
+    ----------------------
+*/
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 12> reMask;
+        Bitfield<uint16_t, 12, 4> numSymbol;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 4>  numSymbol;
+        Bitfield<uint16_t, 4, 12> reMask;
+    };
+#endif
+/*
+    BIG ENDIAN FORMAT (16 bits):
+    -------------
+    | ef | ueId |
+    -------------
+    | 1  |  15  |
+    -------------
+*/
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 1>  ef;
+        Bitfield<uint16_t, 1, 15> ueId;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint16_t, 0, 15> ueId;
+        Bitfield<uint16_t, 15, 1> ef;
+    };
+#endif
+} __attribute__((__packed__));
+
+/*
+ * Section Type 10 measurement report header. measDataSize is the report length in 4-byte words,
+ * header included, in network byte order. The report data follows the header.
+ */
+struct oran_cmsg_sect10_meas_hdr
+{
+/*
+    BIG ENDIAN FORMAT (8 bits):
+    -------------------
+    | mf | measTypeId |
+    -------------------
+    | 1  |     7      |
+    -------------------
+*/
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 1> mf;
+        Bitfield<uint8_t, 1, 7> measTypeId;
+    };
+#else
+    union __attribute__((__packed__))
+    {
+        Bitfield<uint8_t, 0, 7> measTypeId;
+        Bitfield<uint8_t, 7, 1> mf;
+    };
+#endif
+    uint8_t reserved;
+    uint8_t measDataSize[2];
+} __attribute__((__packed__));
+
+static_assert(sizeof(struct oran_cmsg_sect9_common_hdr) == 8, "ST9 common header must occupy eight octets");
+static_assert(sizeof(oran_cmsg_sect9) == 4, "ST9 section fields must occupy four octets");
+static_assert(sizeof(struct oran_cmsg_sect10_common_hdr) == 8, "ST10 common header must occupy eight octets");
+static_assert(sizeof(struct oran_cmsg_sect10) == 8, "ST10 section fields must occupy eight octets");
+static_assert(sizeof(struct oran_cmsg_sect10_meas_hdr) == 4, "ST10 measurement report header must occupy four octets");
+// ST9 has no 4-byte alignment, so every one of these is read at any byte offset.
+static_assert(alignof(struct oran_cmsg_sect9_common_hdr) == 1, "ST9 common header must be byte-aligned");
+static_assert(alignof(oran_cmsg_sect9) == 1, "ST9 section fields must be byte-aligned");
+static_assert(alignof(struct oran_cmsg_sect10_common_hdr) == 1, "ST10 common header must be byte-aligned");
+static_assert(alignof(struct oran_cmsg_sect10) == 1, "ST10 section fields must be byte-aligned");
+static_assert(alignof(struct oran_cmsg_sect10_meas_hdr) == 1, "ST10 report header must be byte-aligned");
+
+#define ORAN_CMSG_SECT9_FIELDS_OFFSET ( \
+    ORAN_CMSG_HDR_OFFSET +              \
+    sizeof(struct oran_cmsg_sect9_common_hdr))
+
+#define ORAN_CMSG_SECT10_FIELDS_OFFSET ( \
+    ORAN_CMSG_HDR_OFFSET +               \
+    sizeof(struct oran_cmsg_sect10_common_hdr))
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 //// Utils functions
@@ -1712,6 +2217,292 @@ F_TYPE uint32_t oran_cmsg_get_section_id(uint8_t* mbuf_payload, uint8_t sect_typ
     default:
         return 0;
     }
+}
+
+// Section Type 9 / 10 (O-RU -> O-DU).
+// The read helpers do not check lengths: the caller bounds every read against the received eCPRI
+// payload. Build messages with the pack helpers below rather than by assigning the Bitfield members:
+// a Bitfield assignment writes an inactive union member, and under strict aliasing an optimizing
+// compiler can drop such a write when one function fills more than one of these structs.
+
+/**
+ * Read a 16-bit field in network byte order.
+ * @param[in] buf First byte of the field.
+ * @return The field value in host byte order.
+ */
+[[nodiscard]] F_TYPE constexpr uint16_t oran_get_be16(const uint8_t* buf)
+{
+    return static_cast<uint16_t>((static_cast<uint32_t>(buf[0]) << 8) | static_cast<uint32_t>(buf[1]));
+}
+
+/**
+ * Write a 16-bit field in network byte order.
+ * @param[out] buf   First byte of the field (2 bytes).
+ * @param[in]  value Value in host byte order.
+ */
+F_TYPE constexpr void oran_put_be16(uint8_t* buf, uint16_t value)
+{
+    buf[0] = static_cast<uint8_t>(value >> 8);
+    buf[1] = static_cast<uint8_t>(value & 0xFFU);
+}
+
+/**
+ * Write a 32-bit field in network byte order.
+ * @param[out] buf   First byte of the field (4 bytes).
+ * @param[in]  value Value in host byte order.
+ */
+F_TYPE constexpr void oran_put_be32(uint8_t* buf, uint32_t value)
+{
+    buf[0] = static_cast<uint8_t>(value >> 24);
+    buf[1] = static_cast<uint8_t>((value >> 16) & 0xFFU);
+    buf[2] = static_cast<uint8_t>((value >> 8) & 0xFFU);
+    buf[3] = static_cast<uint8_t>(value & 0xFFU);
+}
+
+/**
+ * Read a 16-bit two's complement value: ueTae, ueLayerPower, ueFreqOffset, ipnPower or an
+ * uncompressed sinrValue.
+ * @param[in] buf First byte of the value, in network byte order.
+ * @return The signed value.
+ */
+[[nodiscard]] F_TYPE constexpr int16_t oran_cmsg_get_meas_value(const uint8_t* buf)
+{
+    const int32_t raw = oran_get_be16(buf);
+    return static_cast<int16_t>(raw > INT16_MAX ? raw - (UINT16_MAX + 1) : raw);
+}
+
+/**
+ * Check a value of the ST10 reports (ueTae, ueLayerPower, ueFreqOffset, ipnPower) against 0x8000,
+ * the "invalid measurement result" value. A report's reserved value ranges are not checked here.
+ * Not for sinrValue, where 0x8000 is an ordinary sample value.
+ * @param[in] value Value from oran_cmsg_get_meas_value().
+ * @return False for 0x8000, true for any other value.
+ */
+[[nodiscard]] F_TYPE constexpr bool oran_cmsg_meas_value_is_valid(int16_t value)
+{
+    return value != ORAN_CMSG_MEAS_VALUE_INVALID;
+}
+
+/**
+ * Number of sinrValues per PRB for an ST9 numSinrPerPrb code (O-RAN CUS Table 7.5.2.19-1).
+ * @param[in] num_sinr_per_prb numSinrPerPrb code from the ST9 common header (3 bits).
+ * @return 1, 2, 3, 4, 6 or 12 for codes 0 to 5. 0 for code 6 (one value per section, DFT-s-OFDM),
+ *         which is not supported, and for code 7 (reserved). Neither has a per-PRB layout.
+ */
+[[nodiscard]] F_TYPE constexpr uint8_t oran_cmsg_sect9_sinr_values_per_prb(uint8_t num_sinr_per_prb)
+{
+    switch(num_sinr_per_prb)
+    {
+    case 0: return 1;
+    case 1: return 2;
+    case 2: return 3;
+    case 3: return 4;
+    case 4: return 6;
+    case 5: return 12;
+    default: return 0;
+    }
+}
+
+/**
+ * PRB count of an ST9 section.
+ * @param[in] num_prbu        numPrbu of the section. 0 means all PRBs of the carrier.
+ * @param[in] carrier_num_prb PRB count of the carrier.
+ * @return carrier_num_prb when num_prbu is 0, else num_prbu.
+ */
+[[nodiscard]] F_TYPE constexpr uint16_t oran_cmsg_sect9_num_prb(uint8_t num_prbu, uint16_t carrier_num_prb)
+{
+    return (num_prbu == ORAN_CMESG_ALL_PRBC) ? carrier_num_prb : uint16_t{num_prbu};
+}
+
+/**
+ * Size in bytes of an ST9 section with uncompressed 16-bit sinrValues and no sinr-block-size: the
+ * section fields plus num_prb x sinr_values_per_prb values.
+ * @param[in] num_prb             PRB count of the section, from oran_cmsg_sect9_num_prb().
+ * @param[in] sinr_values_per_prb sinrValues per PRB, from oran_cmsg_sect9_sinr_values_per_prb().
+ * @return The section size in bytes. 0 when sinr_values_per_prb is 0 (numSinrPerPrb code 6 or 7),
+ *         which has no per-PRB layout: the caller must stop parsing.
+ */
+[[nodiscard]] F_TYPE constexpr uint32_t oran_cmsg_sect9_section_size_uncompressed(uint16_t num_prb, uint8_t sinr_values_per_prb)
+{
+    if(sinr_values_per_prb == 0)
+    {
+        return 0;
+    }
+    return static_cast<uint32_t>(sizeof(oran_cmsg_sect9)) +
+           uint32_t{num_prb} * uint32_t{sinr_values_per_prb} * ORAN_CMSG_SECT9_SINR_UNCOMPRESSED_SIZE;
+}
+
+/**
+ * measTypeId of an ST10 measurement report.
+ * @param[in] report First byte of the report header. The caller bounds the 4-byte header.
+ * @return measTypeId (7 bits).
+ */
+[[nodiscard]] F_TYPE uint8_t oran_cmsg_sect10_meas_type(const uint8_t* report)
+{
+    return reinterpret_cast<const struct oran_cmsg_sect10_meas_hdr*>(report)->measTypeId.get();
+}
+
+/**
+ * mf flag of an ST10 measurement report.
+ * @param[in] report First byte of the report header. The caller bounds the 4-byte header.
+ * @return True when another measurement report follows this one.
+ */
+[[nodiscard]] F_TYPE bool oran_cmsg_sect10_meas_more(const uint8_t* report)
+{
+    return reinterpret_cast<const struct oran_cmsg_sect10_meas_hdr*>(report)->mf.get() != 0;
+}
+
+/**
+ * Length in bytes of an ST10 measurement report, header and padding included.
+ * @param[in] report First byte of the report header. The caller bounds the 4-byte header.
+ * @return measDataSize x 4. 0 when measDataSize is reserved (0, or above 0x3FFF): the report is
+ *         malformed, and the caller must stop walking the reports, because a zero step never
+ *         advances.
+ */
+[[nodiscard]] F_TYPE uint32_t oran_cmsg_sect10_meas_size_bytes(const uint8_t* report)
+{
+    const uint32_t words = oran_get_be16(reinterpret_cast<const struct oran_cmsg_sect10_meas_hdr*>(report)->measDataSize);
+    return ((words == 0) || (words > ORAN_CMSG_MEAS_DATA_SIZE_MAX)) ? 0 : words * ORAN_CMSG_MEAS_DATA_SIZE_UNIT;
+}
+
+/**
+ * First data byte of an ST10 measurement report.
+ * @param[in] report First byte of the report header.
+ * @return report plus the 4-byte header. The caller bounds the data with
+ *         oran_cmsg_sect10_meas_size_bytes().
+ */
+[[nodiscard]] F_TYPE const uint8_t* oran_cmsg_sect10_meas_data(const uint8_t* report)
+{
+    return report + sizeof(struct oran_cmsg_sect10_meas_hdr);
+}
+
+/**
+ * Radio application header fields that a Section Type 9 or 10 sender sets. dataDirection (0, uplink)
+ * and payloadVersion (1) are fixed by the spec.
+ */
+struct oran_cmsg_ul_radio_hdr_fields final
+{
+    uint8_t filterIndex{};       //!< ST9: the value from the C-plane request; reserved (0) in ST10
+    uint8_t frameId{};           //!< frameId (8 bits)
+    uint8_t subframeId{};        //!< subframeId (4 bits)
+    uint8_t slotId{};            //!< slotId (6 bits)
+    uint8_t startSymbolId{};     //!< ST9: symbolId (6 bits)
+    uint8_t numberOfSections{};  //!< numberOfSections (8 bits)
+};
+
+/** Section Type 9 section fields that a sender sets. */
+struct oran_cmsg_sect9_fields final
+{
+    uint16_t sectionId{};        //!< sectionId (12 bits)
+    uint8_t  rb{};               //!< rb (1 bit)
+    uint8_t  symInc{};           //!< symInc (1 bit)
+    uint16_t startPrbu{};        //!< startPrbu (10 bits)
+    uint8_t  numPrbu{};          //!< 0 means all PRBs of the carrier, with startPrbu = 0
+};
+
+/** Section Type 10 section fields that a sender sets. */
+struct oran_cmsg_sect10_fields final
+{
+    uint16_t sectionId{};        //!< sectionId (12 bits)
+    uint8_t  rb{};               //!< rb (1 bit)
+    uint16_t startPrbc{};        //!< startPrbc (10 bits)
+    uint8_t  numPrbc{};          //!< numPrbc (8 bits)
+    uint16_t reMask{};           //!< reMask (12 bits)
+    uint8_t  numSymbol{};        //!< numSymbol (4 bits)
+    uint8_t  ef{};               //!< ef (1 bit): section extensions follow
+    uint16_t ueId{};             //!< ueId (15 bits)
+};
+
+/**
+ * Write the 6-octet radio application header of an uplink C-plane message from the O-RU.
+ * @pre Each field value fits its wire field. A wider value is masked to the field width.
+ * @param[in]  f            Header fields.
+ * @param[in]  section_type sectionType (9 or 10).
+ * @param[out] buf          First byte of the header (6 bytes).
+ */
+F_TYPE void oran_cmsg_ul_radio_hdr_pack(const oran_cmsg_ul_radio_hdr_fields& f, uint8_t section_type, uint8_t* buf)
+{
+    buf[0] = static_cast<uint8_t>((1U << 4) | (f.filterIndex & 0xFU));  // dataDirection 0 | payloadVersion 1 (3 bits) | filterIndex (4 bits)
+    buf[1] = f.frameId;
+    oran_put_be16(buf + 2, static_cast<uint16_t>(((f.subframeId & 0xFU) << 12) | ((f.slotId & 0x3FU) << 6) |
+                                                  (f.startSymbolId & 0x3FU)));  // subframeId (4) | slotId (6) | startSymbolId (6)
+    buf[4] = f.numberOfSections;
+    buf[5] = section_type;
+}
+
+/**
+ * Write the 8-octet Section Type 9 common header.
+ * @pre Each field value fits its wire field. A wider value is masked to the field width.
+ * @param[in]  f                             Radio application header fields.
+ * @param[in]  num_sinr_per_prb              numSinrPerPrb code (CUS Table 7.5.2.19-1, 3 bits).
+ * @param[in]  oru_control_sinr_slot_mask_id oruControlSinrSlotMaskId (5 bits).
+ * @param[out] buf                           First byte of the header (8 bytes).
+ */
+F_TYPE void oran_cmsg_sect9_common_hdr_pack(const oran_cmsg_ul_radio_hdr_fields& f, uint8_t num_sinr_per_prb,
+                                            uint8_t oru_control_sinr_slot_mask_id, uint8_t* buf)
+{
+    oran_cmsg_ul_radio_hdr_pack(f, static_cast<uint8_t>(ORAN_CMSG_SECTION_TYPE_9), buf);
+    buf[6] = static_cast<uint8_t>(((num_sinr_per_prb & 0x7U) << 5) | (oru_control_sinr_slot_mask_id & 0x1FU));
+    buf[7] = 0;  // reserved
+}
+
+/**
+ * Write the 8-octet Section Type 10 common header.
+ * @pre Each field value fits its wire field. A wider value is masked to the field width.
+ * @param[in]  f   Radio application header fields.
+ * @param[out] buf First byte of the header (8 bytes).
+ */
+F_TYPE void oran_cmsg_sect10_common_hdr_pack(const oran_cmsg_ul_radio_hdr_fields& f, uint8_t* buf)
+{
+    oran_cmsg_ul_radio_hdr_pack(f, static_cast<uint8_t>(ORAN_CMSG_SECTION_TYPE_10), buf);
+    buf[0] = static_cast<uint8_t>(buf[0] & 0xF0U);  // filterIndex is reserved (0) in Section Type 10
+    buf[6] = 0;  // reserved (16 bits)
+    buf[7] = 0;
+}
+
+/**
+ * Write the 4-octet Section Type 9 section fields.
+ * @pre Each field value fits its wire field. A wider value is masked to the field width.
+ * @param[in]  f   Section fields.
+ * @param[out] buf First byte of the section fields (4 bytes).
+ */
+F_TYPE void oran_cmsg_sect9_pack(const oran_cmsg_sect9_fields& f, uint8_t* buf)
+{
+    // sectionId (12) | rb (1) | symInc (1) | startPrbu (10) | numPrbu (8)
+    oran_put_be32(buf, ((uint32_t{f.sectionId} & 0xFFFU) << 20) | ((uint32_t{f.rb} & 1U) << 19) |
+                       ((uint32_t{f.symInc} & 1U) << 18) | ((uint32_t{f.startPrbu} & 0x3FFU) << 8) |
+                       uint32_t{f.numPrbu});
+}
+
+/**
+ * Write the 8-octet Section Type 10 section fields.
+ * @pre Each field value fits its wire field. A wider value is masked to the field width.
+ * @param[in]  f   Section fields.
+ * @param[out] buf First byte of the section fields (8 bytes).
+ */
+F_TYPE void oran_cmsg_sect10_pack(const oran_cmsg_sect10_fields& f, uint8_t* buf)
+{
+    // sectionId (12) | rb (1) | reserved (1) | startPrbc (10) | numPrbc (8)
+    oran_put_be32(buf, ((uint32_t{f.sectionId} & 0xFFFU) << 20) | ((uint32_t{f.rb} & 1U) << 19) |
+                       ((uint32_t{f.startPrbc} & 0x3FFU) << 8) | uint32_t{f.numPrbc});
+    oran_put_be16(buf + 4, static_cast<uint16_t>(((f.reMask & 0xFFFU) << 4) | (f.numSymbol & 0xFU)));  // reMask (12) | numSymbol (4)
+    oran_put_be16(buf + 6, static_cast<uint16_t>(((f.ef & 1U) << 15) | (f.ueId & 0x7FFFU)));         // ef (1) | ueId (15)
+}
+
+/**
+ * Write a 4-octet ST10 measurement report header.
+ * @pre meas_type_id fits 7 bits. A wider value is masked to 7 bits.
+ * @param[in]  meas_type_id measTypeId, one of oran_cmsg_meas_type_id.
+ * @param[in]  more         mf flag: true when another report follows this one.
+ * @param[in]  size_words   measDataSize: the report length in 4-byte words, header and padding
+ *                          included (1 to 0x3FFF).
+ * @param[out] buf          First byte of the report header (4 bytes).
+ */
+F_TYPE void oran_cmsg_sect10_meas_hdr_pack(uint8_t meas_type_id, bool more, uint16_t size_words, uint8_t* buf)
+{
+    buf[0] = static_cast<uint8_t>((more ? 0x80U : 0U) | (meas_type_id & 0x7FU));  // mf (1) | measTypeId (7)
+    buf[1] = 0;                                                                     // reserved
+    oran_put_be16(buf + 2, size_words);
 }
 
 F_TYPE uint8_t oran_msg_get_message_type(uint8_t* mbuf_payload)

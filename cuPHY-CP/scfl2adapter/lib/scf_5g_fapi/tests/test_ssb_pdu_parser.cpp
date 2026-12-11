@@ -18,6 +18,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
+#include <memory>
+#include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -27,6 +32,7 @@
 #include "scf_5g_fapi_ssb_pdu_parser.hpp"
 #include "nv_phy_config_option.hpp"
 #include "nv_phy_limit_errors.hpp"
+#include "slot_command/slot_command_test_layout.hpp"
 
 namespace
 {
@@ -42,7 +48,7 @@ struct MockCellView final
 
 struct MockDlModuleView final
 {
-    mutable slot_command_api::slot_command slot_cmd_{};
+    mutable slot_command_api::slot_command slot_cmd_{slot_command_api::make_test_slot_command_layout()};
     mutable slot_command_api::cell_sub_command cell_sub_cmd_{};
     mutable scf_5g_fapi::pm_weight_map_t pm_map_{};
     mutable nv::phy_config_option config_opt_{};
@@ -575,3 +581,128 @@ TEST(DLSlotProcessor, Process_NullGroupCommand_PropagatesParserFailure)
     ASSERT_TRUE(result.has_value());
 #endif
 }
+
+#if defined(ENABLE_L2_SLT_RSP)
+// ---------------------------------------------------------------------------
+// L1-limit admission through DLSlotProcessor
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+constexpr uint8_t SSB_CAPACITY = CUPHY_SSB_MAX_SSBS_PER_CELL_PER_SLOT;
+static_assert(SSB_CAPACITY + 1U <= 4U, "one PDU past the capacity needs a valid block index (Lmax 4)");
+
+/// A DL_TTI message carrying @p n_pdus SSB PDUs, with block indices 0, 1, ...
+struct FapiDlSsbBurst final
+{
+    std::vector<uint8_t> buf;
+    nv::phy_mac_msg_desc desc{};
+
+    FapiDlSsbBurst(const int32_t cell_id, const uint8_t n_pdus)
+    {
+        constexpr auto hdr_sz = sizeof(scf_fapi_header_t);
+        constexpr auto req_sz = sizeof(scf_fapi_dl_tti_req_t);
+        constexpr auto gen_sz = sizeof(scf_fapi_generic_pdu_info_t);
+        constexpr auto pdu_sz = gen_sz + sizeof(scf_fapi_ssb_pdu_t);
+        buf.resize(hdr_sz + req_sz + (n_pdus * pdu_sz), 0u);
+
+        auto* req     = aerial::casts::assume_cast<scf_fapi_dl_tti_req_t>(buf.data() + hdr_sz);
+        req->sfn      = 9u;
+        req->slot     = 7u;
+        req->num_pdus = n_pdus;
+#ifdef SCF_FAPI_10_04
+        req->nPDUsOfEachType[DL_TTI_NPDUS_IDX_SSB] = n_pdus;
+#endif
+        uint8_t* cur = buf.data() + hdr_sz + req_sz;
+        for (uint8_t k = 0u; k < n_pdus; ++k)
+        {
+            auto* gen     = aerial::casts::assume_cast<scf_fapi_generic_pdu_info_t>(cur);
+            gen->pdu_type = static_cast<uint16_t>(DL_TTI_PDU_TYPE_SSB);
+            gen->pdu_size = static_cast<uint16_t>(pdu_sz);
+            const auto body = make_ssb_pdu(k);
+            std::memcpy(cur + gen_sz, &body, sizeof(body));
+            cur += pdu_sz;
+        }
+
+        desc.msg_buf = buf.data();
+        desc.msg_len = static_cast<int32_t>(buf.size());
+        desc.cell_id = cell_id;
+    }
+};
+
+struct SsbAdmissionCase final
+{
+    const char*                               name{};
+    bool                                      enabled{true};
+    std::vector<std::pair<int32_t, uint8_t>>  messages;           //!< (cell, SSB PDUs) of each DL_TTI message.
+    uint8_t                                   blocks{};           //!< SSB blocks expected in the slot command.
+    std::vector<std::pair<int32_t, uint16_t>> drops;              //!< (cell, dropped) of each report.
+    uint8_t                                   own_check_errors{}; //!< Drops counted by the parser's own check.
+};
+
+std::vector<SsbAdmissionCase> ssb_admission_cases()
+{
+    return {
+        {.name     = "OverTheCellCapacityIsReported",
+         .messages = {{0, SSB_CAPACITY + 1U}},
+         .blocks   = SSB_CAPACITY,
+         .drops    = {{0, 1U}}},
+        {.name     = "DuplicatedMessagesShareTheCellCapacity",
+         .messages = {{0, 2U}, {0, 2U}},
+         .blocks   = SSB_CAPACITY,
+         .drops    = {{0, 4U - SSB_CAPACITY}}},
+        {.name     = "EachCellHasItsOwnCapacity",
+         .messages = {{0, SSB_CAPACITY}, {1, SSB_CAPACITY}},
+         .blocks   = 2U * SSB_CAPACITY},
+        {.name             = "DisabledSlotKeepsTheParserCheck",
+         .enabled          = false,
+         .messages         = {{0, SSB_CAPACITY + 1U}},
+         .blocks           = SSB_CAPACITY,
+         .own_check_errors = 1U},
+    };
+}
+
+class SsbL1AdmissionTest : public testing::TestWithParam<SsbAdmissionCase> {};
+
+} // namespace
+
+TEST_P(SsbL1AdmissionTest, AdmitsUpToTheCellCapacityAndReportsTheRest)
+{
+    const auto& c = GetParam();
+    MockDlModuleView view;
+    auto slot = std::make_unique<scf_5g_fapi::SlotL1Admission>();
+    slot->begin_slot(c.enabled);
+
+    std::vector<FapiDlSsbBurst> messages;
+    messages.reserve(c.messages.size());
+    std::vector<nv::phy_mac_msg_desc> descs;
+    for (const auto& [cell, pdus] : c.messages)
+    {
+        const auto& msg = messages.emplace_back(cell, pdus);
+        nv::NvDlTtiPduCounts counts{};
+        counts.by_type[DL_TTI_NPDUS_IDX_SSB] = pdus;
+        slot->add_dl_tti(static_cast<uint16_t>(descs.size()), nv::PhyCellId{cell}, counts);
+        descs.push_back(msg.desc);
+    }
+
+    scf_5g_fapi::DLSlotProcessor<MockDlModuleView> processor{view};
+    const auto result = processor.process<DL_TTI_PDU_TYPE_SSB>(
+        std::span<const nv::phy_mac_msg_desc>{descs}, {}, slot.get());
+
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(view.slot_cmd_.cell_groups.pbch->nSsbBlocks, c.blocks);
+    std::vector<std::pair<int32_t, uint16_t>> drops;
+    slot->for_each_report([&drops](const scf_5g_fapi::L1LimitReport& report) {
+        EXPECT_EQ(report.error_code(), static_cast<uint8_t>(SCF_FAPI_SSB_PBCH_L1_LIMIT_EXCEEDED));
+        drops.emplace_back(report.cell().get(), report.dropped());
+    });
+    EXPECT_EQ(drops, c.drops);
+    EXPECT_EQ(view.limit_errors_.ssb_pbch_errors.errors, c.own_check_errors);
+}
+
+INSTANTIATE_TEST_SUITE_P(Admission, SsbL1AdmissionTest, testing::ValuesIn(ssb_admission_cases()),
+                         [](const testing::TestParamInfo<SsbAdmissionCase>& param_info) {
+                             return std::string{param_info.param.name};
+                         });
+#endif

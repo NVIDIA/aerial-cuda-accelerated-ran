@@ -116,9 +116,6 @@ private:
     uint64_t procModeBmsk = 0;
 
     uint16_t maxAntenna = 0;
-    uint max_l_oran_ant = 0;
-    uint max_ant_u = 0;
-    uint max_nfft = 0;
     int max_zoneSizeExt = 0;
     const cuphyDeviceArchInfo m_cudaDeviceArchInfo;
 
@@ -136,8 +133,6 @@ private:
     cuphy::buffer<PrachInternalDynParamPerOcca, cuphy::device_alloc> d_dynParam;
     cuphy::buffer<PrachInternalDynParamPerOcca, cuphy::pinned_alloc> h_dynParam;
 
-    cuphy::buffer<cuFloatComplex *, cuphy::pinned_alloc> h_fftPointers;
-    std::array<FftInfo, PRACH_NUM_SUPPORTED_FFT_SIZES> h_fftInfo;
 
     cuphyTensorPrm_t numDetectedPrmb;
     cuphyTensorPrm_t prmbIndexEstimates;

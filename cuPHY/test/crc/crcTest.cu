@@ -21,10 +21,12 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include "crc.hpp"
+#include "crc.cuh"
 #include "cuphy.h"
 #include "cuphy.hpp"
 #include "cuphy_internal.h"
@@ -112,7 +114,8 @@ cuphyStatus_t runPuschCrcDecode(uint32_t*    h_cbCRCs,
                                 uint32_t     totalByteSize,
                                 uint32_t     totalNCodeBlocks,
                                 uint32_t     totalTBPaddedByteSize,
-                                int          reverseBytes)
+                                int          reverseBytes,
+                                bool         compareCompatibilityScan = false)
 {
     try
     {
@@ -121,6 +124,7 @@ cuphyStatus_t runPuschCrcDecode(uint32_t*    h_cbCRCs,
         {
             return puschDecoder.status();
         }
+        cuphy::stream crcStream(cudaStreamNonBlocking);
 
         size_t puschDescSize = 0;
         size_t puschDescAlign = 0;
@@ -138,8 +142,14 @@ cuphyStatus_t runPuschCrcDecode(uint32_t*    h_cbCRCs,
         cuphy::unique_device_ptr<uint32_t>    d_decodeTBCRCs    = cuphy::make_unique_device<uint32_t>(nTBs);
         cuphy::unique_device_ptr<uint8_t>     d_decodedTBs      = cuphy::make_unique_device<uint8_t>(totalTBPaddedByteSize);
 
-        CUDA_CHECK(cudaMemcpy(d_inputCodeBlocks.get(), h_codeBlocks, totalByteSize, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_puschTbParams.get(), h_tbPrmsArray, sizeof(PerTbParams) * nTBs, cudaMemcpyHostToDevice));
+        CU_CHECK_EXCEPTION(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(d_inputCodeBlocks.get()),
+                                             h_codeBlocks,
+                                             totalByteSize,
+                                             crcStream.handle()));
+        CU_CHECK_EXCEPTION(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(d_puschTbParams.get()),
+                                             h_tbPrmsArray,
+                                             sizeof(PerTbParams) * nTBs,
+                                             crcStream.handle()));
 
         std::vector<uint16_t> schUserIdxs(nTBs);
         for(uint32_t i = 0; i < nTBs; ++i)
@@ -163,23 +173,81 @@ cuphyStatus_t runPuschCrcDecode(uint32_t*    h_cbCRCs,
                                             1,
                                             &cbCrcLaunchCfg,
                                             &tbCrcLaunchCfg,
-                                            0);
+                                            crcStream.handle());
         if(status != CUPHY_STATUS_SUCCESS)
         {
             return status;
         }
 
-        CUresult status_k1 = launch_kernel(cbCrcLaunchCfg.kernelNodeParamsDriver, 0);
-        CUresult status_k2 = launch_kernel(tbCrcLaunchCfg.kernelNodeParamsDriver, 0);
+        CU_CHECK_EXCEPTION(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(d_decodeCBCRCs.get()), 0x5A,
+                                           sizeof(uint32_t) * totalNCodeBlocks, crcStream.handle()));
+        CU_CHECK_EXCEPTION(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(d_decodeTBCRCs.get()), 0x5A,
+                                           sizeof(uint32_t) * nTBs, crcStream.handle()));
+        CU_CHECK_EXCEPTION(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(d_decodedTBs.get()), 0x5A,
+                                           totalTBPaddedByteSize, crcStream.handle()));
+        CUresult status_k1 = launch_kernel(cbCrcLaunchCfg.kernelNodeParamsDriver, crcStream.handle());
+        CUresult status_k2 = launch_kernel(tbCrcLaunchCfg.kernelNodeParamsDriver, crcStream.handle());
         if((status_k1 != CUDA_SUCCESS) || (status_k2 != CUDA_SUCCESS))
         {
             return CUPHY_STATUS_INTERNAL_ERROR;
         }
-        CUDA_CHECK(cudaStreamSynchronize(0));
+        CU_CHECK_EXCEPTION(cuMemcpyDtoHAsync(h_cbCRCs, reinterpret_cast<CUdeviceptr>(d_decodeCBCRCs.get()),
+                                             sizeof(uint32_t) * totalNCodeBlocks, crcStream.handle()));
+        CU_CHECK_EXCEPTION(cuMemcpyDtoHAsync(h_tbCRCs, reinterpret_cast<CUdeviceptr>(d_decodeTBCRCs.get()),
+                                             sizeof(uint32_t) * nTBs, crcStream.handle()));
+        CU_CHECK_EXCEPTION(cuMemcpyDtoHAsync(h_transportBlocks, reinterpret_cast<CUdeviceptr>(d_decodedTBs.get()),
+                                             totalTBPaddedByteSize, crcStream.handle()));
+        CU_CHECK_EXCEPTION(cuStreamSynchronize(crcStream.handle()));
 
-        CUDA_CHECK(cudaMemcpy(h_cbCRCs, d_decodeCBCRCs.get(), sizeof(uint32_t) * totalNCodeBlocks, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(h_tbCRCs, d_decodeTBCRCs.get(), sizeof(uint32_t) * nTBs, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(h_transportBlocks, d_decodedTBs.get(), totalTBPaddedByteSize, cudaMemcpyDeviceToHost));
+        if(compareCompatibilityScan)
+        {
+            const std::vector<uint32_t> precomputedCbCRCs(h_cbCRCs, h_cbCRCs + totalNCodeBlocks);
+            const std::vector<uint32_t> precomputedTbCRCs(h_tbCRCs, h_tbCRCs + nTBs);
+            const std::vector<uint8_t> precomputedTBs(h_transportBlocks, h_transportBlocks + totalTBPaddedByteSize);
+            uint32_t maxNCBsPerTB = 0;
+            uint32_t maxTBByteSize = 0;
+            for(uint32_t tb = 0; tb < nTBs; ++tb)
+            {
+                maxNCBsPerTB = std::max(maxNCBsPerTB, h_tbPrmsArray[tb].num_CBs);
+                maxTBByteSize = std::max(maxTBByteSize, h_tbPrmsArray[tb].nDataBytes);
+            }
+            CU_CHECK_EXCEPTION(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(d_decodeCBCRCs.get()), 0xA5,
+                                               sizeof(uint32_t) * totalNCodeBlocks, crcStream.handle()));
+            CU_CHECK_EXCEPTION(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(d_decodeTBCRCs.get()), 0xA5,
+                                               sizeof(uint32_t) * nTBs, crcStream.handle()));
+            CU_CHECK_EXCEPTION(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(d_decodedTBs.get()), 0xA5,
+                                               totalTBPaddedByteSize, crcStream.handle()));
+            status = cuphyCRCDecode(d_decodeCBCRCs.get(),
+                                    d_decodeTBCRCs.get(),
+                                    d_decodedTBs.get(),
+                                    reinterpret_cast<uint32_t*>(d_inputCodeBlocks.get()),
+                                    d_puschTbParams.get(),
+                                    nTBs,
+                                    maxNCBsPerTB,
+                                    maxTBByteSize,
+                                    reverseBytes,
+                                    0,
+                                    1,
+                                    0,
+                                    crcStream.handle());
+            if(status != CUPHY_STATUS_SUCCESS)
+            {
+                return status;
+            }
+            CU_CHECK_EXCEPTION(cuMemcpyDtoHAsync(h_cbCRCs, reinterpret_cast<CUdeviceptr>(d_decodeCBCRCs.get()),
+                                                 sizeof(uint32_t) * totalNCodeBlocks, crcStream.handle()));
+            CU_CHECK_EXCEPTION(cuMemcpyDtoHAsync(h_tbCRCs, reinterpret_cast<CUdeviceptr>(d_decodeTBCRCs.get()),
+                                                 sizeof(uint32_t) * nTBs, crcStream.handle()));
+            CU_CHECK_EXCEPTION(cuMemcpyDtoHAsync(h_transportBlocks, reinterpret_cast<CUdeviceptr>(d_decodedTBs.get()),
+                                                 totalTBPaddedByteSize, crcStream.handle()));
+            CU_CHECK_EXCEPTION(cuStreamSynchronize(crcStream.handle()));
+            if(!std::equal(precomputedCbCRCs.begin(), precomputedCbCRCs.end(), h_cbCRCs) ||
+               !std::equal(precomputedTbCRCs.begin(), precomputedTbCRCs.end(), h_tbCRCs) ||
+               !std::equal(precomputedTBs.begin(), precomputedTBs.end(), h_transportBlocks))
+            {
+                return CUPHY_STATUS_INTERNAL_ERROR;
+            }
+        }
 
         return CUPHY_STATUS_SUCCESS;
     }
@@ -189,7 +257,15 @@ cuphyStatus_t runPuschCrcDecode(uint32_t*    h_cbCRCs,
     }
 }
 
-int CRC_GPU_UPLINK_PUSCH_TEST(bool timeIt)
+static inline void fillRandomBytes(uint8_t* dst, size_t numBytes)
+{
+    for(size_t i = 0; i < numBytes; ++i)
+    {
+        dst[i] = static_cast<uint8_t>(rand());
+    }
+}
+
+int CRC_GPU_UPLINK_PUSCH_TEST(bool timeIt, bool compareCompatibilityScan = false)
 {
     (void)timeIt;
     const uint32_t nTBs = MAX_N_TBS_SUPPORTED;
@@ -256,9 +332,8 @@ int CRC_GPU_UPLINK_PUSCH_TEST(bool timeIt)
 
         for(int i = 0; i < nCodeBlocks[t]; i++)
         {
-            memset(goldenTransportBlocks.data() + tbBytes + cbBytes,
-                   rand(),
-                   codeBlockDataByteSizes[t]);
+            fillRandomBytes(goldenTransportBlocks.data() + tbBytes + cbBytes,
+                            codeBlockDataByteSizes[t]);
             cbBytes += codeBlockDataByteSizes[t];
         }
 
@@ -348,7 +423,8 @@ int CRC_GPU_UPLINK_PUSCH_TEST(bool timeIt)
                                              totalByteSize,
                                              totalNCodeBlocks,
                                              totalTBPaddedByteSize,
-                                             0);
+                                             0,
+                                             compareCompatibilityScan);
 
     int passed = 0;
 
@@ -370,9 +446,20 @@ int CRC_GPU_UPLINK_PUSCH_TEST(bool timeIt)
     return passed;
 }
 
-int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no effect!
+// pyAerial CrcEncoder entry point (cuphySetupCrcEncode, inputIsBitRev = 1):
+// inputIsBitRev=true => producesAlignedBitRevBuffer is always false; the TB kernel takes the raw-fallback path.
+//   numCBs > 1                                           -> per-CB CRC24B + per-TB CRC24A
+//   numCBs == 1, payload  > MAX_CB_BYTE_SIZE_FOR_CRC16   -> single CRC24A, no separate TB CRC
+//   numCBs == 1, payload <= MAX_CB_BYTE_SIZE_FOR_CRC16   -> single CRC16,  no separate TB CRC
+//     Only this path reaches G_CRC_16_X16_P_LUT; the Direct path's aligned CB kernel has its own CRC16 branch
+//     (its own useCrc16 branch), so the two entry points exercise different CRC16 code.
+int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, uint32_t numCBs = 2, uint32_t cbByteSize = 1056)
 {
     const uint32_t nTBs = 2;
+    const bool     singleCb  = (numCBs == 1);
+    const uint32_t crcBytes  = (singleCb && (cbByteSize <= MAX_CB_BYTE_SIZE_FOR_CRC16))
+                                   ? SMALL_L_BYTES
+                                   : LARGE_L_BYTES;
     std::vector<uint32_t> nCodeBlocks(nTBs);
     std::vector<uint32_t> crcByteSizes(nTBs);
     std::vector<uint32_t> codeBlockByteSizes(nTBs);
@@ -389,15 +476,16 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
 
     for(int i = 0; i < nTBs; i++)
     {
-        codeBlockByteSizes[i]    = 1056;
-        crcByteSizes[i]          = 3;
-        nCodeBlocks[i]           = 2;
+        codeBlockByteSizes[i]    = cbByteSize;
+        crcByteSizes[i]          = crcBytes;
+        nCodeBlocks[i]           = numCBs;
         fillerByteSizes[i]       = 0;
         tensorStrideByteSizes[i] = 0;
 
         codeBlockDataByteSizes[i] = codeBlockByteSizes[i] - crcByteSizes[i] - fillerByteSizes[i];
         totalNCodeBlocks += nCodeBlocks[i];
-        tbPaddedByteSizes[i] = codeBlockDataByteSizes[i] * nCodeBlocks[i];
+        tbPaddedByteSizes[i] = codeBlockDataByteSizes[i] * nCodeBlocks[i] +
+                               (singleCb ? crcByteSizes[i] : 0);
         tbPaddedByteSizes[i] += (4 - (tbPaddedByteSizes[i] % 4)) % 4;
         totalInTBByteSize += tbPaddedByteSizes[i];
         totalCodeBlockByteSizes[i] = codeBlockByteSizes[i] + tensorStrideByteSizes[i];
@@ -425,9 +513,8 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
         for(int i = 0; i < nCodeBlocks[t]; i++)
         {
             // Set the input
-            memset(goldenTransportBlocks.data() + tbBytes + cbBytes,
-                   rand(),
-                   codeBlockDataByteSizes[t]);
+            fillRandomBytes(goldenTransportBlocks.data() + tbBytes + cbBytes,
+                            codeBlockDataByteSizes[t]);
             memcpy(outputs + tbOutBytes + cbOutBytes,
                    goldenTransportBlocks.data() + tbBytes + cbBytes,
                    codeBlockDataByteSizes[t]);
@@ -439,22 +526,33 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
         tbPrmsArray[t].F                   = 0;
         tbPrmsArray[t].firstCodeBlockIndex = 0;
         // Add tbSize, tbStartOffset and paddingBytes fields
-        tbPrmsArray[t].tbSize        = codeBlockDataByteSizes[t] * nCodeBlocks[t] - 3;
+        tbPrmsArray[t].tbSize        = singleCb
+                                           ? (codeBlockDataByteSizes[t] + crcByteSizes[t])
+                                           : (codeBlockDataByteSizes[t] * nCodeBlocks[t] - 3);
         tbPrmsArray[t].tbStartOffset = (t == 0) ? 0 : (tbPrmsArray[t - 1].tbStartOffset + tbPrmsArray[t - 1].tbSize);
         tbPrmsArray[t].tbStartAddr   = nullptr; // not used in CRC encode
         //tbPrmsArray[t].paddingBytes  = tbPaddedByteSizes[t] - tbPrmsArray[t].tbSize;
         tbPrmsArray[t].cumulativeTbSizePadding =  tbPaddedByteSizes[t] + ((t == 0) ? 0 : tbPrmsArray[t-1].cumulativeTbSizePadding);
         tbPrmsArray[t].testModel               =  0; // Assume no cell is in testing mode
 
-        // The last CB in one TB is 3 bytes shorter than other CBs
-        memset(goldenTransportBlocks.data() + tbBytes +
-                   nCodeBlocks[t] * codeBlockDataByteSizes[t] - 3,
-               0,
-               3);
-        memset(outputs + tbOutBytes + (nCodeBlocks[t] - 1) * totalCodeBlockByteSizes[t] +
-                   codeBlockDataByteSizes[t] - 3,
-               0,
-               3);
+        // Zero the CRC placeholder
+        if(singleCb)
+        {
+            memset(goldenTransportBlocks.data() + tbBytes + codeBlockDataByteSizes[t],
+                   0,
+                   crcByteSizes[t]);
+        }
+        else
+        {
+            memset(goldenTransportBlocks.data() + tbBytes +
+                       nCodeBlocks[t] * codeBlockDataByteSizes[t] - 3,
+                   0,
+                   3);
+            memset(outputs + tbOutBytes + (nCodeBlocks[t] - 1) * totalCodeBlockByteSizes[t] +
+                       codeBlockDataByteSizes[t] - 3,
+                   0,
+                   3);
+        }
         tbBytes += tbPaddedByteSizes[t];
         tbOutBytes += totalCodeBlockByteSizes[t] * nCodeBlocks[t];
     }
@@ -485,6 +583,7 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
     if(status != CUPHY_STATUS_SUCCESS)
     {
         printf("cuphyCrcEncodeGetDescrInfo error %d\n", status);
+        return 0;
     }
     cuphy::unique_device_ptr<uint8_t> d_crc_encode_desc = cuphy::make_unique_device<uint8_t>(desc_size);
     cuphy::unique_pinned_ptr<uint8_t> h_crc_encode_desc = cuphy::make_unique_pinned<uint8_t>(desc_size);
@@ -495,6 +594,7 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
                                  d_CBCRCs.get(),
                                  d_TBCRCs.get(),
                                  d_transportBlocks.get(),
+                                 1,
                                  d_codeBlocks.get(),
                                  d_tbPrmsArray.get(),
                                  nTBs,
@@ -536,28 +636,34 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
 
     for(int t = 0; t < nTBs; t++)
     {
-        // compute TB crcs
-        uint32_t tbcrc  = computeCRC<uint32_t, 24>(goldenTransportBlocks.data() + tbBytes,
-                                                  codeBlockDataByteSizes[t] * nCodeBlocks[t] - 3,
-                                                  G_CRC_24_A,
-                                                  0,
-                                                  1);
-        goldenTBCRCs[t] = tbcrc;
-
-        // Compare standalone per-TB CRC w/ per-TB CRC inserted in code blocks buffer
-        // Compute pointer to per-TB CRC in the CB buffer. Subtract 6 because of 3B for per-TB CRC
-        // and 3 for per-CB CRC.
-        uint8_t* tmp           = codeBlocks.data() + nCodeBlocks[t] * totalCodeBlockByteSizes[t] + tbOutBytes - 6;
-        uint32_t gpu_perTB_crc = 0;
-        for(int byte_id = 0; byte_id < 3; byte_id++)
+        if(!singleCb)
         {
-            gpu_perTB_crc |= ((*(tmp + byte_id)) << (byte_id * 8)); // Assume CRC written least significant byte of 24bits first (lower addr)
-        }
+            // compute TB crcs
+            uint32_t tbcrc  = computeCRC<uint32_t, 24>(goldenTransportBlocks.data() + tbBytes,
+                                                      codeBlockDataByteSizes[t] * nCodeBlocks[t] - 3,
+                                                      G_CRC_24_A,
+                                                      0,
+                                                      1);
+            goldenTBCRCs[t] = tbcrc;
 
-        if(tbcrc != gpu_perTB_crc)
-        {
-            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,  "TB {}: Standalone per-TB CRC {} mismatch w/ CRC inserted in CB buffer {}", t, tbcrc, gpu_perTB_crc);
-            passed = 0;
+            // Compare standalone per-TB CRC w/ per-TB CRC inserted in code blocks buffer
+            // Compute pointer to per-TB CRC in the CB buffer. Subtract 6 because of 3B for per-TB CRC
+            // and 3 for per-CB CRC.
+            // Anchor on codeBlockByteSizes[t], not totalCodeBlockByteSizes[t]: cbPaddingByteSizes pads the latter
+            // to a word and the kernel writes the TB CRC before that padding. They differ when cbByteSize % 4 != 0.
+            uint8_t* tmp           = codeBlocks.data() + (nCodeBlocks[t] - 1) * totalCodeBlockByteSizes[t] +
+                                     codeBlockByteSizes[t] + tbOutBytes - 6;
+            uint32_t gpu_perTB_crc = 0;
+            for(int byte_id = 0; byte_id < 3; byte_id++)
+            {
+                gpu_perTB_crc |= ((*(tmp + byte_id)) << (byte_id * 8)); // Assume CRC written least significant byte of 24bits first (lower addr)
+            }
+
+            if(tbcrc != gpu_perTB_crc)
+            {
+                NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "TB {}: Standalone per-TB CRC {} mismatch w/ CRC inserted in CB buffer {}", t, tbcrc, gpu_perTB_crc);
+                passed = 0;
+            }
         }
 
         // compute CB crcs
@@ -565,24 +671,42 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
         {
             uint8_t* cbPtr = codeBlocks.data() + i * totalCodeBlockByteSizes[t] + tbOutBytes;
             // TODO It'd be better not to use the buffer (pointed by cbPtr) w/ the GPU generated CRCs to compute the CPU CRCs.
-            uint32_t crc = computeCRC<uint32_t, 24>((uint8_t*)cbPtr,
-                                                    codeBlockDataByteSizes[t],
-                                                    G_CRC_24_B,
-                                                    0,
-                                                    1);
+            uint32_t crc;
+            if(singleCb)
+            {
+                crc = (codeBlockDataByteSizes[t] <= MAX_SMALL_A_BYTES)
+                          ? computeCRC<uint32_t, 16>((uint8_t*)cbPtr,
+                                                     codeBlockDataByteSizes[t],
+                                                     G_CRC_16,
+                                                     0,
+                                                     1)
+                          : computeCRC<uint32_t, 24>((uint8_t*)cbPtr,
+                                                     codeBlockDataByteSizes[t],
+                                                     G_CRC_24_A,
+                                                     0,
+                                                     1);
+            }
+            else
+            {
+                crc = computeCRC<uint32_t, 24>((uint8_t*)cbPtr,
+                                               codeBlockDataByteSizes[t],
+                                               G_CRC_24_B,
+                                               0,
+                                               1);
+            }
 
             goldenCRCs[t * nCodeBlocks[t] + i] = crc;
 
             // Also compare the per-CB CRCs CRC written in the CB buffer w/ the standalone per-CB CRC.
             uint8_t* tmp           = cbPtr + codeBlockDataByteSizes[t];
             uint32_t gpu_perCB_crc = 0;
-            for(int byte_id = 0; byte_id < 3; byte_id++)
+            for(uint32_t byte_id = 0; byte_id < crcByteSizes[t]; byte_id++)
             {
                 gpu_perCB_crc |= ((*(tmp + byte_id)) << (byte_id * 8)); // Assume CRC written least significant byte of 24bits first (lower addr)
             }
             if(crc != gpu_perCB_crc)
             {
-                NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,  "TB {}, CB {}: Standalone per-CB CRC %x mismatch w/ CRC inserted in CB buffer {}", t, i, crc, gpu_perCB_crc);
+                NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "TB {}, CB {}: Standalone per-CB CRC {} mismatch w/ CRC inserted in CB buffer {}", t, i, crc, gpu_perCB_crc);
                 passed = 0;
             }
         }
@@ -607,6 +731,394 @@ int CRC_GPU_DOWNLINK_PDSCH(bool timeIt, int numCBs = 2) // FIXME numCBs has no e
     }
 
     return passed;
+}
+
+// --- Terminology used from here down (CRC_GPU_DOWNLINK_PDSCH_DIRECT and the CrcDirectPathSweep tests) ---
+// "data"    = CB bytes excluding CRC, matching crc.cu's numCbDataBytes and this file's codeBlockDataByteSizes/tbDataByteSize.
+// "payload" = crc.cu's numPayloadBits (K - F), which INCLUDES the CRC bits.
+// "REF"     = the expected value computed on the host; "DUT" = what the kernels actually produced.
+static inline uint8_t bitRevByte(uint8_t b)
+{
+    b = static_cast<uint8_t>(((b & 0xF0u) >> 4) | ((b & 0x0Fu) << 4));
+    b = static_cast<uint8_t>(((b & 0xCCu) >> 2) | ((b & 0x33u) << 2));
+    b = static_cast<uint8_t>(((b & 0xAAu) >> 1) | ((b & 0x55u) << 1));
+    return b;
+}
+
+// reverses the order of the low numBits bits of a 32-bit value (bit 0 swaps with bit numBits-1, bit 1 with numBits-2, and so on)
+static inline uint32_t bitRevWord(uint32_t v, uint32_t numBits)
+{
+    uint32_t r = 0;
+    for(uint32_t i = 0; i < numBits; i++) {
+        if(v & (1u << i)) {
+            r |= 1u << (numBits - 1 - i);
+        }
+    }
+    return r;
+}
+
+struct CrcEncodeReusedState
+{
+    std::unique_ptr<cuphyCrcEncodeLaunchConfig> cfg;
+    cuphy::unique_device_ptr<uint8_t>           d_desc;
+    cuphy::unique_pinned_ptr<uint8_t>           h_desc;
+};
+
+// This func exercises cuphySetupCrcEncode with inputIsBitRev = 0
+// (CRC_GPU_DOWNLINK_PDSCH covers inputIsBitRev = 1).
+// We test crc.cu's producesAlignedBitRevBuffer path, which gives test coverage on "TB kernel" and "aligned CB kernel".
+// The general CB kernel is covered by the CRC_GPU_DOWNLINK_PDSCH tests above instead.
+//
+// Test options on padding and alignment:
+// - "misalignByteSizesPerTb" to test a non-word-aligned tbStartOffset for TB.
+// - per-TB numCBsPerTb/cbByteSizesPerTb vectors build heterogeneous multi-TB configs.
+//
+// Steps:
+//   1. Derive each TB's CB sizes, word counts, and input/output byte totals.
+//   2. Build the host-side input: random data per CB, last CB's tail zeroed as the TB-CRC placeholder.
+//   3. Allocate device buffers, H2D-copy the input (one TB at a time), then call cuphySetupCrcEncode and launch its TB and CB kernels.
+//   4. D2H-copy the TB-CRC registers and CB output bytes.
+//   5. Compute the REF CRCs from that same input (TB: CRC24A; per-CB: CRC24B, or CRC24A/CRC16 when single-CB),
+//      then compare them plus every CB data byte against what the kernels produced.
+//
+// To detect Out-Of-Bound (OOB) read at the end of each TB, we make one exact-sized allocation per TB.
+// Reason: If all TBs are allocated in one memory alloc, a read past tbSize will land in the next TB, 
+//         not triggering memcheck error in compute-sanitizer.
+// Separate allocations only help while the allocator leaves a gap after each TB. Pass "--padding" to
+// compute-sanitizer to guarantee one: without it, detection is missed whenever tbSize is a multiple of
+// the cudaMalloc granularity.
+//
+// On REF:
+// - REF is derived only from the host input, never from d_codeBlocks, so a corrupted data byte fails both the byte check and the CRC check.
+// - REF is computed here, not in step 2, so REF and its comparison share one nested TB/CB loop and its cbRawPtr/cbOutPtr offsets.
+int CRC_GPU_DOWNLINK_PDSCH_DIRECT(bool timeIt,
+                                  const std::vector<uint32_t>& numCBsPerTb,
+                                  const std::vector<uint32_t>& cbByteSizesPerTb,
+                                  const std::vector<uint32_t>& misalignByteSizesPerTb,
+                                  uint32_t                     fillerBits = 0,
+                                  bool                         perTbDeviceAllocs = false,
+                                  CrcEncodeReusedState*        reusedState = nullptr,
+                                  std::optional<bool>          expectedAlignedTbPath = std::nullopt)
+{
+    (void)timeIt;
+    if(numCBsPerTb.size() != cbByteSizesPerTb.size()) {
+        throw std::runtime_error("numCBsPerTb and cbByteSizesPerTb must be the same length");
+    }
+    if(misalignByteSizesPerTb.size() != numCBsPerTb.size()) {
+        throw std::runtime_error("misalignByteSizesPerTb and numCBsPerTb must be the same length");
+    }
+
+    // Step 1: Derive each TB's sizes and offsets.
+    const uint32_t nTBs = static_cast<uint32_t>(numCBsPerTb.size());
+    std::vector<uint32_t> codeBlockDataByteSizes(nTBs);
+    std::vector<uint32_t> numCbWords(nTBs);
+    std::vector<uint32_t> paddedCbByteSizes(nTBs);
+    std::vector<uint32_t> tbPaddedByteSizes(nTBs);
+    std::vector<uint32_t> crcOutputWordOffset(nTBs);
+    std::vector<bool>     singleCbPerTb(nTBs);
+    std::vector<uint32_t> crcByteSizesPerTb(nTBs);
+    uint32_t totalInTBByteSize = 0;
+    uint32_t totalOutCbByteSize = 0;
+    uint32_t maxTBByteSize = 0;
+    const uint32_t maxNCBsPerTB = *std::max_element(numCBsPerTb.begin(), numCBsPerTb.end()); // for cuphySetupCrcEncode's grid sizing
+
+    // Derive each TB's CB sizes, word counts, and output-buffer/input-buffer byte totals.
+    for(uint32_t t = 0; t < nTBs; t++) {
+        singleCbPerTb[t] = (numCBsPerTb[t] == 1);
+        crcByteSizesPerTb[t] = (singleCbPerTb[t] && (cbByteSizesPerTb[t] <= MAX_CB_BYTE_SIZE_FOR_CRC16)) ? SMALL_L_BYTES : LARGE_L_BYTES;
+        const uint32_t K          = cbByteSizesPerTb[t] * 8;
+        const uint32_t numCrcBits = crcByteSizesPerTb[t] * 8;
+        // K' % 8 == 0 always (TBS quantization in 38.214) and F = K - K', so F % 8 == K % 8.
+        if((fillerBits % 8) != (K % 8)) {
+            throw std::invalid_argument("fillerBits must match K mod 8");
+        }
+        // K - F - CRC is the CB's payload. Checked before uint subtraction.
+        if(K <= fillerBits + numCrcBits) {
+            throw std::invalid_argument("fillerBits leaves no CB data bytes");
+        }
+        // Mirrors crc.cu's numCodeBlockDataBytes derivation; identical to cbByteSize - crcBytes when fillerBits == 0.
+        codeBlockDataByteSizes[t] = div_round_up<uint32_t>(K - fillerBits - numCrcBits, 8);
+        numCbWords[t] = div_round_up<uint32_t>(cbByteSizesPerTb[t], sizeof(uint32_t));
+
+        // Pad each CB according to logic of crc.cu's CB kernels (aligned CB kernel and general CB kernel have the same padding).
+        paddedCbByteSizes[t] = numCbWords[t] * sizeof(uint32_t);
+        crcOutputWordOffset[t] = (t == 0) ? 0
+                                          : (crcOutputWordOffset[t - 1] +
+                                             (paddedCbByteSizes[t - 1] * numCBsPerTb[t - 1]) / sizeof(uint32_t));
+        totalOutCbByteSize += paddedCbByteSizes[t] * numCBsPerTb[t];
+        uint32_t tbPadded = codeBlockDataByteSizes[t] * numCBsPerTb[t] + (singleCbPerTb[t] ? crcByteSizesPerTb[t] : 0);
+        tbPadded += (sizeof(uint32_t) - (tbPadded % sizeof(uint32_t))) % sizeof(uint32_t);
+        tbPaddedByteSizes[t] = tbPadded;
+        totalInTBByteSize += tbPadded;
+        const uint32_t tbSizeBytes = singleCbPerTb[t]
+                                         ? (codeBlockDataByteSizes[t] + crcByteSizesPerTb[t])
+                                         : (codeBlockDataByteSizes[t] * numCBsPerTb[t] - LARGE_L_BYTES);
+        maxTBByteSize = std::max(maxTBByteSize, tbSizeBytes);
+        totalInTBByteSize += misalignByteSizesPerTb[t];
+    }
+
+    // Step 2: build the host-side REF input buffer (random data + zeroed TB-CRC placeholder).
+    std::vector<PdschPerTbParams> tbPrmsArray(nTBs);
+    std::vector<uint8_t>  rawInputBytes(totalInTBByteSize, 0);
+    std::vector<uint32_t> tbCRCs(nTBs, 0);
+    std::vector<uint32_t> goldenTBCRCs(nTBs, 0);
+    std::vector<uint8_t>  codeBlocksOut(totalOutCbByteSize, 0);
+    memset(tbPrmsArray.data(), 0, sizeof(PdschPerTbParams) * tbPrmsArray.size());
+
+    // Fill rawInputBytes with random data per TB, zeroing the last CB's TB-CRC placeholder.
+    uint32_t tbBytes = 0;
+    for(uint32_t t = 0; t < nTBs; t++) {
+        tbBytes += misalignByteSizesPerTb[t];
+        uint32_t cbBytes = 0;
+        // Randomize this CB's own data bytes.
+        for(uint32_t i = 0; i < numCBsPerTb[t]; i++) {
+            fillRandomBytes(rawInputBytes.data() + tbBytes + cbBytes, codeBlockDataByteSizes[t]);
+            cbBytes += codeBlockDataByteSizes[t];
+        }
+        // Zero the last CB's final 3 bytes (multi-CB only): the TB-CRC placeholder the CB kernel later splices in.
+        if(!singleCbPerTb[t]) {
+            memset(rawInputBytes.data() + tbBytes + cbBytes - LARGE_L_BYTES, 0, LARGE_L_BYTES);
+        }
+        tbPrmsArray[t].num_CBs = numCBsPerTb[t];
+        tbPrmsArray[t].K = cbByteSizesPerTb[t] * 8;
+        tbPrmsArray[t].F = fillerBits;
+        tbPrmsArray[t].firstCodeBlockIndex = 0;
+        tbPrmsArray[t].tbSize = singleCbPerTb[t]
+                                    ? (codeBlockDataByteSizes[t] + crcByteSizesPerTb[t])
+                                    : (codeBlockDataByteSizes[t] * numCBsPerTb[t] - LARGE_L_BYTES);
+        tbPrmsArray[t].tbStartOffset = tbBytes; // "tbBytes" here included this TB's own misalignByteSizesPerTb, see above
+        tbPrmsArray[t].tbStartAddr = nullptr;
+        tbPrmsArray[t].cumulativeTbSizePadding = tbPaddedByteSizes[t] + ((t == 0) ? 0 : tbPrmsArray[t - 1].cumulativeTbSizePadding);
+        tbPrmsArray[t].testModel = 0;
+        tbPrmsArray[t].crcOutputWordOffset = crcOutputWordOffset[t];
+        tbBytes += tbPaddedByteSizes[t];
+    }
+
+    // Step 3: allocate device buffers, H2D-copy the input, then call cuphySetupCrcEncode and launch its TB and CB kernels.
+    // Input (note: totalInTBByteSize may not be a multiple of 4)
+    cuphy::unique_device_ptr<uint32_t> d_inputOrigTBs =
+        cuphy::make_unique_device<uint32_t>(div_round_up<uint32_t>(totalInTBByteSize, sizeof(uint32_t)));
+
+    // memory alloc one TB at a time to allow reliable memcheck at each TB's end
+    std::vector<cuphy::unique_device_ptr<uint8_t>> d_perTbInputs;
+    if(perTbDeviceAllocs) {
+        d_perTbInputs.reserve(nTBs);
+        for(uint32_t t = 0; t < nTBs; t++) {
+            d_perTbInputs.push_back(cuphy::make_unique_device<uint8_t>(tbPrmsArray[t].tbSize));
+        }
+    }
+    cuphy::unique_device_ptr<PdschPerTbParams> d_tbPrmsArray = cuphy::make_unique_device<PdschPerTbParams>(nTBs);
+
+    // Output
+    cuphy::unique_device_ptr<uint32_t> d_TBCRCs = cuphy::make_unique_device<uint32_t>(nTBs);
+    cuphy::unique_device_ptr<uint8_t> d_codeBlocks = cuphy::make_unique_device<uint8_t>(totalOutCbByteSize);
+    
+    CUDA_CHECK(cudaMemcpy(d_inputOrigTBs.get(), rawInputBytes.data(), totalInTBByteSize, cudaMemcpyHostToDevice));
+    // H2D copy: one TB at a time
+    if(perTbDeviceAllocs) {
+        for(uint32_t t = 0; t < nTBs; t++) {
+            CUDA_CHECK(cudaMemcpy(d_perTbInputs[t].get(),
+                                  rawInputBytes.data() + tbPrmsArray[t].tbStartOffset,
+                                  tbPrmsArray[t].tbSize, cudaMemcpyHostToDevice));
+            tbPrmsArray[t].tbStartAddr = d_perTbInputs[t].get();
+            // directInputTbAddress, used by both the TB and CB kernels, reads tbStartAddr here and
+            // ignores tbStartOffset. Keep tbStartOffset populated anyway.
+        }
+    }
+    CUDA_CHECK(cudaMemcpy(d_tbPrmsArray.get(), tbPrmsArray.data(), sizeof(PdschPerTbParams) * nTBs, cudaMemcpyHostToDevice));
+
+    uint8_t       desc_async_copy = 1;
+    size_t        desc_size = 0, alloc_size = 0;
+    cuphyStatus_t status = cuphyCrcEncodeGetDescrInfo(&desc_size, &alloc_size);
+    if(status != CUPHY_STATUS_SUCCESS) {
+        printf("cuphyCrcEncodeGetDescrInfo error %d\n", status);
+        return 0;
+    }
+
+    CrcEncodeReusedState  ownedState;
+    CrcEncodeReusedState& state = (reusedState != nullptr) ? *reusedState : ownedState;
+    if(!state.cfg) {
+        state.cfg    = std::make_unique<cuphyCrcEncodeLaunchConfig>();
+        state.d_desc = cuphy::make_unique_device<uint8_t>(desc_size);
+        state.h_desc = cuphy::make_unique_pinned<uint8_t>(desc_size);
+    }
+
+    cudaStream_t cuda_strm = 0;
+
+    status = cuphySetupCrcEncode(state.cfg.get(),
+                                 nullptr, // d_cbCRCs: nullptr is required to select useAlignedBitRevTbBuffer
+                                 d_TBCRCs.get(),
+                                 perTbDeviceAllocs ? nullptr : d_inputOrigTBs.get(),
+                                 0,
+                                 d_codeBlocks.get(),
+                                 d_tbPrmsArray.get(),
+                                 nTBs,
+                                 maxNCBsPerTB,
+                                 maxTBByteSize,
+                                 1, // reverseBytes
+                                 false, // codeBlocksOnly
+                                 state.h_desc.get(),
+                                 state.d_desc.get(),
+                                 desc_async_copy,
+                                 cuda_strm);
+
+    if(status != CUPHY_STATUS_SUCCESS) {
+        throw std::runtime_error("Invalid argument(s) for cuphySetupCrcEncode");
+    }
+
+    // expectedAlignedTbPath:
+    // - true: expect TB aligned-path eligibility.
+    // - false: expect TB fallback-path eligibility.
+    // - nullopt: skip the eligibility check.
+    if(expectedAlignedTbPath.has_value()) {
+        const auto& desc = *reinterpret_cast<const crcEncodeDescr_t*>(state.h_desc.get());
+        EXPECT_TRUE(desc.useAlignedBitRevTbBuffer);
+        EXPECT_TRUE(desc.reverseBytes);
+        EXPECT_FALSE(desc.inputIsBitRev);
+        EXPECT_FALSE(desc.codeBlocksOnly);
+        const auto& launch = state.cfg->m_kernelNodeParams[0];
+        const uint32_t interiorCapacity =
+            (launch.gridDimX > 0) ? (launch.gridDimX - 1) * launch.blockDimX : 0;
+        for(uint32_t t = 0; t < nTBs; ++t) {
+            SCOPED_TRACE(t);
+            EXPECT_EQ(tbPrmsArray[t].testModel, 0u);
+            const uint32_t numGroupsPerCb = numCbWords[t] / PDSCH_TB_WORDS_PER_THREAD;
+            const uint32_t fragmentBytes =
+                (numCbWords[t] % PDSCH_TB_WORDS_PER_THREAD) * sizeof(uint32_t);
+            const uint32_t numFullGroupsPerCb =
+                (codeBlockDataByteSizes[t] > fragmentBytes)
+                    ? (codeBlockDataByteSizes[t] - fragmentBytes) / BYTES_PER_GRP
+                    : 0;
+            const uint32_t numFullGroups = numCBsPerTb[t] * numFullGroupsPerCb;
+            const uint32_t numEdgeGroups = (numFullGroups >= 2) ? 2 : 0;
+            const auto* output = desc.d_codeBlocks +
+                                 tbPrmsArray[t].crcOutputWordOffset * sizeof(uint32_t);
+            // Use the kernel's predicate with the configured launch and allocated output address.
+            EXPECT_EQ(isPdschTbPartitionEligible(
+                          numCbWords[t], numGroupsPerCb - numFullGroupsPerCb, numEdgeGroups,
+                          numFullGroups - numEdgeGroups, interiorCapacity, output),
+                      *expectedAlignedTbPath);
+        }
+    }
+
+    CUresult status_k1 = launch_kernel(state.cfg.get()->m_kernelNodeParams[0], cuda_strm);
+    CUresult status_k2 = launch_kernel(state.cfg.get()->m_kernelNodeParams[1], cuda_strm);
+    if((status_k1 != CUDA_SUCCESS) || (status_k2 != CUDA_SUCCESS)) {
+        throw std::runtime_error("CRC Encode Direct error(s)");
+    }
+
+    CUDA_CHECK(cudaStreamSynchronize(cuda_strm));
+
+    // Step 4: D2H-copy the TB-CRC registers and CB output bytes.
+    CUDA_CHECK(cudaMemcpy(tbCRCs.data(), d_TBCRCs.get(), nTBs * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(codeBlocksOut.data(), d_codeBlocks.get(), totalOutCbByteSize, cudaMemcpyDeviceToHost));
+
+    // Step 5: check every TB-CRC register and CB output byte against REF.
+    int passed = 1;
+    tbBytes = 0;
+    uint32_t tbOutBytes = 0;
+    // Check each TB's CRC register and every CB's output bytes against REF.
+    for(uint32_t t = 0; t < nTBs; t++) {
+        tbBytes += misalignByteSizesPerTb[t]; // mirrors the build loop above
+
+        // TB data including the embedded TB-CRC hole (last CB)
+        uint32_t tbDataByteSize = codeBlockDataByteSizes[t] * numCBsPerTb[t];
+        goldenTBCRCs[t] = 0;
+        // d_TBCRCs register: full-width bit-reversal of the standard CRC, not the value; also feeds the last CB's splice below.
+        uint32_t expectedTbCrcReg = 0;
+        if(!singleCbPerTb[t]) {
+            goldenTBCRCs[t] = computeCRC<uint32_t, 24>(rawInputBytes.data() + tbBytes,
+                                                       tbDataByteSize - LARGE_L_BYTES,
+                                                       G_CRC_24_A,
+                                                       0,
+                                                       1);
+            expectedTbCrcReg = bitRevWord(goldenTBCRCs[t], LARGE_L_BYTES * 8);
+            if(tbCRCs[t] != expectedTbCrcReg) {
+                NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "TB[{}] Direct CRC: {} not equal to expected {}", t, tbCRCs[t], expectedTbCrcReg);
+                passed = 0;
+            }
+        }
+
+        // Check this CB's data, embedded TB-CRC (if last CB), and own CRC bytes.
+        for(uint32_t i = 0; i < numCBsPerTb[t]; i++) {
+            const bool isLastCb = (i == numCBsPerTb[t] - 1);
+            const bool appendTbCrc = (!singleCbPerTb[t]) && isLastCb;
+            const uint32_t numInputDataBytes = codeBlockDataByteSizes[t] - (appendTbCrc ? LARGE_L_BYTES : 0);
+            uint8_t* cbOutPtr = codeBlocksOut.data() + tbOutBytes + i * paddedCbByteSizes[t];
+            const uint8_t* cbRawPtr = rawInputBytes.data() + tbBytes + i * codeBlockDataByteSizes[t];
+
+            // Data bytes: per-byte bit-reversed copy of the raw input, address order preserved.
+            for(uint32_t j = 0; j < numInputDataBytes; j++) {
+                const uint8_t expected = bitRevByte(cbRawPtr[j]);
+                if(cbOutPtr[j] != expected) {
+                    NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "TB[{}] CB[{}] data byte {}: GPU {:#x} != expected bitrev {:#x}", t, i, j, cbOutPtr[j], expected);
+                    passed = 0;
+                }
+            }
+
+            // Embedded TB CRC (last CB of a multi-CB TB): full-width bit-reversed
+            // bytes (see bitRevWord's comment above).
+            if(appendTbCrc) {
+                const uint32_t reversedTbCrc = bitRevWord(goldenTBCRCs[t], LARGE_L_BYTES * 8);
+                for(uint32_t byteId = 0; byteId < LARGE_L_BYTES; byteId++) {
+                    const uint8_t expected = static_cast<uint8_t>(reversedTbCrc >> (byteId * 8));
+                    if(cbOutPtr[numInputDataBytes + byteId] != expected) {
+                        NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "TB[{}] CB[{}] embedded TB CRC byte {}: GPU {:#x} != expected {:#x}", t, i, byteId, cbOutPtr[numInputDataBytes + byteId], expected);
+                        passed = 0;
+                    }
+                }
+            }
+
+            // Per-CB CRC over raw (non-reversed) CB data, last CB's final 3 bytes replaced by the TB-CRC value, MSB-first.
+            // Not the reflected-register splice crc.cu's spliceTbCrcIntoWord appears to do: its inputs are already per-byte bit-reversed
+            // and its output reversed once more, so they cancel; the engine's effective stream is [raw data][MSB-first TB CRC].
+            std::vector<uint8_t> cbLogicalBytes(cbRawPtr, cbRawPtr + codeBlockDataByteSizes[t]);
+            if(appendTbCrc) {
+                // Splice the REF TB-CRC bytes in, MSB-first, before computing this CB's own REF CRC.
+                for(uint32_t byteId = 0; byteId < LARGE_L_BYTES; byteId++) {
+                    cbLogicalBytes[numInputDataBytes + byteId] =
+                        static_cast<uint8_t>(goldenTBCRCs[t] >> ((LARGE_L_BYTES - 1 - byteId) * 8));
+                }
+            }
+            uint32_t goldenCbCrc;
+            uint32_t crcBitLen;
+            if(singleCbPerTb[t]) {
+                if(codeBlockDataByteSizes[t] <= MAX_SMALL_A_BYTES) {
+                    goldenCbCrc = computeCRC<uint32_t, 16>(cbLogicalBytes.data(), codeBlockDataByteSizes[t], G_CRC_16, 0, 1);
+                }
+                else {
+                    goldenCbCrc = computeCRC<uint32_t, 24>(cbLogicalBytes.data(), codeBlockDataByteSizes[t], G_CRC_24_A, 0, 1);
+                }
+                crcBitLen = crcByteSizesPerTb[t];
+            }
+            else {
+                goldenCbCrc = computeCRC<uint32_t, 24>(cbLogicalBytes.data(), codeBlockDataByteSizes[t], G_CRC_24_B, 0, 1);
+                crcBitLen = LARGE_L_BYTES;
+            }
+            const uint32_t reversedCbCrc = bitRevWord(goldenCbCrc, crcBitLen * 8);
+            // Check per-CB CRC byte
+            for(uint32_t byteId = 0; byteId < crcBitLen; byteId++) {
+                const uint8_t expected = static_cast<uint8_t>(reversedCbCrc >> (byteId * 8));
+                if(cbOutPtr[codeBlockDataByteSizes[t] + byteId] != expected) {
+                    NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "TB[{}] CB[{}] per-CB CRC byte {}: GPU {:#x} != expected {:#x}", t, i, byteId, cbOutPtr[codeBlockDataByteSizes[t] + byteId], expected);
+                    passed = 0;
+                }
+            }
+        }
+
+        tbBytes += tbPaddedByteSizes[t];
+        tbOutBytes += paddedCbByteSizes[t] * numCBsPerTb[t];
+    }
+
+    return passed;
+}
+
+// Thin wrapper for the common 2-TB case where both TBs share one (numCBs, cbByteSize) pair.
+int CRC_GPU_DOWNLINK_PDSCH_DIRECT(bool timeIt, uint32_t numCBs = 2, uint32_t cbByteSize = 1056)
+{
+    return CRC_GPU_DOWNLINK_PDSCH_DIRECT(
+        timeIt, std::vector<uint32_t>{numCBs, numCBs}, std::vector<uint32_t>{cbByteSize, cbByteSize},
+        std::vector<uint32_t>{0, 0});
 }
 
 int CRC_PUSCH_DECODE_LOOPBACK_TEST(bool corruptEncodedCodeBlock)
@@ -770,9 +1282,8 @@ int CRC_SINGLE_CB_GPU_UPLINK_PUSCH_TEST(bool timeIt)
         uint32_t cbBytes = 0;
         for(int i = 0; i < nCodeBlocks[t]; i++)
         {
-            memset(goldenTransportBlocks.data() + tbBytes + cbBytes,
-                   rand(),
-                   codeBlockDataByteSizes[t]);
+            fillRandomBytes(goldenTransportBlocks.data() + tbBytes + cbBytes,
+                            codeBlockDataByteSizes[t]);
             cbBytes += codeBlockDataByteSizes[t];
         }
 
@@ -904,9 +1415,8 @@ int CRC_SINGLE_SMALL_CB_GPU_UPLINK_PUSCH_TEST(bool timeIt)
         uint32_t cbBytes = 0;
         for(int i = 0; i < nCodeBlocks[t]; i++)
         {
-            memset(goldenTransportBlocks.data() + tbBytes + cbBytes,
-                   rand(),
-                   codeBlockDataByteSizes[t]);
+            fillRandomBytes(goldenTransportBlocks.data() + tbBytes + cbBytes,
+                            codeBlockDataByteSizes[t]);
             cbBytes += codeBlockDataByteSizes[t];
         }
 
@@ -1052,8 +1562,13 @@ int TestPuschRxCrcDecodeSetup()
                             desc->pOutputTBCRCs == d_outputTBCRCs.get() &&
                             desc->pTbPrmsArray == d_tbParams.get() &&
                             desc->reverseBytes &&
+                            desc->usePrecomputedOffsets &&
                             desc->schUserIdxs[0] == schUserIdxs[0] &&
                             desc->schUserIdxs[1] == schUserIdxs[1] &&
+                            desc->tbOutputByteOffsets[0] == 0 &&
+                            desc->tbOutputByteOffsets[1] == 4492 &&
+                            desc->precedingCodeBlocks[0] == 0 &&
+                            desc->precedingCodeBlocks[1] == 3 &&
                             cbCrcLaunchCfg.kernelNodeParamsDriver.gridDimX == 3 &&
                             cbCrcLaunchCfg.kernelNodeParamsDriver.gridDimY == nSchUes &&
                             tbCrcLaunchCfg.kernelNodeParamsDriver.gridDimY == nSchUes;
@@ -1127,6 +1642,7 @@ int TestPrepareCRCEncodeSetup()
             nTBs,
             maxNCBsPerTB,
             maxTbSizeBytes,
+            0, // prepareTestModelTbsOnly
             h_desc.get(),
             d_desc.get(),
             1, // enable_desc_async_copy
@@ -1188,13 +1704,14 @@ int TestCrcEncodeSetupMatchesPdschTxUsage()
             nullptr,
             d_tbCRCs.get(),
             d_inputTBs.get(),
+            0,
             d_codeBlocks.get(),
             d_tbParams.get(),
             nTBs,
             maxNCBsPerTB,
             maxTbSizeBytes,
             1,
-            1,
+            0,
             h_desc.get(),
             d_desc.get(),
             1,
@@ -1203,13 +1720,15 @@ int TestCrcEncodeSetupMatchesPdschTxUsage()
         const crcEncodeDescr_t* desc = reinterpret_cast<const crcEncodeDescr_t*>(h_desc.get());
         const bool passed = status == CUPHY_STATUS_SUCCESS &&
                             desc->d_cbCRCs == nullptr &&
+                            desc->useAlignedBitRevTbBuffer &&
+                            !desc->inputIsBitRev &&
+                            !desc->codeBlocksOnly &&
                             desc->d_tbCRCs == d_tbCRCs.get() &&
                             desc->d_inputTransportBlocks == d_inputTBs.get() &&
                             desc->d_codeBlocks == d_codeBlocks.get() &&
                             desc->d_tbPrmsArray == d_tbParams.get() &&
                             desc->reverseBytes &&
                             crcEncodeLaunchCfg.m_kernelNodeParams[0].gridDimY == nTBs &&
-                            crcEncodeLaunchCfg.m_kernelNodeParams[1].gridDimX == maxNCBsPerTB &&
                             crcEncodeLaunchCfg.m_kernelNodeParams[1].gridDimY == nTBs;
 
         return passed ? 1 : 0;
@@ -1337,6 +1856,7 @@ bool testSetupCrcEncodeBoundaryCondition(
             d_CBCRCs.get(),
             d_tbCRCs,
             d_inputTransportBlocks,
+            1,
             d_codeBlocks,
             d_tbPrmsArray,
             nTBs,
@@ -1376,6 +1896,11 @@ TEST(CRC_GPU_UPLINK_PUSCH, 24B_24A)
     EXPECT_EQ(CRC_GPU_UPLINK_PUSCH_TEST(false), 1);
 }
 
+TEST(CRC_GPU_UPLINK_PUSCH, CompatibilityMatchesPrecomputed)
+{
+    EXPECT_EQ(CRC_GPU_UPLINK_PUSCH_TEST(false, true), 1);
+}
+
 TEST(CRC_SINGLE_CB_GPU_UPLINK_PUSCH, 24A)
 {
     EXPECT_EQ(CRC_SINGLE_CB_GPU_UPLINK_PUSCH_TEST(false), 1);
@@ -1394,6 +1919,371 @@ TEST(CRC_GPU_DOWNLINK_PDSCH, 24B_24A)
     }*/
     EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH(false), 1);
 }
+
+// Downlink CRC16 path: single code block with K - F <= MAX_SMALL_A_BITS + SMALL_L_BITS (3840), the gate crc.cu uses to
+// pick CRC16 over CRC24A. 400-byte CBs give K - F = 3200 bits, within that limit. Only coverage of G_CRC_16_X16_P_LUT.
+TEST(CRC_GPU_DOWNLINK_PDSCH, SingleCB_16)
+{
+    EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH(false, /*numCBs=*/1, /*cbByteSize=*/400), 1);
+}
+
+// Single code block above the CRC16 gate: 1056-byte CBs give K - F = 8448 bits, over MAX_SMALL_A_BITS + SMALL_L_BITS
+// (3840), so crc.cu picks CRC24A. Still no separate per-TB CRC. Covers the branch between the two single-CB cases.
+TEST(CRC_GPU_DOWNLINK_PDSCH, SingleCB_24A)
+{
+    EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH(false, /*numCBs=*/1, /*cbByteSize=*/1056), 1);
+}
+
+// Tests raw-fallback TB-CRC path's word-shift/CB-count arithmetic
+// (1) numCbWords % 4 != 0 (K=88 => 3 words/CB)
+// (2) numCbWords=9 (K=264 => ceil(264/32)=9) instead of 3, to vary the non-aligned remainder.
+TEST(CRC_GPU_DOWNLINK_PDSCH, NonWordAlignedNumCbWords_3Words)
+{
+    EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH(false, /*numCBs=*/4, /*cbByteSize=*/11), 1);
+}
+TEST(CRC_GPU_DOWNLINK_PDSCH, NonWordAlignedNumCbWords_9Words)
+{
+    EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH(false, /*numCBs=*/2, /*cbByteSize=*/33), 1);
+}
+
+// End-to-end sanity check of the direct-input path at a word-aligned CB size (K=1024 => numCbWords=32, %4==0).
+TEST(CRC_GPU_DOWNLINK_PDSCH_DIRECT, 24B_24A)
+{
+    EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH_DIRECT(false, /*numCBs=*/2, /*cbByteSize=*/128), 1);
+}
+
+// numCbDataBytes=30. 30 >= 16 keeps the boundary-crossing CB k+1 prefix load vectorized (case 4 in TB kernel).
+// cbByteSize=33 => K=264, numCbWords=9
+TEST(CRC_GPU_DOWNLINK_PDSCH_DIRECT, MultiCbBoundary_Case4)
+{
+    EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH_DIRECT(false, /*numCBs=*/2, /*cbByteSize=*/33), 1);
+}
+
+struct ResetupSlot { uint32_t nTBs; uint32_t numCBs; uint32_t cbByteSize; };
+
+int CRC_GPU_DOWNLINK_PDSCH_DIRECT_RESETUP(const ResetupSlot& first, const ResetupSlot& second)
+{
+    CrcEncodeReusedState state;
+    for(const ResetupSlot& slot : {first, second}) {
+        const std::vector<uint32_t> numCBsPerTb(slot.nTBs, slot.numCBs);
+        const std::vector<uint32_t> cbByteSizesPerTb(slot.nTBs, slot.cbByteSize);
+        const std::vector<uint32_t> misalignByteSizesPerTb(slot.nTBs, 0);
+        if(CRC_GPU_DOWNLINK_PDSCH_DIRECT(false, numCBsPerTb, cbByteSizesPerTb, misalignByteSizesPerTb,
+                                         /*fillerBits=*/0, /*perTbDeviceAllocs=*/false, &state) != 1) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Purpose: the driver reuses one PDSCH object across slots, so check that setting the same launch
+// config up again for a slot on the other TB-kernel dispatch path still produces correct output.
+TEST(CRC_GPU_DOWNLINK_PDSCH_DIRECT, ResetupFastThenFallback)
+{
+    EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH_DIRECT_RESETUP({2, 2, 1056}, {3, 5, 572}), 1);
+}
+
+TEST(CRC_GPU_DOWNLINK_PDSCH_DIRECT, ResetupFallbackThenFast)
+{
+    EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH_DIRECT_RESETUP({3, 5, 572}, {2, 2, 1056}), 1);
+}
+
+// Ensure that the last interior group of a TB does not read past the TB.
+// Needs two things no other PDSCH unit test has: 
+// - fillerBits != 0 (such that numCbDataBytes stops tracking cbByteSize);
+// - per-TB allocations (such that memcheck can apply --padding option to reliably detect out-of-bound read of each TB)
+//
+//   3 TBs x 2 CBs x 45 B, F=72 (BG2 Zc=36) -> numCbDataBytes 33, 2 groups/CB
+//   last interior group: CB 1, offset 33 (1 mod 16) -> reads [32, 64) vs tbSize 63
+//
+// It is best for memcheck to have --padding, e.g.,
+//   compute-sanitizer --tool memcheck --padding 256 ./crcTest --gtest_filter=*InteriorGroup*
+// (Without --padding, cuda memory alloc still creates a gap between TBs if TB size is not a multiple of malloc granularity).
+TEST(CRC_GPU_DOWNLINK_PDSCH_DIRECT, InteriorGroupOobDetectionAtTbEnd)
+{
+    constexpr uint32_t numCBs      = 2;
+    constexpr uint32_t cbByteSize  = 45;
+    constexpr uint32_t fillerBits  = 72;
+
+    const uint32_t numCbDataBytes = div_round_up<uint32_t>(cbByteSize * 8 - fillerBits - LARGE_L_BYTES * 8, 8);
+    const uint32_t tbSize         = numCBs * numCbDataBytes - LARGE_L_BYTES;
+
+    // Mirror crc.cu's interior-group walk. Groups 0 and numFullGrps-1 are edge groups, so the last interior group is numFullGrps - 2.
+    const uint32_t numFullGrpsPerCb = numCbDataBytes / BYTES_PER_GRP;
+    const uint32_t lastInteriorGrp  = numCBs * numFullGrpsPerCb - 2;
+    const uint32_t cbId             = lastInteriorGrp / numFullGrpsPerCb;
+    const uint32_t lastInteriorOffset = cbId * numCbDataBytes + (lastInteriorGrp - cbId * numFullGrpsPerCb) * BYTES_PER_GRP;
+
+    ASSERT_EQ(numCbDataBytes, 33u) << "geometry drifted; the group below is no longer the straddling one";
+    ASSERT_EQ(lastInteriorOffset, 33u);
+    ASSERT_NE(lastInteriorOffset % BYTES_PER_GRP, 0u) << "group must be unaligned to take the two-load path";
+    ASSERT_GT(lastInteriorOffset + 2 * BYTES_PER_GRP, tbSize) << "group no longer reaches past the TB";
+
+    EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH_DIRECT(false,
+                                            std::vector<uint32_t>{numCBs, numCBs, numCBs},
+                                            std::vector<uint32_t>{cbByteSize, cbByteSize, cbByteSize},
+                                            std::vector<uint32_t>{0, 0, 0},
+                                            fillerBits,
+                                            /*perTbDeviceAllocs=*/true),
+              1);
+}
+
+// ========================================================
+// PDSCH TB aligned/fallback eligibility tests.
+// ========================================================
+
+// Check CRC results for code blocks (CBs) with numCbWords % 4 = 2, including Zc = 352 and 288.
+struct TbAlignedPathTwoWordRemainderParams
+{
+    uint32_t    numCBs;
+    uint32_t    cbByteSize;
+    uint32_t    fillerBits;
+    const char* name;
+};
+
+constexpr TbAlignedPathTwoWordRemainderParams tbAlignedPathTwoWordRemainderCases[] = {
+    // One full and one terminal group per CB.
+    {5,  40,  0, "Smallest"},
+
+    // Check the zero-data fragment load in loadDirectInputRawGroupWithBoundaryCheck.
+    // Input per CB: 44 bytes of data. Output per even CB: 14 words (56 bytes):
+    //   words 0..10: [44 B data]  word 11: [3 B CB CRC][0]  words 12..13: [8 B zeros]
+    // The even CB's fragment starts past the data, so cbBytesRemaining = 0.
+    {3,  56, 72, "FragPastData"},
+
+    // BG1 Zc=352 (K=7744, numCbWords=242), sweeping num_CBs 1..4
+    {1, 968,  0, "Zc352Bg1_1cb"},
+    {2, 968,  0, "Zc352Bg1_2cb"},
+    {3, 968,  0, "Zc352Bg1_3cb"},
+    {4, 968,  0, "Zc352Bg1_4cb"},
+
+    {3, 792,  0, "Zc288Bg1"},
+    {4, 440,  0, "Zc352Bg2"},
+    {5, 360,  0, "Zc288Bg2"},
+};
+
+class TbAlignedPathTwoWordRemainderTest : public ::testing::TestWithParam<TbAlignedPathTwoWordRemainderParams>
+{
+};
+
+TEST_P(TbAlignedPathTwoWordRemainderTest, Correct)
+{
+    const TbAlignedPathTwoWordRemainderParams& p = GetParam();
+    const uint32_t numCbDataBytes   = div_round_up<uint32_t>(p.cbByteSize * 8 - p.fillerBits - LARGE_L_BYTES * 8, 8);
+    const uint32_t numCbWords       = div_round_up<uint32_t>(p.cbByteSize * 8, 32);
+    const uint32_t cbFragmentWords  = numCbWords % PDSCH_TB_WORDS_PER_THREAD;
+    const uint32_t numGrpsPerCb     = numCbWords / PDSCH_TB_WORDS_PER_THREAD;
+    const uint32_t cbFragBytes      = cbFragmentWords * sizeof(uint32_t);
+    const uint32_t numFullGrpsPerCb = (numCbDataBytes > cbFragBytes) ? ((numCbDataBytes - cbFragBytes) / BYTES_PER_GRP) : 0;
+    ASSERT_EQ(cbFragmentWords, 2u) << "This test case needs numCbWords % 4 = 2";
+    ASSERT_GT(numGrpsPerCb - numFullGrpsPerCb, 0u) << "numTermGrpsPerCb must be > 0 to be eligible for the aligned TB path";
+    ASSERT_GE(p.numCBs * numFullGrpsPerCb, 2u) << "numEdgeGrps must be 2 to be eligible for the aligned TB path";
+    EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH_DIRECT(false,
+                                            std::vector<uint32_t>{p.numCBs},
+                                            std::vector<uint32_t>{p.cbByteSize},
+                                            std::vector<uint32_t>{0},
+                                            p.fillerBits,
+                                            /*perTbDeviceAllocs=*/false,
+                                            /*reusedState=*/nullptr,
+                                            /*expectedAlignedTbPath=*/true),
+              1);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    CrcPartialGroup,
+    TbAlignedPathTwoWordRemainderTest,
+    ::testing::ValuesIn(tbAlignedPathTwoWordRemainderCases),
+    [](const ::testing::TestParamInfo<TbAlignedPathTwoWordRemainderParams>& info) { return std::string(info.param.name); });
+
+// Check CRC results for shapes rejected by the TB aligned path: numCbWords % 4 = {1, 3}.
+// - BG1 Zc=240 (numCbWords=165, remainder 1)
+// - BG1 Zc=208 (numCbWords=143, remainder 3)
+TEST(CrcPartialGroup, TbFallbackPathOneOrThreeWordRemainder)
+{
+    for(const uint32_t cbByteSize : {660u, 572u}) {
+        const uint32_t numCbWords = div_round_up<uint32_t>(cbByteSize * 8, 32);
+        ASSERT_NE(numCbWords % 2u, 0u) << "partitionEligible is false if numCbWords is odd";
+        EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH_DIRECT(false,
+                                                std::vector<uint32_t>{2},
+                                                std::vector<uint32_t>{cbByteSize},
+                                                std::vector<uint32_t>{0},
+                                                /*fillerBits=*/0,
+                                                /*perTbDeviceAllocs=*/false,
+                                                /*reusedState=*/nullptr,
+                                                /*expectedAlignedTbPath=*/false),
+                  1);
+    }
+}
+
+// Three fixed TBs, each with its own (numCBs, cbByteSize), in all 6 memory orders -- so every TB sits at cascade
+// depth 0, 1 and 2, and order is the only variable: a failure isolates to position rather than shape. The two orders
+// ending in the 1-CB TB put a single-CB TB (CRC16, no separate TB CRC) last, which the sweep's 5-CB TB2 cannot reach.
+constexpr struct { uint32_t numCBs; uint32_t cbByteSize; } threeTbOrderTbs[3] = {
+    {4, 11}, {1, 13}, {5, 33},
+};
+
+// 6 orderings from permuting the order of 3 TBs
+struct ThreeTbOrderParams { uint32_t order[3]; };
+constexpr ThreeTbOrderParams threeTbOrders[6] = {
+    {{0, 1, 2}}, {{0, 2, 1}}, {{1, 0, 2}}, {{1, 2, 0}}, {{2, 0, 1}}, {{2, 1, 0}},
+};
+
+class ThreeTbOrderTest : public ::testing::TestWithParam<ThreeTbOrderParams>
+{
+};
+
+TEST_P(ThreeTbOrderTest, MatchesRef)
+{
+    const uint32_t* order = GetParam().order;
+    const auto&     a     = threeTbOrderTbs[order[0]];
+    const auto&     b     = threeTbOrderTbs[order[1]];
+    const auto&     c     = threeTbOrderTbs[order[2]];
+    EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH_DIRECT(false,
+                                            std::vector<uint32_t>{a.numCBs, b.numCBs, c.numCBs},
+                                            std::vector<uint32_t>{a.cbByteSize, b.cbByteSize, c.cbByteSize},
+                                            std::vector<uint32_t>{0, 1, 2}),
+              1);
+}
+
+// Cases are named with the order of numCBs; numCB uniquely identifies each TB.
+INSTANTIATE_TEST_SUITE_P(
+    ThreeTbOrder,
+    ThreeTbOrderTest,
+    ::testing::ValuesIn(threeTbOrders),
+    [](const ::testing::TestParamInfo<ThreeTbOrderParams>& info) {
+        const uint32_t* order = info.param.order;
+        return std::to_string(threeTbOrderTbs[order[0]].numCBs) + "_" +
+               std::to_string(threeTbOrderTbs[order[1]].numCBs) + "_" +
+               std::to_string(threeTbOrderTbs[order[2]].numCBs);
+    });
+
+// To provide code coverage in the direct path CRC kernels, we need to have value = {0,1,2,3} in 4 axes:
+//   - Axis 1  numCbWordsRemainder          = numCbWords % 4          -> crc.cu's per-CB word-count remainder
+//   - Axis 2  numTbShiftBytes                                        -> message-length word-padding
+//   - Axis 3  crcOutputWordOffsetRemainder = crcOutputWordOffset % 4 -> word offset in d_codeBlocks
+//   - Axis 4  tbStartOffsetRemainder       = tbStartOffset % 4       -> byte offset into d_inputOrigTBs
+// Total, 256 combinations.
+//
+// However, these 256 combinations are not directly settable. We design heterogeneous 3-TB configs so that TB2,
+// the TB under test, lands on each of them; TB0 and TB1 are properly set up to help achieve this goal.
+//
+// 3 TBs are stored in memory as TB0, then TB1, then TB2:
+// - TB0 and TB1 precede TB2, so their sizes set TB2's offsets;
+// - TB0 keeps numCBs=1, varying cbByteSize; see "crcDirectPathSweepTb0CbByteSizeByPhase"
+// - TB1 varies {numCBs, cbByteSize}; see "crcDirectPathSweepTb1Shapes"
+// - TB2 keeps numCBs=5, varying cbByteSize to realize each (numCbWordsRemainder, numTbShiftBytes) pair; see "crcDirectPathSweepTb2SizeTable"
+// That is to say,
+// - TB2's cbByteSize            -> axes 1 + 2
+// - TB0's cbByteSize            -> axis 3
+// - TB2's misalignment          -> axis 4  (tb2Axes.tbStartOffsetRemainder passed as misalignByteSizesPerTb[2])
+// - TB1's shape                 -> no axis; it varies the predecessor shape TB2 accumulates through
+//
+// Axis 4 is free because every TB is padded to a word boundary, so predecessors contribute 0 mod 4 to tbStartOffset;
+// axis 3 is not, because crcOutputWordOffset accumulates word counts, which land anywhere mod 4.
+//
+// TODO: every TB sets F = 0; non-zero F would decouple numCbDataBytes from numCbWords and reach more cases.
+struct TbAxes
+{
+    uint32_t numCbWordsRemainder;          // axis 1: numCbWords % 4
+    uint32_t numTbShiftBytes;              // axis 2: message-length word padding
+    uint32_t crcOutputWordOffsetRemainder; // axis 3: crcOutputWordOffset % 4
+    uint32_t tbStartOffsetRemainder;       // axis 4: tbStartOffset % 4
+};
+
+// Index 0/1/2 is the TB's memory order, matching the engine's per-TB vectors
+struct CrcDirectPathSweepParams
+{
+
+    TbAxes   tb2Axes;
+    uint32_t numCBs[3];  // TB0 is always 1 and TB2 always crcDirectPathSweepTb2NumCBs; only TB1 varies
+    uint32_t cbByteSize[3];
+};
+
+constexpr uint32_t crcDirectPathSweepTb2NumCBs = 5;
+
+// Smallest TB2 cbByteSize per (numCbWordsRemainder, numTbShiftBytes) pair, at numCBs=5, keeping
+// numCbDataBytes >= LARGE_L_BYTES so the last CB can hold the spliced TB CRC. That floor is why the
+// {1,3} and {2,2} rows are 20 and 21 rather than the 4 and 5 the axis arithmetic alone would allow.
+constexpr struct { uint32_t numCbWordsRemainder; uint32_t numTbShiftBytes; uint32_t cbByteSize; } crcDirectPathSweepTb2SizeTable[16] = {
+    {0, 0, 15}, {0, 1, 14}, {0, 2, 13}, {0, 3, 16},
+    {1, 0, 19}, {1, 1, 18}, {1, 2, 17}, {1, 3, 20},
+    {2, 0,  7}, {2, 1,  6}, {2, 2, 21}, {2, 3,  8},
+    {3, 0, 11}, {3, 1, 10}, {3, 2,  9}, {3, 3, 12},
+};
+
+// Single-CB TB0 cbByteSize, indexed by the target crcOutputWordOffsetRemainder. TB0's word count is picked
+// to complement TB1's, so crcOutputWordOffset[2] = numCbWords0 * numCBs[0] + numCbWords1 * numCBs[1] lands
+// on that remainder. These sizes give word counts {4,1,2,3}, i.e. remainders {0,1,2,3}.
+constexpr uint32_t crcDirectPathSweepTb0CbByteSizeByPhase[4] = {13, 3, 5, 9};
+
+// TB1 shapes, cycled across cells so TB2's offset accumulates through differently-shaped predecessors.
+constexpr struct { uint32_t numCBs; uint32_t cbByteSize; } crcDirectPathSweepTb1Shapes[4] = {
+    {1, 13}, {4, 11}, {5, 7}, {2, 9},
+};
+
+std::vector<CrcDirectPathSweepParams> BuildCrcDirectPathSweepParams()
+{
+    std::vector<CrcDirectPathSweepParams> params;
+    params.reserve((sizeof(crcDirectPathSweepTb2SizeTable) / sizeof(crcDirectPathSweepTb2SizeTable[0])) * 4 * 4);
+    // Build the set product of axis1..axis4
+    for(const auto& row : crcDirectPathSweepTb2SizeTable) {
+        for(uint32_t phase = 0; phase < 4; phase++) {
+            for(uint32_t tbOff = 0; tbOff < 4; tbOff++) {
+                const auto tb1 = crcDirectPathSweepTb1Shapes[tbOff];
+                const uint32_t tb1WordContrib =
+                    div_round_up<uint32_t>(tb1.cbByteSize, sizeof(uint32_t)) * tb1.numCBs;
+                const uint32_t tb0Remainder = (phase + 4 - (tb1WordContrib % 4)) % 4;
+                params.push_back(CrcDirectPathSweepParams{
+                    {row.numCbWordsRemainder, row.numTbShiftBytes, phase, tbOff},
+                    {1, tb1.numCBs, crcDirectPathSweepTb2NumCBs},
+                    {crcDirectPathSweepTb0CbByteSizeByPhase[tb0Remainder], tb1.cbByteSize, row.cbByteSize}});
+            }
+        }
+    }
+    return params;
+}
+
+class CrcDirectPathSweepTest : public ::testing::TestWithParam<CrcDirectPathSweepParams>
+{
+};
+
+TEST_P(CrcDirectPathSweepTest, Correct)
+{
+    const CrcDirectPathSweepParams& p = GetParam();
+
+    // Self-check that this config's sizing inputs really produce the 4 claimed axis values, using the same host-side
+    // arithmetic CRC_GPU_DOWNLINK_PDSCH_DIRECT uses. crc.cu's device-side logic is checked by the REF comparison there.
+    constexpr uint32_t crcBytesMultiCb = 3; // LARGE_L_BYTES, fixed for any TB2 (numCBs=5 > 1)
+    const uint32_t numCbDataBytes2 = p.cbByteSize[2] - crcBytesMultiCb;
+    const uint32_t numCbWords2 = div_round_up<uint32_t>(p.cbByteSize[2], sizeof(uint32_t));
+    const uint32_t numTbDataBytes2 = p.numCBs[2] * numCbDataBytes2;
+    const uint32_t actualShift = (sizeof(uint32_t) - (numTbDataBytes2 % sizeof(uint32_t))) % sizeof(uint32_t);
+    ASSERT_EQ(numCbWords2 % 4, p.tb2Axes.numCbWordsRemainder) << "TB2 cbByteSize doesn't land on the claimed numCbWordsRemainder";
+    ASSERT_EQ(actualShift, p.tb2Axes.numTbShiftBytes) << "TB2 cbByteSize doesn't land on the claimed numTbShiftBytes";
+
+    const uint32_t numCbWords0 = div_round_up<uint32_t>(p.cbByteSize[0], sizeof(uint32_t));
+    const uint32_t numCbWords1 = div_round_up<uint32_t>(p.cbByteSize[1], sizeof(uint32_t));
+    const uint32_t crcOutputWordOffset2 = numCbWords0 * p.numCBs[0] + numCbWords1 * p.numCBs[1];
+    ASSERT_EQ(crcOutputWordOffset2 % 4, p.tb2Axes.crcOutputWordOffsetRemainder) << "TB0 cbByteSize lands TB2 on the wrong phase";
+
+    EXPECT_EQ(CRC_GPU_DOWNLINK_PDSCH_DIRECT(false,
+                                            std::vector<uint32_t>{p.numCBs[0], p.numCBs[1], p.numCBs[2]},
+                                            std::vector<uint32_t>{p.cbByteSize[0], p.cbByteSize[1], p.cbByteSize[2]},
+                                            std::vector<uint32_t>{0, 0, p.tb2Axes.tbStartOffsetRemainder}),
+              1);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    CrcDirectPathSweep,
+    CrcDirectPathSweepTest,
+    ::testing::ValuesIn(BuildCrcDirectPathSweepParams()),
+    [](const ::testing::TestParamInfo<CrcDirectPathSweepParams>& info) {
+        const CrcDirectPathSweepParams& p = info.param;
+        return "cbrem" + std::to_string(p.tb2Axes.numCbWordsRemainder) +
+               "_shift" + std::to_string(p.tb2Axes.numTbShiftBytes) +
+               "_owrem" + std::to_string(p.tb2Axes.crcOutputWordOffsetRemainder) +
+               "_tboffrem" + std::to_string(p.tb2Axes.tbStartOffsetRemainder);
+    });
 
 TEST(CRCTest, PuschDecodeLoopbackPasses)
 {

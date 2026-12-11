@@ -1,0 +1,70 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 330" role="img" aria-labelledby="title desc">
+  <title id="title">Link adaptation inner and outer loops</title>
+  <desc id="desc">The inner loop applies the current OLLA multiplier to predicted SINR, evaluates candidate MCS values with the PHY abstraction, and selects the highest MCS below the target BLER. Fresh-transmission ACK or NACK outcomes update the OLLA multiplier for later slots.</desc>
+  <style>
+    :root { --fg:#24323a; --muted:#5b6870; --line:#73818a; --blue:#e5edff; --blue-stroke:#728bcc; --green:#def4ec; --green-stroke:#4f9a85; --orange:#fff0d8; --orange-stroke:#c98635; --gray:#eef1f3; }
+    @media (prefers-color-scheme: dark) { :root { --fg:#f2f5f6; --muted:#c0c9ce; --line:#9dabb3; --blue:#263650; --blue-stroke:#9eb6ff; --green:#173f37; --green-stroke:#80d1ba; --orange:#49351e; --orange-stroke:#efb76d; --gray:#293238; } }
+    text { fill:var(--fg); font-family:system-ui,sans-serif; font-size:15px; }
+    .small { fill:var(--muted); font-size:12px; }
+    .label { font-weight:700; }
+    .box { stroke-width:1.5; rx:9; }
+    .input { fill:var(--blue); stroke:var(--blue-stroke); }
+    .inner { fill:var(--green); stroke:var(--green-stroke); }
+    .outer { fill:var(--orange); stroke:var(--orange-stroke); }
+    .neutral { fill:var(--gray); stroke:var(--line); }
+    .arrow { fill:none; marker-end:url(#arrow); stroke:var(--line); stroke-width:1.7; }
+    .return { stroke-dasharray:6 5; }
+  </style>
+  <defs><marker id="arrow" markerHeight="7" markerWidth="7" orient="auto" refX="6" refY="3.5"><path d="M0 0L7 3.5 0 7Z" fill="var(--line)"/></marker></defs>
+
+  <rect class="box input" x="30" y="42" width="200" height="70"/>
+  <text class="label" x="130" y="70" text-anchor="middle">predicted SINR γ</text>
+  <text class="small" x="130" y="92" text-anchor="middle">frequency-selective profile</text>
+  <rect class="box outer" x="315" y="205" width="240" height="70"/>
+  <text class="label" x="435" y="233" text-anchor="middle">OLLA multiplier o</text>
+  <text class="small" x="435" y="255" text-anchor="middle">per UE and MU order</text>
+
+  <rect class="box inner" x="315" y="42" width="240" height="116"/>
+  <text class="label" x="435" y="74" text-anchor="middle">inner loop · ILLA</text>
+  <text class="small" x="435" y="101" text-anchor="middle">evaluate candidate MCS values</text>
+  <text class="small" x="435" y="126" text-anchor="middle">with the PHY abstraction</text>
+
+  <rect class="box inner" x="635" y="42" width="230" height="116"/>
+  <text class="label" x="750" y="74" text-anchor="middle">select MCS m*</text>
+  <text class="small" x="750" y="101" text-anchor="middle">highest candidate with</text>
+  <text class="small" x="750" y="126" text-anchor="middle">BLER &lt; target</text>
+
+  <rect class="box neutral" x="950" y="42" width="200" height="116"/>
+  <text class="label" x="1050" y="74" text-anchor="middle">receiver + PHY</text>
+  <text class="small" x="1050" y="101" text-anchor="middle">realized BLER</text>
+  <text class="small" x="1050" y="126" text-anchor="middle">fresh ACK/NACK</text>
+
+  <rect class="box outer" x="635" y="205" width="230" height="70"/>
+  <text class="label" x="750" y="233" text-anchor="middle">outer-loop update</text>
+  <text class="small" x="750" y="255" text-anchor="middle">ACK: +Δup · NACK: −Δdown</text>
+
+  <path class="arrow" d="M230 77H313"/>
+  <path id="multiplier-to-inner" class="arrow" d="M435 205V160"/>
+  <path class="arrow" d="M555 100H633"/>
+  <path class="arrow" d="M865 100H948"/>
+  <path id="receiver-to-update" class="arrow" d="M1050 158V240H867"/>
+  <path id="update-to-multiplier" class="arrow return" d="M635 240H557"/>
+  <text id="return-caption" class="small" x="590" y="295" text-anchor="middle">The updated multiplier affects the next scheduling decision.</text>
+</svg>

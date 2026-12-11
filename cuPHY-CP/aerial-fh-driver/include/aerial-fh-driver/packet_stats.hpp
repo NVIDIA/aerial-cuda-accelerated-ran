@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -88,7 +88,10 @@ enum ULUPacketCounterType
     ULU_PUCCH = 4,             //!< PUCCH (Physical Uplink Control Channel)
     ULU_PUSCH = 5,             //!< PUSCH (Physical Uplink Shared Channel)
     ULU_SRS = 6,               //!< SRS (Sounding Reference Signal)
-    ULUPacketCounterTypeMax = 7  //!< Maximum ULU counter type (for array sizing)
+    ULU_ULPIA = 7,             //!< ULPI-A equalized U-plane
+    ULC_TX_ST9 = 8,            //!< ULPI-A Section Type 9 (post-equalization SINR), sent by the O-RU in the U-plane windows
+    ULC_TX_ST10 = 9,           //!< ULPI-A Section Type 10 (RRM measurements), sent by the O-RU
+    ULUPacketCounterTypeMax = 10 //!< Maximum ULU counter type (for array sizing)
 };
 
 /**

@@ -60,7 +60,7 @@ OPTIONS:
     -h, --help           Display this help message and exit
 
 ENVIRONMENT VARIABLES:
-    AERIAL_VERSION_TAG   Container image tag (default from cuPHY-CP/container/versions.sh: 26-2)
+    AERIAL_VERSION_TAG   Container image tag (default from cuPHY-CP/container/versions.sh: 26-3)
     PROFILE              Build profile file name (sources cmake-profiles/<PROFILE> if set).
                           Use 'oai.conf', 'fapi_10_02.conf', 'fapi_10_04.conf', 'fapi_10_04_TM.conf', 'fapi_10_04_low_memory.conf', or your own <name>.conf.
     BUILD_PRESET         Build preset: perf, 10_02, 10_04, 10_04_TM, 10_04_low_memory (default: 10_02)
@@ -76,7 +76,7 @@ EXAMPLES:
     $(basename "$0") --tag
 
     # Use different container tag
-    AERIAL_VERSION_TAG=26-2 $(basename "$0")
+    AERIAL_VERSION_TAG=26-3 $(basename "$0")
 
     # Use different build preset
     BUILD_PRESET=perf $(basename "$0")
@@ -170,6 +170,44 @@ AERIAL_BUILD_ARGS="$(echo "$AERIAL_BUILD_ARGS" | sed 's/^[[:space:]]*//;s/[[:spa
 BUILD_CMAKE_FLAGS_COMBINED="${PROFILE_CMAKE_FLAGS} ${PLATFORM_CMAKE_FLAGS} ${BUILD_CMAKE_FLAGS:-}"
 BUILD_CMAKE_FLAGS_COMBINED="$(echo "$BUILD_CMAKE_FLAGS_COMBINED" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 
+# Check that the container image can be used before the SDK is built in it.
+# With an empty AERIAL_REPO the image is local: it must be present on this server (built here or loaded from
+# elsewhere). With AERIAL_REPO naming a registry, an image that is not on this server is pulled, so the registry
+# must be reachable with the current Docker login.
+require_container_image() {
+    [[ $DRYRUN -eq 1 ]] && return 0
+
+    if [[ -z "${AERIAL_REPO}" ]]; then
+        local image="${AERIAL_IMAGE_NAME}:${AERIAL_VERSION_TAG}"
+        local inspect_output
+        if ! inspect_output=$(docker image inspect "$image" 2>&1); then
+            # Only a confirmed missing image calls for a build; any other failure (for example no Docker daemon) is shown as is
+            if [[ "$inspect_output" != *"No such image"* ]]; then
+                echo "[ERROR] Cannot check the container image $image"
+                echo "[ERROR] $inspect_output"
+                exit 1
+            fi
+            echo "[ERROR] The container image $image does not exist on this server."
+            echo "[ERROR] Build it first, then run this step again:"
+            echo "[ERROR]   cd $cuBB_SDK_HOST/cuPHY-CP/container && ./build_base.sh && ./build_devel.sh"
+            exit 1
+        fi
+        return 0
+    fi
+
+    local aerial_image="${AERIAL_REPO}${AERIAL_IMAGE_NAME}:${AERIAL_VERSION_TAG}"
+    # An image that is already on this server is used as it is; run_aerial.sh handles a failed pull
+    docker image inspect "$aerial_image" >/dev/null 2>&1 && return 0
+
+    local manifest_check
+    if ! manifest_check=$(docker manifest inspect "$aerial_image" 2>&1); then
+        echo "[ERROR] Cannot access the container image $aerial_image"
+        echo "[ERROR] $manifest_check"
+        echo "[ERROR] If the registry requires a login, run: docker login ${AERIAL_REPO%%/*}"
+        exit 1
+    fi
+}
+
 # Tag pulled image with a convenient local name
 tag_image() {
     local full_image="${AERIAL_REPO}${AERIAL_IMAGE_NAME}:${AERIAL_VERSION_TAG}"
@@ -214,6 +252,7 @@ if [[ $TEST_AND_EXIT -eq 1 ]]; then
 fi
 
 if [[ $TAG_IMAGE -eq 1 ]]; then
+    require_container_image
     tag_image
     exit
 fi
@@ -230,6 +269,7 @@ if [[ $BUILD_ONLY_MODE -eq 1 ]]; then
     exit 0
 else
     # Start container and run build
+    require_container_image
     echo "Starting Aerial container and building SDK..."
     execute_or_die "$cuBB_SDK_HOST/cuPHY-CP/container/run_aerial.sh $BUILD_CMD"
 fi

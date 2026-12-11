@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,6 +16,6 @@
 ########################################################################
 # cuphy_api_tests
 add_executable(cuphy_api_tests)
-target_sources(cuphy_api_tests PRIVATE cuphy_api_tests.cpp)
-target_link_libraries(cuphy_api_tests cuphy_channels cuphy gtest gtest_main)
-add_test(NAME cuphy_api_tests COMMAND cuphy_api_tests) 
+target_sources(cuphy_api_tests PRIVATE cuphy_api_tests.cpp csirs_rx_tests.cpp)
+target_link_libraries(cuphy_api_tests cuphy_channels cuphy gtest gtest_main tl::expected)
+add_test(NAME cuphy_api_tests COMMAND cuphy_api_tests)

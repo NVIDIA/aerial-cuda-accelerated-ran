@@ -50,6 +50,8 @@ const char* kModelPathDataset  = "modelPath";
 const char* kInputNameDataset  = "inputName";
 const char* kOutputNameDataset = "outputName";
 const char* kPtScriptDataset   = "ptToOnnxScript";
+const char* kModelKindDataset  = "modelKind";
+const char* kBackendDataset    = "inferenceBackend";
 
 // Build the in-memory compound type describing AiranParamPod.
 H5::CompType makeAiranCompType() {
@@ -73,18 +75,29 @@ void writeStringDataset(H5::H5File& file, const char* name, const std::string& v
     ds.write(value, strType);
 }
 
-// Read a scalar variable-length string dataset (empty string if absent). Uses
-// try/catch rather than nameExists() to stay portable across HDF5 versions.
+// Read an optional scalar variable-length string dataset: empty when the TV has no
+// such link (the caller's default then applies). A link that is not a scalar
+// string dataset, or a failed read, throws rather than passing for the default.
 std::string readStringDataset(H5::H5File& file, const char* name) {
+    H5::Exception::dontPrint();
+    const htri_t exists = H5Lexists(file.getId(), name, H5P_DEFAULT);
+    if (exists < 0) {
+        throw std::runtime_error(std::string("AI-RAN TV: cannot look up '") + name + "'");
+    }
+    if (exists == 0) {
+        return std::string();
+    }
     try {
-        H5::Exception::dontPrint();
-        H5::DataSet ds      = file.openDataSet(name);
+        H5::DataSet ds = file.openDataSet(name);
+        if (ds.getTypeClass() != H5T_STRING || ds.getSpace().getSimpleExtentType() != H5S_SCALAR) {
+            throw std::runtime_error(std::string("AI-RAN TV: '") + name + "' is not a scalar string");
+        }
         H5::StrType strType = ds.getStrType();
         std::string out;
         ds.read(out, strType);
         return out;
-    } catch (const H5::Exception&) {
-        return std::string();
+    } catch (const H5::Exception& e) {
+        throw std::runtime_error(std::string("AI-RAN TV: reading '") + name + "' failed: " + e.getDetailMsg());
     }
 }
 
@@ -151,6 +164,12 @@ void createAiranTv(const std::string& filename, const airanTvParams& params) {
     writeStringDataset(file, kInputNameDataset, params.inputName);
     writeStringDataset(file, kOutputNameDataset, params.outputName);
     writeStringDataset(file, kPtScriptDataset, params.ptToOnnxScript);
+    if (!params.modelKind.empty()) {
+        writeStringDataset(file, kModelKindDataset, params.modelKind);
+    }
+    if (!params.inferenceBackend.empty()) {
+        writeStringDataset(file, kBackendDataset, params.inferenceBackend);
+    }
 
     // Observation tensor [maxBatchSize, obsDim].
     hsize_t dims[2] = {static_cast<hsize_t>(maxBatch), static_cast<hsize_t>(params.obsDim)};
@@ -167,6 +186,10 @@ void loadAiranTv(const std::string& filename, airanTvConfig& cfg, std::vector<fl
     AiranParamPod pod{};
     H5::CompType compType = makeAiranCompType();
     H5::DataSet  paramDs  = file.openDataSet(kParamDataset);
+    // One record only: the read fills a single AiranParamPod with every element of the dataset.
+    if (paramDs.getSpace().getSimpleExtentNpoints() != 1) {
+        throw std::runtime_error("loadAiranTv: " + filename + ": the parameters are not one record");
+    }
     paramDs.read(&pod, compType);
 
     cfg.obsDim            = pod.obsDim;
@@ -183,6 +206,8 @@ void loadAiranTv(const std::string& filename, airanTvConfig& cfg, std::vector<fl
     cfg.inputName      = readStringDataset(file, kInputNameDataset);
     cfg.outputName     = readStringDataset(file, kOutputNameDataset);
     cfg.ptToOnnxScript = readStringDataset(file, kPtScriptDataset);
+    cfg.modelKind      = readStringDataset(file, kModelKindDataset);
+    cfg.inferenceBackend = readStringDataset(file, kBackendDataset);
     if (cfg.inputName.empty())  cfg.inputName  = "obs";
     if (cfg.outputName.empty()) cfg.outputName = "logits";
 
@@ -190,6 +215,9 @@ void loadAiranTv(const std::string& filename, airanTvConfig& cfg, std::vector<fl
     const size_t obsCount = static_cast<size_t>(cfg.maxBatchSize) * static_cast<size_t>(cfg.obsDim);
     hostInput.assign(obsCount, 0.0f);
     H5::DataSet obsDs = file.openDataSet(kObsDataset);
+    if (static_cast<size_t>(obsDs.getSpace().getSimpleExtentNpoints()) != obsCount) {
+        throw std::runtime_error("loadAiranTv: " + filename + ": the observations are not maxBatchSize x obsDim values");
+    }
     obsDs.read(hostInput.data(), H5::PredType::NATIVE_FLOAT);
 }
 

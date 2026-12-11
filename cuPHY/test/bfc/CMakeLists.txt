@@ -27,5 +27,6 @@ target_compile_options(test_bfc PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:
                        -lineinfo
                        >)
 add_test(NAME test_bfc COMMAND test_bfc)
+cuphy_label_gpu_tests(test_bfc)
 
 #                        --keep

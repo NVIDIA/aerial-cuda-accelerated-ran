@@ -148,6 +148,9 @@ typedef struct doca_rx_items {
     void *cpu_pkt_addr;			/* DOCA mmap CPU memory address */
     uint16_t dpdk_queue_idx;
     uint32_t hw_queue_idx;
+    uint16_t flow_queue_id; //!< Logical queue ID registered with DOCA Flow via doca_eth_rxq_apply_queue_id().
+                            /*!< Used when AERIAL_FH_USE_DOCA_FLOW is enabled; 0 when not applicable. */
+                            /*!< Consumed by peer.cpp/flow.cpp through Queue::get_doca_flow_queue_id(). */
 
     struct doca_gpu_semaphore *sem_cpu;     /* One semaphore per queue to report stats, CPU handler*/
     struct doca_gpu_semaphore_gpu *sem_gpu; /* One semaphore per queue to report stats, GPU handler*/

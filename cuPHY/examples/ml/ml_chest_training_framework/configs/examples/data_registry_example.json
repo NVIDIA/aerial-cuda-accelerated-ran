@@ -1,0 +1,17 @@
+{
+  "my_data": {
+    "train": [
+      {"path": "example", "mode": "simo", "seed": 1, "sample_range": [0, 48]},
+      {"path": "example", "mode": "cdm", "seed": 2, "sample_range": [0, 48]},
+      {"path": "example", "mode": "fdm", "seed": 3, "sample_range": [0, 48]}
+    ],
+    "val": [
+      {"path": "example", "mode": "simo", "seed": 4, "sample_range": [48, 56], "shuffle": false, "resample": false}
+    ],
+    "test": [
+      {"path": "example", "mode": "simo", "seed": 5, "sample_range": [56, 64], "shuffle": false, "resample": false},
+      {"path": "example", "mode": "cdm", "seed": 6, "sample_range": [56, 64], "shuffle": false, "resample": false},
+      {"path": "example", "mode": "fdm", "seed": 7, "sample_range": [56, 64], "shuffle": false, "resample": false}
+    ]
+  }
+}

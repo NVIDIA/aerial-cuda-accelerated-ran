@@ -35,4 +35,5 @@ target_compile_options(test_cellAssociation PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
 )
 add_test(NAME test_cellAssociation COMMAND test_cellAssociation)
+set_tests_properties(test_cellAssociation PROPERTIES LABELS requires-gpu)
 

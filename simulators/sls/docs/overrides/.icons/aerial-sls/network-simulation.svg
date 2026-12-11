@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <g id="network-towers" fill="currentColor">
+    <g data-site="top" transform="translate(-4.2 0.76) scale(1.35)">
+      <path d="M12 1.4 9.8 9h1.4l.3-1.2h1l.3 1.2h1.4L12 1.4Zm0 2.5.35 1.5h-.7L12 3.9Z"/>
+      <rect x="11.4" y=".4" width="1.2" height="2.2" rx=".6"/>
+    </g>
+    <g data-site="lower-left" transform="translate(-1.65 -3.5) scale(1.3)">
+      <path d="M5.5 12.1 3.1 21h1.5l.35-1.4h1.1L6.4 21h1.5l-2.4-8.9Zm0 2.8.4 1.7h-.8l.4-1.7Z"/>
+      <rect x="4.9" y="11" width="1.2" height="2.2" rx=".6"/>
+    </g>
+    <g data-site="lower-right" transform="translate(-5.55 -3.5) scale(1.3)">
+      <path d="m18.5 12.1-2.4 8.9h1.5l.35-1.4h1.1L19.4 21h1.5l-2.4-8.9Zm0 2.8.4 1.7h-.8l.4-1.7Z"/>
+      <rect x="17.9" y="11" width="1.2" height="2.2" rx=".6"/>
+    </g>
+  </g>
+</svg>

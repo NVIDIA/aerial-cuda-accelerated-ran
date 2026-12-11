@@ -43,6 +43,7 @@
 #include "scf_5g_fapi.h"
 #include "test_mac.hpp"
 #include "yaml.hpp"
+#include "slot_command/slot_command_test_layout.hpp"
 
 #define TAG (NVLOG_TAG_BASE_TEST_MAC + 0) // "TEST_MAC"
 
@@ -118,7 +119,7 @@ struct PbchProcessorCellView final {
 };
 
 struct PbchProcessorView final {
-    mutable slot_command_api::slot_command slot_cmd_{};
+    mutable slot_command_api::slot_command slot_cmd_{slot_command_api::make_test_slot_command_layout()};
     mutable slot_command_api::cell_sub_command cell_sub_cmd_{};
     mutable scf_5g_fapi::pm_weight_map_t pm_map_{};
     mutable nv::phy_config_option config_opt_{};

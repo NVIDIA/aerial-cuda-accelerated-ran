@@ -188,12 +188,13 @@ public:
     /**
      * Stages a new PRACH configuration without altering live state.
      *
-     * @param[in] cell_id    Cell being reconfigured.
+     * @param[in] cell_id    Driver cell id (Cell::getId()). Must be the full cell_id_t key
+     *                       stored in prachCellStatIndex; a narrower id will not match.
      * @param[in] cell_pinfo New cell PHY configuration.
      * @return On success, the new occasion start index (nullopt when the in-place path
      *         leaves it unchanged); tl::unexpected(PrachStageError::StageRejected) on failure.
      */
-    [[nodiscard]] StageConfigResult stageConfig(std::uint16_t cell_id, const cell_phy_info& cell_pinfo);
+    [[nodiscard]] StageConfigResult stageConfig(cell_id_t cell_id, const cell_phy_info& cell_pinfo);
 
     /**
      * Creates the temporary (PONG) PRACH object from the staged config.

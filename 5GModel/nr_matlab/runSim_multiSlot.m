@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -35,6 +35,7 @@ testAlloc.pusch = 0;
 testAlloc.srs = 0;
 cfgList = ReadYaml(cfgListName, 0, 0);
 nSlot = length(cfgList.SCHED);
+hasScheduleSeed = false;
 for idxSlot = 1:nSlot
     SysParList{idxSlot} = [];
     nChan = length(cfgList.SCHED{idxSlot}.config{1}.channels);    
@@ -44,6 +45,13 @@ for idxSlot = 1:nSlot
         SysPar = initSysPar(testAlloc);
         SysPar_yaml = ReadYaml(cfgFileName, 0, 0);
         SysPar = updateStruct(SysPar, SysPar_yaml);
+        if ~hasScheduleSeed
+            scheduleSeed = SysPar.SimCtrl.seed;
+            hasScheduleSeed = true;
+        elseif ~isequal(SysPar.SimCtrl.seed, scheduleSeed)
+            error('runSim_multiSlot:MixedSeeds', ...
+                'All scheduled channel configurations must use the same seed.');
+        end
         if isdeployed
             if isempty(fieldnames(SysPar_yaml)) % in deployed mode with batchsim launch, SysPar_yaml should not be empty!
                 error('Parsing cfg yaml file failed in deployed mode!')      % WriteYaml(fullfile(fileparts(cfgFileName),'cfg_template_sysparyaml.yaml'), SysPar_yaml);
@@ -71,6 +79,11 @@ for idxSlot = 1:nSlot
     end
 end
 
+if ~hasScheduleSeed
+    error('runSim_multiSlot:EmptySchedule', ...
+        'The schedule must contain at least one channel configuration.');
+end
+rng(scheduleSeed,'threefry');
 [SysParList, UE, gNB] = nrSimulator(SysParList);
 
 errFlag = 0;

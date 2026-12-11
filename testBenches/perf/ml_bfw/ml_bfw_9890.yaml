@@ -1,0 +1,67 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# BFW-1: eight rank-2 UEs, 16 layers; expected FUSED 8x2.
+# SNR [-20,-10,0,10,20,30,40,50] tests both clipping boundaries.
+# One cell, 64 gNB antennas, 137 PRGs; no compute-sanitizer.
+# PDSCH schedules DLBFW. PUSCH is a parser catalog anchor, never executed.
+# perf_func_ml_bfw.sh overrides GPU, build/TV paths, current clock and SM count.
+
+config:
+  usecase: F14
+  testbench_folder: /opt/nvidia/cuBB/build.aarch64/testBenches
+  testvectors_folder: /opt/nvidia/cuBB/testVectors
+  vector_files:
+    PDSCH:
+    - TVnr_DLMIX_13067_PDSCH_gNB_CUPHY_s0p15.h5
+    PUSCH:
+    - TVnr_ULMIX_8793_PUSCH_gNB_CUPHY_s0p7.h5
+    DLBFW:
+    - TVnr_9890_BFW_gNB_CUPHY_s0.h5
+  tdd_pattern: dddsuudddd
+  tdd_priorities:
+    PDSCH: 1
+    DLBFW: 1
+    GPU_CMN: 0
+  tdd_slot_config:
+    dddsuudddd:
+      PDSCH: [0, 0, 1, 1, 1, 1, 1, 1, 1, 0]
+      PDCCH: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      CSIRS: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      PBCH: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      MAC: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  freq: 1610
+  start: 1
+  cap: 1
+  iterations: 1
+  slots: 10
+  delay: 10000
+  graph: false
+  dl_bf_only: true
+  no_pdsch: false
+  no_pusch: true
+  groups_dl: true
+  priority: true
+  ldpc_parallel: true
+  prach: false
+  pdcch: false
+  pucch: false
+  ssb: false
+  csirs: false
+  rec_bf: false
+  mac: false
+  device_max_connections: 8
+  enable_ref_check: true
+  setup_once: false

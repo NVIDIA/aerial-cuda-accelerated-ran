@@ -62,6 +62,7 @@ POLAR_DECODER_LIST_SIZE=1
 
 # Parse command-line arguments
 BFP_EXPLICITLY_SET=false
+CHANNELS_EXPLICITLY_SET=false
 COMPRESSION_EXPLICITLY_SET=false
 EARLY_HARQ_EXPLICITLY_SET=false
 POLAR_DECODER_LIST_SIZE_EXPLICITLY_SET=false
@@ -110,7 +111,7 @@ while [[ $# -gt 0 ]]; do
                 shift
             fi
             case $option in
-                --channels) CHANNELS="$value" ;;
+                --channels) CHANNELS_EXPLICITLY_SET=true; CHANNELS="$value" ;;
                 --num-slots) TEST_SLOTS_EXPLICITLY_SET=true; TEST_SLOTS="$value" ;;
                 --ehq) EARLY_HARQ_EXPLICITLY_SET=true; EARLY_HARQ_ENABLED="$value" ;;
                 --dlc-tb) DLC_TB_ENABLED="$value" ;;
@@ -217,13 +218,28 @@ if [[ "$FORCE" != true ]] && [[ -v TEST_CONFIG_DONE ]]; then
     exit 1
 fi
 
+# GPU index is chosen by setup1_DU.sh. This script also runs on the RU.
+
 #--------------------------------------------------------------
 # testMAC NVIPC: use CPU_LARGE data pool via fapi_tb_loc=2
-# BFW-range cases 90156-90158,90648 (cf. parse_test_config_params.py nrsim_10_04_32dl)
+# 24/32DL PDSCH 3899/3900: TX_DATA PDUs exceed cpu_data (576000), e.g. 3900 needs ~770544.
+# BFW-range 90156-90158,90648 and 64TR patterns 90657 (32DL) / 90662 (24DL)
+# (genLaunchPatternFile.m cases 657/662; cf. parse_test_config_params.py nrsim_10_04_32dl)
 #--------------------------------------------------------------
-if [[ -v NRSIM_TC ]] && [[ "$NRSIM_TC" =~ ^(90156|90157|90158|90648)$ ]]; then
+if [[ -v NRSIM_TC ]] && [[ "$NRSIM_TC" =~ ^(3899|3900|90156|90157|90158|90648|90657|90662)$ ]]; then
     echo "Setting test_mac fapi_tb_loc=2 (CPU_LARGE) for NRSIM_TC=$NRSIM_TC"
     yq -i '.fapi_tb_loc = 2' "$TESTMAC_YAML"
+fi
+
+# CICD invokes this script without --channels, so CHANNELS stays "all" (test_mac 0x7FF).
+# 24/32DL mSlot TVs include BFW samples; with 0x7FF testMAC sends CV_MEM_BANK_CONFIG.req
+# and can exhaust cpu_large. Restrict the default mask to 0x1ff (no BFW) for these TCs
+# only. Explicit --channels is left unchanged. Other nrSim keep CHANNELS=all.
+if [[ "$CHANNELS_EXPLICITLY_SET" != true ]] && [[ -v NRSIM_TC ]] && \
+   [[ "$NRSIM_TC" =~ ^(90156|90157|90158|90648|90657|90662)$ ]]; then
+    CHANNELS="0x1ff"
+    echo "Defaulting CHANNELS=0x1ff (exclude BFW) for 24/32DL NRSIM_TC=$NRSIM_TC"
+    CHANNELS_dec=$(printf "%d" $CHANNELS)
 fi
 
 #--------------------------------------------------------------
@@ -334,8 +350,17 @@ if [ "$POLAR_DECODER_LIST_SIZE_EXPLICITLY_SET" = true ]; then
 fi
 
 if [[ "$FORCE" = true ]]; then
-    # remove all TEST_VARS
+    # remove all TEST_VARS (%% leaves the space before CHANNELS; trim it so
+    # re-appending below does not accumulate extra spaces across -f runs)
     VARS="${VARS%%CHANNELS*}"
+    VARS="${VARS%"${VARS##*[![:space:]]}"}"
+fi
+
+if [[ -n "${DU_GPU_INDEX:-}" && " ${VARS} " != *" DU_GPU_INDEX "* ]]; then
+    VARS="${VARS} DU_GPU_INDEX"
+fi
+if [[ -n "${CUDA_DEVICE_ORDER:-}" && " ${VARS} " != *" CUDA_DEVICE_ORDER "* ]]; then
+    VARS="${VARS} CUDA_DEVICE_ORDER"
 fi
 
 # update test_config_summary.sh

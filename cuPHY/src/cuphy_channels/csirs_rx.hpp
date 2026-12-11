@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -26,7 +26,9 @@
 #include <iostream>
 #include <iostream>
 #include <cstdlib>
+#include <cstddef>
 #include <string>
+#include <vector>
 
 struct cuphyCsirsRx
 {};
@@ -116,6 +118,9 @@ private:
     
     CsirsRxUeParams* h_ue_params;
     CsirsRxUeParams* d_ue_params;
+
+    std::vector<std::size_t> cellRrcOffsets; //!< Packed workspace offsets per dynamic cell; allocated once at construction.
+    std::vector<uint16_t> dynamicCellPositions; //!< Maps each static cell index to its position in the current slot's pCellParam array, or UINT16_MAX if inactive.
 
     // kernel launch configurations
     cuphyCsirsRxChEstLaunchCfg_t m_csirsRxChEstLaunchCfg;

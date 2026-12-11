@@ -34,7 +34,6 @@ elif cpu_target == 'aarch64':
 else:
     raise RuntimeError("Unsupported platform")
 
-AERIAL_GPU_TYPE = USERARG.get('AERIAL_GPU_TYPE')
 DPDK_TAG = USERARG.get('DPDK_TAG', '')
 CONTAINER_CUDA_IMAGE = required_env("CONTAINER_CUDA_IMAGE")
 CONTAINER_UBUNTU_DISTRO = required_env("CONTAINER_UBUNTU_DISTRO")
@@ -67,9 +66,9 @@ Bootstrap += shell(commands=[
     ])
 
 # Pin CUDA nvcc to a specific version from the base image's CUDA repo so it
-# doesn't drift on apt-get upgrade. 13.3.33-1 is available in the
+# doesn't drift on apt-get upgrade. 13.5.37-1 is available in the
 # developer.download.nvidia.com repo the base image already configures.
-_CUDA_NVCC_VERSION = '13.3.33-1'
+_CUDA_NVCC_VERSION = '13.5.37-1'
 
 # CUDA's rolling APT repository can publish new package versions after a
 # versioned CUDA base image is released. Hold every installed CUDA component
@@ -114,7 +113,7 @@ Bootstrap += shell(commands=[
     ])
 Bootstrap += shell(commands=[
     'apt-get update -y',
-    f'apt-get install -y --allow-downgrades cuda-nvcc-13-3={_CUDA_NVCC_VERSION}',
+    f'apt-get install -y --allow-downgrades cuda-nvcc-13-5={_CUDA_NVCC_VERSION}',
     (
         # dpkg retains records for removed packages; only installed packages
         # can be passed to apt-mark hold.
@@ -133,35 +132,10 @@ Bootstrap += packages(ospackages=[
     'gcc-13',
     'g++-13',
     'git',
-    'graphviz',
     'hdf5-tools',
     'python3-dev',
     'wget',
     ])
-
-# The upstream fixuid v0.6.0 binary embeds unsupported Go 1.20.7 standard
-# library code with known vulnerabilities.  Rebuild the unchanged, pinned
-# source with a supported Go toolchain instead of installing that prebuilt
-# binary.  The builder is pinned by its multi-architecture manifest digest and
-# mounted for this RUN only.  The source tree is removed, so neither the Go
-# toolchain nor the source is included in the resulting image layer.
-FIXUID_COMMIT = 'c639d9b3d183248f8de031679654bf2146f88083'
-FIXUID_GO_VERSION = '1.27.1'
-FIXUID_GO_BUILDER = 'golang@sha256:648f440f42a0958804efb24df176f806f9d353b41f1c0627f666428e40310f6b'
-
-Bootstrap += generic_build(
-    repository='https://github.com/boxboat/fixuid.git',
-    commit=FIXUID_COMMIT,
-    directory='fixuid',
-    build=[
-        f'test "$(git rev-parse HEAD)" = "{FIXUID_COMMIT}"',
-        f'CGO_ENABLED=0 GOOS=linux GOARCH={TARGETARCH} GOTOOLCHAIN=local '
-        f'/usr/local/go/bin/go build -mod=readonly -trimpath -buildvcs=true '
-        f'-o /usr/local/bin/fixuid .',
-        f"/usr/local/go/bin/go version /usr/local/bin/fixuid | grep -Fq 'go{FIXUID_GO_VERSION}'",
-        ],
-    _run_arguments=f'--mount=from={FIXUID_GO_BUILDER},source=/usr/local/go,target=/usr/local/go',
-    )
 
 # Configure wget with retry logic to handle intermittent GitHub CDN issues
 Bootstrap += shell(commands=[
@@ -373,6 +347,20 @@ Externals += generic_cmake(
 
 Externals += generic_cmake(
     cmake_opts=[
+        '-DPHMAP_BUILD_TESTS=OFF',
+        '-DPHMAP_BUILD_EXAMPLES=OFF',
+    ],
+    repository='https://github.com/greg7mdp/parallel-hashmap.git',
+    # branch='v2.0.0',
+    commit='2ec799017610ef831f4dc29c21fb3cce7e4a19b9',
+    preconfigure=[
+        'mkdir -p /usr/local/share/licenses/parallel-hashmap',
+        'cp LICENSE /usr/local/share/licenses/parallel-hashmap/ 2>/dev/null',
+    ],
+    )
+
+Externals += generic_cmake(
+    cmake_opts=[
         '-DRANGE_V3_TESTS=OFF',
         '-DRANGE_V3_EXAMPLES=OFF',
         '-DRANGE_V3_DOCS=OFF',
@@ -449,6 +437,8 @@ Externals += generic_cmake(
         'mkdir -p /usr/local/share/licenses/mimalloc',
         'cp LICENSE /usr/local/share/licenses/mimalloc/ 2>/dev/null',
         'git apply -v /tmp/patches/mimalloc.patch',
+        'cp LICENSE-NVIDIA /usr/local/share/licenses/mimalloc/',
+        'cp /tmp/patches/mimalloc.patch.NOTICE.txt /usr/local/share/licenses/mimalloc/NOTICE',
         ],
     )
 
@@ -485,10 +475,10 @@ Base += packages(ospackages=[
 
     # Addons to be able to run
     "sudo",
-    "check",
     "ethtool",
     "numactl",
     "kmod",  # lsmod - cuBB_system_checks.py
+    "systemd",  # systemctl - host ptp4l/phc2sys status via the mounted systemd socket
 
     # 'Good to have' Addons
     "vim",
@@ -529,8 +519,7 @@ if not DPDK_TAG:
         'dpdk-community-dev',
         ])
 
-""
-# Uncomment ^^^ Build from source
+# Replace stock DOCA packages with the prebuilt Aerial packages.
 repo_dir = f'/usr/share/doca-host-{DOCA_HOST_ID}/repo'
 
 pool_rm = [
@@ -552,14 +541,13 @@ Base += shell(commands=pool_rm)
 # Add aerial .deb files
 Base += raw(docker=f"ADD doca-for-aerial-{TARGETARCH}.tgz {repo_dir}/pool/")
 
-# Uncomment vvv Build from source
-""
 deb_list = [
     'libdoca-sdk-argp-dev',
     'doca-sdk-dpdk-bridge',
     'libdoca-sdk-dpdk-bridge-dev',
     'doca-sdk-eth',
     'libdoca-sdk-eth-dev',
+    'libdoca-sdk-flow-dev',
     'doca-sdk-gpunetio',
     'libdoca-sdk-gpunetio-dev',
     'doca-samples',
@@ -567,24 +555,23 @@ deb_list = [
 
 deb_packs = ' '.join(deb_list)
 Base += shell(commands=[
-    # Uncomment vvv when building from source
+    # Regenerate the local repository metadata after replacing its packages.
     'rm -rf /var/lib/apt/lists/*',
     'apt-get clean',
     f'(cd {repo_dir} && dpkg-scanpackages --arch {TARGETARCH} pool /dev/null > Packages && apt-ftparchive release . > Release && rm InRelease)',
     "sed -i 's|\[signed-by=.*\]|\[trusted=yes\]|g' /etc/apt/sources.list.d/doca.list",
     'apt-get update -y',
-    # Uncomment ^^^ when building from source
     f'DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {deb_packs}',
     'rm -rf /var/lib/apt/lists/*',
     ])
 
-# Configure the fixuid binary built in the bootstrap stage.
+# Install fixuid
 Base += shell(commands=[
     'addgroup --gid 1000 aerial',
     'adduser --uid 1000 --ingroup aerial --home /home/aerial --shell /bin/bash --disabled-password --gecos "" aerial',
     'USER=aerial',
     'GROUP=aerial',
-    'test -x /usr/local/bin/fixuid',
+    f'curl -SsL https://github.com/boxboat/fixuid/releases/download/v0.6.0/fixuid-0.6.0-linux-{TARGETARCH}.tar.gz | tar -C /usr/local/bin -xzf -',
     'chown root:root /usr/local/bin/fixuid',
     'chmod 4755 /usr/local/bin/fixuid',
     'mkdir -p /etc/fixuid',

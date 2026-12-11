@@ -14,7 +14,12 @@
 # limitations under the License.
 
 # Legacy and irregular PERF/POC2 pattern definitions.
-# The first block preserves old commented genLP_POC2 CFG rows exactly as inactive YAML examples.
+# Active entries include QA/MR-gate patterns (48-56, CA 52.1-52.4) and
+# restored legacy POC2-only patterns (39-45, 47, 57-58) with full_cells=0 and
+# compact_cells=0. Pattern 46 is the 3160/1968 TV source reused by QA CA
+# 52.1/52.2/52.4; it is not a standalone MR-gate or QA F08 case.
+# The first block preserves old commented genLP_POC2 CFG rows as inactive YAML
+# examples.
 patterns:
 # Legacy POC2 patterns copied from the old commented CFG block in genLP_POC2.m.
 # They are intentionally commented out so no TVs or launch patterns are generated.
@@ -394,13 +399,13 @@ patterns:
 - id: '39'
   pattern: 39
   description: Legacy POC2-only 80slots pattern 39 with explicit DL TV seed list.
-  comment: 'POC2 pattern 39. POC2 80slots full_cells=1, compact_cells=0, config_cells=16, channel=channels_G. TV ranges: ULMIX 1632-1695. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
+  comment: 'POC2 pattern 39. POC2 80slots full_cells=0, compact_cells=0, config_cells=16, channel=channels_G. TV ranges: ULMIX 1632-1695. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
   ranges:
     ULMIX:
       tvs:
       - main: [1632, 1695]
   config_cells: 16
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 80slots
   dl_tv: [2000, 2288, 2000, 1712]
@@ -408,13 +413,13 @@ patterns:
 - id: '40'
   pattern: 40
   description: Legacy POC2-only 80slots pattern 40 with explicit DL TV seed list.
-  comment: 'POC2 pattern 40. POC2 80slots full_cells=1, compact_cells=0, config_cells=12, channel=channels_G. TV ranges: ULMIX 1696-1743. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
+  comment: 'POC2 pattern 40. POC2 80slots full_cells=0, compact_cells=0, config_cells=12, channel=channels_G. TV ranges: ULMIX 1696-1743. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
   ranges:
     ULMIX:
       tvs:
       - main: [1696, 1743]
   config_cells: 12
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 80slots
   dl_tv: [2720, 2768, 2720, 2804]
@@ -422,7 +427,7 @@ patterns:
 - id: '41'
   pattern: 41
   description: Legacy POC2-only 80slots pattern 41 with explicit DL TV seed list.
-  comment: 'POC2 pattern 41. POC2 80slots full_cells=1, compact_cells=0, config_cells=12, channel=channels_G. TV ranges: DLMIX 2828-2935; ULMIX 1744-1791. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
+  comment: 'POC2 pattern 41. POC2 80slots full_cells=0, compact_cells=0, config_cells=12, channel=channels_G. TV ranges: DLMIX 2828-2935; ULMIX 1744-1791. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
   ranges:
     DLMIX:
       tvs:
@@ -431,7 +436,7 @@ patterns:
       tvs:
       - main: [1744, 1791]
   config_cells: 12
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 80slots
   dl_tv: [2828, 2876, 2828, 2912]
@@ -439,13 +444,13 @@ patterns:
 - id: '41.1'
   pattern: 41.1
   description: Legacy POC2-only 80slots pattern 41.1 with explicit DL TV seed list.
-  comment: 'POC2 pattern 41.1. POC2 80slots full_cells=1, compact_cells=0, config_cells=12, channel=channels_G. TV ranges: ULMIX 2304-2351. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
+  comment: 'POC2 pattern 41.1. POC2 80slots full_cells=0, compact_cells=0, config_cells=12, channel=channels_G. TV ranges: ULMIX 2304-2351. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
   ranges:
     ULMIX:
       tvs:
       - main: [2304, 2351]
   config_cells: 12
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 80slots
   dl_tv: [2828, 2876, 2828, 2912]
@@ -453,13 +458,13 @@ patterns:
 - id: '41.2'
   pattern: 41.2
   description: Legacy POC2-only 80slots pattern 41.2 with explicit DL TV seed list.
-  comment: 'POC2 pattern 41.2. POC2 80slots full_cells=1, compact_cells=0, config_cells=12, channel=channels_G. TV ranges: ULMIX 2640-2687. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
+  comment: 'POC2 pattern 41.2. POC2 80slots full_cells=0, compact_cells=0, config_cells=12, channel=channels_G. TV ranges: ULMIX 2640-2687. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
   ranges:
     ULMIX:
       tvs:
       - main: [2640, 2687]
   config_cells: 12
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 80slots
   dl_tv: [2828, 2876, 2828, 2912]
@@ -467,13 +472,13 @@ patterns:
 - id: '41.3'
   pattern: 41.3
   description: Legacy POC2-only 80slots pattern 41.3 with explicit DL TV seed list.
-  comment: 'POC2 pattern 41.3. POC2 80slots full_cells=1, compact_cells=0, config_cells=12, channel=channels_G. TV ranges: ULMIX 2688-2735. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
+  comment: 'POC2 pattern 41.3. POC2 80slots full_cells=0, compact_cells=0, config_cells=12, channel=channels_G. TV ranges: ULMIX 2688-2735. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
   ranges:
     ULMIX:
       tvs:
       - main: [2688, 2735]
   config_cells: 12
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 80slots
   dl_tv: [2828, 2876, 2828, 2912]
@@ -481,13 +486,13 @@ patterns:
 - id: '42'
   pattern: 42
   description: Legacy POC2-only 80slots pattern 42 with explicit DL TV seed list.
-  comment: 'POC2 pattern 42. POC2 80slots full_cells=1, compact_cells=0, config_cells=12, channel=channels_G. TV ranges: ULMIX 1792-1839. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
+  comment: 'POC2 pattern 42. POC2 80slots full_cells=0, compact_cells=0, config_cells=12, channel=channels_G. TV ranges: ULMIX 1792-1839. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
   ranges:
     ULMIX:
       tvs:
       - main: [1792, 1839]
   config_cells: 12
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 80slots
   dl_tv: [2828, 2876, 2828, 2912]
@@ -495,7 +500,7 @@ patterns:
 - id: '43'
   pattern: 43
   description: Legacy POC2-only 80slots pattern 43 with explicit DL TV seed list.
-  comment: 'POC2 pattern 43. POC2 80slots full_cells=1, compact_cells=0, config_cells=16, channel=channels_G. TV ranges: DLMIX 2936-3079; ULMIX 1840-1903. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
+  comment: 'POC2 pattern 43. POC2 80slots full_cells=0, compact_cells=0, config_cells=16, channel=channels_G. TV ranges: DLMIX 2936-3079; ULMIX 1840-1903. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
   ranges:
     DLMIX:
       tvs:
@@ -504,7 +509,7 @@ patterns:
       tvs:
       - main: [1840, 1903]
   config_cells: 16
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 80slots
   dl_tv: [2936, 3000, 2936, 3048]
@@ -512,13 +517,13 @@ patterns:
 - id: '44'
   pattern: 44
   description: Legacy POC2-only 80slots pattern 44 with explicit DL TV seed list.
-  comment: 'POC2 pattern 44. POC2 80slots full_cells=1, compact_cells=0, config_cells=16, channel=channels_G. TV ranges: DLMIX 3080-3159. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
+  comment: 'POC2 pattern 44. POC2 80slots full_cells=0, compact_cells=0, config_cells=16, channel=channels_G. TV ranges: DLMIX 3080-3159. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
   ranges:
     DLMIX:
       tvs:
       - main: [3080, 3159]
   config_cells: 16
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 80slots
   dl_tv: [2936, 3080, 2936, 3128]
@@ -527,13 +532,13 @@ patterns:
 - id: '44.1'
   pattern: 44.1
   description: Legacy POC2-only 80slots pattern 44.1 with explicit DL TV seed list.
-  comment: 'POC2 pattern 44.1. POC2 80slots full_cells=1, compact_cells=0, config_cells=16, channel=channels_G. TV ranges: ULMIX 2352-2415. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
+  comment: 'POC2 pattern 44.1. POC2 80slots full_cells=0, compact_cells=0, config_cells=16, channel=channels_G. TV ranges: ULMIX 2352-2415. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
   ranges:
     ULMIX:
       tvs:
       - main: [2352, 2415]
   config_cells: 16
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 80slots
   dl_tv: [2936, 3080, 2936, 3128]
@@ -541,13 +546,13 @@ patterns:
 - id: '44.2'
   pattern: 44.2
   description: Legacy POC2-only 80slots pattern 44.2 with explicit DL TV seed list.
-  comment: 'POC2 pattern 44.2. POC2 80slots full_cells=1, compact_cells=0, config_cells=16, channel=channels_G. TV ranges: ULMIX 2736-2799. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
+  comment: 'POC2 pattern 44.2. POC2 80slots full_cells=0, compact_cells=0, config_cells=16, channel=channels_G. TV ranges: ULMIX 2736-2799. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
   ranges:
     ULMIX:
       tvs:
       - main: [2736, 2799]
   config_cells: 16
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 80slots
   dl_tv: [2936, 3080, 2936, 3128]
@@ -555,13 +560,13 @@ patterns:
 - id: '44.3'
   pattern: 44.3
   description: Legacy POC2-only 80slots pattern 44.3 with explicit DL TV seed list.
-  comment: 'POC2 pattern 44.3. POC2 80slots full_cells=1, compact_cells=0, config_cells=16, channel=channels_G. TV ranges: ULMIX 2800-2863. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
+  comment: 'POC2 pattern 44.3. POC2 80slots full_cells=0, compact_cells=0, config_cells=16, channel=channels_G. TV ranges: ULMIX 2800-2863. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
   ranges:
     ULMIX:
       tvs:
       - main: [2800, 2863]
   config_cells: 16
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 80slots
   dl_tv: [2936, 3080, 2936, 3128]
@@ -569,21 +574,22 @@ patterns:
 - id: '45'
   pattern: 45
   description: Legacy POC2-only 80slots pattern 45 with explicit DL TV seed list.
-  comment: 'POC2 pattern 45. POC2 80slots full_cells=1, compact_cells=0, config_cells=16, channel=channels_G. TV ranges: ULMIX 1904-1967. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
+  comment: 'POC2 pattern 45. POC2 80slots full_cells=0, compact_cells=0, config_cells=16, channel=channels_G. TV ranges: ULMIX 1904-1967. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
   ranges:
     ULMIX:
       tvs:
       - main: [1904, 1967]
   config_cells: 16
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 80slots
   dl_tv: [2936, 3000, 2936, 3048]
   channel: channels_G
 - id: '46'
   pattern: 46
-  description: POC2 pattern 46.
-  comment: 'POC2 pattern 46. POC2 7beams full_cells=4, compact_cells=4, config_cells=12, channel=channels_H. TV ranges: DLMIX 3160-3399; ULMIX 1968-2015. full_cells/compact_cells raised to 4 so CA patterns 52.1/52.2/52.4 (up to 4 cells on the 3160/1968 carrier) are fully backed in the full and compact sets.'
+  description: Source TVs for CA patterns 52.1/52.2/52.4 (3160/1968 carrier).
+  comment: 'POC2 pattern 46. full_cells=1, compact_cells=0, config_cells=12. TV ranges: DLMIX 3160-3399; ULMIX 1968-2015.'
+  base_tv_only: true
   ranges:
     DLMIX:
       tvs:
@@ -592,14 +598,12 @@ patterns:
       tvs:
       - main: [1968, 2015]
   config_cells: 12
-  full_cells: 4
-  compact_cells: 4
-  pattern_type: 7beams
-  channel: channels_H
+  full_cells: 1
+  compact_cells: 0
 - id: '47'
   pattern: 47
   description: POC2 pattern 47.
-  comment: 'POC2 pattern 47. POC2 7beams full_cells=1, compact_cells=0, config_cells=16, channel=channels_H. TV ranges: DLMIX 3400-3719; ULMIX 2016-2079.'
+  comment: 'POC2 pattern 47. POC2 7beams full_cells=0, compact_cells=0, config_cells=16, channel=channels_H. TV ranges: DLMIX 3400-3719; ULMIX 2016-2079.'
   ranges:
     DLMIX:
       tvs:
@@ -608,14 +612,14 @@ patterns:
       tvs:
       - main: [2016, 2079]
   config_cells: 16
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 7beams
   channel: channels_H
 - id: '48'
   pattern: 48
   description: POC2 pattern 48.
-  comment: 'POC2 pattern 48. POC2 7beams full_cells=15, compact_cells=4, config_cells=16, channel=channels_H. TV ranges: DLMIX 3720-4039; ULMIX 2080-2143. compact_cells stays at 4 so CA patterns 52.2/52.3/52.4 (up to 4 cells on the 3720/2080 carrier) remain backed in the compact set; full_cells raised to 15 to improve full-set QA coverage.'
+  comment: 'POC2 pattern 48. POC2 7beams full_cells=15, compact_cells=2, config_cells=16, channel=channels_H. TV ranges: DLMIX 3720-4039; ULMIX 2080-2143.'
   ranges:
     DLMIX:
       tvs:
@@ -625,13 +629,13 @@ patterns:
       - main: [2080, 2143]
   config_cells: 16
   full_cells: 15
-  compact_cells: 4
+  compact_cells: 2
   pattern_type: 7beams
   channel: channels_H
 - id: '49'
   pattern: 49
   description: POC2 pattern 49.
-  comment: 'POC2 pattern 49. POC2 7beams full_cells=16, compact_cells=2, config_cells=20, channel=channels_I. TV ranges: DLMIX 4040-4439; ULMIX 2144-2223. full_cells raised to 16 to improve full-set QA coverage.'
+  comment: 'POC2 pattern 49. POC2 7beams full_cells=16, compact_cells=2, config_cells=20, channel=channels_I. TV ranges: DLMIX 4040-4439; ULMIX 2144-2223.'
   ranges:
     DLMIX:
       tvs:
@@ -647,7 +651,7 @@ patterns:
 - id: '50'
   pattern: 50
   description: POC2 pattern 50.
-  comment: 'POC2 pattern 50. POC2 7beams full_cells=10, compact_cells=4, config_cells=16, channel=channels_H. TV ranges: DLMIX 4440-4759; ULMIX 2224-2287. compact_cells stays at 4 so CA patterns 52.1/52.3/52.4 (up to 4 cells on the 4440/2224 carrier) remain backed in the compact set; full_cells raised to 10 to improve full-set QA coverage.'
+  comment: 'POC2 pattern 50. POC2 7beams full_cells=10, compact_cells=2, config_cells=16, channel=channels_H. TV ranges: DLMIX 4440-4759; ULMIX 2224-2287.'
   ranges:
     DLMIX:
       tvs:
@@ -657,13 +661,13 @@ patterns:
       - main: [2224, 2287]
   config_cells: 16
   full_cells: 10
-  compact_cells: 4
+  compact_cells: 2
   pattern_type: 7beams
   channel: channels_H
 - id: '51'
   pattern: 51
   description: POC2 pattern 51.
-  comment: 'POC2 pattern 51. POC2 7beams full_cells=16, compact_cells=2, config_cells=20, channel=channels_H. TV ranges: DLMIX 4760-5159; ULMIX 2416-2495. full_cells raised to 16 to improve full-set QA coverage.'
+  comment: 'POC2 pattern 51. POC2 7beams full_cells=16, compact_cells=2, config_cells=20, channel=channels_H. TV ranges: DLMIX 4760-5159; ULMIX 2416-2495.'
   ranges:
     DLMIX:
       tvs:
@@ -678,44 +682,44 @@ patterns:
   channel: channels_H
 - id: '52.1'
   pattern: 52.1
-  description: Legacy POC2-only CA pattern 52.1 with explicit DL/UL TV seed lists.
-  comment: 'POC2 pattern 52.1. POC2 CA full_cells=[12,16], compact_cells=[12,16], config_cells=[12, 16], channel=channels_H. Legacy POC2-only CA pattern: dl_tv and ul_tv are explicit per-carrier launch-pattern seed lists.'
+  description: POC2 CA pattern 52.1 (52a) with explicit per-carrier DL/UL TV seeds.
+  comment: 'POC2 pattern 52.1. POC2 CA full_cells=[1,1], compact_cells=[0,0], config_cells=[12, 16], channel=channels_H.'
   config_cells: [12, 16]
-  full_cells: [12, 16]
-  compact_cells: [12, 16]
+  full_cells: [1, 1]
+  compact_cells: [0, 0]
   pattern_type: CA
   dl_tv: [3160, 4440]
   ul_tv: [1968, 2224]
   channel: channels_H
 - id: '52.2'
   pattern: 52.2
-  description: Legacy POC2-only CA pattern 52.2 with explicit DL/UL TV seed lists.
-  comment: 'POC2 pattern 52.2. POC2 CA full_cells=[12,16], compact_cells=[12,16], config_cells=[12, 16], channel=channels_H. Legacy POC2-only CA pattern: dl_tv and ul_tv are explicit per-carrier launch-pattern seed lists.'
+  description: POC2 CA pattern 52.2 (52b) with explicit per-carrier DL/UL TV seeds.
+  comment: 'POC2 pattern 52.2. POC2 CA full_cells=[1,1], compact_cells=[0,0], config_cells=[12, 16], channel=channels_H.'
   config_cells: [12, 16]
-  full_cells: [12, 16]
-  compact_cells: [12, 16]
+  full_cells: [1, 1]
+  compact_cells: [0, 0]
   pattern_type: CA
   dl_tv: [3160, 3720]
   ul_tv: [1968, 2080]
   channel: channels_H
 - id: '52.3'
   pattern: 52.3
-  description: Legacy POC2-only CA pattern 52.3 with explicit DL/UL TV seed lists.
-  comment: 'POC2 pattern 52.3. POC2 CA full_cells=[16,16], compact_cells=[16,16], config_cells=[16, 16], channel=channels_H. Legacy POC2-only CA pattern: dl_tv and ul_tv are explicit per-carrier launch-pattern seed lists.'
+  description: POC2 CA pattern 52.3 (52c) with explicit per-carrier DL/UL TV seeds.
+  comment: 'POC2 pattern 52.3. POC2 CA full_cells=[1,1], compact_cells=[0,0], config_cells=[16, 16], channel=channels_H.'
   config_cells: [16, 16]
-  full_cells: [16, 16]
-  compact_cells: [16, 16]
+  full_cells: [1, 1]
+  compact_cells: [0, 0]
   pattern_type: CA
   dl_tv: [4440, 3720]
   ul_tv: [2224, 2080]
   channel: channels_H
 - id: '52.4'
   pattern: 52.4
-  description: Legacy POC2-only CA pattern 52.4 with explicit DL/UL TV seed lists.
-  comment: 'POC2 pattern 52.4. POC2 CA full_cells=[12,16,16], compact_cells=[12,16,16], config_cells=[12, 16, 16], channel=channels_H. Legacy POC2-only CA pattern: dl_tv and ul_tv are explicit per-carrier launch-pattern seed lists.'
+  description: POC2 CA pattern 52.4 (52d) with explicit per-carrier DL/UL TV seeds.
+  comment: 'POC2 pattern 52.4. POC2 CA full_cells=[1,1,1], compact_cells=[0,0,0], config_cells=[12, 16, 16], channel=channels_H.'
   config_cells: [12, 16, 16]
-  full_cells: [12, 16, 16]
-  compact_cells: [12, 16, 16]
+  full_cells: [1, 1, 1]
+  compact_cells: [0, 0, 0]
   pattern_type: CA
   dl_tv: [3160, 4440, 3720]
   ul_tv: [1968, 2224, 2080]
@@ -723,7 +727,7 @@ patterns:
 - id: '53'
   pattern: 53
   description: POC2 pattern 53.
-  comment: 'POC2 pattern 53. POC2 7beams full_cells=8, compact_cells=0, config_cells=16, channel=channels_H. TV ranges: DLMIX 5160-5479; ULMIX 2496-2559. full_cells raised to 8 to improve full-set QA coverage.'
+  comment: 'POC2 pattern 53. POC2 7beams full_cells=8, compact_cells=0, config_cells=16, channel=channels_H. TV ranges: DLMIX 5160-5479; ULMIX 2496-2559.'
   ranges:
     DLMIX:
       tvs:
@@ -739,7 +743,7 @@ patterns:
 - id: '54'
   pattern: 54
   description: POC2 pattern 54.
-  comment: 'POC2 pattern 54. POC2 7beams full_cells=16, compact_cells=0, config_cells=20, channel=channels_I. TV ranges: DLMIX 5480-5879; ULMIX 2560-2639. full_cells raised to 16 to improve full-set QA coverage.'
+  comment: 'POC2 pattern 54. POC2 7beams full_cells=16, compact_cells=0, config_cells=20, channel=channels_I. TV ranges: DLMIX 5480-5879; ULMIX 2560-2639.'
   ranges:
     DLMIX:
       tvs:
@@ -755,7 +759,7 @@ patterns:
 - id: '55'
   pattern: 55
   description: POC2 pattern 55.
-  comment: 'POC2 pattern 55. POC2 7beams full_cells=8, compact_cells=0, config_cells=16, channel=channels_H. TV ranges: DLMIX 6032-6351; ULMIX 2896-2959. full_cells raised to 8 to improve full-set QA coverage.'
+  comment: 'POC2 pattern 55. POC2 7beams full_cells=8, compact_cells=0, config_cells=16, channel=channels_H. TV ranges: DLMIX 6032-6351; ULMIX 2896-2959.'
   ranges:
     DLMIX:
       tvs:
@@ -771,7 +775,7 @@ patterns:
 - id: '56'
   pattern: 56
   description: POC2 pattern 56.
-  comment: 'POC2 pattern 56. POC2 7beams full_cells=16, compact_cells=0, config_cells=20, channel=channels_I. TV ranges: DLMIX 6352-6751; ULMIX 2960-3039. full_cells raised to 16 to improve full-set QA coverage.'
+  comment: 'POC2 pattern 56. POC2 7beams full_cells=16, compact_cells=0, config_cells=20, channel=channels_I. TV ranges: DLMIX 6352-6751; ULMIX 2960-3039.'
   ranges:
     DLMIX:
       tvs:
@@ -787,7 +791,7 @@ patterns:
 - id: '57'
   pattern: 57
   description: Legacy POC2-only 80slots pattern 57 with explicit DL TV seed list.
-  comment: 'POC2 pattern 57. POC2 80slots full_cells=1, compact_cells=0, config_cells=8, channel=channels_G. TV ranges: DLMIX 5960-6031; ULMIX 2864-2895. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
+  comment: 'POC2 pattern 57. POC2 80slots full_cells=0, compact_cells=0, config_cells=8, channel=channels_G. TV ranges: DLMIX 5960-6031; ULMIX 2864-2895. Legacy POC2-only 80slots pattern: dl_tv is an explicit launch-pattern seed list and is not derived from DLMIX.'
   ranges:
     DLMIX:
       tvs:
@@ -796,7 +800,7 @@ patterns:
       tvs:
       - main: [2864, 2895]
   config_cells: 8
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 80slots
   dl_tv: [5960, 5992, 5960, 6016]
@@ -804,13 +808,13 @@ patterns:
 - id: '58'
   pattern: 58
   description: Legacy POC2-only 7beams pattern 58 with explicit reused UL TV seed.
-  comment: 'POC2 pattern 58. POC2 7beams full_cells=1, compact_cells=0, config_cells=16, channel=channels_H. TV ranges: DLMIX 6752-7071. Legacy POC2-only pattern: ul_tv is explicit because this entry has no ULMIX range and reuses an older UL TV seed.'
+  comment: 'POC2 pattern 58. POC2 7beams full_cells=0, compact_cells=0, config_cells=16, channel=channels_H. TV ranges: DLMIX 6752-7071. Legacy POC2-only pattern: ul_tv is explicit because this entry has no ULMIX range and reuses an older UL TV seed.'
   ranges:
     DLMIX:
       tvs:
       - main: [6752, 7071]
   config_cells: 16
-  full_cells: 1
+  full_cells: 0
   compact_cells: 0
   pattern_type: 7beams
   ul_tv: 2016

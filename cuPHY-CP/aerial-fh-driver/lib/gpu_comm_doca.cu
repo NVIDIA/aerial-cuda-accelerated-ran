@@ -34,6 +34,7 @@
 #include "cuphy_pti.hpp"
 #include "cuda_driver_utils/cuda_driver_utils.hpp"
 #include "cuda_driver_utils/cuda_kernel_utils.cuh"
+#include "cuda_driver_utils/cuda_graph_utils.hpp"
 
 #define TAG (NVLOG_TAG_BASE_FH_DRIVER + 18) // "FH.DOCA"
 
@@ -97,6 +98,36 @@ __device__ __forceinline__ unsigned long long __globaltimer()
     asm volatile("mov.u64 %0, %globaltimer;"
                  : "=l"(globaltimer));
     return globaltimer;
+}
+
+// Shared by EMPW and non-EMPW prepare kernels: load this symbol's scalars and
+// compute previous_* as a prefix over earlier symbols' tot_* (replacing the
+// old cross-block atomics that used to run in Pre-Prepare).
+__device__ __forceinline__
+void load_symbol_scalars_and_prefix(UplaneSlotInfo_t* slot_info, int sym,
+                                    UplaneSymbolInfoGpu_t& out)
+{
+    UplaneSymbolInfoGpu_t* g = &slot_info->gpu_symbol_info[sym];
+    out.tot_pkts   = g->tot_pkts;
+    out.tot_wqebbs = g->tot_wqebbs;
+    out.symbol_id  = g->symbol_id;
+    out.ts         = g->ts;
+    out.ptp_ts     = g->ptp_ts;
+
+    uint32_t prev_pkts = 0, prev_wqebbs = 0, prev_waits = 0;
+    for (int s = 0; s < sym; ++s) {
+        const uint32_t tp = slot_info->gpu_symbol_info[s].tot_pkts;
+        prev_pkts   += tp;
+        prev_wqebbs += slot_info->gpu_symbol_info[s].tot_wqebbs;
+        if (tp > 0) prev_waits++;
+    }
+    out.previous_pkts   = prev_pkts;
+    out.previous_wqebbs = prev_wqebbs;
+    out.previous_waits  = prev_waits;
+    // Trigger reads last symbol's previous_*; persist even when this symbol is empty.
+    g->previous_pkts   = prev_pkts;
+    g->previous_wqebbs = prev_wqebbs;
+    g->previous_waits  = prev_waits;
 }
 
 __global__ void warmup()
@@ -206,7 +237,9 @@ __global__ void gpu_comm_pre_prepare_send_doca(PrepareParams params, struct cuph
     uint32_t* cell_flow_d_info               = params.cell_params[cell_id].flow_d_info;
     uint32_t* cell_flow_sym_d_info           = params.cell_params[cell_id].flow_sym_d_info;
     uint32_t* block_count                                         = params.cell_params[cell_id].block_count;
-    FlowPtrInfo* h_flow_hdr_size_info        = params.cell_params[cell_id].flow_hdr_size_info; // host-pinned
+    // Prefer the device mirror populated during flow setup; legacy callers may
+    // still supply mapped host memory through the same parameter.
+    const FlowPtrInfo* flow_hdr_size_info   = params.cell_params[cell_id].flow_hdr_size_info;
 
     uint32_t*  cell_flow_d_ecpri_seq_id      = params.cell_params[cell_id].flow_d_ecpri_seq_id;
     uint16_t max_num_prb_per_symbol          = params.cell_params[cell_id].max_num_prb_per_symbol;
@@ -217,42 +250,121 @@ __global__ void gpu_comm_pre_prepare_send_doca(PrepareParams params, struct cuph
 
     __shared__ PartialSectionInfoPerMessagePerSymbol_t message_info_per_symbol;
     __shared__ FlowPtrInfo flow_info_across_all_eaxcids[MAX_DL_EAXCIDS];
-
-    //Copy section info for this symbol to shared memory
-    cg::memcpy_async(block, &message_info_per_symbol, &(this_partial_slot_info->message_info[sym]), sizeof(PartialSectionInfoPerMessagePerSymbol_t));
-    cg::wait(block);
-
-    cg::memcpy_async(block, &(flow_info_across_all_eaxcids[0]), h_flow_hdr_size_info, sizeof(FlowPtrInfo)* MAX_DL_EAXCIDS);
-    cg::wait(block);
-
     __shared__ uint32_t tot_pkts;
     __shared__ uint16_t symbol_num_messages;
+    // Exclusive packet-count prefix sum per message; maps a global packet index back
+    // to its message so the write loop can be one thread per packet.
+    __shared__ uint32_t msg_pkt_base[TMP_MAX_MESSAGES_PER_SYMBOL];
+    // Per-message reserved bases for flow hdr-ring index and ecpri seq (non-CPU path).
+    // One thread per message does a single atomicAdd(npk) in parallel — not a serial
+    // chain on thread 0 (that form previously doubled late-packet rate).
+    // Declared unconditionally even for enable_gpu_comm_via_cpu=true: CUDA cannot
+    // gate __shared__ with if constexpr. Accepted waste on the CPU path (~1920 B);
+    // that path is not the Dur2 latency target.
+    __shared__ uint32_t msg_hdr_base[TMP_MAX_MESSAGES_PER_SYMBOL];
+    __shared__ uint32_t msg_seq_base[TMP_MAX_MESSAGES_PER_SYMBOL];
+    // Staged copy of the host-pinned mod_comp arrays. The packet loop used to
+    // dereference mod_comp_params (a separate cuMemAllocHost allocation) once
+    // per packet; mapped host loads are not device-cached, so an 8-packet
+    // message paid ~8x. message_info_per_symbol.mod_comp_params is retargeted
+    // at this shared copy (or nullptr) after the truncated SoA memcpy below.
+    __shared__ ModCompPartialSectionInfoPerMessagePerSymbol_t message_mod_comp;
 
-    //Initially use partial_slot_info to populate the slot_info necessary in global memory for the prepare kernel to use
+    // Read num_messages before the host-pinned SoA copy. Busy symbols typically use
+    // a handful of messages, not TMP_MAX_MESSAGES_PER_SYMBOL (240). The full-struct
+    // memcpy_async was ~3.3 KiB from cuMemAllocHost on every CTA, including the
+    // Dur2 tail. Empty-symbol skip of that copy did not move Dur2; truncating the
+    // busy-symbol copy is the remaining lever.
     if (threadIdx.x == 0) {
-        // this_slot_gpu_symbol_info->ts = this_partial_slot_info->section_info[sym].ts;
-        // this_slot_gpu_symbol_info->qp_clock_id = this_partial_slot_info->qp_clock_id; // could avoid replicating across all symbols
         this_slot_gpu_symbol_info->ts = this_partial_slot_info->section_info[sym].ts;
         this_slot_gpu_symbol_info->ptp_ts = this_partial_slot_info->section_info[sym].ptp_ts;
         symbol_num_messages = this_partial_slot_info->section_info[sym].num_messages;
         tot_pkts = 0;
         this_slot_info->last_wqebb_ctrl_idx[sym] = -1;
     }
+    __syncthreads();
 
-    for (int tid = threadIdx.x; tid < MAX_DL_EAXCIDS; tid += blockDim.x) {
-        cell_flow_sym_d_info[sym*MAX_DL_EAXCIDS + tid] = 0;
+    const int num_msgs = (int)min((unsigned)symbol_num_messages, (unsigned)TMP_MAX_MESSAGES_PER_SYMBOL);
+
+    if (num_msgs > 0) {
+        // Round prefix up to a 4-element multiple so both uint16 and uint8
+        // memcpy_async sizes are 4-byte multiples. Extra elements stay inside
+        // the [240] arrays.
+        const unsigned n_copy = min((unsigned)((num_msgs + 3) & ~3), (unsigned)TMP_MAX_MESSAGES_PER_SYMBOL);
+        const size_t n_bytes = n_copy * sizeof(uint16_t);
+        const PartialSectionInfoPerMessagePerSymbol_t& src_msg =
+            this_partial_slot_info->message_info[sym];
+        // Skip num_bytes: this kernel never reads it.
+        cg::memcpy_async(block, message_info_per_symbol.num_prbu,        src_msg.num_prbu,        n_bytes);
+        cg::memcpy_async(block, message_info_per_symbol.start_prbu,      src_msg.start_prbu,      n_bytes);
+        cg::memcpy_async(block, message_info_per_symbol.rb,              src_msg.rb,              n_bytes);
+        cg::memcpy_async(block, message_info_per_symbol.section_id,      src_msg.section_id,      n_bytes);
+        cg::memcpy_async(block, message_info_per_symbol.num_packets,     src_msg.num_packets,     n_bytes);
+        cg::memcpy_async(block, message_info_per_symbol.flow_index_info, src_msg.flow_index_info, n_bytes);
+        if (src_msg.mod_comp_params != nullptr) {
+            cg::memcpy_async(block, message_mod_comp.mod_comp_enabled,
+                             src_msg.mod_comp_params->mod_comp_enabled, n_copy);
+            cg::memcpy_async(block, message_mod_comp.prb_size_upl,
+                             src_msg.mod_comp_params->prb_size_upl, n_copy);
+            if (threadIdx.x == 0) {
+                message_info_per_symbol.mod_comp_params = &message_mod_comp;
+            }
+        } else if (threadIdx.x == 0) {
+            message_info_per_symbol.mod_comp_params = nullptr;
+        }
+        cg::wait(block);
+
+        // Sparse gather by eaxcid. Do not copy [0, total_num_flows): flow_index_info
+        // is dlu_eaxcid_idx_mp[eaxcid], not dense. Duplicate eaxcids overwrite with
+        // the same FlowPtrInfo.
+        for (int m = threadIdx.x; m < num_msgs; m += blockDim.x) {
+            const uint16_t e = message_info_per_symbol.flow_index_info[m];
+            if (e < MAX_DL_EAXCIDS) {
+                flow_info_across_all_eaxcids[e] = flow_hdr_size_info[e];
+            }
+        }
+    }
+
+    // CPU-comm packet loop uses per-symbol flow counters; GPU path does not.
+    if constexpr (enable_gpu_comm_via_cpu) {
+        for (int tid = threadIdx.x; tid < MAX_DL_EAXCIDS; tid += blockDim.x) {
+            cell_flow_sym_d_info[sym * MAX_DL_EAXCIDS + tid] = 0;
+        }
     }
 
     __syncthreads();
 
+    // Exclusive prefix sum of per-message packet counts, so a packet's slot in
+    // packet_info[] is a pure function of its global packet index. This replaces the
+    // per-message atomicAdd on tot_pkts and lets the write loop below run one thread
+    // per packet instead of one thread per message.
     if (threadIdx.x == 0) {
         int count = 0;
-        for (int msg_index = 0; msg_index < symbol_num_messages; ++msg_index) {
+        bool invalid_flow_index = false;
+        for (int msg_index = 0; msg_index < num_msgs; ++msg_index) {
+            if (message_info_per_symbol.flow_index_info[msg_index] >= MAX_DL_EAXCIDS) {
+                invalid_flow_index = true;
+                break;
+            }
+            msg_pkt_base[msg_index] = count;
             count += (int)max(1, message_info_per_symbol.num_packets[msg_index]);
         }
-        if(count > MAX_PACKETS_PER_SYM)
-        {
-            *params.host_pinned_error_flag = 1;
+        // Capacity overflow must fail the symbol before any packet_info[] writes:
+        // truncating messages with min() or keeping an oversized tot_pkts would
+        // either drop tail messages silently or OOB-write packet_info[MAX_PACKETS_PER_SYM].
+        // Distinct codes so nic.cpp can log the actual failure instead of always
+        // printing MAX_PACKETS_PER_SYM.
+        if (invalid_flow_index) {
+            *params.host_pinned_error_flag = static_cast<uint32_t>(GpuCommError::InvalidFlowIndex);
+            tot_pkts = 0;
+        } else if (symbol_num_messages > TMP_MAX_MESSAGES_PER_SYMBOL) {
+            *params.host_pinned_error_flag = static_cast<uint32_t>(GpuCommError::TooManyMessages);
+            tot_pkts = 0;
+        } else if (count > MAX_PACKETS_PER_SYM) {
+            *params.host_pinned_error_flag = static_cast<uint32_t>(GpuCommError::TooManyPackets);
+            tot_pkts = 0;
+        } else {
+            tot_pkts = count;
         }
     }
 
@@ -262,26 +374,80 @@ __global__ void gpu_comm_pre_prepare_send_doca(PrepareParams params, struct cuph
     uint8_t frame = (frame_8b_subframe_4b_slot_6b >> 10) & 0xFF;
     size_t prbs_per_pkt_upl = params.cell_params[cell_id].prbs_per_pkt_upl;
     size_t prb_size_upl = params.cell_params[cell_id].prb_size_upl;
-    int num_packets  = 0;
 
-    // Go over messages. Currently a thread processes a message
-    // FIXME poor access patterns
-    for (int msg_index = threadIdx.x; msg_index < symbol_num_messages; msg_index += blockDim.x) {
+    __syncthreads();
+
+    // Empty or capacity-rejected symbols: export safe totals and exit before
+    // flow-counter reservations / packet_info writes.
+    if (tot_pkts == 0) {
+        if (threadIdx.x == 0) {
+            this_slot_info->gpu_symbol_info[sym].tot_pkts = 0;
+            this_slot_info->gpu_symbol_info[sym].tot_wqebbs = 0;
+            this_slot_info->last_wqebb_ctrl_idx[sym] = -1;
+        }
+        if (enable_gpu_comm_via_cpu) {
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                uint32_t oldBlock = atomicAdd(block_count, 1);
+                if (oldBlock == gridDim.y - 1) {
+                    for (int flow = 0; flow < this_partial_slot_info->total_num_flows; flow++) {
+                        uint32_t* msg_flow_d_info = cell_flow_d_info + flow;
+                        uint32_t new_val = (*msg_flow_d_info + this_partial_slot_info->flowInfo_slot.flow_packet_count[flow]) % (kMaxPktsFlow);
+                        *msg_flow_d_info = new_val;
+                    }
+                    *block_count = 0;
+                }
+            }
+        }
+        return;
+    }
+
+    // Reserve each message's packet range on the flow counters in parallel.
+    // Counters grow unbounded; ring/seq wraps (2048, 256) both divide 2^32, so
+    // (base + local) % wrap matches the old per-packet atomicInc index sequence.
+    if (!enable_gpu_comm_via_cpu) {
+        for (int msg_index = threadIdx.x; msg_index < num_msgs; msg_index += blockDim.x) {
+            const int npk = (int)max(1, message_info_per_symbol.num_packets[msg_index]);
+            const uint8_t e = message_info_per_symbol.flow_index_info[msg_index];
+            msg_hdr_base[msg_index] = atomicAdd(cell_flow_d_info + e, (uint32_t)npk);
+            msg_seq_base[msg_index] = atomicAdd(cell_flow_d_ecpri_seq_id + e, (uint32_t)npk);
+        }
+        __syncthreads();
+    }
+
+    const int symbol_tot_pkts = (int)tot_pkts;
+
+    // One thread per packet. Messages carry many packets each, so the old
+    // thread-per-message mapping left most of the block idle while a few threads
+    // walked their packets serially.
+    for (int gpkt = threadIdx.x; gpkt < symbol_tot_pkts; gpkt += blockDim.x) {
+
+        // Largest msg_index with msg_pkt_base[msg_index] <= gpkt. Bases strictly
+        // increase (every message contributes at least one packet).
+        int msg_index = 0;
+        {
+            int lo = 0, hi = num_msgs - 1;
+            while (lo < hi) {
+                int mid = (lo + hi + 1) >> 1;
+                if ((int)msg_pkt_base[mid] <= gpkt) lo = mid; else hi = mid - 1;
+            }
+            msg_index = lo;
+        }
+        const int pkt_idx_in_msg = gpkt - (int)msg_pkt_base[msg_index];
 
         int msg_num_prbu = message_info_per_symbol.num_prbu[msg_index];
         int msg_start_prbu = message_info_per_symbol.start_prbu[msg_index];
         int msg_section_id = message_info_per_symbol.section_id[msg_index];
-        int msg_num_packets = message_info_per_symbol.num_packets[msg_index];
         uint8_t msg_rb = message_info_per_symbol.rb[msg_index];
 
         uint8_t eaxcid = message_info_per_symbol.flow_index_info[msg_index];
-#ifdef DBG_GPU_COMM
-        if (eaxcid >= MAX_DL_EAXCIDS)
-        {
+        if (eaxcid >= MAX_DL_EAXCIDS) {
+            *params.host_pinned_error_flag = static_cast<uint32_t>(GpuCommError::InvalidFlowIndex);
+#ifdef DEBUG
             printf("gpu_comm_pre_prepare_send_doca: cell_id %d eaxcid %d out of bounds, max %d\n", cell_id, eaxcid, MAX_DL_EAXCIDS - 1);
+#endif
             continue;
         }
-#endif
         //Get ptr to location where the atomicInc will take place to get pkt_header_index
         uint32_t* msg_flow_d_info = cell_flow_d_info + eaxcid;
         uint32_t* msg_flow_sym_d_info = cell_flow_sym_d_info + sym*MAX_DL_EAXCIDS + eaxcid;
@@ -290,10 +456,10 @@ __global__ void gpu_comm_pre_prepare_send_doca(PrepareParams params, struct cuph
 
         uint32_t* msg_d_ecpri_seq_id = cell_flow_d_ecpri_seq_id + eaxcid;
 
-        num_packets  = (int)max(1, msg_num_packets);
-        int old_tot_packets = atomicAdd(&tot_pkts, num_packets);
-
-        int prb_cnt = 0;
+        // Per-message, not per-block: mod comp overrides must not leak into the
+        // messages a thread happens to visit afterwards.
+        size_t msg_prb_size_upl = prb_size_upl;
+        size_t msg_prbs_per_pkt_upl = prbs_per_pkt_upl;
         bool mod_comp_enabled = false;
 
         if(message_info_per_symbol.mod_comp_params != nullptr)
@@ -303,18 +469,32 @@ __global__ void gpu_comm_pre_prepare_send_doca(PrepareParams params, struct cuph
 
         if(mod_comp_enabled)
         {
-            prb_size_upl = message_info_per_symbol.mod_comp_params->prb_size_upl[msg_index];
-            prbs_per_pkt_upl = (mtu - ORAN_IQ_HDR_SZ) / prb_size_upl;
+            msg_prb_size_upl = message_info_per_symbol.mod_comp_params->prb_size_upl[msg_index];
+            msg_prbs_per_pkt_upl = (mtu - ORAN_IQ_HDR_SZ) / msg_prb_size_upl;
         }
-        // A thread handles all packets for this message
-        for (int pkt_idx_in_msg = 0; pkt_idx_in_msg < num_packets; pkt_idx_in_msg++) {
-            int pkt_num_prbs = (int)min(msg_num_prbu - prb_cnt, (int)prbs_per_pkt_upl);
+
+        // Closed-form of the old serial prb_cnt advance. Dual-side invariant with
+        // Peer::gpu_comm_prepare_uplane() in peer.cpp, which sets
+        // message_info[].num_packets = ceil(num_prbu / prbs_per_pkt). The GPU step
+        // uses the same two-level clamp as the old serial loop: step =
+        // min(num_prbu, prbs_per_pkt), then ORAN_MAX_PRB_X_SECTION when
+        // step ∈ (255, max_num_prb_per_symbol). If that CPU packet-count formula
+        // changes, this step computation must change with it.
+        int prb_step = (int)min((int)msg_num_prbu, (int)msg_prbs_per_pkt_upl);
+        if(prb_step > ORAN_MAX_PRB_X_SECTION && prb_step < max_num_prb_per_symbol)
+        {
+            prb_step = ORAN_MAX_PRB_X_SECTION;
+        }
+        int prb_cnt = pkt_idx_in_msg * prb_step;
+
+        {
+            int i = gpkt;
+            int pkt_num_prbs = (int)min(msg_num_prbu - prb_cnt, (int)msg_prbs_per_pkt_upl);
             if(pkt_num_prbs > ORAN_MAX_PRB_X_SECTION && pkt_num_prbs < max_num_prb_per_symbol)
             {
                 pkt_num_prbs = ORAN_MAX_PRB_X_SECTION;
             }
 
-            int i = old_tot_packets + pkt_idx_in_msg;
             uint32_t old_hdr_idx;
             uint16_t old_sym_pkts;
             if(enable_gpu_comm_via_cpu)
@@ -324,14 +504,15 @@ __global__ void gpu_comm_pre_prepare_send_doca(PrepareParams params, struct cuph
             }
             else
             {
-                old_hdr_idx = atomicInc(msg_flow_d_info, kMaxPktsFlow-1);
+                // Index reserved per message (parallel pass above); % wrap is exact (2048 | 2^32).
+                old_hdr_idx = (msg_hdr_base[msg_index] + (uint32_t)pkt_idx_in_msg) % kMaxPktsFlow;
             }
 
-            //FIXME new sizeof(UplaneSymbolPacketInfo) is 16B, i.e., 128bits.
+            // sizeof(UplaneSymbolPacketInfo_t) is 40 B after antenna_idx (was 32 B).
             uint32_t start_prbu_num_prbu = (msg_rb == 0)? (((int)pkt_num_prbs << 16) |(msg_start_prbu + prb_cnt)):(((int)pkt_num_prbs << 16) |(msg_start_prbu + 2 * prb_cnt)) ;
             this_slot_gpu_symbol_info->packet_info[i].pkt_buff_mkey = (enable_gpu_comm_via_cpu) ? msg_flow_hdr_size_info->cpu_comms_pkt_buff_mkey : msg_flow_hdr_size_info->pkt_buff_mkey;
             this_slot_gpu_symbol_info->packet_info[i].rb   = msg_rb;
-            this_slot_gpu_symbol_info->packet_info[i].prb_size   = prb_size_upl;
+            this_slot_gpu_symbol_info->packet_info[i].prb_size   = msg_prb_size_upl;
             // printf("sym %d pkt %d start_prbu %d hdr_stride %d old_hdr_idx %d\n",
             //     sym, i, start_prbu_num_prbu, msg_flow_hdr_size_info->hdr_stride, old_hdr_idx);
             this_slot_gpu_symbol_info->packet_info[i].hdr_stride = msg_flow_hdr_size_info->hdr_stride + old_hdr_idx;
@@ -376,11 +557,21 @@ __global__ void gpu_comm_pre_prepare_send_doca(PrepareParams params, struct cuph
 */
 
             oran_umsg_hdrs *oran = (oran_umsg_hdrs*)(this_slot_gpu_symbol_info->packet_info[i].hdr_addr);
-//             printf("pkt %d sym=%d flow=%d starting at index %u with old sym %d cumulative %d stride %d ptr %p\n", old_tot_packets, sym, eaxcid, old_hdr_idx, old_sym_pkts, this_partial_slot_info->flowInfo_slot.cumulative_sym_flow_packet_count[eaxcid][sym], this_slot_gpu_symbol_info->packet_info[i].hdr_stride,
+
+            // Cache the antenna index now, while this header's ecpri cacheline is hot
+            // (we write ecpriPayload/ecpriSeqid just below). The PRB-pointer pass reads
+            // this from the compact packet_info struct instead of re-fetching the NIC
+            // packet header from device memory. ecpriPcid is a static template field, so
+            // this is byte-identical to the value the PRB pass used to recompute.
+            {
+                uint16_t pre_antenna_id = (oran->ecpri.ecpriPcid >> 8) & 0x1f;
+                this_slot_gpu_symbol_info->packet_info[i].antenna_idx = params.payload_info.eAxCMap[cell_id][pre_antenna_id];
+            }
+//             printf("pkt %d sym=%d flow=%d starting at index %u with old sym %d cumulative %d stride %d ptr %p\n", i, sym, eaxcid, old_hdr_idx, old_sym_pkts, this_partial_slot_info->flowInfo_slot.cumulative_sym_flow_packet_count[eaxcid][sym], this_slot_gpu_symbol_info->packet_info[i].hdr_stride,
 // oran);
 
             //apply rte_cpu_to_be_16 equivalent to tmp_ecpriPayload
-            uint16_t tmp_ecpriPayload = (4 + sizeof(oran_umsg_iq_hdr) + ORAN_IQ_UNCOMPRESSED_SECTION_OVERHEAD + prb_size_upl*pkt_num_prbs);
+            uint16_t tmp_ecpriPayload = (4 + sizeof(oran_umsg_iq_hdr) + ORAN_IQ_UNCOMPRESSED_SECTION_OVERHEAD + msg_prb_size_upl*pkt_num_prbs);
             if(mod_comp_enabled)
             {
                 tmp_ecpriPayload += ORAN_IQ_SECTION_COMPRESSION_HDR_OVERHEAD;
@@ -394,7 +585,12 @@ __global__ void gpu_comm_pre_prepare_send_doca(PrepareParams params, struct cuph
 
             //There is no constraint on the ecpriSeqId, i.e., it does not need to be incremented frequency first, time second or in any particular order within a symbol.
             //It simply needs to be unique for a flow
-            oran->ecpri.ecpriSeqid = (uint8_t)atomicInc(msg_d_ecpri_seq_id, 255); // Because in CPU code ecpri_seq_id is uint8_t
+            // Non-CPU: seq range reserved per message in parallel; uint8_t cast = 256-wrap.
+            // CPU path keeps the original per-packet atomicInc.
+            uint32_t ecpri_seq = enable_gpu_comm_via_cpu
+                ? atomicInc(msg_d_ecpri_seq_id, 255)
+                : (msg_seq_base[msg_index] + (uint32_t)pkt_idx_in_msg);
+            oran->ecpri.ecpriSeqid = (uint8_t)ecpri_seq; // Because in CPU code ecpri_seq_id is uint8_t
 
             oran->iq_hdr.frameId      = frame;
             oran->iq_hdr.subframeId   = subframe;
@@ -412,9 +608,8 @@ __global__ void gpu_comm_pre_prepare_send_doca(PrepareParams params, struct cuph
                 oran->comp_hdr[0].udIqWidth = this_slot_gpu_symbol_info->packet_info[i].prb_size / 3;
                 oran->comp_hdr[0].reserved = 0;  // Initialize reserved field
             }
-            prb_cnt += pkt_num_prbs;
-        } // end of loop over packets in message
-    } // all messages processed for this symbol
+        }
+    } // all packets processed for this symbol
 
     __syncthreads();
 
@@ -434,22 +629,16 @@ __global__ void gpu_comm_pre_prepare_send_doca(PrepareParams params, struct cuph
         }
 
         this_slot_info->gpu_symbol_info[sym].tot_wqebbs = wqebbs;
-
-        for(int idx = sym + 1; idx < kPeerSymbolsInfo; idx++) {
-            if (tot_pkts > 0) {
-                atomicAdd(&this_slot_info->gpu_symbol_info[idx].previous_waits, 1);
-            }
-
-            atomicAdd(&this_slot_info->gpu_symbol_info[idx].previous_wqebbs, wqebbs);
-            atomicAdd(&this_slot_info->gpu_symbol_info[idx].previous_pkts, tot_pkts);
-        }
+        // previous_pkts / previous_wqebbs / previous_waits are computed in the
+        // prepare kernel (prefix over earlier symbols' tot_*). Doing that via
+        // cross-block atomicAdd here contended all 14 symbol CTAs on the Dur2
+        // critical path — bad on few-SM GPUs.
     }
 
   __syncthreads();
 
-  auto prb_pkt = cg::tiled_partition<THREAD_PER_PACKET_PRB_PHASE>(block); //8 threads group
+  auto prb_pkt = cg::tiled_partition<THREAD_PER_PACKET_PRB_PHASE>(block); // THREAD_PER_PACKET_PRB_PHASE threads/packet
   uint8_t * hdr_ptr;
-  struct oran_umsg_hdrs * hdr_format;
 
   // Walk all PRBs in a packet to update where the PRB pointer should point for the compression kernel
   int packet_id                        = prb_pkt.meta_group_rank();
@@ -457,10 +646,22 @@ __global__ void gpu_comm_pre_prepare_send_doca(PrepareParams params, struct cuph
   for (int pkt = packet_id; pkt < this_slot_gpu_symbol_info->tot_pkts; pkt += prb_pkt.meta_group_size()) {
       UplaneSymbolPacketInfo_t *packet_ptr    = &(this_slot_gpu_symbol_info->packet_info[pkt]);
       hdr_ptr                                 = (uint8_t*)packet_ptr->hdr_addr;
-      hdr_format                              = (struct oran_umsg_hdrs *) hdr_ptr;
-      uint16_t antenna_id                          = (hdr_format->ecpri.ecpriPcid >> 8) & 0x1f;
-      uint16_t antenna_idx                         = params.payload_info.eAxCMap[cell_id][antenna_id];
-      //printf("gpu_comm_pre_prepare_send_doca: cell_id=%d ecpriPcid=%d antenna_id=%u antenna_idx=%u\n", cell_id, hdr_format->ecpri.ecpriPcid, antenna_id, antenna_idx);
+      // antenna_idx was cached in the header pass; avoid re-reading the NIC packet header here.
+      uint8_t antenna_idx                     = packet_ptr->antenna_idx;
+#ifdef DBG_GPU_COMM
+      {
+          struct oran_umsg_hdrs * hdr_format = (struct oran_umsg_hdrs *) hdr_ptr;
+          uint16_t chk_antenna_id  = (hdr_format->ecpri.ecpriPcid >> 8) & 0x1f;
+          uint8_t chk_antenna_idx = params.payload_info.eAxCMap[cell_id][chk_antenna_id];
+          if(chk_antenna_idx != antenna_idx)
+          {
+#ifdef DEBUG
+              printf("gpu_comm_pre_prepare_send_doca: antenna_idx mismatch cell=%d pkt=%d cached=%u readback=%u\n",
+                     cell_id, pkt, (unsigned)antenna_idx, (unsigned)chk_antenna_idx);
+#endif
+          }
+      }
+#endif
       int packet_hdr_size = ORAN_UMSG_IQ_HDR_SIZE;
       int packet_prb_size = prb_size_upl;
       if(packet_ptr->mod_comp_enabled)
@@ -570,9 +771,16 @@ __global__ void gpu_comm_prepare_send_doca(PrepareParams params, struct cuphy_pt
     if (this_slot_info == NULL)
         return;
 
-    // Copy symbol info to shm
-    cg::memcpy_async(block, &symbol_info, &(this_slot_info->gpu_symbol_info[sym]), sizeof(UplaneSymbolInfoGpu_t));
-    cg::wait(block);
+    // tot_pkts / previous_* / ts sit after packet_info[MAX_PACKETS_PER_SYM].
+    // Load the scalar fields first so empty symbols can exit before that copy, and busy
+    // symbols only pull the packet_info entries they actually use.
+    // previous_* is a prefix over earlier symbols' tot_* (written by pre-prepare);
+    // computing it here avoids cross-block atomics on the Dur2 critical path.
+    UplaneSymbolInfoGpu_t* gsym = &this_slot_info->gpu_symbol_info[sym];
+    if (threadIdx.x == 0) {
+        load_symbol_scalars_and_prefix(this_slot_info, sym, symbol_info);
+    }
+    __syncthreads();
 
 #ifdef DBG_GPU_COMM
     if ((threadIdx.x == 0) && (threadIdx.y == 0)) {
@@ -586,6 +794,13 @@ __global__ void gpu_comm_prepare_send_doca(PrepareParams params, struct cuphy_pt
 
     if(symbol_info.tot_pkts == 0)
         return;
+
+    {
+        const uint32_t n_pkts = min(symbol_info.tot_pkts, (uint32_t)MAX_PACKETS_PER_SYM);
+        cg::memcpy_async(block, symbol_info.packet_info, gsym->packet_info,
+                         n_pkts * sizeof(UplaneSymbolPacketInfo_t));
+        cg::wait(block);
+    }
 
     wqebb_idx_start=static_cast<uint32_t>(doca_gpu_dev_eth_atomic_read<uint64_t, DOCA_GPUNETIO_ETH_RESOURCE_SHARING_MODE_GPU>(&eth_txq_gpu->wqe_pi));
     wqebb_idx_start += symbol_info.previous_wqebbs + symbol_info.previous_waits;
@@ -788,9 +1003,16 @@ __global__ void gpu_comm_prepare_send_doca_nonEmpw(PrepareParams params, struct 
     if (this_slot_info == NULL)
         return;
 
-    // Copy symbol info to shm
-    cg::memcpy_async(block, &symbol_info, &(this_slot_info->gpu_symbol_info[sym]), sizeof(UplaneSymbolInfoGpu_t));
-    cg::wait(block);
+    // tot_pkts / previous_* / ts sit after packet_info[MAX_PACKETS_PER_SYM].
+    // Load the scalar fields first so empty symbols can exit before that copy, and busy
+    // symbols only pull the packet_info entries they actually use.
+    // previous_* is a prefix over earlier symbols' tot_* (written by pre-prepare);
+    // computing it here avoids cross-block atomics on the Dur2 critical path.
+    UplaneSymbolInfoGpu_t* gsym = &this_slot_info->gpu_symbol_info[sym];
+    if (threadIdx.x == 0) {
+        load_symbol_scalars_and_prefix(this_slot_info, sym, symbol_info);
+    }
+    __syncthreads();
 
 #ifdef DBG_GPU_COMM
     if ((threadIdx.x == 0) && (threadIdx.y == 0)) {
@@ -804,6 +1026,13 @@ __global__ void gpu_comm_prepare_send_doca_nonEmpw(PrepareParams params, struct 
 
     if(symbol_info.tot_pkts == 0)
         return;
+
+    {
+        const uint32_t n_pkts = min(symbol_info.tot_pkts, (uint32_t)MAX_PACKETS_PER_SYM);
+        cg::memcpy_async(block, symbol_info.packet_info, gsym->packet_info,
+                         n_pkts * sizeof(UplaneSymbolPacketInfo_t));
+        cg::wait(block);
+    }
 
     wqebb_idx_start=static_cast<uint32_t>(doca_gpu_dev_eth_atomic_read<uint64_t, DOCA_GPUNETIO_ETH_RESOURCE_SHARING_MODE_GPU>(&eth_txq_gpu->wqe_pi));
     wqebb_idx_start += symbol_info.previous_pkts + symbol_info.previous_waits;
@@ -1009,6 +1238,392 @@ int gpucomm_trigger_send(TriggerParams &params, cudaStream_t cstream, bool cx6)
         return -1;
     return 0;
 }
+
+#if GPU_COMM_USE_GRAPH
+
+namespace {
+CUresult addGraphNodeHelper(CUgraphNode* phGraphNode, CUgraph hGraph,
+                             const CUgraphNode* dependencies, size_t numDependencies,
+                             CUgraphNodeParams* nodeParams)
+{
+#if CUDA_VERSION >= 13000
+    return cuGraphAddNode(phGraphNode, hGraph, dependencies, nullptr /* edge data */,
+                          numDependencies, nodeParams);
+#else
+    return cuGraphAddNode(phGraphNode, hGraph, dependencies, numDependencies, nodeParams);
+#endif
+}
+} // namespace
+
+void GpuComm::build_send_prepare_graph()
+{
+    // Placeholder event used for all event record/wait nodes at construction time.
+    // Real event handles are injected per-call via cuGraphExecNodeSetParams.
+    // Pre-record so it is already in a signaled state before the first graph launch;
+    // this allows it to serve as an immediate-resolve fallback for event wait nodes.
+    CUDA_DRIVER_CHECK_NON_FATAL(cuEventCreate(&graph_placeholder_evt_, CU_EVENT_DEFAULT));
+    CUDA_DRIVER_CHECK_NON_FATAL(cuEventRecord(graph_placeholder_evt_, cstream_));
+
+    // Select pre-prepare kernel variant once at init (flag is stable).
+    send_prepare_.pre_prepare_func =
+        (getNic()->get_fronthaul()->get_info().enable_gpu_comm_via_cpu == 1)
+        ? s_gpu_comm_kernels.pre_prepare_send_cpu
+        : s_gpu_comm_kernels.pre_prepare_send_gpu;
+
+    // Select prepare kernel variant once at init (all flags are stable).
+    const auto& fh_info = getNic()->get_fronthaul()->get_info();
+    if (fh_info.disable_empw) {
+        send_prepare_.prepare_func = s_gpu_comm_kernels.prepare_send_nonEmpw;
+    } else if (fh_info.enable_gpu_comm_via_cpu) {
+        send_prepare_.prepare_func = fh_info.enable_dl_cqe_tracing
+            ? s_gpu_comm_kernels.prepare_send_cpu_trace
+            : s_gpu_comm_kernels.prepare_send_cpu_noTrace;
+    } else {
+        send_prepare_.prepare_func = fh_info.enable_dl_cqe_tracing
+            ? s_gpu_comm_kernels.prepare_send_gpu_trace
+            : s_gpu_comm_kernels.prepare_send_gpu_noTrace;
+    }
+
+    CUDA_DRIVER_CHECK_NON_FATAL(cuGraphCreate(&send_prepare_.graph, 0));
+
+    CUDA_DRIVER_CHECK_NON_FATAL(cuCtxGetCurrent(&gpucomm_ctx_));
+    const CUcontext gpucomm_ctx = gpucomm_ctx_;
+
+    // ---- Node 1: comm_start_evt record (no dependencies) ----
+    {
+        auto p = make_event_record_node_params(graph_placeholder_evt_, gpucomm_ctx);
+        CUDA_DRIVER_CHECK_NON_FATAL(addGraphNodeHelper(&send_prepare_.comm_start_evt_node, send_prepare_.graph,
+                                                       nullptr, 0, &p));
+    }
+
+    // ---- Node 2: memset_kernel (depends on comm_start_evt record) ----
+    {
+        CleanupParams placeholder_cleanup{};
+        void* memset_args[] = { &placeholder_cleanup };
+        auto p = make_kernel_node_params(s_gpu_comm_kernels.memset_kernel,
+                                          1, 1, 1,  1024, 1, 1,  0,  memset_args);
+        CUDA_DRIVER_CHECK_NON_FATAL(addGraphNodeHelper(&send_prepare_.memset_kernel_node, send_prepare_.graph,
+                                                       &send_prepare_.comm_start_evt_node, 1, &p));
+    }
+
+    // ---- Node 3: comm_copy_evt record (depends on memset_kernel node) ----
+    {
+        auto p = make_event_record_node_params(graph_placeholder_evt_, gpucomm_ctx);
+        CUDA_DRIVER_CHECK_NON_FATAL(addGraphNodeHelper(&send_prepare_.comm_copy_evt_node, send_prepare_.graph,
+                                                       &send_prepare_.memset_kernel_node, 1, &p));
+    }
+
+    // ---- Node 4: pre_prepare_kernel (follows comm_copy_evt; stream order) ----
+    {
+        PrepareParams placeholder_prepare{};
+        struct cuphy_pti_activity_stats_t placeholder_stats{};
+        void* pre_prep_args[] = { &placeholder_prepare, &placeholder_stats };
+        auto p = make_kernel_node_params(send_prepare_.pre_prepare_func,
+                                          1, kPeerSymbolsInfo, 1,  128, 1, 1,  0,  pre_prep_args);
+        CUDA_DRIVER_CHECK_NON_FATAL(addGraphNodeHelper(&send_prepare_.pre_prepare_kernel_node, send_prepare_.graph,
+                                                       &send_prepare_.comm_copy_evt_node, 1, &p));
+    }
+
+    // ---- Node 5: comm_preprep_stop_evt record (depends on pre_prepare_kernel) ----
+    {
+        auto p = make_event_record_node_params(graph_placeholder_evt_, gpucomm_ctx);
+        CUDA_DRIVER_CHECK_NON_FATAL(addGraphNodeHelper(&send_prepare_.preprep_stop_evt_node, send_prepare_.graph,
+                                                       &send_prepare_.pre_prepare_kernel_node, 1, &p));
+    }
+
+    // ---- Node 6: prepare_kernel (depends on preprep_stop_event, matching stream order) ----
+    {
+        PrepareParams placeholder_prepare{};
+        struct cuphy_pti_activity_stats_t placeholder_stats{};
+        void* prep_args[] = { &placeholder_prepare, &placeholder_stats };
+        auto p = make_kernel_node_params(send_prepare_.prepare_func,
+                                          1, kPeerSymbolsInfo, 1,  128, 1, 1,  0,  prep_args);
+        CUDA_DRIVER_CHECK_NON_FATAL(addGraphNodeHelper(&send_prepare_.prepare_kernel_node, send_prepare_.graph,
+                                                       &send_prepare_.preprep_stop_evt_node, 1, &p));
+    }
+
+    // ---- Node 7: comm_stop_evt record (depends on prepare_kernel) ----
+    {
+        auto p = make_event_record_node_params(graph_placeholder_evt_, gpucomm_ctx);
+        CUDA_DRIVER_CHECK_NON_FATAL(addGraphNodeHelper(&send_prepare_.comm_stop_evt_node, send_prepare_.graph,
+                                                       &send_prepare_.prepare_kernel_node, 1, &p));
+    }
+
+    CUDA_DRIVER_CHECK_NON_FATAL(cuGraphInstantiate(&send_prepare_.graph_exec, send_prepare_.graph, 0));
+}
+
+void GpuComm::build_send_trigger_graph()
+{
+    const auto& fh_info = getNic()->get_fronthaul()->get_info();
+
+    // Only create and instantiate the send_trigger graph if there's not gpu_comm via cpu.
+    if(fh_info.enable_gpu_comm_via_cpu == 0) {
+
+        // Select trigger kernel variant once at init (cx6 and disable_empw are stable).
+        if (getNic()->is_cx6()) {
+            send_trigger_.trigger_func = s_gpu_comm_kernels.trigger_send_cx6;
+        } else if (!fh_info.disable_empw) {
+            send_trigger_.trigger_func = s_gpu_comm_kernels.trigger_send_cx7;
+        } else {
+            send_trigger_.trigger_func = s_gpu_comm_kernels.trigger_send_nonEmpw_cx7;
+        }
+
+        CUDA_DRIVER_CHECK_NON_FATAL(cuGraphCreate(&send_trigger_.graph, 0));
+
+        const CUcontext gpucomm_ctx = gpucomm_ctx_;
+
+        // Create a pre-signaled placeholder in the DL CUDA context for the WAIT_EVENT node.
+        // cuGraphExecNodeSetParams requires the replacement event to be in the same context
+        // as the event used at node-creation time.  compression_stop_evt lives in the DL ctx,
+        // so send_trigger_.compr_placeholder_evt must also be in the DL ctx.
+        // The context switch is one-time init only; all other graph objects stay in gpu-comm ctx.
+        {
+            const CUcontext dl_ctx = fh_info.dl_cuda_ctx;
+            CUcontext prev_ctx{};
+            CUDA_DRIVER_CHECK_NON_FATAL(cuCtxGetCurrent(&prev_ctx));
+            CUDA_DRIVER_CHECK_NON_FATAL(cuCtxSetCurrent(dl_ctx));
+            CUDA_DRIVER_CHECK_NON_FATAL(cuEventCreate(&send_trigger_.compr_placeholder_evt, CU_EVENT_DEFAULT));
+            // Pre-signal via a temporary stream so it resolves immediately on first graph launch.
+            CUstream tmp_stream{};
+            CUDA_DRIVER_CHECK_NON_FATAL(cuStreamCreate(&tmp_stream, CU_STREAM_NON_BLOCKING));
+            CUDA_DRIVER_CHECK_NON_FATAL(cuEventRecord(send_trigger_.compr_placeholder_evt, tmp_stream));
+            CUDA_DRIVER_CHECK_NON_FATAL(cuStreamSynchronize(tmp_stream));
+            CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(tmp_stream));
+            CUDA_DRIVER_CHECK_NON_FATAL(cuCtxSetCurrent(prev_ctx));
+        }
+
+        // ---- Node 1: compression_stop_wait (event wait, no in-graph dependency; ordering
+        //      vs. send_prepare_graph is provided by both graphs launching on cstream_) ----
+        {
+            auto p = make_event_wait_node_params(send_trigger_.compr_placeholder_evt);
+            CUDA_DRIVER_CHECK_NON_FATAL(addGraphNodeHelper(&send_trigger_.compression_stop_wait_node, send_trigger_.graph,
+                                                           nullptr, 0, &p));
+        }
+
+        // ---- Node 2: trigger_kernel (depends on compression_stop_wait) ----
+        {
+            TriggerParams placeholder_trigger{};
+            struct cuphy_pti_activity_stats_t placeholder_stats{};
+            uint32_t placeholder_num_cells   = 1;
+            uint32_t* placeholder_ready_flag = nullptr;
+            uint32_t placeholder_wait_val    = 0;
+            void* trig_args[] = { &placeholder_trigger, &placeholder_num_cells,
+                                  &placeholder_ready_flag, &placeholder_wait_val,
+                                  &placeholder_stats };
+            auto p = make_kernel_node_params(send_trigger_.trigger_func,
+                                              1, 1, 1,  1, 1, 1,  0,  trig_args);
+            CUDA_DRIVER_CHECK_NON_FATAL(addGraphNodeHelper(&send_trigger_.trigger_kernel_node, send_trigger_.graph,
+                                                           &send_trigger_.compression_stop_wait_node, 1, &p));
+        }
+
+        // ---- Node 3: trigger_end_event record (depends on trigger_kernel) ----
+#if CUDA_VERSION < 13040
+        if(!m_use_green_ctx_)
+#endif
+        {
+            auto p = make_event_record_node_params(graph_placeholder_evt_, gpucomm_ctx);
+            CUDA_DRIVER_CHECK_NON_FATAL(addGraphNodeHelper(&send_trigger_.trigger_end_evt_node, send_trigger_.graph,
+                                                           &send_trigger_.trigger_kernel_node, 1, &p));
+        }
+
+        CUDA_DRIVER_CHECK_NON_FATAL(cuGraphInstantiate(&send_trigger_.graph_exec, send_trigger_.graph, 0));
+    }
+}
+
+// Node-update failures are tracked and abort the launch below; see all_nodes_updated.
+int GpuComm::send_prepare_graph_update_and_launch(
+    int            num_cells,
+    size_t         max_buffer_size,
+    CleanupParams& cleanup,
+    PrepareParams& prepare,
+    const PreparePRBInfo& prb_info)
+{
+    bool all_nodes_updated = true;
+
+    // --- Memset kernel node ---
+    {
+        constexpr unsigned int kNumThreads = 1024;
+        const unsigned int blocks = static_cast<unsigned int>(
+            (max_buffer_size + sizeof(uint4) * kNumThreads - 1) / (sizeof(uint4) * kNumThreads));
+        void* args[] = { &cleanup };
+        auto p = make_kernel_node_params(s_gpu_comm_kernels.memset_kernel,
+                                          blocks, static_cast<unsigned int>(num_cells), 1,
+                                          kNumThreads, 1, 1,  0,  args);
+        MemtraceDisableScope md;
+        CUresult cu_res = cuGraphExecNodeSetParams(send_prepare_.graph_exec, send_prepare_.memset_kernel_node, &p);
+        CUDA_DRIVER_CHECK_NON_FATAL(cu_res);
+        all_nodes_updated &= (cu_res == CUDA_SUCCESS);
+    }
+
+    // --- comm_start_evt record node ---
+    // cuGraphNodeSetEnabled does not support event record nodes; use placeholder fallback event if !enable_prepare_tracing.
+    // Because enable_prepare_tracing is fixed during execution (YAML-configurable), and the graph node
+    // is already bound to the graph_placeholder_evt_ fallback during graph creation, skip node update if !enable_prepare_tracing
+    if (prb_info.enable_prepare_tracing)
+    {
+        auto p = make_event_record_node_params(prb_info.comm_start_evt, gpucomm_ctx_);
+        MemtraceDisableScope md;
+        CUresult cu_res = cuGraphExecNodeSetParams(send_prepare_.graph_exec, send_prepare_.comm_start_evt_node, &p);
+        CUDA_DRIVER_CHECK_NON_FATAL(cu_res);
+        all_nodes_updated &= (cu_res == CUDA_SUCCESS);
+    }
+
+    // --- comm_copy_evt record node ---
+    // Similar to comm_start_evt record node: only update node if enable_prepare_tracing set; otherwise, use fallback event set
+    // during graph creation
+    if (prb_info.enable_prepare_tracing)
+    {
+        auto p = make_event_record_node_params(prb_info.comm_copy_evt, gpucomm_ctx_);
+        MemtraceDisableScope md;
+        CUresult cu_res = cuGraphExecNodeSetParams(send_prepare_.graph_exec, send_prepare_.comm_copy_evt_node, &p);
+        CUDA_DRIVER_CHECK_NON_FATAL(cu_res);
+        all_nodes_updated &= (cu_res == CUDA_SUCCESS);
+    }
+
+    // --- Pre-prepare kernel node ---
+    {
+        struct cuphy_pti_activity_stats_t activity_stats;
+        cuphy_pti_get_record_activity(activity_stats, CUPHY_PTI_ACTIVITY_PREPREP);
+        void* args[] = { &prepare, &activity_stats };
+        auto p = make_kernel_node_params(send_prepare_.pre_prepare_func,
+                                          static_cast<unsigned int>(prepare.num_cells), kPeerSymbolsInfo, 1,
+                                          128, 1, 1,  0,  args);
+        MemtraceDisableScope md;
+        CUresult cu_res = cuGraphExecNodeSetParams(send_prepare_.graph_exec, send_prepare_.pre_prepare_kernel_node, &p);
+        CUDA_DRIVER_CHECK_NON_FATAL(cu_res);
+        all_nodes_updated &= (cu_res == CUDA_SUCCESS);
+    }
+
+    // --- comm_preprep_stop_evt record node ---
+    {
+        auto p = make_event_record_node_params(prb_info.comm_preprep_stop_evt ? prb_info.comm_preprep_stop_evt : graph_placeholder_evt_,
+                                               gpucomm_ctx_);
+        MemtraceDisableScope md;
+        CUresult cu_res = cuGraphExecNodeSetParams(send_prepare_.graph_exec, send_prepare_.preprep_stop_evt_node, &p);
+        CUDA_DRIVER_CHECK_NON_FATAL(cu_res);
+        all_nodes_updated &= (cu_res == CUDA_SUCCESS);
+    }
+
+    // --- prepare kernel node ---
+    {
+        struct cuphy_pti_activity_stats_t activity_stats;
+        cuphy_pti_get_record_activity(activity_stats, CUPHY_PTI_ACTIVITY_PREP);
+        void* args[] = { &prepare, &activity_stats };
+        auto p = make_kernel_node_params(send_prepare_.prepare_func,
+                                          static_cast<unsigned int>(prepare.num_cells), kPeerSymbolsInfo, 1,
+                                          128, 1, 1,  0,  args);
+        MemtraceDisableScope md;
+        CUresult cu_res = cuGraphExecNodeSetParams(send_prepare_.graph_exec, send_prepare_.prepare_kernel_node, &p);
+        CUDA_DRIVER_CHECK_NON_FATAL(cu_res);
+        all_nodes_updated &= (cu_res == CUDA_SUCCESS);
+    }
+
+    // --- comm_stop_evt record node ---
+    {
+        auto p = make_event_record_node_params(prb_info.comm_stop_evt ? prb_info.comm_stop_evt : graph_placeholder_evt_,
+                                               gpucomm_ctx_);
+        MemtraceDisableScope md;
+        CUresult cu_res = cuGraphExecNodeSetParams(send_prepare_.graph_exec, send_prepare_.comm_stop_evt_node, &p);
+        CUDA_DRIVER_CHECK_NON_FATAL(cu_res);
+        all_nodes_updated &= (cu_res == CUDA_SUCCESS);
+    }
+
+    if(!all_nodes_updated)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUDA_KERNEL_EVENT, "GpuComm send_prepare graph node update failed; skipping launch");
+        return -1;
+    }
+
+    {
+    MemtraceDisableScope md;
+    CUresult cu_res = cuGraphLaunch(send_prepare_.graph_exec, cstream_);
+    if(cu_res != CUDA_SUCCESS)
+    {
+        CUDA_DRIVER_CHECK_NON_FATAL(cu_res);
+        return -1;
+    }
+    }
+    return 0;
+}
+
+int GpuComm::send_trigger_graph_update_and_launch(
+    TriggerParams& trigger,
+    const PreparePRBInfo& prb_info)
+{
+    if (!send_trigger_.graph_exec) {
+
+        const auto& fh_info = getNic()->get_fronthaul()->get_info();
+        if(fh_info.enable_gpu_comm_via_cpu != 0)
+        {
+            // No trigger graph; calling this function is a no-op
+            return 0;
+        } else
+        {
+            // Could be NVLOGF too
+            NVLOGE_FMT(TAG, AERIAL_CUDA_KERNEL_EVENT, "GpuComm send_trigger graph executable nullptr in gpu-comm mode; skipping update and launch");
+            return -1;
+        }
+    }
+
+    bool all_nodes_updated = true;
+
+    // --- compression_stop_wait node ---
+    {
+        auto p = make_event_wait_node_params(prb_info.compression_stop_evt ? prb_info.compression_stop_evt : send_trigger_.compr_placeholder_evt);
+        MemtraceDisableScope md;
+        CUresult cu_res = cuGraphExecNodeSetParams(send_trigger_.graph_exec, send_trigger_.compression_stop_wait_node, &p);
+        CUDA_DRIVER_CHECK_NON_FATAL(cu_res);
+        all_nodes_updated &= (cu_res == CUDA_SUCCESS);
+    }
+    // --- trigger kernel node ---
+    {
+        struct cuphy_pti_activity_stats_t activity_stats;
+        cuphy_pti_get_record_activity(activity_stats, CUPHY_PTI_ACTIVITY_TRIGGER);
+        uint32_t num_cells_arg   = trigger.num_cells;
+        uint32_t* ready_flag_arg = trigger.ready_flag;
+        uint32_t wait_val_arg    = trigger.wait_val;
+        void* args[] = { &trigger, &num_cells_arg, &ready_flag_arg, &wait_val_arg, &activity_stats };
+        auto p = make_kernel_node_params(send_trigger_.trigger_func,
+                                          1, 1, 1,
+                                          static_cast<unsigned int>(trigger.num_cells), 1, 1,  0,  args);
+        MemtraceDisableScope md;
+        CUresult cu_res = cuGraphExecNodeSetParams(send_trigger_.graph_exec, send_trigger_.trigger_kernel_node, &p);
+        CUDA_DRIVER_CHECK_NON_FATAL(cu_res);
+        all_nodes_updated &= (cu_res == CUDA_SUCCESS);
+    }
+    // --- trigger_end event record node ---
+#if CUDA_VERSION < 13040
+    if(!m_use_green_ctx_)
+#endif
+    {
+        auto p = make_event_record_node_params(prb_info.trigger_end_evt ? prb_info.trigger_end_evt : graph_placeholder_evt_,
+                                               gpucomm_ctx_);
+        MemtraceDisableScope md;
+        CUresult cu_res = cuGraphExecNodeSetParams(send_trigger_.graph_exec, send_trigger_.trigger_end_evt_node, &p);
+        CUDA_DRIVER_CHECK_NON_FATAL(cu_res);
+        all_nodes_updated &= (cu_res == CUDA_SUCCESS);
+    }
+
+    if(!all_nodes_updated)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUDA_KERNEL_EVENT, "GpuComm send_trigger graph node update failed; skipping launch");
+        return -1;
+    }
+
+    {
+    MemtraceDisableScope md;
+    CUresult cu_res = cuGraphLaunch(send_trigger_.graph_exec, cstream_);
+    if(cu_res != CUDA_SUCCESS)
+    {
+        CUDA_DRIVER_CHECK_NON_FATAL(cu_res);
+        return -1;
+    }
+    }
+    return 0;
+}
+
+#endif // GPU_COMM_USE_GRAPH
+
 
 [[nodiscard]] bool resolve_gpu_comm_kernels()
 {

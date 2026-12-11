@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -69,6 +69,8 @@ def test_srs_channel_estimator(cuda_stream, test_case_number):
     rx_data = rx_data.transpose(2, 1, 0)
 
     chEstAlgoIdx = h5['srsCellParams']['chEstAlgoIdx'][0]
+    chEstToL2NormalizationAlgo = h5['srsCellParams']['chEstToL2NormalizationAlgo'][0]
+    chEstToL2ConstantScaler = h5['srsCellParams']['chEstToL2ConstantScaler'][0]
     enDOC = 1
     num_rx_ant = h5['srsCellParams']['nRxAntSrs'][0]
     num_srs_ues = h5['srsCellParams']['nSrsUes'][0]
@@ -138,8 +140,14 @@ def test_srs_channel_estimator(cuda_stream, test_case_number):
     start_prb_grp = h5['srsChEstBufferInfo']['startPrbGrp'][0]
     num_prb_grps = h5['srsChEstBufferInfo']['nPrbGrps'][0]
 
-    srs_ch_est = \
-        SrsChannelEstimator(np.uint8(chEstAlgoIdx), np.uint8(enDOC), chest_params, cuda_stream)
+    srs_ch_est = SrsChannelEstimator(
+        chest_algo_idx=np.uint8(chEstAlgoIdx),
+        chest_normalization_algo=np.uint8(chEstToL2NormalizationAlgo),
+        chest_constant_scaler=np.float32(chEstToL2ConstantScaler),
+        enable_delay_offset_correction=np.uint8(enDOC),
+        chest_params=chest_params,
+        cuda_stream=cuda_stream
+    )
     ch_est, rb_snr_buffer, srs_report = srs_ch_est.estimate(
         rx_data=rx_data,
         num_srs_ues=num_srs_ues,

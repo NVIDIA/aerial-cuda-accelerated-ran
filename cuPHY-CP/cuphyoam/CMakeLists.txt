@@ -33,16 +33,52 @@ target_sources(cuphyoamlib PRIVATE
 
 find_package(PkgConfig REQUIRED)
 
-# Use system libyang and libyang-cpp (conditional)
+# OAM links shared YANG libraries. Query only package versions and paths:
+# pkg_check_modules also requests static dependencies and compiler flags for
+# private dependencies, which need not have development packages installed.
 if(ENABLE_YANG_PARSER)
-    pkg_check_modules(LIBYANG REQUIRED libyang>=2.1.88  IMPORTED_TARGET)
-    message(STATUS "LIBYANG version = ${LIBYANG_VERSION}")
-    message(STATUS "LIBYANG dir= ${LIBYANG_LIBDIR}")
+    function(find_oam_yang_library prefix package library header minimum_version)
+        execute_process(
+            COMMAND "${PKG_CONFIG_EXECUTABLE}" ${PKG_CONFIG_ARGN} --modversion "${package}"
+            OUTPUT_VARIABLE version
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_VARIABLE error
+            RESULT_VARIABLE result
+        )
+        if(NOT result EQUAL 0 OR version VERSION_LESS minimum_version)
+            message(FATAL_ERROR "${package} >= ${minimum_version} is required; found '${version}'. ${error}")
+        endif()
 
-    pkg_check_modules(LIBYANG-CPP REQUIRED libyang-cpp>=1.1.0  IMPORTED_TARGET)
-    message(STATUS "LIBYANG cpp version = ${LIBYANG-CPP_VERSION}")
-    message(STATUS "LIBYANG cpp dir= ${LIBYANG-CPP_LIBDIR}")
-    
+        pkg_get_variable(include_hint "${package}" includedir)
+        pkg_get_variable(library_hint "${package}" libdir)
+        # Keep the files tied to the version-checked installation, including
+        # when reconfiguring a build with paths cached by an earlier lookup.
+        unset(${prefix}_INCLUDE_DIR)
+        unset(${prefix}_INCLUDE_DIR CACHE)
+        unset(${prefix}_LIBRARY)
+        unset(${prefix}_LIBRARY CACHE)
+        find_path(${prefix}_INCLUDE_DIR
+            NAMES "${header}"
+            PATHS "${include_hint}"
+            NO_DEFAULT_PATH NO_CACHE REQUIRED
+        )
+        find_library(${prefix}_LIBRARY
+            NAMES "${CMAKE_SHARED_LIBRARY_PREFIX}${library}${CMAKE_SHARED_LIBRARY_SUFFIX}"
+            PATHS "${library_hint}"
+            NO_DEFAULT_PATH NO_CACHE REQUIRED
+        )
+
+        add_library(OamYang::${library} SHARED IMPORTED)
+        set_target_properties(OamYang::${library} PROPERTIES
+            IMPORTED_LOCATION "${${prefix}_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${${prefix}_INCLUDE_DIR}"
+        )
+        message(STATUS "Found ${package} ${version}: ${${prefix}_LIBRARY}")
+    endfunction()
+
+    find_oam_yang_library(LIBYANG libyang yang libyang/libyang.h 2.1.88)
+    find_oam_yang_library(LIBYANG_CPP libyang-cpp yang-cpp libyang-cpp/Context.hpp 1.1.0)
+
     target_compile_definitions(cuphyoamlib PRIVATE ENABLE_YANG_PARSER=1)
 endif()
 
@@ -51,7 +87,7 @@ target_link_libraries(cuphyoamlib PUBLIC nvipc nvlog app_config)
 
 # Add conditional libyang dependencies
 if(ENABLE_YANG_PARSER)
-    target_link_libraries(cuphyoamlib PUBLIC PkgConfig::LIBYANG PkgConfig::LIBYANG-CPP)
+    target_link_libraries(cuphyoamlib PUBLIC OamYang::yang OamYang::yang-cpp)
 endif()
 target_include_directories(cuphyoamlib PUBLIC ${DPDK_INCLUDE_DIRS})
 
@@ -158,7 +194,7 @@ target_link_libraries(test_grpc_push_notification_client PRIVATE gRPC::grpc++ cu
 target_link_libraries(p9_msg_client_grpc_test PRIVATE gRPC::grpc++ cuphyoamlib)
 
 if(ENABLE_YANG_PARSER)
-    target_link_libraries(libyang_test PRIVATE PkgConfig::LIBYANG PkgConfig::LIBYANG-CPP nvlog)
+    target_link_libraries(libyang_test PRIVATE OamYang::yang OamYang::yang-cpp nvlog)
     target_compile_features(libyang_test PRIVATE cxx_std_20)
 endif()
 

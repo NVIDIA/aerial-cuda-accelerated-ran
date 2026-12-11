@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -61,7 +61,6 @@ run_ulmix = 0;
 run_bfw = 0;
 run_simplex = 0;
 
-run_perf_tvs = 0;
 run_cuphycp_tvs = 0;
 run_cfgtemplate = 0;
 run_genLaunchPatternFile = 0;
@@ -144,16 +143,18 @@ if ~run_perfPattern
                 run_simplex = 1;
             case 'bfw'
                 run_bfw = 1;
-            case 'cuPHY-CP_TVs'
-                run_cuphycp_tvs = 1;
-            case 'perf_TVs'
-                run_perf_tvs = 1;
             case 'cfgTemplate'
                 run_cfgtemplate = 1;
             case 'launchPatternFile'
                 run_genLaunchPatternFile = 1;
             case 'CfgTV_nvbug'
                 run_genCfgTV_nvbug = 1;
+            case 'cuPHY-CP_TVs'
+                run_cuphycp_tvs = 1;
+            case 'perf_TVs'
+                % Generators are gone; accepted as a no-op so CICD shards
+                % still passing this name do not fail.
+                fprintf('\nchannelSet %s is deprecated, nothing to generate\n', channelSet{idxChannelSet});
             case 'allChannels'
                 run_ssb = 1;
                 run_pdcch = 1;
@@ -168,7 +169,6 @@ if ~run_perfPattern
                 run_ulmix = 1;
                 run_bfw = 1;
                 run_cuphycp_tvs = 1;
-                run_perf_tvs = 1;
                 run_cfgtemplate = 1;
                 run_genLaunchPatternFile = 1;
                 run_genCfgTV_nvbug = 1;
@@ -184,7 +184,10 @@ if ~run_perfPattern
 end
 
 caseSetList = {'compact', 'full', 'selected'};
-validInputArgFlag = (run_perfPattern && isnumeric(caseSet)) || ismember(caseSet, caseSetList);
+isCaseSetTextScalar = (isstring(caseSet) && isscalar(caseSet)) || ...
+    (ischar(caseSet) && (size(caseSet, 1) == 1));
+validInputArgFlag = (run_perfPattern && isnumeric(caseSet)) || ...
+    (isCaseSetTextScalar && ismember(caseSet, caseSetList));
 if ~validInputArgFlag
     printUsage();
     nTC_total = 0;
@@ -192,6 +195,27 @@ if ~validInputArgFlag
     nCuphyTV_total = 0;
     nFapiTV_total = 0;
     return;
+end
+
+% No channel work selected (legacy perf_TVs shard). Return success before
+% genCuPhyChEstCoeffs, which truncates cuPhyChEstCoeffs.h5.
+if ~run_perfPattern && ...
+        ~(run_ssb || run_pdcch || run_pdsch || run_csirs || run_dlmix || ...
+          run_prach || run_pucch || run_pusch || run_srs || run_simplex || ...
+          run_ulmix || run_bfw || run_cuphycp_tvs || run_cfgtemplate || ...
+          run_genLaunchPatternFile || run_genCfgTV_nvbug)
+    nTC_total = 0;
+    err_total = 0;
+    nCuphyTV_total = 0;
+    nFapiTV_total = 0;
+    return;
+end
+
+% Exercise the table-sensitive LDPC cache in the automated compliance lane.
+% This must run before any channel work so the test's clear load_Tanner does
+% not discard a graph cached by a real test case.
+if run_testCompliance && (run_pdsch || run_pusch || run_dlmix || run_ulmix)
+    test_load_Tanner_cache;
 end
 
 nTC_ssb = 0;
@@ -316,63 +340,17 @@ if run_testCompliance
     end
 end
 
-if run_genTestVector && run_perf_tvs
-    fprintf('\nTest genCfgTV_perf_ss ...');
-
-    % Can access these files because of paths in nr_matlab/startup.m
-    errFlag = genCfgTV_perf_ss_json('performance.xlsm', 'testcases.json', 0); 
-    if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
-    % errFlag = genCfgTV_perf_ss_json('performance-avg.xlsm', 'testcases.json', 0); 
-    % if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
-    genCfgTV_perf_ss_bwc('performance-avg.xlsm');
-    errFlag = genCfgTV_perf_pdcch(["F08", "F09", "F14"]); 
-    if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
-    errFlag = genCfgTV_perf_pucch(["F08", "F09", "F14"]); 
-    if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
-    errFlag = genCfgTV_perf_prach(["F08", "F09", "F14"]); 
-    if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
-    errFlag = genCfgTV_perf_srs(["F09", "F14"]); % no SRS TV for F08
-    if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
-    errFlag = genCfgTV_perf_csirs(["F08", "F09", "F14"]); 
-    if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
-    errFlag = genCfgTV_perf_ssb(["F08", "F09", "F14"]);
-    if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
-    errFlag = genCfgTV_perf_ss_vf_ueg('performance-avg-fdm.xlsm',['U08 - PUSCH', 'V08 - PDSCH', 'U09 - PUSCH', 'V09 - PDSCH', 'U14 - PUSCH', 'V14 - PDSCH'], 0); % disable FAPI TV
-    if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
-
-    if strcmp(caseSet, 'selected')
-        errFlag = genCfgTV_perf_ss('performance_example.xlsm', [], 1);
-    else
-        errFlag = genCfgTV_perf_ss('performance_example.xlsm', [], 1);
-    end
-    if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
-
-    fprintf('\nTest genCfgTV_perf_ss_vf ...');
-    if strcmp(caseSet, 'selected')
-        errFlag = genCfgTV_perf_ss_vf('performance-vf.clean.xlsx', [], 1);
-    else
-        errFlag = genCfgTV_perf_ss_vf('performance-vf.clean.xlsx', [], 1);
-    end
-    if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
-end
 if run_genTestVector && run_cuphycp_tvs
     fprintf('\nTest genCuPhyChEstCoeffs ...');
     genCuPhyChEstCoeffs;
     fprintf('==> PASS\n\n')
-    
-    fprintf('\nTest genCfgTV_cuphycp ...');
-    errFlag = genCfgTV_cuphycp(caseSet);
-    if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
-    
+
     fprintf('\nTest genCfgTV_demo ...');
     errFlag = genCfgTV_demo(caseSet);
     if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
 end
+
 if run_genTestVector && run_genLaunchPatternFile
-    fprintf('\nTest genLP_cuphycp ...');
-    errFlag = genLP_cuphycp(caseSet);
-    if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
-    
     fprintf('\nTest genLP_POC2 ...');
     errFlag = genLP_POC2(caseSet);
     if errFlag, fprintf('==> FAIL\n');  errFlagExist = 1; else fprintf('==> PASS\n\n'); end
@@ -507,7 +485,12 @@ if run_testPerformance
         [nPerf, nFail, CBer, TBer] = testPerformance_pusch(7992, 0, nFrame_pusch_bler);
         nPerf_pusch = nPerf_pusch + nPerf;
         nFail_pusch = nFail_pusch + nFail;
-        [nPerf, nFail, CBer, TBer] = testPerformance_pusch([7701, 7716, 7717, 7732, 7733, 7748], 0, nFrame_pusch_data, 7);
+        % PUSCH UL measurement accuracy
+        [nPerf, nFail, CBer, TBer] = testPerformance_pusch( ...
+            caseSet, 0, nFrame_pusch_data, 10);
+        nPerf_pusch = nPerf_pusch + nPerf;
+        nFail_pusch = nFail_pusch + nFail;
+        [nPerf, nFail, CBer, TBer] = testPerformance_pusch([7704, 7720], 0, nFrame_pusch_data, 7);
         nPerf_pusch = nPerf_pusch + nPerf;
         nFail_pusch = nFail_pusch + nFail;
     end
@@ -573,7 +556,7 @@ if run_testPerformance
         nFail_srs = nFail_srs + nFail;
     end
     if run_pdsch
-        [nPerf, nFail, CBer, TBer] = testPerformance_pdsch([3704, 3720, 3736, 3750], 0, nFrame_pdsch_data, 7);
+        [nPerf, nFail, CBer, TBer] = testPerformance_pdsch([3704, 3720], 0, nFrame_pdsch_data, 7);
         nPerf_pdsch = nPerf_pdsch + nPerf;
         nFail_pdsch = nFail_pdsch + nFail;
     end
@@ -625,7 +608,7 @@ function printUsage
 
 fprintf('Usage: runRegression(testSet, channelSet, caseSet) \n');
 fprintf('testSet: Compliance, TestVector, Performance, PerfPattern, allTests\n');
-fprintf('channelSet: ssb, pdcch, pdsch, csirs, dlmix, allDL, prach, pucch, pusch, srs, ulmix, allUL, bfw, cuPHY-CP_TVs, perf_TVs, cfgTemplate, launchPatternFile, CfgTV_nvbug, allChannels \n')
+fprintf('channelSet: ssb, pdcch, pdsch, csirs, dlmix, allDL, prach, pucch, pusch, srs, simplex, ulmix, allUL, bfw, cuPHY-CP_TVs, cfgTemplate, launchPatternFile, CfgTV_nvbug, allChannels \n')
 fprintf('caseSet: compact, full, selected (choose one set only) \n')
 fprintf('Example: runRegression({''Compliance'', ''TestVector''}, {''allDL'', ''prach'', ''srs''}, ''compact'')\n');
 fprintf('runRegression() = runRegression({''allTests''}, {''allChannels''}, ''full'')\n');

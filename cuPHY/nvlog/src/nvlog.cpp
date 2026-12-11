@@ -18,6 +18,7 @@
 #include <csignal>
 #include <exception>
 #include <libgen.h>
+#include <array>
 #include <atomic>
 #include "fmt/format.h"
 #include "nvlog.h"
@@ -174,6 +175,9 @@ void nvlog_fmtlog_close(pthread_t bg_thread_id)
 {
     (void)bg_thread_id;  // Unused; uses g_fmtlog_thread_id. Kept for API compatibility.
 
+    // Stop the watchdog producer before tearing down the collector and log state.
+    pExitHandler.stop_exit_watchdog_thread();
+
     int last_index = current_logfile_index.load();
     if (last_index > 0) // If not the initial log file
     {
@@ -306,7 +310,7 @@ pthread_t nvlog_fmtlog_init(const char* yaml_file, const char* name,void (*exit_
                         std::string tag_name = (*tag_node)[key.c_str()].as<std::string>();
                         // nvlog_safe_strncpy(tag.tag_name, tag_name.c_str(), cfg->max_tag_len);
                         bool found = false;
-                        for(int i = 0; i < NVLOG_FMTLOG_NUM_TAGS; ++i)
+                        for(size_t i = 0; i < NVLOG_FMTLOG_NUM_TAGS; ++i)
 
                         // (auto &c : g_nvlog_component_ids)
                         {
@@ -387,11 +391,53 @@ extern "C" int is_fmt_log_initiated()
     return fmt_log_initiated;
 }
 
+namespace
+{
+// Tag id -> index of its first entry in the constexpr g_nvlog_component_ids, built once, so a
+// C log call does not scan the whole table to find its tag.
+struct NvlogTagIndex final
+{
+    std::array<int16_t, NVLOG_DEFAULT_TAG_NUM> idx{}; //!< First table index of each tag id, or -1 if the tag is absent
+    NvlogTagIndex()
+    {
+        idx.fill(-1);
+        // The index i is the stored value, so this stays an index loop.
+        for(size_t i = 0; i < NVLOG_FMTLOG_NUM_TAGS; ++i)
+        {
+            const int id = g_nvlog_component_ids[i].id;
+            if((id >= 0) && (id < NVLOG_DEFAULT_TAG_NUM) && (idx[id] < 0))
+            {
+                idx[id] = static_cast<int16_t>(i);
+            }
+        }
+    }
+};
+
+const NvlogTagIndex& nvlog_tag_index()
+{
+    static const NvlogTagIndex tag_index;
+    return tag_index;
+}
+} // namespace
+
 extern "C" int fmt_log_level_validate(int level, int itag, const char** stag)
 {
     int retVal = 0;
     fmtlog::LogLevel reqested_fmtLogLevel = getfmtLogLevel(level);
-    for(int i = 0; i < NVLOG_FMTLOG_NUM_TAGS; ++i)
+    if((itag >= 0) && (itag < NVLOG_DEFAULT_TAG_NUM))
+    {
+        const int i = nvlog_tag_index().idx[itag];
+        if(i >= 0)
+        {
+            *stag = g_nvlog_component_ids[i].name;
+            if(reqested_fmtLogLevel >= g_nvlog_component_levels[i])
+            {
+                retVal = 1;
+            }
+        }
+        return retVal;
+    }
+    for(size_t i = 0; i < NVLOG_FMTLOG_NUM_TAGS; ++i)
     {
         auto &c = g_nvlog_component_ids[i];
         if (itag == c.id)

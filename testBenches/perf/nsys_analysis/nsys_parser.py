@@ -115,7 +115,7 @@ _CHANNEL_KERNELS: dict[str, set[str]] = {
         "chEstFilterNoDftSOfdmDispatchKernel", "chEstFilterPrgNoDftSOfdmDispatchKernel",
         "eqMmseCoefCompHighMimoKernel", "eqMmseCoefCompLowMimoKernel",
         "eqMmseCoefCompMassiveMimoKernel", "eqMmseEqualizationKernel",
-        "eqMmseSoftDemap72eKernel",
+        "eqMmseSoftDemapULPIAKernel",
         "eqMmseSoftDemapAfterDftKernel", "eqMmseSoftDemapKernel",
         "eqMmseSoftDemapKernel_64R", "extractChestMlOutputsKernel",
         "mmse_1D_time_frequency_kernel", "noiseIntfEstKernel",
@@ -148,8 +148,19 @@ _CHANNEL_KERNELS: dict[str, set[str]] = {
         "csirsRxChEstKernel", "genCsirsTfSignalKernel",
     },
     "PRACH": {
+        # Both generations are listed on purpose. The fused front-end replaced
+        # prach_compute_correlation / block_fft_kernel / prach_compute_pdp, and
+        # prach_rssi_per_antenna replaced memsetRssi / prach_compute_rssi / memcpyRssi -- but this
+        # tool also reads traces captured before that change, and dropping the old names would make
+        # those reports silently inconsistent with new ones: the three compute kernels would fall to
+        # (unclassified), and memsetRssi/memcpyRssi would match the memset/memcpy infra prefixes and
+        # disappear from PRACH's totals altogether. Exact names resolve ahead of the blacklist, so
+        # listing them here is what keeps them attributed.
+        # current:
+        "prach_fused_frontend", "prach_rssi_per_antenna", "prach_search_pdp",
+        # pre-fusion, retained so historical traces classify the same way:
         "block_fft_kernel", "memcpyRssi", "memsetRssi", "prach_compute_correlation",
-        "prach_compute_pdp", "prach_compute_rssi", "prach_search_pdp",
+        "prach_compute_pdp", "prach_compute_rssi",
     },
     "SRS": {
         "genSrsTx", "srsChEstKernel", "srsChEstNormalizationKernel",

@@ -25,6 +25,7 @@
 #define CUPHY_H_INCLUDED_
 
 #include <cuda_runtime.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "cuComplex.h"
 #include "cuda_fp16.h"
@@ -46,26 +47,29 @@ extern "C" {
 #endif /* defined(__cplusplus) */
 #define MAX_N_DMRSSYMS_SUPPORTED 4
 #define MAX_ENCODED_CODE_BLOCK_BIT_SIZE 25344 // Do not modify. Used in DL channels.
+/* TM full-CB payload must be Qm-aligned. Identity for Qm in {2,4,6,8}; 25340 for 1024QAM (Qm=10). */
+#define CUPHY_TM_ENCODED_CB_BIT_SIZE(Qm) (MAX_ENCODED_CODE_BLOCK_BIT_SIZE - (MAX_ENCODED_CODE_BLOCK_BIT_SIZE % (Qm)))
 #define MAX_DECODED_CODE_BLOCK_BIT_SIZE 8448
 #define MAX_N_BBU_LAYERS_SUPPORTED 32
 #define MAX_N_BBU_LAYERS_PUCCH_SUPPORTED 16
 #define MAX_N_BBU_LAYERS_PUSCH_SUPPORTED 16
 #define MAX_N_LAYERS_PUSCH 8 // maximum number of layers per PUSCH UE group
 #define MAX_N_ANTENNAS_SUPPORTED 64
-#define MAX_N_CARRIERS_SUPPORTED 10
-#define MAX_NF_SUPPORTED (3276 * MAX_N_CARRIERS_SUPPORTED)
 #define MAX_ND_SUPPORTED 14
 #define OFDM_SYMBOLS_PER_SLOT 14
 #define N_MAX_DMRS_SYMS 4
-#define MAX_N_ADDLN_POS 4
 #ifdef ENABLE_64C
-#define MAX_N_TBS_PER_CELL_GROUP_SUPPORTED 256                              // maximum number of transport blocks supported for an entire cell-group
-#define MAX_N_TBS_SUPPORTED (MAX_N_TBS_PER_CELL_GROUP_SUPPORTED)            // maximum number of transport blocks supported
-#define MAX_N_USER_GROUPS_SUPPORTED 256                                     // maximum number of FDM user groups supported per cell
+#define MAX_N_TBS_PER_CELL_GROUP_SUPPORTED 320                              // Maximum PUSCH TBs across all cells in one cell group (40 cells * 8 UEs).
+#define MAX_N_TBS_SUPPORTED (MAX_N_TBS_PER_CELL_GROUP_SUPPORTED)            // Legacy alias retained for source compatibility; identical to the cell-group limit.
+#define MAX_N_USER_GROUPS_SUPPORTED 320                                     // maximum number of FDM user groups supported per cell
 #else
-#define MAX_N_TBS_PER_CELL_GROUP_SUPPORTED 192                              // maximum number of transport blocks supported for an entire cell-group
-#define MAX_N_TBS_SUPPORTED (MAX_N_TBS_PER_CELL_GROUP_SUPPORTED)            // maximum number of transport blocks supported
-#define MAX_N_USER_GROUPS_SUPPORTED 192                                     // maximum number of FDM user groups supported per cell
+// Must stay equal to slot_command_api::MAX_PUSCH_UE_PER_TTI / MAX_PUSCH_UE_GROUPS
+// (slot_command.hpp). The L2 adapter caps the per-TTI UE count against its own
+// constants, so raising only one side moves the slot rejection between the two
+// libraries instead of lifting the ceiling.
+#define MAX_N_TBS_PER_CELL_GROUP_SUPPORTED 256                              // Maximum PUSCH TBs across all cells in one cell group.
+#define MAX_N_TBS_SUPPORTED (MAX_N_TBS_PER_CELL_GROUP_SUPPORTED)            // Legacy alias retained for source compatibility; identical to the cell-group limit.
+#define MAX_N_USER_GROUPS_SUPPORTED 256                                     // maximum number of FDM user groups supported per cell
 #endif
 #define MAX_N_PRBS_SUPPORTED 273
 #define CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST (4)                               // maximum number of channel estimates in time (max of 3 additional positions)
@@ -73,8 +77,24 @@ extern "C" {
 #define CUPHY_PUSCH_RX_MAX_N_LAYERS_PER_UE_GROUP (8)
 #define CUPHY_PUSCH_RX_MAX_N_UE_PER_UE_GROUP (CUPHY_PUSCH_RX_MAX_N_LAYERS_PER_UE_GROUP) // 8 UEs (1 layer each)
 #define PUSCH_STREAM_PRIORITY (-2)            // Default priority used for PUSCH CUDA streams (e.g., in cuphyPuschStatPrms_t) in PUSCH examples
-#ifdef ENABLE_64C
+// Standalone tools whose cell-indexed state never crosses a library boundary (the RU
+// emulator) may raise the ceiling via MAX_CELLS_PER_SLOT_OVERRIDE rather than an
+// ENABLE_64C build. An override must leave STAT_ARRAY_CELL_SIZE =
+// MAX(MAX_CELLS_PER_SLOT, API_MAX_NUM_CELLS) unchanged, or the overriding translation
+// units no longer agree with the aerial-fh Packet_Statistics layout. That holds for any
+// override <= 32 under ENABLE_20C, and for no override other than 20 in the fallback.
+//
+// Each tier is capped by its aerial-fh API_MAX_NUM_CELLS (api.hpp): 64 for ENABLE_64C and
+// 32 for ENABLE_20C. The ENABLE_20C tier therefore supports 32 cells, not 20 -- that
+// config already provisions fronthaul for 32, so raising the L1 ceiling to match costs no
+// extra fronthaul state and keeps STAT_ARRAY_CELL_SIZE = MAX(32, 32) unchanged. The
+// no-ENABLE_20C fallback stays at 20 because its API_MAX_NUM_CELLS is only 16.
+#if defined(MAX_CELLS_PER_SLOT_OVERRIDE)
+#define MAX_CELLS_PER_SLOT (MAX_CELLS_PER_SLOT_OVERRIDE)
+#elif defined(ENABLE_64C)
 #define MAX_CELLS_PER_SLOT (40)
+#elif defined(ENABLE_20C)
+#define MAX_CELLS_PER_SLOT (32)
 #else
 #define MAX_CELLS_PER_SLOT (20)
 #endif
@@ -99,7 +119,7 @@ extern "C" {
 #if 1
 #define PDSCH_MAX_CELLS_PER_CELL_GROUP 64 // Maximum number of cells within cell-group for a single PDSCH object
 #ifdef ENABLE_64C
-#define PDSCH_MAX_UES_PER_CELL_GROUP 256   // Used for overprovisioned allocations etc.
+#define PDSCH_MAX_UES_PER_CELL_GROUP 320   // Maximum PDSCH TBs for a 40-cell group (40 cells * 8 UEs)
 #else
 #define PDSCH_MAX_UES_PER_CELL_GROUP 192   // Used for overprovisioned allocations etc.
 #endif
@@ -108,8 +128,14 @@ extern "C" {
 #define PDSCH_MAX_CELLS_PER_CELL_GROUP 1                         // Maximum number of cells within cell-group for a single PDSCH object
 #define PDSCH_MAX_UES_PER_CELL_GROUP (PDSCH_MAX_UES_PER_CELL) // Used for overprovisioned allocations
 #endif
+// Must be >= slot_command_api::MAX_PDSCH_UE_GROUPS: the FAPI PDSCH parser fills
+// pdsch_params::ue_grp_info up to that bound, and anything cuPHY will not accept here is
+// rejected as a whole slot in cuphySetupPdschTx() rather than trimmed. The two were 128 vs
+// 192, which only stayed latent while MAX_CELLS_PER_SLOT * groups-per-cell held under 128.
 #ifdef ENABLE_64C
-#define PDSCH_MAX_UE_GROUPS_PER_CELL_GROUP 256
+#define PDSCH_MAX_UE_GROUPS_PER_CELL_GROUP 320
+#elif defined(ENABLE_20C)
+#define PDSCH_MAX_UE_GROUPS_PER_CELL_GROUP 192
 #else
 #define PDSCH_MAX_UE_GROUPS_PER_CELL_GROUP 128
 #endif
@@ -117,7 +143,6 @@ extern "C" {
 #define PDSCH_STREAM_PRIORITY (-5)                                  // Default priority used for PDSCH CUDA streams (e.g., in cuphyPdschStatPrms_t) in PDSCH examples
 #define PDSCH_MAX_GPU_BUFFS 20 //This value is used for circulating multiple arrays used for PDSCH H2D TB copy. Value is set to match the number of slots in a radio frame
 #define MAX_N_CBS_PER_TB_SUPPORTED 152                 // maximum number of code blocks per transport block supported
-#define MAX_TOTAL_N_CBS_SUPPORTED ((MAX_N_TBS_SUPPORTED) * (MAX_N_CBS_PER_TB_SUPPORTED))
 //#define PDSCH_MAX_TOTAL_N_CBS_SUPPORTED ((PDSCH_MAX_UES_PER_CELL) * (MAX_N_CBS_PER_TB_SUPPORTED)) // max CBs per cell (not currently used)
 #define PDSCH_MAX_ER_PER_CB_BITS 256000 // maximum number or rate-matched bits for the r-th coded block of a TB supported by cuPHY PDSCH; only possible in adaptive retransmission cases
 
@@ -175,44 +200,19 @@ static constexpr int CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS = std::max(
 #define CUPHY_PUSCH_RX_CFO_EST_N_MAX_HET_CFGS (1) // Maximum number of CFO estimation configs supported
 
 // cuPHY Front-End Tensor object dimensions
-#define CUPHY_PUSCH_RX_FE_N_DIM_DATA_RX (3)
-#define CUPHY_PUSCH_RX_FE_N_DIM_H_EST (4)
-#define CUPHY_PUSCH_RX_FE_N_DIM_START_PRB (1)
-#define CUPHY_PUSCH_RX_FE_N_DIM_NUM_PRB (1)
-#define CUPHY_PUSCH_RX_FE_N_DIM_CFO_EST (2)
-#define CUPHY_PUSCH_RX_FE_N_DIM_TA_EST (1)
-#define CUPHY_PUSCH_RX_FE_N_DIM_BATCH_CFG (2)
 
 #define CUPHY_PUSCH_RX_CH_EST_N_DIM_FREQ_INTERP_COEFS (3)
 #define CUPHY_PUSCH_RX_CH_EST_N_DIM_SHIFT_SEQ (2)
 #define CUPHY_PUSCH_RX_CH_EST_N_DIM_UNSHIFT_SEQ (1)
-#define CUPHY_PUSCH_RX_CH_EST_N_DIM_DMRS_SCID (1)
-#define CUPHY_PUSCH_RX_CH_EST_N_DIM_DBG (4)
-
-#define CUPHY_PUSCH_RX_CH_EQ_N_DIM_NOISE_PWR (4)
-#define CUPHY_PUSCH_RX_CH_EQ_N_DIM_COEF (4)
-#define CUPHY_PUSCH_RX_CH_EQ_N_DIM_REE_DIAG (3)
-#define CUPHY_PUSCH_RX_CH_EQ_N_DIM_DATA_SYM_LOC (1)
-#define CUPHY_PUSCH_RX_CH_EQ_N_DIM_QAM_INFO (3)
-#define CUPHY_PUSCH_RX_CH_EQ_N_DIM_DATA_EQ (3)
-#define CUPHY_PUSCH_RX_CH_EQ_N_DIM_LLR (4)
-#define CUPHY_PUSCH_RX_CH_EQ_N_DIM_DBG (4)
 
 // SRS parameters
 #define CUPHY_SRS_MAX_N_USERS (512)
-#define CUPHY_SRS_CH_EST_N_HOM_CFG (1)
-#define CUPHY_SRS_CH_EST_N_HET_CFG (1)
 #define CUPHY_SRS_MAX_FULL_BAND_SRS_ANT_PORTS_SLOT_PER_CELL (16)
 #define CUPHY_SRS_MAX_N_PRGS_SUPPORTED (273)
 #define CUPHY_SRS_MAX_FULL_BAND_CHEST_PER_TTI (8)
-#define MAX_SRS_SYMBOLS_PER_SLOT 4
 #define CUPHY_SRS_RKHS_WORKSPACE_SIZE_PER_UE (1048576)
 #define CUPHY_SRS_RKHS_WORKSPACE_SIZE_PER_CELL (CUPHY_SRS_RKHS_WORKSPACE_SIZE_PER_UE * 16)
 
-#define CUPHY_SRS_CH_EST_N_DIM_DATA_RX (3)
-#define CUPHY_SRS_CH_EST_N_DIM_FREQ_INTERP_COEFS (3)
-#define CUPHY_SRS_CH_EST_N_DIM_H_EST (4)
-#define CUPHY_SRS_CH_EST_N_DIM_DBG (4)
 #define NUM_RKHS_GRIDS (3)  // number of RKHS grid sizes
 //#define CUPHY_SRS_DISABLE_RKHS (1)
 
@@ -226,10 +226,6 @@ static constexpr int CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS = std::max(
 #define CUPHY_BFW_N_MAX_PRB_GRPS ((MAX_N_PRBS_SUPPORTED+1)/CUPHY_BFW_MIN_PRB_GRP_SIZE)
 
 // CFO/TA estimation
-#define CUPHY_PUSCH_RX_CFO_N_DIM_PHASE_ROT (3)
-#define CUPHY_PUSCH_RX_TA_N_DIM_PHASE_ROT (3)
-#define CUPHY_PUSCH_RX_CFO_TA_N_DIM_INTER_CTA_SYNC (1)
-#define CUPHY_PUSCH_RX_CFO_N_DIM_DBG (4)
 #define CUPHY_PUSCH_RX_CFO_CHECK_THRESHOLD (2.0)
 #define CUPHY_PUSCH_RX_TO_CHECK_THRESHOLD (0.01)
 
@@ -238,10 +234,6 @@ static constexpr int CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS = std::max(
 // groups are represented in UE-group parameters, not by setting nCfgs above the
 // fixed launch-config array size.
 #define CUPHY_PUSCH_RX_RSSI_N_MAX_HET_CFGS (1)
-
-#define CUPHY_PUSCH_RSSI_N_DIM_MEAS_FULL (3)
-#define CUPHY_PUSCH_RSSI_N_DIM_MEAS (1)
-#define CUPHY_PUSCH_RSSI_N_DIM_INTER_CTA_SYNC (1)
 
 // PUSCH RSRP launch configurations.
 // cuphyPuschRxRsrpLaunchCfgs_t::nCfgs is bounded by this max. Heterogeneous UE
@@ -278,25 +270,25 @@ static constexpr int CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS = std::max(
 #define CUPHY_SSB_N_PBCH_SCRAMBLING_SEQ_BITS (864)    // length of scrambl. sequence for PBCH in bits
 #define CUPHY_SSB_N_DMRS_SEQ_BITS (288)    // length of gold sequence for DMRS in bits
 #define CUPHY_SSB_N_SS_SEQ_BITS (127)    // length of PSS/SSS sequence in bits
-#define CUPHY_SSB_NF (240) // number of freq. domain subcarriers for SSB
-#define CUPHY_SSB_NT (4) // number of time domain symbols for SSB
 #define CUPHY_SSB_MAX_SSBS_PER_CELL_PER_SLOT (3) // maximum number of SSBs per cell in a slot
 
 // PUCCH
-#define CUPHY_PUCCH_F0_MAX_GRPS (MAX_CELLS_PER_SLOT * 10) // supporting 10 UCI groups per cell
+//
+// Per-format aggregate UCI capacity is configured explicitly at init via the
+// four flat fields cuphyPucchStatPrms_t::nMaxF{0,1}UciGrps / nMaxF{2,3}Ucis
+// (see cuphy_api.h). There is NO per-cell heuristic: a single cell may consume
+// more than the former *_PER_CELL design point, and 0 means that format is
+// not provisioned (disabled).
+//
+// The per-group limits below are real per-group membership constraints on a
+// single F0/F1 UCI group (cyclic-shift/tOCC multiplexing). They necessarily
+// multiply the configured group count for worst-case descriptor/output and
+// slot-command UCI storage; the distinction from the removed *_PER_CELL
+// macros is that they are NOT per-cell heuristics.
 #define CUPHY_PUCCH_F0_MAX_UCI_PER_GRP (12)
-#define CUPHY_PUCCH_F1_MAX_GRPS (MAX_CELLS_PER_SLOT * 24) // supporting 24 UCI groups per cell
 #define CUPHY_PUCCH_F1_MAX_UCI_PER_GRP (45)
-#define CUPHY_PUCCH_F2_MAX_UCI (MAX_CELLS_PER_SLOT * 24)  // supporting 24 UCIs per cell
 #define CUPHY_PUCCH_F2_MAX_PRBS (16)
-#define CUPHY_PUCCH_F3_MAX_UCI (MAX_CELLS_PER_SLOT * 24)  // supporting 24 UCIs per cell
 #define CUPHY_PUCCH_F3_MAX_PRBS (16)
-        // TODO Likely deprecated
-#define CUPHY_PUCCH_FORMAT1 1
-#define NUM_PAPR_SEQUENCES 30
-#define MAX_UE_CNT 42 // 6 * OFDM_SYMBOLS_PER_SLOT / 2
-
-
 
 #define CUPHY_DEFAULT_EXT_DTX_THRESHOLD (-100.0)
 
@@ -317,12 +309,13 @@ static constexpr int CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS = std::max(
 #define CUPHY_MAX_N_CSI2_WORDS (54)
 #define CUPHY_N_MAX_UCI_BITS_SIMPLEX (2)
 #define CUPHY_N_MAX_UCI_BITS_RM (11)
-#define CUPHY_POLAR_DECODER_LIST_SIZE (8)
 #define CUPHY_POLAR_ENC_MAX_INFO_BITS (164)
 #define CUPHY_POLAR_ENC_MAX_CODED_BITS (512)
 #define CUPHY_POLAR_ENC_MAX_TX_BITS (8192)
 #define CUPHY_MAX_N_CSI2_REPORTS_PER_UE (16)
 #define CUPHY_MAX_N_CSI1_PRMS (4)
+#define CUPHY_BETA_OFFSET_CSI_TABLE_SIZE (19) // TS 38.213 Table 9.3-2
+#define CUPHY_CSI2_MAP_INDEX_BITS (16) // Width of the aggregated CSI-P1 parameter index (uint16_t)
 #define CUPHY_CSI2_SIZE_MAP_BUFFER_SIZE_PER_CELL (4096)
 #define CUPHY_MAX_NUM_CSI2_SIZE_MAPS_PER_CELL (16)
 
@@ -685,6 +678,7 @@ typedef struct _cuphyPuschCellStatPrm
 
     // FAPIv3 method for computing CSI-P2 size:
     uint16_t            nCsi2Maps;         /*!< number of maps used to compute CSI-P2 size */
+    uint32_t            csi2MapBufferSize; //!< Number of accessible uint16_t entries; zero disables map-buffer reads.
     uint16_t*           pCsi2MapBuffer;    /*!< pointer to GPU buffer containing all CSI-P2 maps */
     cuphyCsi2MapPrm_t*  pCsi2MapPrm;       /*!< pointer to GPU buffer contaiing CSI-P2 map parameters */
 } cuphyPuschCellStatPrm_t;
@@ -863,7 +857,6 @@ typedef struct _cuphyUciOnPuschOutOffsets
 typedef struct _cuphyPucchF234OutOffsets
 {
     uint16_t dtxFlagOffset;
-    uint16_t dtxF2RMFlagOffset;
     uint16_t RSSIoffset;
     uint16_t snrOffset;
     uint16_t RSRPoffset;
@@ -1128,15 +1121,10 @@ const char* CUPHYWINAPI cuphyGetErrorName(cuphyStatus_t status);
 #define CUPHY_QAM_16 (4)
 #define CUPHY_QAM_64 (6)
 #define CUPHY_QAM_256 (8)
+#define CUPHY_QAM_1024 (10)
 
 /* # of subcarriers/tones per PRB */
 #define CUPHY_N_TONES_PER_PRB (12)
-
-/* DMRS configurations supported */
-#define CUPHY_DMRS_CFG0 (0) // 1 layer : DMRS grid 0   ; fOCC = [+1, +1]          ; 1 DMRS symbol
-#define CUPHY_DMRS_CFG1 (1) // 2 layers: DMRS grids 0,1; fOCC = [+1, +1]          ; 1 DMRS symbol
-#define CUPHY_DMRS_CFG2 (2) // 4 layers: DMRS grids 0,1; fOCC = [+1, +1], [+1, -1]; 1 DMRS symbol
-#define CUPHY_DMRS_CFG3 (3) // 8 layers: DMRS grids 0,1; fOCC/tOCC = [+1, +1], [+1, -1]; 4 DMRS symbols
 
 /* Maximum number of downlink layers per transport block (TB) */
 #define MAX_DL_LAYERS_PER_TB 4
@@ -1177,6 +1165,10 @@ const char* CUPHYWINAPI cuphyGetErrorName(cuphyStatus_t status);
 #define CUPHY_LDPC_DECODE_FORCE_ET_KERNEL (0x20)
 /* Dump intermediate APP snapshots when intermediate result buffers are attached */
 #define CUPHY_LDPC_DECODE_DUMP_INTERM (0x40)
+/* Skip a zero-LLR interval of punctured parity rows. The half-open interval is
+ * supplied by punctured_row_start and punctured_row_end. Kernels may reject
+ * intervals for which they do not have a compiled schedule. */
+#define CUPHY_LDPC_DECODE_PUNCTURED_ROW_HOLE (0x80)
 
 /* Requirements an LDPC algorithm places on its CALLER, queried with
  * cuphyErrorCorrectionLDPCGetAlgoRequirements(). These are preconditions the
@@ -1187,9 +1179,6 @@ const char* CUPHYWINAPI cuphyGetErrorName(cuphyStatus_t status);
  * punctured input. Unpunctured input still decodes, but the information in
  * those columns is silently discarded. */
 #define CUPHY_LDPC_ALGO_REQUIRES_PUNCTURED_INPUT (0x1)
-/* The algorithm implements only the transport-block interface; its tensor
- * decode() entry point returns CUPHY_STATUS_NOT_SUPPORTED. */
-#define CUPHY_LDPC_ALGO_REQUIRES_TB_INTERFACE (0x2)
 
 /**
  * LDPC CRC type for early termination
@@ -1629,8 +1618,6 @@ typedef struct _cuphyPucchCellPrm
  * @{
  */
 
-#define OFDM_SYMBOLS_PER_SLOT 14
-#define MAX_SRS_SYMBOLS_PER_SLOT 4
 typedef enum _cuphyPuschEqCoefAlgoType
 {
     PUSCH_EQ_ALGO_TYPE_RZF             = 0,
@@ -1643,14 +1630,21 @@ typedef enum _cuphyPuschEqCoefAlgoType
 
 
 /// Container which captures information needed for processing a UE group
-typedef struct _puschRxUeGrpPrms
+/// Member order places the tensor descriptors most read by the PUSCH front-end kernels at 32-byte
+/// offsets (checked after the struct), and alignas(32) keeps them on 32-byte memory sector boundaries.
+/// Arrays of this struct must be 32-byte aligned; the setup APIs that take them check this.
+typedef struct alignas(32) _puschRxUeGrpPrms
 {
+    /// Weighted average CFO estimation
+    float   foForgetCoeff[CUPHY_PUSCH_RX_MAX_N_UE_PER_UE_GROUP];
+
     //--------------------------------------------------------------------------------
     /// Common parameters
     uint16_t statCellIdx;
     uint16_t nRxAnt;  /// Total number of receiving antennas @todo: read from cell static database?
     uint16_t nLayers; /// Total number of layers for this UE group
     uint16_t slotNum; /// @todo: read from cell-dynamic database?
+    uint8_t enablePuschTdi;
 
     /// DFT-s-OFDM parameters
     uint8_t  enableDftSOfdm;
@@ -1676,17 +1670,15 @@ typedef struct _puschRxUeGrpPrms
     uint8_t  nUes;
     uint16_t ueIdxs[CUPHY_PUSCH_RX_MAX_N_UE_PER_UE_GROUP]; /// UE indices used for cuPHY PUSCH input/output interfaces
     uint8_t  ueGrpLayerToUeIdx[CUPHY_PUSCH_RX_MAX_N_UE_PER_UE_GROUP];
-
-    /// Weighted average CFO estimation
-    float   foForgetCoeff[CUPHY_PUSCH_RX_MAX_N_UE_PER_UE_GROUP];
+    cuphyTensorInfo1_t tInfoNoiseIntfEstInterCtaSyncCnt; /// Noise estimation intermediate workspace buffer tensor parameters (tensor must be pre-initialized with zeros)
 
     cuphyTensorInfo3_t tInfoDataRx;        /// Slot data tensor information
     cuphyTensorInfo4_t tInfoHEst;          /// Estimated channel tensor information
-    cuphyTensorInfo1_t tInfoDmrsAccum;     /// DMRS accumulation buffer used to compute delay mean
+    cuphyTensorInfo1_t tInfoDmrsAccum;     /// DMRS accumulation value used to compute delay mean
     cuphyTensorInfo1_t tInfoDmrsDelayMean; /// DMRS delay mean used for time shifts
     cuphyTensorInfo4_t tInfoDmrsLSEst;     /// DMRS least squares intermediate information
-    cuphyTensorInfo2_t tInfoCfoEst;        /// CFO estimate tensor information
     cuphyTensorInfo1_t tInfoNoiseVarPreEq; /// Pre-equalizer Noise-interference power tensor information
+    cuphyTensorInfo2_t tInfoCfoEst;        /// CFO estimate tensor information
     cuphyTensorInfo1_t tInfoPerPrbNoiseVar;/// Pre-equalizer per-PRB Noise-interference power tensor information (in sub-slot processing)
     cuphyTensorInfo1_t tInfoNoiseVarPostEq;/// Post-equalizer Noise-interference power tensor information
     cuphyTensorInfo4_t tInfoLwInv;         /// Inverse Cholesky factor of noise-interference tensor information
@@ -1703,7 +1695,6 @@ typedef struct _puschRxUeGrpPrms
     uint8_t  dmrsCnt;                     // valid entries in dmrsSymLoc
     uint8_t  scid;
     uint8_t  nDmrsCdmGrpsNoData;
-    uint8_t  dmrsActiveAccumBuf;
     uint8_t  frontLoadedDmrsUpperBound;
     uint16_t prgSize;
     uint8_t  enablePerPrgChEst;
@@ -1718,7 +1709,6 @@ typedef struct _puschRxUeGrpPrms
     //--------------------------------------------------------------------------------
     /// Noise Estimation parameters
     uint8_t dmrsPortIdxs[MAX_N_LAYERS_PUSCH]; /// Layer to port map
-    cuphyTensorInfo1_t tInfoNoiseIntfEstInterCtaSyncCnt; /// Noise estimation intermediate workspace buffer tensor parameters (tensor must be pre-initialized with zeros)
 
     //--------------------------------------------------------------------------------
     /// Channel equalization parameters
@@ -1729,7 +1719,6 @@ typedef struct _puschRxUeGrpPrms
     cuphyTensorInfo4_t tInfoReeDiagInv; /// Channel equalizer residual error tensor information
 
     /// Equalizer Coef compute
-    cuphyTensorInfo4_t tInfoNoisePwrInv; /// Noise power inverse (used in Channel equalizer) tensor information
     cuphyTensorInfo4_t tInfoChEqDbg;     /// Channel equalizer debug tensor information
     float              invNoiseVarLin;   /// inverse noise variance (linear)
 
@@ -1738,10 +1727,10 @@ typedef struct _puschRxUeGrpPrms
     uint8_t enableCfoCorrection;
     uint8_t enableWeightedAverageCfo;
     uint8_t enableToEstimation;
-    uint8_t enablePuschTdi;
     uint8_t dataSymLoc[OFDM_SYMBOLS_PER_SLOT];             // @todo: optimize
     uint8_t dataCnt;                                       // valid entries in dataSymLoc
     uint8_t qam[CUPHY_PUSCH_RX_MAX_N_LAYERS_PER_UE_GROUP]; // @todo: point to UE structure ?
+    cuphyTensorInfo1_t tInfoSinrPreEq;  /// SINR computed from pre-equalizer noise estimate
     cuphyPuschEqCoefAlgoType_t eqCoeffAlgo;
 
     cuphyTensorInfo3_t tInfoDataEq;          /// Equalized channel data tensor information
@@ -1774,9 +1763,14 @@ typedef struct _puschRxUeGrpPrms
     cuphyTensorInfo1_t tInfoRsrp, tInfoRsrpEhq;                /// Measured RSRP tensor information (per UE)
     cuphyTensorInfo1_t tInfoRsrpInterCtaSyncCnt; /// RSSI intermediate workspace buffer tensor parameters (tensor must be pre-initialized with zeros)
 
-    cuphyTensorInfo1_t tInfoSinrPreEq;  /// SINR computed from pre-equalizer noise estimate
     cuphyTensorInfo1_t tInfoSinrPostEq; /// SINR computed from post-equalizer residual error covariance
 } cuphyPuschRxUeGrpPrms_t;
+static_assert(sizeof(cuphyPuschRxUeGrpPrms_t) % 32 == 0,
+              "cuphyPuschRxUeGrpPrms_t size must be a multiple of 32 bytes so every array element has the same alignment relative to 32-byte sectors");
+static_assert(offsetof(cuphyPuschRxUeGrpPrms_t, tInfoHEst) % 32 == 0 && offsetof(cuphyPuschRxUeGrpPrms_t, tInfoDmrsLSEst) % 32 == 0 &&
+                  offsetof(cuphyPuschRxUeGrpPrms_t, tInfoEqCoef) % 32 == 0 && offsetof(cuphyPuschRxUeGrpPrms_t, tInfoReeDiagInv) % 32 == 0 &&
+                  offsetof(cuphyPuschRxUeGrpPrms_t, tInfoLLR) % 32 == 0,
+              "PUSCH front-end tensor descriptors must start at 32-byte offsets within cuphyPuschRxUeGrpPrms_t");
 
  // Per PRB RKHS paramaters
 typedef struct _rkhsPrbPrms
@@ -1831,36 +1825,6 @@ typedef struct _cuphySrsRkhsPrms
     uint8_t              nGridSizes;     // number of srs RKHS grids
     cuphyRkhsGridPrms_t* pRkhsGridPrms;  // pointer RKHS grid paramaters
 }cuphySrsRkhsPrms_t;
-
-/**
- * cuPHY PUSCH Receiver front-end graph node creation parameters
- */
-typedef struct _cuphyPuschRxFeCreateGraphNodePrms
-{
-    cudaGraph_t*     pGraph;
-    cudaGraphNode_t* pNode;
-    cudaGraphNode_t* pDependencies;
-    size_t           nDependencies;
-} cuphyPuschRxFeCreateGraphNodePrms_t;
-
-/**
- * cuPHY PUSCH Receiver front-end graph node update parameters
- */
-typedef struct _cuphyPuschRxFeUpdateGraphNodePrms
-{
-    cudaGraphExec_t* pGraphExec;
-    cudaGraphNode_t* pNode;
-} cuphyPuschRxFeUpdateGraphNodePrms_t;
-
-/**
- * cuPHY PUSCH Receiver front-end graph node creation/update time parameters
- */
-typedef struct _cuphyPuschRxFeGraphNodePrms
-{
-    cuphyPuschRxFeCreateGraphNodePrms_t* pCreatePrms;
-    cuphyPuschRxFeUpdateGraphNodePrms_t* pUpdatePrms;
-    uint8_t*                             pSuccess;
-} cuphyPuschRxFeGraphNodePrms_t;
 
 /** @} */ /* END CUPHY_PUSCH_RX_FRONT_END */
 
@@ -1950,51 +1914,6 @@ cuphyStatus_t CUPHYWINAPI cuphyPuschRxChEstGetDescrInfo(size_t* pStatDescrSizeBy
                                                         size_t* pDynDescrSizeBytes,
                                                         size_t* pDynDescrAlignBytes);
 
-/******************************************************************/ /**
- * \brief Performs 1-D time/frequency channel estimation
- *
- * Performs MMSE channel estimation using 1-D interpolation in the time
- * and frequency dimensions
- *
- * \param tensorDescDst - tensor descriptor for output
- * \param dstAddr - address for tensor output
- * \param tensorDescSymbols - tensor descriptor for input symbol data
- * \param symbolsAddr - address for input symbol data
- * \param tensorDescFreqFilters - tensor descriptor for input frequency filters
- * \param freqFiltersAddr - address for input frequency filters
- * \param tensorDescTimeFilters - tensor descriptor for input time filters
- * \param timeFiltersAddr - address for input time filters
- * \param tensorDescFreqIndices - tensor descriptor for pilot symbol frequency indices
- * \param freqIndicesAddr - address for pilot symbol frequency indices
- * \param tensorDescTimeIndices - tensor descriptor for pilot symbol time indices
- * \param timeIndicesAddr - address for pilot symbol time indices
- * \param strm - CUDA stream for kernel launch
- *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if any of the tensor descriptors or
- * address values are NULL.
- *
- * Returns ::CUPHY_STATUS_SUCCESS if submission of the kernel was successful
- *
- * \return
- * ::CUPHY_STATUS_SUCCESS,
- * ::CUPHY_STATUS_INVALID_ARGUMENT
- *
- * \sa ::cuphyStatus_t
- */
-cuphyStatus_t CUPHYWINAPI cuphyChannelEst1DTimeFrequency(cuphyTensorDescriptor_t tensorDescDst,
-                                                         void*                   dstAddr,
-                                                         cuphyTensorDescriptor_t tensorDescSymbols,
-                                                         const void*             symbolsAddr,
-                                                         cuphyTensorDescriptor_t tensorDescFreqFilters,
-                                                         const void*             freqFiltersAddr,
-                                                         cuphyTensorDescriptor_t tensorDescTimeFilters,
-                                                         const void*             timeFiltersAddr,
-                                                         cuphyTensorDescriptor_t tensorDescFreqIndices,
-                                                         const void*             freqIndicesAddr,
-                                                         cuphyTensorDescriptor_t tensorDescTimeIndices,
-                                                         const void*             timeIndicesAddr,
-                                                         cudaStream_t            strm);
-
 /** @} */ /* END CUPHY_CHANNEL_ESTIMATION */
 
 
@@ -2036,7 +1955,10 @@ typedef struct _cuphyTrtTensorPrms
  * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pTrtEngineHndl is NULL, or if the
  * model file is not valid.
  *
- * Returns ::CUPHY_STATUS_INTERNAL_ERROR if a the TensorRT engine can not be allocated.
+ * Returns ::CUPHY_STATUS_INTERNAL_ERROR if the TensorRT engine can not be allocated.
+ *
+ * Returns ::CUPHY_STATUS_NOT_SUPPORTED if the TensorRT runtime is unavailable.
+ * For valid arguments, the output handle is NULL on failure.
  *
  * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were successful.
  *
@@ -2052,7 +1974,8 @@ typedef struct _cuphyTrtTensorPrms
  * \return
  * ::CUPHY_STATUS_SUCCESS,
  * ::CUPHY_STATUS_INTERNAL_ERROR,
- * ::CUPHY_STATUS_INVALID_ARGUMENT
+ * ::CUPHY_STATUS_INVALID_ARGUMENT,
+ * ::CUPHY_STATUS_NOT_SUPPORTED
  *
  * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphySetupTrtEngine,::cuphyDestroyTrtEngine,::cuphyRunTrtEngine
  */
@@ -2222,14 +2145,15 @@ cuphyStatus_t CUPHYWINAPI cuphyPuschRxNoiseIntfEstGetDescrInfo(size_t* pDynDescr
 cuphyStatus_t CUPHYWINAPI cuphyCreatePuschRxNoiseIntfEst(cuphyPuschRxNoiseIntfEstHndl_t* pPuschRxNoiseIntfEstHndl);
 
 /******************************************************************/ /**
- * \brief Setup cuPHY noise-interference estimation for slot processing
+ * Setup cuPHY noise-interference estimation for slot processing
  *
  * Setup cuPHY PUSCH noise-interference estimation in preparation towards slot execution
  *
  * Returns ::CUPHY_STATUS_SUCCESS if setup is successful.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pPuschRxNoiseIntfEstHndl and/or
- * and/or \p ppDynDescrsCpu and/or \p ppDynDescrsGpu is NULL.
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxNoiseIntfEstHndl and/or \p pDrvdUeGrpPrmsCpu and/or
+ * \p pDrvdUeGrpPrmsGpu and/or \p pDynDescrsCpu and/or \p pDynDescrsGpu and/or \p pLaunchCfgs is NULL,
+ * or if \p pDrvdUeGrpPrmsCpu or \p pDrvdUeGrpPrmsGpu is not aligned to alignof(cuphyPuschRxUeGrpPrms_t) (32 bytes).
  *
  * \param puschRxNoiseIntfEstHndl     - Handle to previously created PuschRxNoiseIntfEst instance
  * \param pDrvdUeGrpPrmsCpu           - Pointer to derived UE groups parameters in CPU memory
@@ -2379,13 +2303,14 @@ cuphyStatus_t CUPHYWINAPI cuphyCreatePuschRxCfoTaEst(cuphyPuschRxCfoTaEstHndl_t*
                                                      cudaStream_t                strm);
 
 /******************************************************************/ /**
- * \brief Setup cuPHY PuschRx CFO and TA estimation for slot processing
+ * Setup cuPHY PuschRx CFO and TA estimation for slot processing
  *
  * Setup cuPHY PUSCH carrier frequency offset and timing advance estimation in preparation towards slot execution
  *
  * Returns ::CUPHY_STATUS_SUCCESS if setup is successful.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxCfoTaEstHndl and/or \p pDynDescrsCpu and/or \p pDynDescrsGpu and/or \p pLaunchCfgs is NULL.
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxCfoTaEstHndl and/or \p pDrvdUeGrpPrmsCpu and/or \p pDrvdUeGrpPrmsGpu and/or \p pDynDescrsCpu and/or \p pDynDescrsGpu and/or \p pLaunchCfgs is NULL,
+ * or if \p pDrvdUeGrpPrmsCpu or \p pDrvdUeGrpPrmsGpu is not aligned to alignof(cuphyPuschRxUeGrpPrms_t) (32 bytes).
  *
  * \param puschRxCfoTaEstHndl         - Handle to previously created PuschRxCfoTaEst instance
  * \param pDrvdUeGrpPrmsCpu           - Pointer to derived UE group parameters on CPU
@@ -2560,13 +2485,14 @@ cuphyStatus_t CUPHYWINAPI cuphyCreatePuschRxChEq(cuphyContext_t          ctx,
                                                  cudaStream_t            strm);
 
 /******************************************************************/ /**
- * \brief Setup cuPHY channel equalization coefficient compute for slot processing
+ * Setup cuPHY channel equalization coefficient compute for slot processing
  *
  * Setup cuPHY PUSCH channel equalization coefficient compute in preparation towards slot execution
  *
  * Returns ::CUPHY_STATUS_SUCCESS if setup is successful.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxChEqHndl and/or \p pDynDescrsCpu and/or \p pDynDescrsGpu and/or \p pLaunchCfgs is NULL.
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxChEqHndl and/or \p pDrvdUeGrpPrmsCpu and/or \p pDrvdUeGrpPrmsGpu and/or \p pDynDescrsCpu and/or \p pDynDescrsGpu and/or \p pLaunchCfgs is NULL,
+ * or if \p pDrvdUeGrpPrmsCpu or \p pDrvdUeGrpPrmsGpu is not aligned to alignof(cuphyPuschRxUeGrpPrms_t) (32 bytes).
  *
  * \param puschRxChEqHndl             - Handle to previously created PuschRxChEq instance
  * \param pDrvdUeGrpPrmsCpu           - Pointer to derived UE groups parameters in CPU memory
@@ -2602,13 +2528,14 @@ cuphySetupPuschRxChEqCoefCompute(cuphyPuschRxChEqHndl_t        puschRxChEqHndl,
                                  cudaStream_t                  strm);
 
 /******************************************************************/ /**
- * \brief Setup cuPHY channel equalization soft demap for slot processing
+ * Setup cuPHY channel equalization soft demap for slot processing
  *
  * Setup cuPHY PUSCH channel equalization soft demap in preparation towards slot execution
  *
  * Returns ::CUPHY_STATUS_SUCCESS if setup is successful.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxChEqHndl and/or \p pDynDescrsCpu and/or \p pDynDescrsGpu and/or \p pLaunchCfgs is NULL.
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxChEqHndl and/or \p pDrvdUeGrpPrmsCpu and/or \p pDrvdUeGrpPrmsGpu and/or \p pDynDescrsCpu and/or \p pDynDescrsGpu and/or \p pLaunchCfgs is NULL,
+ * or if \p pDrvdUeGrpPrmsCpu or \p pDrvdUeGrpPrmsGpu is not aligned to alignof(cuphyPuschRxUeGrpPrms_t) (32 bytes).
  *
  * @param[in] puschRxChEqHndl               Handle to previously created PuschRxChEq instance
  * @param[in] pDrvdUeGrpPrmsCpu             Pointer to derived UE groups parameters in CPU memory
@@ -2650,13 +2577,14 @@ cuphySetupPuschRxChEqSoftDemap(cuphyPuschRxChEqHndl_t        puschRxChEqHndl,
                                cudaStream_t                  strm);
 
 /******************************************************************/ /**
- * \brief Setup cuPHY channel equalization soft demap for IDFT
+ * Setup cuPHY channel equalization soft demap for IDFT
  *
  * Setup cuPHY PUSCH channel equalization soft demap in preparation towards slot execution
  *
  * Returns ::CUPHY_STATUS_SUCCESS if setup is successful.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxChEqHndl and/or \p pDynDescrsCpu and/or \p pDynDescrsGpu and/or \p pLaunchCfgs is NULL.
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxChEqHndl and/or \p pDrvdUeGrpPrmsCpu and/or \p pDrvdUeGrpPrmsGpu and/or \p pDynDescrsCpu and/or \p pDynDescrsGpu and/or \p pLaunchCfgs is NULL,
+ * or if \p pDrvdUeGrpPrmsCpu or \p pDrvdUeGrpPrmsGpu is not aligned to alignof(cuphyPuschRxUeGrpPrms_t) (32 bytes).
  *
  * \param puschRxChEqHndl             - Handle to previously created PuschRxChEq instance
  * \param pDrvdUeGrpPrmsCpu           - Pointer to derived UE groups parameters in CPU memory
@@ -2695,13 +2623,14 @@ cuphySetupPuschRxChEqSoftDemapIdft(cuphyPuschRxChEqHndl_t        puschRxChEqHndl
                                    cuphyPuschRxChEqLaunchCfgs_t* pLaunchCfgs,
                                    cudaStream_t                  strm);
 /******************************************************************/ /**
- * \brief Setup cuPHY channel equalization soft demap after DFT-s-OFDM slot processing
+ * Setup cuPHY channel equalization soft demap after DFT-s-OFDM slot processing
  *
  * Setup cuPHY PUSCH channel equalization soft demap in preparation towards slot execution
  *
  * Returns ::CUPHY_STATUS_SUCCESS if setup is successful.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxChEqHndl and/or \p pDynDescrsCpu and/or \p pDynDescrsGpu and/or \p pLaunchCfgs is NULL.
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxChEqHndl and/or \p pDrvdUeGrpPrmsCpu and/or \p pDrvdUeGrpPrmsGpu and/or \p pDynDescrsCpu and/or \p pDynDescrsGpu and/or \p pLaunchCfgs is NULL,
+ * or if \p pDrvdUeGrpPrmsCpu or \p pDrvdUeGrpPrmsGpu is not aligned to alignof(cuphyPuschRxUeGrpPrms_t) (32 bytes).
  *
  * \param puschRxChEqHndl             - Handle to previously created PuschRxChEq instance
  * \param pDrvdUeGrpPrmsCpu           - Pointer to derived UE groups parameters in CPU memory
@@ -2939,15 +2868,16 @@ cuphyStatus_t CUPHYWINAPI cuphyPuschRxRssiGetDescrInfo(size_t* pRssiDynDescrSize
 cuphyStatus_t CUPHYWINAPI cuphyCreatePuschRxRssi(cuphyPuschRxRssiHndl_t* pPuschRxRssiHndl);
 
 /******************************************************************/ /**
- * \brief Setup cuPHY PuschRx RSSI for slot processing
+ * Setup cuPHY PuschRx RSSI for slot processing
  *
  * Setup cuPHY PUSCH Received Signal Strength Indicator in preparation towards slot execution
  *
  * Returns ::CUPHY_STATUS_SUCCESS if setup is successful.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxRssiHndl
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxRssiHndl and/or \p pDrvdUeGrpPrmsCpu and/or \p pDrvdUeGrpPrmsGpu
  * and/or \p pDynDescrsCpu and/or \p pDynDescrsGpu and/or \p pLaunchCfgs is NULL,
- * or if \p pLaunchCfgs->nCfgs is 0 or greater than \c CUPHY_PUSCH_RX_RSSI_N_MAX_HET_CFGS.
+ * or if \p pLaunchCfgs->nCfgs is 0 or greater than \c CUPHY_PUSCH_RX_RSSI_N_MAX_HET_CFGS,
+ * or if \p pDrvdUeGrpPrmsCpu or \p pDrvdUeGrpPrmsGpu is not aligned to alignof(cuphyPuschRxUeGrpPrms_t) (32 bytes).
  *
  * \param puschRxRssiHndl             - Handle to previously created PuschRxRssi instance
  * \param pDrvdUeGrpPrmsCpu           - Pointer to derived UE groups parameters in CPU memory
@@ -2981,15 +2911,16 @@ cuphySetupPuschRxRssi(cuphyPuschRxRssiHndl_t        puschRxRssiHndl,
                       cudaStream_t                  strm);
 
 /******************************************************************/ /**
- * \brief Setup cuPHY PuschRx RSRP for slot processing
+ * Setup cuPHY PuschRx RSRP for slot processing
  *
  * Setup cuPHY PUSCH Reference Signal Received Power in preparation towards slot execution
  *
  * Returns ::CUPHY_STATUS_SUCCESS if setup is successful.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxRssiHndl
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxRssiHndl and/or \p pDrvdUeGrpPrmsCpu and/or \p pDrvdUeGrpPrmsGpu
  * and/or \p pDynDescrsCpu and/or \p pDynDescrsGpu and/or \p pLaunchCfgs is NULL,
- * or if \p pLaunchCfgs->nCfgs is 0 or greater than \c CUPHY_PUSCH_RX_RSRP_N_MAX_HET_CFGS.
+ * or if \p pLaunchCfgs->nCfgs is 0 or greater than \c CUPHY_PUSCH_RX_RSRP_N_MAX_HET_CFGS,
+ * or if \p pDrvdUeGrpPrmsCpu or \p pDrvdUeGrpPrmsGpu is not aligned to alignof(cuphyPuschRxUeGrpPrms_t) (32 bytes).
  *
  * \param puschRxRssiHndl             - Handle to previously created PuschRxRssi instance
  * \param pDrvdUeGrpPrmsCpu           - Pointer to derived UE groups parameters in CPU memory
@@ -3074,10 +3005,6 @@ typedef struct
 } crcLaunchDescriptor;
 
 // Graphs API
-#define N_CRC_DECODE_GRAPH_NODES 2
-
-void createCRCDecodeNodes(cudaGraphNode_t crcNodes[N_CRC_DECODE_GRAPH_NODES], cudaGraph_t graph, const cudaGraphNode_t* dependencies, uint32_t nDependencies, const crcLaunchDescriptor* crcDesc);
-void updateCRCDecodeNodes(cudaGraphNode_t crcNodes[N_CRC_DECODE_GRAPH_NODES], cudaGraphExec_t graphExec, const crcLaunchDescriptor* crcDesc);
 
 // populates crcLaunchDescriptor
 cuphyStatus_t cuphyCRCDecodeLaunchSetup(
@@ -3086,6 +3013,26 @@ cuphyStatus_t cuphyCRCDecodeLaunchSetup(
     uint32_t             maxTBByteSize, // Maximum size in bytes of transport block for current launch
     crcLaunchDescriptor* crcDecodeDesc);
 
+/**
+ * Run PUSCH code block and transport block CRC checks.
+ *
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p d_tbPrmsArray is not aligned to alignof(PerTbParams) (32 bytes).
+ *
+ * \param d_outputCBCRCs          - output buffer (device) with the CRC check result of each input code block: 0 if the check passed, non-zero otherwise
+ * \param d_outputTBCRCs          - output buffer (device) with the CRC check result of each input transport block: 0 if the check passed, non-zero otherwise
+ * \param d_outputTransportBlocks - output buffer (device) with the information bytes of each input transport block
+ * \param d_inputCodeBlocks       - input buffer (device) with the input code blocks
+ * \param d_tbPrmsArray           - array (device) of PerTbParams structs describing each input transport block
+ * \param nTBs                    - total number of input transport blocks
+ * \param maxNCBsPerTB            - maximum number of code blocks per transport block for the current launch
+ * \param maxTBByteSize           - maximum size in bytes of a transport block for the current launch
+ * \param reverseBytes            - reverse the order of bytes in each word before computing the CRC
+ * \param timeIt                  - run \p NRUNS times and report the average running time
+ * \param NRUNS                   - number of iterations used to compute the average running time
+ * \param codeBlocksOnly          - only compute code block CRCs; skip the transport block CRC computation
+ * \param strm                    - CUDA stream for the kernel launches
+ * \return ::cuphyStatus_t status of the CRC launch
+ */
 cuphyStatus_t cuphyCRCDecode(
     /* DEVICE MEMORY*/
     uint32_t* d_outputCBCRCs, // output buffer containing result of CRC check for each input code block (one uint32_t value per code block): 0 if the CRC check passed, a value different than zero otherwise
@@ -3112,7 +3059,22 @@ struct cuphyPrepareCrcEncodeLaunchConfig
 };
 typedef struct cuphyPrepareCrcEncodeLaunchConfig* cuphyPrepareCrcEncodeLaunchConfig_t;
 
-/** @brief: Prepare CRC Encoder
+/** Prepare CRC Encoder
+ *
+ * A cell group may mix cells that are in testing mode with cells carrying traffic. The caller does
+ * not separate them; \p prepareTestModelTbsOnly says what to do with the TBs that are not in testing mode:
+ *
+ *   prepareTestModelTbsOnly | testModel != 0 TB          | testModel == 0 TB      | caller
+ *   ------------------------+----------------------------+------------------------+----------------------
+ *   0                       |                            | copied into d_inputTBs | CrcEncoder, unit tests
+ *                           | bit-reversed into          |                        |
+ *   ------------------------+ d_inputTBsTM               +------------------------+----------------------
+ *   1                       |                            | left untouched         | PDSCH TX
+ *                           |                            |                        |
+ *   ------------------------+----------------------------+------------------------+----------------------
+ *
+ * Use prepareTestModelTbsOnly = 1 when the CRC kernels read the untouched TBs directly, i.e. when
+ * cuphySetupCrcEncode is given inputIsBitRev = 0.
  *
  * @param[in] prepareCrcEncodeLaunchConfig:  Launch config for CRC encoder
  * @param[in] d_inputOrigTBs: Array containing input
@@ -3122,6 +3084,7 @@ typedef struct cuphyPrepareCrcEncodeLaunchConfig* cuphyPrepareCrcEncodeLaunchCon
  * @param[in] nTBs:           Total number of input transport blocks
  * @param[in] maxNCBsPerTB:   Maximum number of code blocks per transport block for current launch
  * @param[in] maxTbSizeBytes  Maximum number TB size in bytes
+ * @param[in] prepareTestModelTbsOnly:  if set, prepare only the TBs with testModel != 0; see the table above
  * @param[in] cpu_desc:       Descriptor in CPU memory
  * @param[in] gpu_desc:       Descriptor in GPU memory
  * @param[in] enable_desc_async_copy: Flag to specify asynchronous copying of descriptor
@@ -3138,6 +3101,7 @@ cuphyStatus_t cuphySetupPrepareCRCEncode(
     uint32_t           nTBs,
     uint32_t           maxNCBsPerTB,
     uint32_t           maxTbSizeBytes,
+    uint8_t            prepareTestModelTbsOnly,
     void*              cpu_desc,
     void*              gpu_desc,
     uint8_t            enable_desc_async_copy,
@@ -3174,10 +3138,27 @@ cuphyStatus_t CUPHYWINAPI cuphyPrepareCrcEncodeGetDescrInfo(size_t* pDescrSizeBy
 
 /** @brief: Setup CRC encoder component.
  *
+ *  \p inputIsBitRev selects how the payload is read and which CB kernel runs:
+ *
+ *   inputIsBitRev | d_cbCRCs | codeBlocksOnly | payload read as      | CB kernel | caller
+ *   --------------+----------+----------------+----------------------+-----------+-----------------
+ *   1             | any      | any            | already bit-reversed | general   | CrcEncoder
+ *   0             | nullptr  | 0              | raw                  | aligned   | PDSCH TX
+ *   0             | non-null | 0              | raw                  | general   | per-CB CRC dump
+ *   0             | any      | 1              | raw                  | general   | external TB CRC
+ *
+ *  With inputIsBitRev = 1, the payload must be the packed, bit-reversed buffer
+ *  cuphySetupPrepareCRCEncode produces. With inputIsBitRev = 0, the caller's own packed,
+ *  byte-aligned payload is read and the word
+ *  and bit-reversal is done inside the CRC kernels, so no separate preparation launch is needed;
+ *  the prepared per-CB data is written into \p d_codeBlocks.
+ *
  *  @param[in] crcEncodeLaunchConfig: Pointer to cuphyCrcEncodeLaunchConfig.
- *  @param[in, out] d_cbCRCs: if not nullptr, output buffer with per-CB CRCs across all TBs for debugging
- *  @param[in, out] d_tbCRCs: output buffer containing per-TB CRCs across all TBS (needed by CB kernel)
- *  @param[in] d_inputTransportBlocks: input buffer; currently prepared via cuphyPrepareCRCEncode
+ *  @param[in,out] d_cbCRCs: if not nullptr, output buffer with per-CB CRCs across all TBs for debugging
+ *  @param[in,out] d_tbCRCs: output buffer containing per-TB CRCs across all TBS (needed by CB kernel)
+ *  @param[in] d_inputTransportBlocks: payload to read; if nullptr, PdschPerTbParams::tbStartAddr is
+ *             used for each TB instead
+ *  @param[in] inputIsBitRev: selects the read format and CB kernel path per the table above
  *  @param[out] d_codeBlocks: CRC output
  *  @param[in,out] d_tbPrmsArray: array of PdschPerTbParams structs describing each input transport block.
  *  @param[in] nTBs: number of TBs handled in a kernel launch
@@ -3190,13 +3171,19 @@ cuphyStatus_t CUPHYWINAPI cuphyPrepareCrcEncodeGetDescrInfo(size_t* pDescrSizeBy
  *  @param[in] enable_desc_async_copy: async copy CPU descriptor into GPU if set.
  *  @param[in] strm: CUDA stream for async copy
  *
- *  @return CUPHY_STATUS_SUCCESS or CUPHY_STATUS_INVALID_ARGUMENT
+ *  @return ::CUPHY_STATUS_SUCCESS if setup completed.
+ *  @return ::CUPHY_STATUS_INVALID_ARGUMENT if \p d_tbCRCs, \p d_codeBlocks, \p d_tbPrmsArray,
+ *          \p cpu_desc or \p gpu_desc is nullptr.
+ *  @return ::CUPHY_STATUS_NOT_SUPPORTED if \p nTBs exceeds \c PDSCH_MAX_UES_PER_CELL_GROUP,
+ *          \p maxNCBsPerTB exceeds \c MAX_N_CBS_PER_TB_SUPPORTED, or \p maxTBByteSize exceeds
+ *          \c MAX_BYTES_PER_TRANSPORT_BLOCK.
  */
 cuphyStatus_t CUPHYWINAPI
 cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEncodeLaunchConfig,
                     uint32_t*                    d_cbCRCs,
                     uint32_t*                    d_tbCRCs,
                     const uint32_t*              d_inputTransportBlocks,
+                    uint8_t                      inputIsBitRev,
                     uint8_t*                     d_codeBlocks,
                     const PdschPerTbParams*      d_tbPrmsArray,
                     uint32_t                     nTBs,
@@ -3208,6 +3195,7 @@ cuphySetupCrcEncode(cuphyCrcEncodeLaunchConfig_t crcEncodeLaunchConfig,
                     void*                        gpu_desc,
                     uint8_t                      enable_desc_async_copy,
                     cudaStream_t                 strm);
+
 
 /** @} */ /* END CUPHY_CRC */
 
@@ -3292,14 +3280,15 @@ cuphyStatus_t CUPHYWINAPI cuphyCreatePuschRxCrcDecode(cuphyPuschRxCrcDecodeHndl_
                                                       int                          reverseBytes);
 
 /******************************************************************/ /**
- * \brief Setup cuPHY crc decode for slot processing
+ * Setup cuPHY crc decode for slot processing
  *
  * Setup cuPHY PUSCH crc decode in preparation towards slot execution
  *
  * Returns ::CUPHY_STATUS_SUCCESS if setup is successful.
  *
  * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if any inputs NULL, or if any scheduled user index is outside
- * \c MAX_N_TBS_PER_CELL_GROUP_SUPPORTED.
+ * \c MAX_N_TBS_PER_CELL_GROUP_SUPPORTED,
+ * or if \p pTbPrmsCpu or \p pTbPrmsGpu is not aligned to alignof(PerTbParams) (32 bytes).
  *
  * Returns ::CUPHY_STATUS_NOT_SUPPORTED if \p nSchUes exceeds \c MAX_N_TBS_PER_CELL_GROUP_SUPPORTED, or if
  * any scheduled TB exceeds \c MAX_N_CBS_PER_TB_SUPPORTED or \c MAX_BYTES_PER_TRANSPORT_BLOCK.
@@ -3496,14 +3485,15 @@ cuphyStatus_t CUPHYWINAPI cuphyCreatePuschRxRateMatch(cuphyPuschRxRateMatchHndl_
                                                       int                          descramblingOn);
 
 /******************************************************************/ /**
- * \brief Setup cuPHY rate match for slot processing
+ * Setup cuPHY rate match for slot processing
  *
  * Setup cuPHY PUSCH rate match in preparation towards slot execution
  *
  * Returns ::CUPHY_STATUS_SUCCESS if setup is successful.
  *
  * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p puschRxRateMatchHndl and/or \p pSchUserIdxsCpu and/or \p pTbPrmsCpu and/or
- * \p pTbPrmsGpu and/or \p pTPrmRmIn and/or \p pTPrmCdm1RmIn and/or \p ppRmOut and/or \p pCpuDesc and/or \p pGpuDesc and/or \p pLaunchCfg is NULL.
+ * \p pTbPrmsGpu and/or \p pTPrmRmIn and/or \p pTPrmCdm1RmIn and/or \p ppRmOut and/or \p pCpuDesc and/or \p pGpuDesc and/or \p pLaunchCfg is NULL,
+ * or if \p pTbPrmsCpu or \p pTbPrmsGpu is not aligned to alignof(PerTbParams) (32 bytes).
  *
  * \param puschRxRateMatchHndl             - handle to rate-matching class
  * \param nSchUes                          - number of users with sch data
@@ -3575,66 +3565,73 @@ cuphyStatus_t CUPHYWINAPI cuphyDestroyPuschRxRateMatch(cuphyPuschRxRateMatchHndl
  */
 
 /**
- * @brief Struct that tracks configuration information at a per TB (Transport Block) granularity
+ * Struct that tracks configuration information at a per TB (Transport Block) granularity
+ *
+ * The first four 32-byte sectors hold the members read by the PUSCH de-rate matching, CRC and
+ * UCI-on-PUSCH kernels, ordered so that the kernels touch few sectors and load adjacent members
+ * as 64- or 128-bit vectors; the remaining members are not read by these kernels. alignas(32)
+ * keeps these groups on 32-byte memory sector boundaries. Arrays of this struct must be 32-byte
+ * aligned; the setup APIs that take them check this.
  */
-struct PerTbParams
+struct alignas(32) PerTbParams
 {
-    uint32_t ndi;     /*!< Indicates if this is new data or a retransmission, 0=retransmission, 1=new data; is updated in setupCmnPhase2() after HARQ buffer allocation instead of setupCmnPhase1() */
-    uint32_t rv;      /*!< redundancy version per TB; [0, 3] */
-    uint32_t Qm;      /*!< modulation order per TB: [2, 4, 6, 8] */
-    uint32_t bg;      /*!< base graph per TB; options are 1 or 2 */
-    uint32_t Nl;      /*!< number of transmission layers per TB; [1, MAX_DL_LAYERS_PER_TB] in DL */
     uint32_t num_CBs; /*!< number of code blocks (CBs) per TB */
-    uint32_t Zc;      /*!< lifting factor per TB */
-
-    uint32_t N;            /*!< # bits in code block per TB */
-    uint32_t Ncb;          /*!< same as N for now */
-    uint32_t Ncb_padded;   /*!< Ncb w/ padding for LDPC decoder alignment requirements */
-    uint32_t G;            /*!< number of rate-matched bits available for TB transmission */
     uint32_t K;            /*!< non punctured systematic bits */
     uint32_t F;            /*!< filler bits */
+    uint32_t firstCodeBlockIndex;                         /// for symbol-by-symbol processing
+    uint32_t Qm;      /*!< modulation order per TB: [2, 4, 6, 8] */
+    uint32_t Nl;      /*!< number of transmission layers per TB; [1, MAX_DL_LAYERS_PER_TB] in DL */
+
+    uint32_t Ncb;          /*!< same as N for now */
+    uint32_t Ncb_padded;   /*!< Ncb w/ padding for LDPC decoder alignment requirements */
+    uint32_t Zc;      /*!< lifting factor per TB */
+    uint32_t k0;           /*!< k0 from TS 38.212 rate matching, depends on {bg, rv, Zc, Ncb} */
+    uint32_t encodedSize;                                 /// Size in bytes of encoded Tb
+    uint32_t G;            /*!< number of rate-matched bits available for TB transmission */
+    uint32_t ndi;     /*!< Indicates if this is new data or a retransmission, 0=retransmission, 1=new data; is updated in setupCmnPhase2() after HARQ buffer allocation instead of setupCmnPhase1() */
+    uint32_t nBBULayers;                                  /// number of BBU layers for current user group/cell
     uint32_t cinit;        /*!< used to generate scrambling sequence; seed2 arg. of gold32 */
+    uint8_t  uciOnPuschFlag; /// indicates if uci on pusch
+    uint8_t  isDataPresent;  /// Bit0 = 1 in pduBitmap,if data is present
+    uint8_t  csi2Flag;       /// indicates if CSI2 present
+    uint8_t  betaOffsetCsi2; /// Beta offset of CSI Part 2 [TS 38.213 Table 9.3-2] ==> FAPI parameter
+    __half*  d_schAndCsi2LLRs;
+    __half*  d_csi1LLRs;
+    __half*  d_harqLLrs;
+    uint32_t G_csi2;         /// number of csi part 2 rate matched bits
+    uint16_t nBitsCsi2;
+    uint8_t  rankBitOffset;
+    uint8_t  nRanksBits;
+    uint32_t layer_map_array[MAX_N_LAYERS_PUSCH];         /*!< first Nl elements of array specify the layer(s) this TB maps to. TODO potentially convert to bitmap. */
+    uint32_t rv;      /*!< redundancy version per TB; [0, 3] */
+    uint32_t bg;      /*!< base graph per TB; options are 1 or 2 */
+    uint32_t N;            /*!< # bits in code block per TB */
     uint32_t nDataBytes;   /*!< number of data bytes in transport block (no CRCs) */
     uint32_t nZpBitsPerCb; /*!< number of zero padded encoded bits per codeblock (input to LDPC decoder) */
-    uint32_t k0;           /*!< k0 from TS 38.212 rate matching, depends on {bg, rv, Zc, Ncb} */
+    uint8_t  isEarlyHarq;    /// indicates if HARQ UCI to be decoded early
 
     uint8_t  ldpcEarlyTerminationPerUe;
     uint8_t  ldpcMaxNumItrPerUe;
 
 
-    uint32_t firstCodeBlockIndex;                         /// for symbol-by-symbol processing
-    uint32_t encodedSize;                                 /// Size in bytes of encoded Tb
-    uint32_t layer_map_array[MAX_N_LAYERS_PUSCH];         /*!< first Nl elements of array specify the layer(s) this TB maps to. TODO potentially convert to bitmap. */
     uint32_t userGroupIndex;                              /// user group/cell index
-    uint32_t nBBULayers;                                  /// number of BBU layers for current user group/cell
     uint32_t startLLR;                                    /// start LLR index for transport block
 
     /// uci parameters
     uint32_t mScUciSum;      /// Total number of REs available for UCI transmission
     uint32_t codedBitsSum;   /// Summation of K_r, r=0,..,(C_ULSCH-1), the denominator of first term in Q'_ACK [Ref. TS 38.212 Sec. 6.3.2.4.1.1]
-    uint8_t  isDataPresent;  /// Bit0 = 1 in pduBitmap,if data is present
-    uint8_t  betaOffsetCsi2; /// Beta offset of CSI Part 2 [TS 38.213 Table 9.3-2] ==> FAPI parameter
     uint32_t qPrimeAck;      /// Rate matched output sequence length for HARQ-ACK payload
     float    codeRate;
     float    alpha;
     uint32_t qPrimeCsi1;
 
-    uint8_t  isEarlyHarq;    /// indicates if HARQ UCI to be decoded early
-    uint8_t  uciOnPuschFlag; /// indicates if uci on pusch
-    uint8_t  csi2Flag;       /// indicates if CSI2 present
     uint32_t G_schAndCsi2;   /// number of SCH + CSI2 rate matched bits
     uint32_t G_harq;         /// number of harq rate matched bits
     uint32_t G_csi1;         /// number of csi part 1 rate matched bits
-    uint32_t G_csi2;         /// number of csi part 2 rate matched bits
     uint32_t G_harq_rvd;     /// number of harq reserved bits
     uint32_t nBitsHarq;
-    uint16_t nBitsCsi2;
+    uint16_t nBitsCsi1;     //!< Number of decoded CSI-P1 payload bits belonging to this UE
     uint8_t  nCsiReports;
-    uint8_t  rankBitOffset;
-    uint8_t  nRanksBits;
-    __half*  d_schAndCsi2LLRs;
-    __half*  d_csi1LLRs;
-    __half*  d_harqLLrs;
     uint32_t tbSize;
 
     // FAPIv3 method for computing CSI2 size:
@@ -3647,6 +3644,11 @@ struct PerTbParams
     /// Debugging
     uint32_t* debug_d_derateCbsIndices;
 };
+static_assert(sizeof(PerTbParams) % 32 == 0,
+              "PerTbParams size must be a multiple of 32 bytes so every array element has the same alignment relative to 32-byte sectors");
+static_assert(offsetof(PerTbParams, num_CBs) == 0 && offsetof(PerTbParams, d_schAndCsi2LLRs) == 64 &&
+                  offsetof(PerTbParams, layer_map_array) == 96,
+              "PerTbParams members read by the PUSCH kernels must keep their offsets (grouped into 32-byte blocks)");
 
 /**
  * @brief Struct that tracks configuration information at a per TB (Transport Block) granularity
@@ -3674,13 +3676,17 @@ struct PdschPerTbParams
     uint32_t G;            /*!< number of rate-matched bits available for TB transmission without accounting punctured REs due to CSI-RS (max_G) */
     uint32_t max_REs;      /*!< number of REs for TB transmission without accounting punctured REs due to CSI-RS. It's G /(Qm * Nl) */
     bool     fast_path;    /*!< use fast path fused RM kernel when all TBs in a cell group have this field set
-                               (conditions: SU-MIMO, 256-QAM, 4 layers/ports, rv0,
+                               (conditions: SU-MIMO, 256-QAM or 1024-QAM, 4 layers/ports, rv0,
                                 Type-1 alloc, no DMRS/data mux, testModel=0). */
     uint32_t K;            /*!< non punctured systematic bits */
     uint32_t F;            /*!< filler bits */
     uint32_t cinit;        /*!< used to generate scrambling sequence; seed2 arg. of gold32 */
 
     uint32_t firstCodeBlockIndex;                         // for symbol-by-symbol processing (not currently used in PDSCH, always set to 0)
+
+    uint32_t crcOutputWordOffset; /*!< Word offset of this TB's final segmented CRC output. Derived from the
+                                      input configuration on every setup, which lets the direct PDSCH CRC
+                                      kernels avoid a device-side prefix pass. */
 };
 
 
@@ -4066,8 +4072,19 @@ typedef struct
     int16_t                  BG;               /*!< Base graph (1 or 2) */
     int16_t                  algo;             /*!< Algorithm (0 for automatic choice) */
     float                    clamp_value;      /*!< Clamp value */
+    uint8_t                  punctured_row_start; /*!< First punctured parity row (inclusive) */
+    uint8_t                  punctured_row_end;   /*!< Last punctured parity row (exclusive) */
     void*                    workspace;        /*!< Workspace area */
 } cuphyLDPCDecodeConfigDesc_t;
+
+/**
+ * Per-transport-block configuration for mixed LDPC launches
+ */
+typedef struct
+{
+    uint16_t num_parity_nodes; /*!< Number of active parity nodes */
+    uint16_t Z;                /*!< Lifting size */
+} cuphyLDPCDecodeTBConfigDesc_t;
 
 /**
  * LDPC decode descriptor
@@ -4081,6 +4098,7 @@ typedef struct
     cuphyTransportBlockLLRDesc_t  llr_output[CUPHY_LDPC_DECODE_DESC_MAX_TB]; /*!< Output LLR buffers (optional) */
     cuphyTransportBlockIterDesc_t iter_output[CUPHY_LDPC_DECODE_DESC_MAX_TB]; /*!< Iteration count outputs (optional) */
     const cuphyTransportBlockIntermResults_t* interm_results;                     /*!< Per-TB APP dump buffers, device pointer (optional; nullptr = no dump) */
+    cuphyLDPCDecodeTBConfigDesc_t tb_config[CUPHY_LDPC_DECODE_DESC_MAX_TB]; /*!< Required for mixed launches; homogeneous decoders use config */
 } cuphyLDPCDecodeDesc_t;
 
 /**
@@ -4098,122 +4116,6 @@ typedef struct
     void*                   kernel_args[3];
     cuphyLDPCDecodeDesc_t   decode_desc;
 } cuphyLDPCDecodeLaunchConfig_t;
-
-/******************************************************************/ /**
- * \brief Perform a bulk LDPC decode operation on a tensor of soft input values
- *
- * Performs a bulk LDPC decode operation on an input tensor of "soft"
- * log likelihood ratio (LLR) values.
- *
- * \param decoder - cuPHY LDPC decoder instance
- * \param tensorDescDst - tensor descriptor for LDPC output
- * \param dstAddr - address for LDPC output
- * \param tensorDescLLR - tensor descriptor for soft input LLR values
- * \param LLRAddr - address for soft input LLR values
- * \param tensorDescSoftOutputs - tensor descriptor for soft output LLR values (can be NULL)
- * \param softOutputsAddr - address for soft output LLR values (can be NULL)
- * \param config - LDPC configuration structure
- * \param strm - CUDA stream for LDPC execution
- *
- * If the value of \p algoIndex is zero, the library will choose the "best"
- * algorithm for the given LDPC configuration.
- *
- * The output tensor descriptor \p tensorDescDst must have type ::CUPHY_BIT. The input
- * tensor descriptor \p tensorDescLLR must have one of the following types:
- * - ::CUPHY_R_32F
- * - ::CUPHY_R_16F
- * - ::CUPHY_R_8F_E4M3
- * - ::CUPHY_R_8F_E5M2
- * The rank of both tensor descriptors must be 2.
- *
- * For input LLR tensors of type CUPHY_R_16F, loads occur as multiples of 8 elements
- * (i.e. 16 bytes). Therefore, memory allocation should be performed such that
- * the number of LLR elements that can be read is a multiple of 8 for each codeword.
- * This can be done by specifying a stride that is multiple of 8 for the second
- * dimension, or by using the CUPHY_TENSOR_ALIGN_COALESCE flag when allocating
- * the tensor. Values read from this padded memory will not be used, and do not
- * need to be zeroed or cleared.
- *
- * For input LLR tensors of type CUPHY_R_32F, loads occur as multiples of 4 elements
- * (i.e. 16 bytes). Therefore, memory allocation should be performed such that
- * the number of LLR elements that can be read is a multiple of 4 for each codeword.
- * This can be done by specifying a stride that is multiple of 4 for the second
- * dimension, or by using the CUPHY_TENSOR_ALIGN_COALESCE flag when allocating
- * the tensor. Values read from this padded memory will not be used, and do not
- * need to be zeroed or cleared.
- *
- * For input LLR tensors of type CUPHY_R_8F_E4M3 or CUPHY_R_8F_E5M2, loads occur as
- * multiples of 8 elements (i.e. 8 bytes). Therefore, memory allocation should be
- * performed such that the number of LLR elements that can be read is a multiple of
- * 8 for each codeword. This can be done by specifying a stride that is multiple of
- * 8 for the second dimension, or by using the CUPHY_TENSOR_ALIGN_COALESCE flag when
- * allocating the tensor. Values read from this padded memory will not be used, and
- * do not need to be zeroed or cleared.
- *
- * Soft output values will be written when \p softOutputsAddr and \p tensorDescSoftOutputs
- * are both non-NULL. Soft output values are written with the same type as the input
- * LLR descriptor, and thus the soft output descriptor type must match the type of
- * the input descriptor. Soft output stores will use 32-bit instructions. Therefore,
- * \p softOutputsAddr must be 4-byte aligned, strides[0] must be 1, and strides[1] must
- * be a multiple of 4/sizeof(llr_type). For example, with fp16 LLR values, the stride
- * (in elements) must be a multiple of 2, and for 8-bit LLR values, the stride (in
- * elements) must be a multiple of 4.
- *
- * The normalization value is currently provided as a union that can hold either a
- * 32-bit floating point value, or a pair of fp16 floating point values. If the LLR type
- * is CUPHY_R_32F, the normalization member should be populated using the f32 union member,
- * and for all other LLR types, both halves of the f16x2 union member should be set
- * with the same normalization value in fp16 format. The CUDA __float2half2_rn()
- * function can be used to convert a float value to a pair of fp16 values.
- * Alternatively, if the ::cuphyErrorCorrectionLDPCDecodeSetNormalization() function
- * is used, the correct union member will be set automatically by that function.
- *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if:
- * <ul>
- *   <li>\p decoder is NULL</li>
- *   <li>\p BG, \p Kb, \p mb, and \p Z do not represent a valid LDPC configuration</li>
- *   <li>\p maxNumIterations <= 0</li>
- *   <li>\p tensorDescDst is NULL</li>
- *   <li>\p tensorDescLLR is NULL</li>
- *   <li>\p dstAddr NULL</li>
- *   <li>\p LLRAddr is NULL</li>
- *   <li>\p tensorDescSoftOutputs and \p softOutputsAddr are not both NULL or both non-NULL</li>
- *   <li>\p softOutputsAddr is non-NULL and the type of \p tensorDescSoftOutputs is not the same
- *   as the type of tensorDescLLR</li>
- * </ul>
- *
- * Returns ::CUPHY_STATUS_UNSUPPORTED_CONFIG if the combination of the LDPC configuration
- * (\p BG, \p Kb, \p mb, and \p Z) is not supported for a given LLR tensor and/or
- * algorithm index (\p algoIndex).
- *
- * Returns ::CUPHY_STATUS_UNSUPPORTED_RANK if either the input tensor descriptor (\p tensorDescLLR)
- * or output tensor descriptor (\p tensorDescDst) do not have a rank of 2.
- *
- * Returns ::CUPHY_STATUS_UNSUPPORTED_TYPE if the output tensor descriptor (\p tensorDescDst)
- * is not of type ::CUPHY_BIT, or if the input tensor descriptor (\p tensorDescLLR) is not one
- * of (::CUPHY_R_32F, ::CUPHY_R_16F, ::CUPHY_R_8F_E4M3, or ::CUPHY_R_8F_E5M2).
- *
- * Returns ::CUPHY_STATUS_SUCCESS if the decode operation was submitted to the stream
- * successfully.
- *
- * \return
- * ::CUPHY_STATUS_SUCCESS,
- * ::CUPHY_STATUS_INVALID_ARGUMENT
- * ::CUPHY_STATUS_UNSUPPORTED_RANK
- * ::CUPHY_STATUS_UNSUPPORTED_TYPE
- * ::CUPHY_STATUS_UNSUPPORTED_CONFIG
- *
- * \sa ::cuphyStatus_t,::cuphyCreateLDPCDecoder,::cuphyDestroyLDPCDecoder,::cuphyErrorCorrectionLDPCDecodeGetWorkspaceSize
- */
-cuphyStatus_t CUPHYWINAPI cuphyErrorCorrectionLDPCDecode(cuphyLDPCDecoder_t                 decoder,
-                                                         cuphyTensorDescriptor_t            tensorDescDst,
-                                                         void*                              dstAddr,
-                                                         cuphyTensorDescriptor_t            tensorDescLLR,
-                                                         const void*                        LLRAddr,
-                                                         cuphyTensorDescriptor_t            tensorDescSoftOutputs,
-                                                         void*                              softOutputsAddr,
-                                                         const cuphyLDPCDecodeConfigDesc_t* config,
-                                                         cudaStream_t                       strm);
 
 /******************************************************************/ /**
  * \brief Perform a bulk LDPC decode operation on a tensor of soft input values
@@ -4328,7 +4230,7 @@ cuphyStatus_t CUPHYWINAPI cuphyErrorCorrectionLDPCTransportBlockDecode(cuphyLDPC
  * ::CUPHY_STATUS_INVALID_ARGUMENT
  * ::CUPHY_STATUS_UNSUPPORTED_CONFIG
  *
- * \sa ::cuphyStatus_t,::cuphyCreateLDPCDecoder,::cuphyErrorCorrectionLDPCDecode,::cuphyDestroyLDPCDecoder
+ * \sa ::cuphyStatus_t,::cuphyCreateLDPCDecoder,::cuphyDestroyLDPCDecoder
  */
 cuphyStatus_t CUPHYWINAPI cuphyErrorCorrectionLDPCDecodeGetWorkspaceSize(cuphyLDPCDecoder_t                 decoder,
                                                                          const cuphyLDPCDecodeConfigDesc_t* config,
@@ -4454,6 +4356,26 @@ cuphyStatus_t CUPHYWINAPI cuphySetGenericEmptyKernelNodeParams(CUDA_KERNEL_NODE_
  * @return CUPHY_STATUS_SUCCESS or CUPHY_STATUS_INVALID_ARGUMENT or CUPHY_STATUS_INTERNAL_ERROR
  */
 cuphyStatus_t CUPHYWINAPI cuphySetDelayKernelNodeParams(CUDA_KERNEL_NODE_PARAMS* pNodeParams, void** pKernelParams);
+
+/**
+ * Set kernel node parameters for the copy pacing delay kernel.
+ *
+ * The kernel waits for a given number of ns. It is the gap that copy pacing
+ * (cuphyBatchedMemcpyHelper::configurePacing) enqueues between the chunks of a
+ * paced copy batch on the same stream. Like cuphySetDelayKernelNodeParams, the
+ * populated parameters describe a complete launch (function, grid, block), so
+ * they can be used for a CUDA graph kernel node or for a stream launch.
+ * Call at initialization, not on the per-slot path; the function is resolved in
+ * the current CUDA context.
+ *
+ * @param[out] pNodeParams   Kernel node parameters to populate; func is set to NULL on failure.
+ * @param[in]  pKernelParams Kernel parameters: pKernelParams[0] points to a uint64_t delay in ns.
+ *                           May be NULL, in which case kernelParams is left NULL and must be
+ *                           supplied before the node is used or the kernel is launched.
+ * @return CUPHY_STATUS_SUCCESS, CUPHY_STATUS_INVALID_ARGUMENT (NULL pNodeParams, or NULL
+ *         pKernelParams[0]) or CUPHY_STATUS_INTERNAL_ERROR (kernel could not be resolved)
+ */
+cuphyStatus_t CUPHYWINAPI cuphySetCopyPacingDelayKernelNodeParams(CUDA_KERNEL_NODE_PARAMS* pNodeParams, void** pKernelParams);
 cuphyStatus_t CUPHYWINAPI cuphySetGenericEmptyKernelNodeGridConstantParams(CUDA_KERNEL_NODE_PARAMS* pNodeParams, void** pKernelParams, int ptrArgsCnt, uint16_t descr_size);
 cuphyStatus_t CUPHYWINAPI cuphySetWorkCancelKernelNodeParams(CUDA_KERNEL_NODE_PARAMS* pNodeParams, void** pKernelPARAMS, uint8_t device_graph_launch);
 
@@ -4510,103 +4432,6 @@ cuphyStatus_t CUPHYWINAPI cuphySetupModulation(cuphyModulationLaunchConfig_t mod
                                                cudaStream_t                  strm);
 
 /** @} */ /* END CUPHY_MODULATION_MAPPER */
-
-/**
- * \defgroup UL_CUPHY_PUCCH_RECEIVER PUCCH Receiver
- *
- * This section describes the structs and functions of the uplink
- * cuPHY control channel receiver. Currently only PUCCH Format 1 is supported.
- *
- * @{
- */
-
-/**
- * @brief Struct that tracks user equipment (UE) specific PUCCH parameters.
- */
-struct PucchUeCellParams
-{
-    uint32_t time_cover_code_index;   /*!< time cover code index; used to remove user's code */
-    uint32_t num_bits;                /*!< number of transmitted bits: 1 or 2 */
-    uint32_t init_cyclic_shift_index; /*!< initial cyclic shift; used in cyclic shift index computation*/
-};
-
-/**
- * @brief Struct that tracks all necessary parameters for PUCCH receiver processing.
- *        It also includes a PucchUeCellParams struct per UE.
- */
-struct PucchParams
-{
-    uint32_t format;       /*!< PUCCH format. Should be CUPHY_PUCCH_FORMAT1 for now. */
-    uint32_t num_pucch_ue; /*!< number of user equipment (UEs) in PUCCH */
-
-    float Wf[CUPHY_N_TONES_PER_PRB * CUPHY_N_TONES_PER_PRB];          /*!< frequency channel estimation filter */
-    float Wt_cell[OFDM_SYMBOLS_PER_SLOT * OFDM_SYMBOLS_PER_SLOT / 4]; /*!< time channel estimation filter; overprovisioned */
-
-    uint32_t start_symbol;       /*!< start symbol (in time dimension of input signal) */
-    uint32_t num_symbols;        /*!< number of symbols [4, 14] */
-    uint32_t PRB_index;          /*!< index of physical resource allocation */
-    uint32_t low_PAPR_seq_index; /*!< sequence of low-PAPR (Peak-to-Average Power ratio) */
-    uint32_t num_dmrs_symbols;   /*!< number of DMRS symbols (derived parameter); ceil(num_symbols*1.0/2) in PUCCH Format 1 */
-    uint32_t num_data_symbols;   /*!< number of data symbols (derived parameters); num_symbols - num_dmrs_symbols */
-    uint32_t num_bs_antennas;    /*!< number of base station antennas */
-    uint32_t mu;                 /*!< numerology */
-    uint32_t slot_number;        /*!< slot number */
-    uint32_t hopping_id;         /*!< hopping Id */
-
-    PucchUeCellParams cell_params[MAX_UE_CNT]; /*!< PucchUeCellParams structs; overprovisioned (first num_pucch_ue elements valid) */
-};
-
-/** @brief: Return workspace size, in bytes, needed for all configuration parameters
- *          and intermediate computations of the PUCCH receiver. Does not allocate any space.
- *  @param[in] num_ues: number of User Equipement (UEs)
- *  @param[in] num_bs_antennas: number of Base Station (BS) antennas
- *  @param[in] num_symbols: number of symbols; sum of DMRS and data symbols.
- *  @param[in] pucch_complex_data_type: PUCCH receiver data type identifier: CUPHY_C_32F or CUPHY_C_16F
- *  @return workspace size in bytes
- */
-size_t cuphyPucchReceiverWorkspaceSize(int             num_ues,
-                                       int             num_bs_antennas,
-                                       int             num_symbols,
-                                       cuphyDataType_t pucch_complex_data_type);
-
-/** @brief: Copy PUCCH params from the CPU to the allocated PUCCH receiver workspace.
- *          The location of the struct in the workspace is implementation dependent.
- *  @param[in] h_pucch_params: pointer to PUCCH configuration parameters on the host.
- *  @param[in] pucch_workspace: pointer to the pre-allocated pucch receiver's workspace on the device.
- *  @param[in] pucch_complex_data_type: PUCCH receiver data type identifier: CUPHY_C_32F or CUPHY_C_16F
- */
-void cuphyCopyPucchParamsToWorkspace(const PucchParams* h_pucch_params,
-                                     void*              pucch_workspace,
-                                     cuphyDataType_t    pucch_complex_data_type);
-
-/** @brief: Launch PUCCH receiver kernels that do processing at receive end of PUCCH
- *          (Physical Uplink Control Channel).
- *  @param[in] data_rx_desc: input tensor descriptor; dimensions: Nf x Nt x L_BS
- *  @param[in] data_rx_addr: pointer to input tensor data (i.e., base station received signal); each
- *                           tensor element is a complex number
- *  @param[in] bit_estimates_desc: output tensor descriptor; dimensions nUe_pucch x 2
- *  @param[in, out] bit_estimates_addr: pre-allocated device buffer with bit estimates
- *  @param[in] pucch_format: PUCCH format; currently only format 1 is supported.
- *  @param[in, out] pucch_params: pointer to PUCCH config params.
- *  @param[in] strm: CUDA stream for kernel launch.
- *  @param[in, out] pucch_workspace: address of user allocated workspace
- *                  pucch params should have been already copied there via a
- *                  cuphyCopyPucchParamsToWorkspace() call.
- *  @param[in] allocated_workspace_size: size of pucch_workspace
- *  @param[in] pucch_complex_data_type: PUCCH receiver data type identifier: CUPHY_C_32F or CUPHY_C_16F
- */
-void cuphyPucchReceiver(cuphyTensorDescriptor_t data_rx_desc,
-                        const void*             data_rx_addr,
-                        cuphyTensorDescriptor_t bit_estimates_desc,
-                        void*                   bit_estimates_addr,
-                        const uint32_t          pucch_format,
-                        const PucchParams*      pucch_params,
-                        cudaStream_t            strm,
-                        void*                   pucch_workspace,
-                        size_t                  allocated_workspace_size,
-                        cuphyDataType_t         pucch_complex_data_type);
-
-/** @} */ /* END UL_CUPHY_PUCCH_RECEIVER */
 
 /**
  * \defgroup DL_CUPHY_PDCCH  PDCCH
@@ -4917,7 +4742,7 @@ struct PdschUeGrpParams
     // uint16_t suffices; made uint32_t for atomics
     uint32_t cumulative_skipped_REs[OFDM_SYMBOLS_PER_SLOT]; /*!< number of REs skipped up to including this current data symbol
                                                                  for this TB. Only first num_data_symbols are valid. */
-    uint8_t  tb_idx;                                        /*!< TB identifier; one of the TBs of this UE group */
+    uint16_t tb_idx;                                        /*!< TB identifier; one of the TBs of this UE group */
 };
 
 /**
@@ -4967,7 +4792,7 @@ struct PdschDmrsParams
     uint8_t Np;                                       /*!< number of antenna ports for this UE when precoding is enabled (enablePrcdBf true); 0 otherwise. */
     __half2 pmW[MAX_DL_LAYERS_PER_TB * MAX_DL_PORTS]; /*!< pre-coding matrix to be used only if enablePrcdBf is true with
                                                            num_layers rows and Np columns */
-    uint8_t ueGrp_idx;                                /*!< UE group identifier associated with this TB */
+    uint16_t ueGrp_idx;                               /*!< UE group identifier associated with this TB */
     uint8_t dmrsCdmGrpsNoData1;                       /*!< is PDSCH CDM groups without data set to 1 for this TB */
     uint8_t nlAbove16{0};
 };
@@ -5627,27 +5452,29 @@ typedef struct
 } cuphyPucchF0RxLaunchCfg_t;
 
 /******************************************************************/ /**
- * \brief Helper to compute cuPHY PUCCH F0 receiver descriptor buffer sizes and alignments
+ * Queries the dynamic descriptor size for a configured PUCCH F0 group capacity.
  *
- * Computes cuPHY PUSCH PUCCH F0 receiver descriptor buffer sizes and alignments. To be used by the caller to
- * allocate these buffers (in CPU and GPU memories) and provide them to other PucchF0Rx APIs
+ * Returns the size and alignment of the pucchF0RxDynDescr_t descriptor sized for
+ * \p nMaxGrps UCI groups (header + nMaxGrps group entries). Use this instead of
+ * ::cuphyPucchF0RxGetDescrInfo when the receiver is created with a runtime
+ * capacity via ::cuphyCreatePucchF0Rx so the caller allocates a descriptor buffer
+ * matching the configured capacity rather than the compile-time upper bound.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pDynDescrSizeBytes and/or \p pDynDescrAlignBytes is NULL
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pDynDescrSizeBytes or
+ * \p pDynDescrAlignBytes is NULL.
  *
- * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were
- * successful.
+ * @param[in]  nMaxGrps            Configured maximum number of F0 UCI groups.
+ * @param[out] pDynDescrSizeBytes  Descriptor size in bytes for nMaxGrps groups.
+ * @param[out] pDynDescrAlignBytes Descriptor alignment in bytes.
  *
- * \param pDynDescrSizeBytes   - Size in bytes of dynamic descriptor
- * \param pDynDescrAlignBytes  - Alignment in bytes of dynamic descriptor
+ * @return ::CUPHY_STATUS_SUCCESS or ::CUPHY_STATUS_INVALID_ARGUMENT.
  *
- * \return
- * ::CUPHY_STATUS_SUCCESS,
- * ::CUPHY_STATUS_INVALID_ARGUMENT
- *
- * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString
+ * @sa ::cuphyStatus_t, ::cuphyGetErrorName, ::cuphyGetErrorString,
+ *     ::cuphyPucchF0RxGetDescrInfo, ::cuphyCreatePucchF0Rx
  */
-cuphyStatus_t CUPHYWINAPI cuphyPucchF0RxGetDescrInfo(size_t* pDynDescrSizeBytes,
-                                                     size_t* pDynDescrAlignBytes);
+cuphyStatus_t CUPHYWINAPI cuphyPucchF0RxGetDescrInfo(uint16_t nMaxGrps,
+                                                      size_t* pDynDescrSizeBytes,
+                                                      size_t* pDynDescrAlignBytes);
 
 /******************************************************************/ /**
  * \brief Allocate and initialize a cuPHY PucchF0Rx object
@@ -5661,8 +5488,9 @@ cuphyStatus_t CUPHYWINAPI cuphyPucchF0RxGetDescrInfo(size_t* pDynDescrSizeBytes,
  *
  * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were successful
  *
- * \param pPucchF0RxHndl     - Address to return the new pucchF0Rx instance
- * \param strm               - CUDA stream for async copies
+ * @param[out] pPucchF0RxHndl Address to return the new pucchF0Rx instance.
+ * @param[in]  nMaxGrps       Maximum number of F0 UCI groups.
+ * @param[in]  strm           CUDA stream for async copies.
  *
  * \return
  * ::CUPHY_STATUS_SUCCESS,
@@ -5671,7 +5499,9 @@ cuphyStatus_t CUPHYWINAPI cuphyPucchF0RxGetDescrInfo(size_t* pDynDescrSizeBytes,
  *
 ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphyPucchF0RxGetDescrInfo,::cuphySetupPucchF0Rx */
 
-cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF0Rx(cuphyPucchF0RxHndl_t* pPucchF0RxHndl, cudaStream_t strm);
+cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF0Rx(cuphyPucchF0RxHndl_t* pPucchF0RxHndl,
+                                              uint16_t              nMaxGrps,
+                                              cudaStream_t          strm);
 
 /******************************************************************/ /**
  * \brief Setup cuPHY PucchF0Rx for slot processing
@@ -5770,27 +5600,30 @@ typedef struct
 } cuphyPucchF1RxLaunchCfg_t;
 
 /******************************************************************/ /**
- * \brief Helper to compute cuPHY PUCCH F1 receiver descriptor buffer sizes and alignments
+ * \brief Query the dynamic descriptor size for a configured PUCCH F1 group capacity
  *
- * Computes cuPHY PUSCH PUCCH F1 receiver descriptor buffer sizes and alignments. To be used by the caller to
- * allocate these buffers (in CPU and GPU memories) and provide them to other PucchF1Rx APIs
+ * Returns the size and alignment of the pucchF1RxDynDescr_t descriptor sized for
+ * \p nMaxGrps UCI groups (header + nMaxGrps group entries). Use this instead of
+ * ::cuphyPucchF1RxGetDescrInfo when the receiver is created with a runtime
+ * capacity via ::cuphyCreatePucchF1Rx so the caller allocates a descriptor buffer
+ * matching the configured capacity rather than the compile-time upper bound.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pDynDescrSizeBytes and/or \p pDynDescrAlignBytes is NULL
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pDynDescrSizeBytes or
+ * \p pDynDescrAlignBytes is NULL.
  *
- * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were
- * successful.
- *
- * \param pDynDescrSizeBytes   - Size in bytes of dynamic descriptor
- * \param pDynDescrAlignBytes  - Alignment in bytes of dynamic descriptor
+ * @param[in]  nMaxGrps            Configured maximum number of F1 UCI groups.
+ * @param[out] pDynDescrSizeBytes  Descriptor size in bytes for nMaxGrps groups.
+ * @param[out] pDynDescrAlignBytes Descriptor alignment in bytes.
  *
  * \return
  * ::CUPHY_STATUS_SUCCESS,
  * ::CUPHY_STATUS_INVALID_ARGUMENT
  *
- * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphyCreatePucchF1Rx,::cuphyDestroyPucchF1Rx
+ * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphyPucchF1RxGetDescrInfo,::cuphyCreatePucchF1Rx
  */
-cuphyStatus_t CUPHYWINAPI cuphyPucchF1RxGetDescrInfo(size_t* pDynDescrSizeBytes,
-                                                     size_t* pDynDescrAlignBytes);
+cuphyStatus_t CUPHYWINAPI cuphyPucchF1RxGetDescrInfo(uint16_t nMaxGrps,
+                                                      size_t* pDynDescrSizeBytes,
+                                                      size_t* pDynDescrAlignBytes);
 
 /******************************************************************/ /**
  * \brief Allocate and initialize a cuPHY PucchF1Rx object
@@ -5804,8 +5637,9 @@ cuphyStatus_t CUPHYWINAPI cuphyPucchF1RxGetDescrInfo(size_t* pDynDescrSizeBytes,
  *
  * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were successful
  *
- * \param pPucchF1RxHndl     - Address to return the new pucchF1Rx instance
- * \param strm               - CUDA stream for async copies
+ * @param[out] pPucchF1RxHndl Address to return the new pucchF1Rx instance.
+ * @param[in]  nMaxGrps       Maximum number of F1 UCI groups.
+ * @param[in]  strm           CUDA stream for async copies.
  *
  * \return
  * ::CUPHY_STATUS_SUCCESS,
@@ -5814,7 +5648,9 @@ cuphyStatus_t CUPHYWINAPI cuphyPucchF1RxGetDescrInfo(size_t* pDynDescrSizeBytes,
  *
 ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphyPucchF1RxGetDescrInfo,::cuphySetupPucchF1Rx */
 
-cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF1Rx(cuphyPucchF1RxHndl_t* pPucchF1RxHndl, cudaStream_t strm);
+cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF1Rx(cuphyPucchF1RxHndl_t* pPucchF1RxHndl,
+                                              uint16_t              nMaxGrps,
+                                              cudaStream_t          strm);
 
 /******************************************************************/ /**
  * \brief Setup cuPHY PucchF1Rx for slot processing
@@ -5913,27 +5749,30 @@ typedef struct
 } cuphyPucchF2RxLaunchCfg_t;
 
 /******************************************************************/ /**
- * \brief Helper to compute cuPHY PUCCH F2 receiver descriptor buffer sizes and alignments
+ * \brief Query the dynamic descriptor size for a configured PUCCH F2 UCI capacity
  *
- * Computes cuPHY PUSCH PUCCH F2 receiver descriptor buffer sizes and alignments. To be used by the caller to
- * allocate these buffers (in CPU and GPU memories) and provide them to other PucchF2Rx APIs
+ * Returns the size and alignment of the pucchF2RxDynDescr_t descriptor sized for
+ * \p nMaxUcis UCI entries (header + nMaxUcis entries). Use this instead of
+ * ::cuphyPucchF2RxGetDescrInfo when the receiver is created with a runtime
+ * capacity via ::cuphyCreatePucchF2Rx so the caller allocates a descriptor buffer
+ * matching the configured capacity rather than the compile-time upper bound.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pDynDescrSizeBytes and/or \p pDynDescrAlignBytes is NULL
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pDynDescrSizeBytes or
+ * \p pDynDescrAlignBytes is NULL.
  *
- * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were
- * successful.
- *
- * \param pDynDescrSizeBytes   - Size in bytes of dynamic descriptor
- * \param pDynDescrAlignBytes  - Alignment in bytes of dynamic descriptor
+ * @param[in]  nMaxUcis            Configured maximum number of F2 UCIs.
+ * @param[out] pDynDescrSizeBytes  Descriptor size in bytes for nMaxUcis entries.
+ * @param[out] pDynDescrAlignBytes Descriptor alignment in bytes.
  *
  * \return
  * ::CUPHY_STATUS_SUCCESS,
  * ::CUPHY_STATUS_INVALID_ARGUMENT
  *
- * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphyCreatePucchF2Rx,::cuphyDestroyPucchF2Rx
+ * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphyPucchF2RxGetDescrInfo,::cuphyCreatePucchF2Rx
  */
-cuphyStatus_t CUPHYWINAPI cuphyPucchF2RxGetDescrInfo(size_t* pDynDescrSizeBytes,
-                                                     size_t* pDynDescrAlignBytes);
+cuphyStatus_t CUPHYWINAPI cuphyPucchF2RxGetDescrInfo(uint16_t nMaxUcis,
+                                                      size_t* pDynDescrSizeBytes,
+                                                      size_t* pDynDescrAlignBytes);
 
 /******************************************************************/ /**
  * \brief Allocate and initialize a cuPHY PucchF2Rx object
@@ -5947,8 +5786,9 @@ cuphyStatus_t CUPHYWINAPI cuphyPucchF2RxGetDescrInfo(size_t* pDynDescrSizeBytes,
  *
  * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were successful
  *
- * \param pPucchF2RxHndl     - Address to return the new pucchF2Rx instance
- * \param strm               - CUDA stream for async copies
+ * @param[out] pPucchF2RxHndl Address to return the new pucchF2Rx instance.
+ * @param[in]  nMaxUcis       Maximum number of F2 UCIs.
+ * @param[in]  strm           CUDA stream for async copies.
 *
  * \return
  * ::CUPHY_STATUS_SUCCESS,
@@ -5957,7 +5797,9 @@ cuphyStatus_t CUPHYWINAPI cuphyPucchF2RxGetDescrInfo(size_t* pDynDescrSizeBytes,
  *
 ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphyPucchF2RxGetDescrInfo,::cuphySetupPucchF2Rx */
 
-cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF2Rx(cuphyPucchF2RxHndl_t* pPucchF2RxHndl, cudaStream_t strm);
+cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF2Rx(cuphyPucchF2RxHndl_t* pPucchF2RxHndl,
+                                              uint16_t              nMaxUcis,
+                                              cudaStream_t          strm);
 
 /******************************************************************/ /**
  * \brief Setup cuPHY PucchF2Rx for slot processing
@@ -6070,27 +5912,30 @@ typedef struct
 } cuphyPucchF3RxLaunchCfg_t;
 
 /******************************************************************/ /**
- * \brief Helper to compute cuPHY PUCCH F3 receiver descriptor buffer sizes and alignments
+ * \brief Query the dynamic descriptor size for a configured PUCCH F3 UCI capacity
  *
- * Computes cuPHY PUSCH PUCCH F3 receiver descriptor buffer sizes and alignments. To be used by the caller to
- * allocate these buffers (in CPU and GPU memories) and provide them to other PucchF3Rx APIs
+ * Returns the size and alignment of the pucchF3RxDynDescr_t descriptor sized for
+ * \p nMaxUcis UCI entries (header + nMaxUcis entries). Use this instead of
+ * ::cuphyPucchF3RxGetDescrInfo when the receiver is created with a runtime
+ * capacity via ::cuphyCreatePucchF3Rx so the caller allocates a descriptor buffer
+ * matching the configured capacity rather than the compile-time upper bound.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pDynDescrSizeBytes and/or \p pDynDescrAlignBytes is NULL
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pDynDescrSizeBytes or
+ * \p pDynDescrAlignBytes is NULL.
  *
- * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were
- * successful.
- *
- * \param pDynDescrSizeBytes   - Size in bytes of dynamic descriptor
- * \param pDynDescrAlignBytes  - Alignment in bytes of dynamic descriptor
+ * @param[in]  nMaxUcis            Configured maximum number of F3 UCIs.
+ * @param[out] pDynDescrSizeBytes  Descriptor size in bytes for nMaxUcis entries.
+ * @param[out] pDynDescrAlignBytes Descriptor alignment in bytes.
  *
  * \return
  * ::CUPHY_STATUS_SUCCESS,
  * ::CUPHY_STATUS_INVALID_ARGUMENT
  *
- * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphyCreatePucchF3Rx,::cuphyDestroyPucchF3Rx
+ * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphyPucchF3RxGetDescrInfo,::cuphyCreatePucchF3Rx
  */
-cuphyStatus_t CUPHYWINAPI cuphyPucchF3RxGetDescrInfo(size_t* pDynDescrSizeBytes,
-                                                     size_t* pDynDescrAlignBytes);
+cuphyStatus_t CUPHYWINAPI cuphyPucchF3RxGetDescrInfo(uint16_t nMaxUcis,
+                                                      size_t* pDynDescrSizeBytes,
+                                                      size_t* pDynDescrAlignBytes);
 
 /******************************************************************/ /**
  * \brief Allocate and initialize a cuPHY PucchF3Rx object
@@ -6104,8 +5949,9 @@ cuphyStatus_t CUPHYWINAPI cuphyPucchF3RxGetDescrInfo(size_t* pDynDescrSizeBytes,
  *
  * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were successful
  *
- * \param pPucchF3RxHndl     - Address to return the new pucchF3Rx instance
- * \param strm               - CUDA stream for async copies
+ * @param[out] pPucchF3RxHndl Address to return the new pucchF3Rx instance.
+ * @param[in]  nMaxUcis       Maximum number of F3 UCIs.
+ * @param[in]  strm           CUDA stream for async copies.
  *
  * \return
  * ::CUPHY_STATUS_SUCCESS,
@@ -6114,7 +5960,9 @@ cuphyStatus_t CUPHYWINAPI cuphyPucchF3RxGetDescrInfo(size_t* pDynDescrSizeBytes,
  *
 ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphyPucchF3RxGetDescrInfo,::cuphySetupPucchF3Rx */
 
-cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3Rx(cuphyPucchF3RxHndl_t* pPucchF3RxHndl, cudaStream_t strm);
+cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3Rx(cuphyPucchF3RxHndl_t* pPucchF3RxHndl,
+                                              uint16_t              nMaxUcis,
+                                              cudaStream_t          strm);
 
 /******************************************************************/ /**
  * \brief Setup cuPHY PucchF3Rx for slot processing
@@ -6226,26 +6074,29 @@ typedef struct
 } cuphyPucchF3Csi2CtrlLaunchCfg_t;
 
 /******************************************************************/ /**
- * \brief Helper to compute pucchF3Csi2Ctrl descriptor buffer sizes and alignments
+ * \brief Query the dynamic descriptor size for a configured PUCCH F3 Csi2Ctrl UCI capacity
  *
- * Computes pucchF3Csi2Ctrl descriptor buffer sizes and alignments. To be used by the caller to
- * allocate these buffers (in CPU and GPU memories) and provide them to other pucchF3Csi2Ctrl APIs
+ * Returns the size and alignment of the pucchF3Csi2CtrlDynDescr_t descriptor sized for
+ * \p nMaxUcis UCI entries (header + nMaxUcis entries). Use this instead of
+ * ::cuphyPucchF3Csi2CtrlGetDescrInfo when the receiver is created with a runtime
+ * capacity via ::cuphyCreatePucchF3Csi2Ctrl so the caller allocates a descriptor
+ * buffer matching the configured capacity rather than the compile-time upper bound.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pDynDescrSizeBytes and/or \p pDynDescrAlignBytes is NULL
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pDynDescrSizeBytes or
+ * \p pDynDescrAlignBytes is NULL.
  *
- * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were
- * successful.
- *
- * \param pDynDescrSizeBytes   - Size in bytes of dynamic descriptor
- * \param pDynDescrAlignBytes  - Alignment in bytes of dynamic descriptor
+ * @param[in]  nMaxUcis            Configured maximum number of F3 Csi2Ctrl UCIs.
+ * @param[out] pDynDescrSizeBytes  Descriptor size in bytes for nMaxUcis entries.
+ * @param[out] pDynDescrAlignBytes Descriptor alignment in bytes.
  *
  * \return
  * ::CUPHY_STATUS_SUCCESS,
  * ::CUPHY_STATUS_INVALID_ARGUMENT
  *
- * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString
+ * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphyPucchF3Csi2CtrlGetDescrInfo,::cuphyCreatePucchF3Csi2Ctrl
  */
-cuphyStatus_t CUPHYWINAPI cuphyPucchF3Csi2CtrlGetDescrInfo(size_t* pDynDescrSizeBytes,
+cuphyStatus_t CUPHYWINAPI cuphyPucchF3Csi2CtrlGetDescrInfo(uint16_t nMaxUcis,
+                                                           size_t* pDynDescrSizeBytes,
                                                            size_t* pDynDescrAlignBytes);
 
 /******************************************************************/ /**
@@ -6260,7 +6111,8 @@ cuphyStatus_t CUPHYWINAPI cuphyPucchF3Csi2CtrlGetDescrInfo(size_t* pDynDescrSize
  *
  * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were successful
  *
- * \param pPucchF3Csi2CtrlHndl   - Address to return the new pucchF3Csi2Ctrl instance
+ * @param[out] pPucchF3Csi2CtrlHndl Address to return the new pucchF3Csi2Ctrl instance.
+ * @param[in]  nMaxUcis             Maximum number of F3 CSI part 2 UCIs.
  *
  * \return
  * ::CUPHY_STATUS_SUCCESS,
@@ -6269,7 +6121,8 @@ cuphyStatus_t CUPHYWINAPI cuphyPucchF3Csi2CtrlGetDescrInfo(size_t* pDynDescrSize
  *
 ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString */
 
-cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3Csi2Ctrl(cuphyPucchF3Csi2CtrlHndl_t* pPucchF3Csi2CtrlHndl);
+cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3Csi2Ctrl(cuphyPucchF3Csi2CtrlHndl_t* pPucchF3Csi2CtrlHndl,
+                                                         uint16_t              nMaxUcis);
 
 /******************************************************************/ /**
  * \brief Setup cuPHY pucchF3Csi2Ctrl for slot processing
@@ -6372,26 +6225,29 @@ typedef struct
 } cuphyPucchF3SegLLRsLaunchCfg_t;
 
 /******************************************************************/ /**
- * \brief Helper to compute pucchF3SegLLRs descriptor buffer sizes and alignments
+ * \brief Query the dynamic descriptor size for a configured PUCCH F3 SegLLRs UCI capacity
  *
- * Computes pucchF3SegLLRs descriptor buffer sizes and alignments. To be used by the caller to
- * allocate these buffers (in CPU and GPU memories) and provide them to other pucchF3SegLLRs APIs
+ * Returns the size and alignment of the pucchF3SegLLRsDynDescr_t descriptor sized for
+ * \p nMaxUcis UCI entries (header + nMaxUcis entries). Use this instead of
+ * ::cuphyPucchF3SegLLRsGetDescrInfo when the receiver is created with a runtime
+ * capacity via ::cuphyCreatePucchF3SegLLRs so the caller allocates a descriptor
+ * buffer matching the configured capacity rather than the compile-time upper bound.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pDynDescrSizeBytes and/or \p pDynDescrAlignBytes is NULL
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pDynDescrSizeBytes or
+ * \p pDynDescrAlignBytes is NULL.
  *
- * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were
- * successful.
- *
- * \param pDynDescrSizeBytes   - Size in bytes of dynamic descriptor
- * \param pDynDescrAlignBytes  - Alignment in bytes of dynamic descriptor
+ * @param[in]  nMaxUcis            Configured maximum number of F3 SegLLRs UCIs.
+ * @param[out] pDynDescrSizeBytes  Descriptor size in bytes for nMaxUcis entries.
+ * @param[out] pDynDescrAlignBytes Descriptor alignment in bytes.
  *
  * \return
  * ::CUPHY_STATUS_SUCCESS,
  * ::CUPHY_STATUS_INVALID_ARGUMENT
  *
- * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString
+ * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphyPucchF3SegLLRsGetDescrInfo,::cuphyCreatePucchF3SegLLRs
  */
-cuphyStatus_t CUPHYWINAPI cuphyPucchF3SegLLRsGetDescrInfo(size_t* pDynDescrSizeBytes,
+cuphyStatus_t CUPHYWINAPI cuphyPucchF3SegLLRsGetDescrInfo(uint16_t nMaxUcis,
+                                                          size_t* pDynDescrSizeBytes,
                                                           size_t* pDynDescrAlignBytes);
 
 /******************************************************************/ /**
@@ -6406,7 +6262,8 @@ cuphyStatus_t CUPHYWINAPI cuphyPucchF3SegLLRsGetDescrInfo(size_t* pDynDescrSizeB
  *
  * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were successful
  *
- * \param pPucchF3SegLLRsHndl   - Address to return the new pucchF3SegLLRs instance
+ * @param[out] pPucchF3SegLLRsHndl Address to return the new pucchF3SegLLRs instance.
+ * @param[in]  nMaxUcis            Maximum number of F3 segmented-LLR UCIs.
  *
  * \return
  * ::CUPHY_STATUS_SUCCESS,
@@ -6415,7 +6272,8 @@ cuphyStatus_t CUPHYWINAPI cuphyPucchF3SegLLRsGetDescrInfo(size_t* pDynDescrSizeB
  *
 ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString */
 
-cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3SegLLRs(cuphyPucchF3SegLLRsHndl_t* pPucchF3SegLLRsHndl);
+cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF3SegLLRs(cuphyPucchF3SegLLRsHndl_t* pPucchF3SegLLRsHndl,
+                                                      uint16_t              nMaxUcis);
 
 /******************************************************************/ /**
  * \brief Setup cuPHY pucchF3SegLLRs for slot processing
@@ -6500,27 +6358,32 @@ typedef struct
 } cuphyPucchF234UciSegLaunchCfg_t;
 
 /******************************************************************/ /**
- * \brief Helper to compute pucchF234UciSeg descriptor buffer sizes and alignments
+ * \brief Query the dynamic descriptor size for configured PUCCH F234 UciSeg capacities
  *
- * Computes pucchF234UciSeg descriptor buffer sizes and alignments. To be used by the caller to
- * allocate these buffers (in CPU and GPU memories) and provide them to other pucchF234UciSeg APIs
+ * Returns the size and alignment of the pucchF234UciSegDynDescr_t descriptor sized for
+ * \p nF2MaxUcis + \p nF3MaxUcis UCI entries (header + entries). Use this instead of
+ * ::cuphyPucchF234UciSegGetDescrInfo when the receiver is created with runtime
+ * capacities via ::cuphyCreatePucchF234UciSeg so the caller allocates a descriptor
+ * buffer matching the configured capacities rather than the compile-time upper bounds.
  *
- * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pDynDescrSizeBytes and/or \p pDynDescrAlignBytes is NULL
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pDynDescrSizeBytes or
+ * \p pDynDescrAlignBytes is NULL.
  *
- * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were
- * successful.
- *
- * \param pDynDescrSizeBytes   - Size in bytes of dynamic descriptor
- * \param pDynDescrAlignBytes  - Alignment in bytes of dynamic descriptor
+ * @param[in]  nF2MaxUcis          Configured maximum number of F2 UCIs.
+ * @param[in]  nF3MaxUcis          Configured maximum number of F3 UCIs.
+ * @param[out] pDynDescrSizeBytes  Descriptor size in bytes.
+ * @param[out] pDynDescrAlignBytes Descriptor alignment in bytes.
  *
  * \return
  * ::CUPHY_STATUS_SUCCESS,
  * ::CUPHY_STATUS_INVALID_ARGUMENT
  *
- * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString
+ * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphyPucchF234UciSegGetDescrInfo,::cuphyCreatePucchF234UciSeg
  */
-cuphyStatus_t CUPHYWINAPI cuphyPucchF234UciSegGetDescrInfo(size_t* pDynDescrSizeBytes,
-                                                           size_t* pDynDescrAlignBytes);
+cuphyStatus_t CUPHYWINAPI cuphyPucchF234UciSegGetDescrInfo(uint16_t nF2MaxUcis,
+                                                          uint16_t nF3MaxUcis,
+                                                          size_t* pDynDescrSizeBytes,
+                                                          size_t* pDynDescrAlignBytes);
 
 /******************************************************************/ /**
  * \brief Allocate and initialize a cuPHY pucchF234UciSeg object
@@ -6534,7 +6397,9 @@ cuphyStatus_t CUPHYWINAPI cuphyPucchF234UciSegGetDescrInfo(size_t* pDynDescrSize
  *
  * Returns ::CUPHY_STATUS_SUCCESS if allocation and initialization were successful
  *
- * \param pPucchF234UciSegHndl   - Address to return the new pucchF234UciSeg instance
+ * @param[out] pPucchF234UciSegHndl Address to return the new pucchF234UciSeg instance.
+ * @param[in]  nF2MaxUcis           Maximum number of F2 UCIs.
+ * @param[in]  nF3MaxUcis           Maximum number of F3 UCIs.
  *
  * \return
  * ::CUPHY_STATUS_SUCCESS,
@@ -6543,7 +6408,9 @@ cuphyStatus_t CUPHYWINAPI cuphyPucchF234UciSegGetDescrInfo(size_t* pDynDescrSize
  *
 ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString */
 
-cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF234UciSeg(cuphyPucchF234UciSegHndl_t* pPucchF234UciSegHndl);
+cuphyStatus_t CUPHYWINAPI cuphyCreatePucchF234UciSeg(cuphyPucchF234UciSegHndl_t* pPucchF234UciSegHndl,
+                                                     uint16_t              nF2MaxUcis,
+                                                     uint16_t              nF3MaxUcis);
 
 /******************************************************************/ /**
  * \brief Setup cuPHY pucchF234UciSeg for slot processing
@@ -6970,11 +6837,13 @@ cuphyStatus_t CUPHYWINAPI cuphyUciOnPuschSegLLRs1GetDescrInfo(size_t* pDynDescrS
 cuphyStatus_t CUPHYWINAPI cuphyCreateUciOnPuschSegLLRs1(cuphyUciOnPuschSegLLRs1Hndl_t* pUciOnPuschSegLLRs1Hndl);
 
 /******************************************************************/ /**
- * \brief Setup cuPHY uciOnPuschSegLLRs1 for slot processing
+ * Setup cuPHY uciOnPuschSegLLRs1 for slot processing
  *
  * Setup cuPHY uciOnPuschSegLLRs1 in preparation towards slot execution
  *
  * Returns ::CUPHY_STATUS_SUCCESS if setup is successful.
+ *
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pTbPrmsCpu or \p pTbPrmsGpu is not aligned to alignof(PerTbParams) (32 bytes).
  *
  * \param uciOnPuschSegLLRs1Hndl      - handle of uciOnPuschSegLLRs1 instance
  * \param nUciUes                     - number of UEs bearing Uplink Control Information (UCI)
@@ -7081,6 +6950,36 @@ cuphyStatus_t CUPHYWINAPI cuphyUciOnPuschSegLLRs0GetDescrInfo(size_t* pDynDescrS
 cuphyStatus_t CUPHYWINAPI cuphyCreateUciOnPuschSegLLRs0(cuphyUciOnPuschSegLLRs0Hndl_t* pUciOnPuschSegLLRs0Hndl);
 
 
+/******************************************************************/ /**
+ * Setup cuPHY uciOnPuschSegLLRs0 in preparation towards slot execution
+ *
+ * Returns ::CUPHY_STATUS_SUCCESS if setup is successful.
+ *
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if any pointer argument is NULL,
+ * or if \p pUeGrpPrmsCpu or \p pUeGrpPrmsGpu is not aligned to alignof(cuphyPuschRxUeGrpPrms_t) (32 bytes),
+ * or if \p pTbPrmsCpu or \p pTbPrmsGpu is not aligned to alignof(PerTbParams) (32 bytes).
+ *
+ * \param uciOnPuschSegLLRs0Hndl       - handle of uciOnPuschSegLLRs0 instance
+ * \param nUciUes                      - number of UEs bearing UCI on PUSCH
+ * \param pUciUeIdxs                   - indices of UCI-bearing UEs (index to resolve UE from set of all UEs being processed by PUSCH)
+ * \param pTbPrmsCpu                   - address of Transport block parameters in CPU memory
+ * \param pTbPrmsGpu                   - address of Transport block parameters in GPU memory
+ * \param nUeGrps                      - number of UE groups to be processed
+ * \param pTensorPrmsEqOutLLRs         - tensor parameters for equalizer output LLRs
+ * \param pUeGrpPrmsCpu                - UE group parameters in CPU memory
+ * \param pUeGrpPrmsGpu                - UE group parameters in GPU memory
+ * \param uciToSeg                     - UEs to segment: all UCI-bearing UEs (\c SEG_ALL_UCI) or only those with early HARQ (\c SEG_ONLY_EARLY_UCI)
+ * \param pCpuDynDesc                  - pointer to dynamic descriptor in CPU memory
+ * \param pGpuDynDesc                  - pointer to dynamic descriptor in GPU memory
+ * \param enableCpuToGpuDescrAsyncCpy  - Flag when set enables async copy of CPU descriptor into GPU
+ * \param pLaunchCfg                   - Pointer to uciOnPuschSegLLRs0 launch configuration
+ * \param strm                         - CUDA stream for descriptor copy operation
+ * \return
+ * ::CUPHY_STATUS_SUCCESS,
+ * ::CUPHY_STATUS_INVALID_ARGUMENT
+ *
+ * \sa ::cuphyStatus_t,::cuphyGetErrorName,::cuphyGetErrorString,::cuphyUciOnPuschSegLLRs0GetDescrInfo,::cuphyDestroyUciOnPuschSegLLRs0
+ */
 cuphyStatus_t CUPHYWINAPI cuphySetupUciOnPuschSegLLRs0(cuphyUciOnPuschSegLLRs0Hndl_t       uciOnPuschSegLLRs0Hndl,
                                                        uint16_t                            nUciUes,
                                                        uint16_t*                           pUciUeIdxs,
@@ -7173,11 +7072,13 @@ cuphyStatus_t CUPHYWINAPI cuphyUciOnPuschSegLLRs2GetDescrInfo(size_t* pDynDescrS
 cuphyStatus_t CUPHYWINAPI cuphyCreateUciOnPuschSegLLRs2(cuphyUciOnPuschSegLLRs2Hndl_t* pUciOnPuschSegLLRs2Hndl);
 
 /******************************************************************/ /**
- * \brief Setup cuPHY uciOnPuschSegLLRs2 for slot processing
- *
  * Setup cuPHY uciOnPuschSegLLRs2 in preparation towards slot execution
  *
  * Returns ::CUPHY_STATUS_SUCCESS if setup is successful.
+ *
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if any pointer argument is NULL,
+ * or if \p pUeGrpPrmsCpu or \p pUeGrpPrmsGpu is not aligned to alignof(cuphyPuschRxUeGrpPrms_t) (32 bytes),
+ * or if \p pTbPrmsCpu or \p pTbPrmsGpu is not aligned to alignof(PerTbParams) (32 bytes).
  *
  * \param uciOnPuschSegLLRs2Hndl       - handle of uciOnPuschSegLLRs2 instance
  * \param nCsi2Ues                     - number of UES bearing CSI part2 payload data
@@ -7311,11 +7212,20 @@ cuphyStatus_t CUPHYWINAPI cuphyUciOnPuschCsi2CtrlGetDescrInfo(size_t* pDynDescrS
 cuphyStatus_t CUPHYWINAPI cuphyCreateUciOnPuschCsi2Ctrl(cuphyUciOnPuschCsi2CtrlHndl_t* pUciOnPuschCsi2CtrlHndl);
 
 /******************************************************************/ /**
- * \brief Setup cuPHY uciOnPuschCsi2Ctrl for slot processing
+ * Setup cuPHY uciOnPuschCsi2Ctrl for slot processing
  *
  * Setup cuPHY uciOnPuschCsi2Ctrl in preparation towards slot execution
  *
+ * CPU and GPU transport-block parameters must agree. In FAPIv3 mode,
+ * PerTbParams::nBitsCsi1 gives the CSI-P1 payload bit length for validating
+ * report offsets. Static map pointers and counts must describe accessible
+ * storage, including at least csi2MapBufferSize entries in pCsi2MapBuffer.
+ * Map offsets, sizes and decoded indices cannot select a read outside that
+ * declared buffer extent; such a selection disables CSI-P2 decoding.
+ *
  * Returns ::CUPHY_STATUS_SUCCESS if setup is successful.
+ *
+ * Returns ::CUPHY_STATUS_INVALID_ARGUMENT if \p pUeGrpPrmsCpu is not aligned to alignof(cuphyPuschRxUeGrpPrms_t) (32 bytes), or if \p pTbPrmsCpu or \p pTbPrmsGpu is not aligned to alignof(PerTbParams) (32 bytes).
  *
  * \param uciOnPuschCsi2CtrlHndl      - Handle for PUSCH CSI part 2 component instance
  * \param nCsi2Ues                    - number of UES bearing CSI part2 payload
@@ -7895,7 +7805,11 @@ typedef struct _cuphyBfwUeGrpPrm
     uint16_t            nRxAnt;      // number of gNB receiving antennas (todo: rename nRxAnt to nGnbAnt)
     uint16_t            nRxAntSrs;   // number of receiving antenna ports for SRS. SRS UL/DL beamforming also assumes this many gNB ports
     uint8_t             nBfLayers;   // number of layers being beamformed
-    cuphyBfwLayerPrm_t* pBfLayerPrm; // pointer to an array of length nLayers containing per layer information
+    // NOLINTNEXTLINE(readability-identifier-naming) -- Preserve the public ABI field name.
+    uint8_t nBfUes; //!< Number of UEs in the group. Per-UE ranks are recovered from
+                    /*!< pBfLayerPrm[].ueLayerIndex restarts, or from nBfLayers / nBfUes. */
+    // NOLINTNEXTLINE(readability-identifier-naming) -- Preserve the public ABI field name.
+    cuphyBfwLayerPrm_t* pBfLayerPrm; //!< Array of nBfLayers per-layer descriptors.
     uint16_t            coefBufIdx;  // index into output beamforming coefficient tensor for UE group
 
     uint16_t startPrb;      // start prb for ueGrp freuquency allocation
@@ -7903,6 +7817,11 @@ typedef struct _cuphyBfwUeGrpPrm
     uint16_t nPrbGrp;       // number of beamforming PRB groups in ueGrp frequency allocation.
 
     int16_t beamIdOffset; //starting offset for dynamic beam IDs
+
+    // NOLINTNEXTLINE(readability-identifier-naming) -- Preserve the public ABI field name.
+    const float* pUeSnrDb; //!< Dynamic per-UE SNR in dB; length nBfUes for MLBF.
+                           /*!< Null or non-finite SNR on the selected MU group routes the complete
+                                invocation to rZF; SU groups use rZF without requiring SNR. */
 
 } cuphyBfwUeGrpPrm_t;
 

@@ -161,6 +161,7 @@ void test_prepare_crc_buffers_config(TestParams & test_params, int & gpu_mismatc
         h_pdsch_params[i].tbSize = test_params.TB_sizes[i];
         h_pdsch_params[i].tbStartOffset = running_TB_start_offset;
         h_pdsch_params[i].testModel = 0; //TODO could extend to support testing mode too
+        h_pdsch_params[i].crcOutputWordOffset = 0;
 
         uint32_t tb_size =  h_pdsch_params[i].tbSize;
         padding_bytes[i] = div_round_up<uint32_t>(tb_size, sizeof(uint32_t)) * sizeof(uint32_t) - tb_size;
@@ -227,6 +228,7 @@ void test_prepare_crc_buffers_config(TestParams & test_params, int & gpu_mismatc
             num_TBs, // total number of TBs across all cells
             0, // unused
             max_tb_size_bytes, //max TB size in bytes across all cells
+            0, // prepareTestModelTbsOnly
             h_crc_prep_desc,
             d_crc_prep_desc.get(),
             desc_async_copy,

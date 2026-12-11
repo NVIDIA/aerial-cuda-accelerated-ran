@@ -69,23 +69,38 @@ inline constexpr int MAX_CELLS_PER_CELL_GROUP = 48;
 inline constexpr int MAX_PDCCH_PDUS_PER_CELL = 20;
 
 #ifdef ENABLE_64C
-inline constexpr int MAX_PUSCH_UE_GROUPS = 256;   ///< Maximum PUSCH UE groups (64 cell config)
-inline constexpr int MAX_PUSCH_UE_PER_TTI = 256;  ///< Maximum PUSCH UE per TTI (64 cell config)
+inline constexpr int MAX_PUSCH_UE_GROUPS = MAX_N_USER_GROUPS_SUPPORTED;              ///< Maximum PUSCH UE groups
+inline constexpr int MAX_PUSCH_UE_PER_TTI = MAX_N_TBS_PER_CELL_GROUP_SUPPORTED;     ///< Maximum PUSCH UEs per TTI
+#elif defined(ENABLE_20C)
+/// ENABLE_20C carries MAX_CELLS_PER_SLOT = 32 (see cuphy.h), so the old 160 (20 cells x 8
+/// UEs) no longer covers the cell ceiling: a 32-cell slot scheduling 8 PUSCH UEs per cell
+/// needs 256, and PuschPduParser drops every PDU past the cap. Must stay equal to cuPHY's
+/// MAX_N_USER_GROUPS_SUPPORTED / MAX_N_TBS_PER_CELL_GROUP_SUPPORTED, or a slot that clears
+/// this cap is simply rejected further down in cuPHY.
+inline constexpr int MAX_PUSCH_UE_GROUPS = 256;   ///< Maximum PUSCH UE groups (32-cell config)
+inline constexpr int MAX_PUSCH_UE_PER_TTI = 256;  ///< Maximum PUSCH UE per TTI (32-cell config)
 #else
-inline constexpr int MAX_PUSCH_UE_GROUPS = 132;   ///< Maximum PUSCH UE groups (default config)
-inline constexpr int MAX_PUSCH_UE_PER_TTI = 132;  ///< Maximum PUSCH UE per TTI (default config)
+/// 20 cells x 8 PUSCH UEs = 160; sized for the 20-cell fallback tier.
+inline constexpr int MAX_PUSCH_UE_GROUPS = 160;   ///< Maximum PUSCH UE groups (20-cell config)
+inline constexpr int MAX_PUSCH_UE_PER_TTI = 160;  ///< Maximum PUSCH UE per TTI (20-cell config)
 #endif
+inline constexpr int MAX_PUSCH_UES_PER_GROUP = CUPHY_PUSCH_RX_MAX_N_UE_PER_UE_GROUP;
+static_assert(MAX_PUSCH_UE_GROUPS <= MAX_N_USER_GROUPS_SUPPORTED);
+static_assert(MAX_PUSCH_UE_PER_TTI <= MAX_N_TBS_PER_CELL_GROUP_SUPPORTED);
+static_assert(MAX_PUSCH_UE_GROUPS >= MAX_PUSCH_UE_PER_TTI);
 inline constexpr int MAX_NUM_PRGS_DBF=273;  ///< Maximum number of PRGs for dynamic beamforming
 inline constexpr int MAX_NUM_PRGS=10;       ///< Maximum number of PRGs
 
 /// Keeping it separate constant in case there is asymmetry between DL and UL
 #ifdef ENABLE_64C
-inline constexpr int MAX_PDSCH_UE_GROUPS = 256;   ///< Maximum PDSCH UE groups (64 cell config)
-inline constexpr int MAX_PDSCH_UE_PER_TTI = 256;  ///< Maximum PDSCH UE per TTI (64 cell config)
+inline constexpr int MAX_PDSCH_UE_GROUPS = PDSCH_MAX_UE_GROUPS_PER_CELL_GROUP;  ///< Maximum PDSCH UE groups
+inline constexpr int MAX_PDSCH_UE_PER_TTI = PDSCH_MAX_UES_PER_CELL_GROUP;      ///< Maximum PDSCH UEs per TTI
 #else
 inline constexpr int MAX_PDSCH_UE_GROUPS = 192;   ///< Maximum PDSCH UE groups (default config)
 inline constexpr int MAX_PDSCH_UE_PER_TTI = 192;  ///< Maximum PDSCH UE per TTI (default config)
 #endif
+inline constexpr int MAX_PDSCH_UES_PER_GROUP = MAX_DL_LAYERS;
+static_assert(MAX_PDSCH_UE_PER_TTI <= PDSCH_MAX_UES_PER_CELL_GROUP);
 /// Maximum PDSCH UE codewords per TTI (TODO: For SU-MIMO or MU-MIMO with > 4 layers per UE, 2 CW is needed)
 inline constexpr int MAX_PDSCH_UE_CW_PER_TTI = MAX_PDSCH_UE_PER_TTI;
 inline constexpr uint MAX_DCI_PAYLOAD_LENGTH_BITS = 45;  ///< Maximum DCI payload length in bits
@@ -116,6 +131,8 @@ inline constexpr int MAX_MU_MIMO_LAYERS = 32;
 inline constexpr int BFW_COEF_COMP_N_MAX_LAYERS_PER_USER_GRP = 32;
 inline constexpr int MAX_PORTS_FOR_STATIC_BF = 32;   ///< Maximum ports for static beamforming
 inline constexpr int MAX_DL_UL_BF_UE_PER_TTI = 8;    ///< Maximum DL/UL beamforming UE per TTI
+/// Maximum pduIndex identities stored per BFW UE group.
+inline constexpr int MAX_BFW_PDU_IDENTITY_PER_GROUP = 16;
 inline constexpr int MAX_DL_UL_BF_UE_GROUPS = CUPHY_BFW_COEF_COMP_N_MAX_USER_GRPS;  ///< Maximum DL/UL BF UE groups
 inline constexpr int MAX_B_SRS_INDEX = 4;             ///< Maximum B SRS index
 inline constexpr int MAX_SRS_SYM = 4;                 ///< Maximum SRS symbols
@@ -138,7 +155,11 @@ inline constexpr int MAX_STATIC_BFW_BEAM_ID = 1024;
 inline constexpr int L2A_PROCESSING_DELTA = 2;
 inline constexpr int MIN_SRS_PROCESSING_TIME_SLOTS = 1;
 inline constexpr int MAX_SRS_PROCESSING_TIME_SLOTS = 11;
+#ifdef ENABLE_64C
+inline constexpr uint32_t MAX_ALLOWED_PDSCH_PDUS_PER_SLOT = 320;
+#else
 inline constexpr uint32_t MAX_ALLOWED_PDSCH_PDUS_PER_SLOT = 256;
+#endif
 
 /**
  * @brief O-RAN slot indication structure
@@ -226,7 +247,8 @@ enum channel_type {
     PRACH = 11,         ///< Physical Random Access Channel
     SRS = 12,           ///< Sounding Reference Signal
     BFW = 13,           ///< Beamforming Weights
-    CHANNEL_MAX = 14    ///< Maximum channel type value
+    PUSCH_ULPI = 14,    ///< ULPI-A equalized PUSCH (DMRS-BF-EQ split, separate Ta4 window)
+    CHANNEL_MAX = 15    ///< Maximum channel type value
 };
 
 /**
@@ -314,8 +336,8 @@ struct bfw_coeff_mem_info_t
     uint32_t buff_size;     ///< Total buffer size
     uint32_t buff_chunk_size;  ///< Size of each buffer chunk
     uint8_t num_buff_chunk_busy;  ///< Number of busy buffer chunks
-    /// PDU index and RNTI list for each UE group
-    pdu_idx_rnti_list_info_t pdu_idx_rnti_list[MAX_DL_UL_BF_UE_GROUPS][MAX_DL_UL_BF_UE_PER_TTI];
+    /// PDU index and RNTI list for each UE group (indexed by FAPI pduIndex)
+    pdu_idx_rnti_list_info_t pdu_idx_rnti_list[MAX_DL_UL_BF_UE_GROUPS][MAX_BFW_PDU_IDENTITY_PER_GROUP];
     /// Host buffer pointers for each UE group
     uint8_t* buff_addr_chunk_h[MAX_DL_UL_BF_UE_GROUPS];
     /// Device (GPU) buffer pointers for each UE group
@@ -356,7 +378,7 @@ struct pusch_params : public ch_params
     cuphyPuschUeGrpPrm_t ue_grp_info[MAX_PUSCH_UE_GROUPS];
     cuphyPuschDmrsPrm_t ue_dmrs_info[MAX_PUSCH_UE_GROUPS];
     cuphyPuschUePrm_t ue_info[MAX_PUSCH_UE_PER_TTI];
-    uint16_t ue_index_info[MAX_PUSCH_UE_GROUPS*MAX_PUSCH_UE_PER_TTI];
+    uint16_t ue_index_info[MAX_PUSCH_UE_GROUPS * MAX_PUSCH_UES_PER_GROUP];
     cuphyUciOnPuschPrm_t uci_info[MAX_PUSCH_UE_PER_TTI];
     uint16_t cell_ue_group_idx_start[MAX_CELLS_PER_CELL_GROUP];
     cuphyCalcCsi2SizePrm_t csip2_v3_params[CUPHY_MAX_N_CSI2_REPORTS_PER_UE * MAX_PUSCH_UE_PER_TTI];
@@ -391,7 +413,7 @@ struct pusch_params : public ch_params
         for (uint32_t i = 0; i < MAX_PUSCH_UE_GROUPS; i++)
         {
             ue_grp_info[i].nUes = 0;
-            ue_grp_info[i].pUePrmIdxs = &ue_index_info[i*MAX_PUSCH_UE_PER_TTI];
+            ue_grp_info[i].pUePrmIdxs = &ue_index_info[i * MAX_PUSCH_UES_PER_GROUP];
             ue_grp_info[i].pDmrsDynPrm = &ue_dmrs_info[i];
         }
 
@@ -404,7 +426,7 @@ struct pusch_params : public ch_params
         }
         cell_index_list.reserve(MAX_CELLS_PER_CELL_GROUP);
         phy_cell_index_list.reserve(MAX_CELLS_PER_CELL_GROUP);
-        scf_ul_tti_handle_list.reserve(MAX_PUSCH_UE_GROUPS*MAX_PUSCH_UE_PER_TTI);
+        scf_ul_tti_handle_list.reserve(MAX_PUSCH_UE_PER_TTI);
     }
 
     void reset() noexcept
@@ -423,7 +445,7 @@ struct pusch_params : public ch_params
         for (uint32_t i = 0; i < MAX_PUSCH_UE_GROUPS; i++)
         {
             ue_grp_info[i].nUes = 0;
-            ue_grp_info[i].pUePrmIdxs = &ue_index_info[i*MAX_PUSCH_UE_PER_TTI];
+            ue_grp_info[i].pUePrmIdxs = &ue_index_info[i * MAX_PUSCH_UES_PER_GROUP];
             ue_grp_info[i].pDmrsDynPrm = &ue_dmrs_info[i];
             ue_grp_info[i].pCellPrm = cell_dyn_info;
         }
@@ -478,7 +500,7 @@ struct pdsch_params : public ch_params
     cuphyPdschCwPrm_t ue_cw_info[MAX_PDSCH_UE_CW_PER_TTI];
     cuphyCsirsRrcDynPrm_t csirs_info[MAX_PDSCH_UE_PER_TTI];
     cuphyPdschDataIn_t tb_data;
-    uint16_t ue_index_info[MAX_PDSCH_UE_GROUPS*MAX_PDSCH_UE_PER_TTI]{0};
+    uint16_t ue_index_info[MAX_PDSCH_UE_GROUPS * MAX_PDSCH_UES_PER_GROUP]{0};
     uint16_t ue_cw_index_info[MAX_PDSCH_UE_CW_PER_TTI]{0};
     uint8_t* ue_tb_ptr[MAX_PDSCH_UE_PER_TTI]{0};
     uint16_t cell_ue_group_idx_start{0};
@@ -532,7 +554,7 @@ struct pdsch_params : public ch_params
         for (uint32_t i = 0; i < MAX_PDSCH_UE_GROUPS; i++)
         {
             ue_grp_info[i].nUes = 0;
-            ue_grp_info[i].pUePrmIdxs = &ue_index_info[i*MAX_PDSCH_UE_PER_TTI];
+            ue_grp_info[i].pUePrmIdxs = &ue_index_info[i * MAX_PDSCH_UES_PER_GROUP];
             ue_grp_info[i].pDmrsDynPrm = &ue_dmrs_info[i];
             ue_grp_info[i].rbBitmap = &(ue_rb_bitmap[i][0]);
             ue_grp_idx_bfw_id_map[i] = 0;
@@ -582,7 +604,7 @@ struct pdsch_params : public ch_params
         for (uint32_t i = 0; i < MAX_PDSCH_UE_GROUPS; i++)
         {
             ue_grp_info[i].nUes = 0;
-            ue_grp_info[i].pUePrmIdxs = &ue_index_info[i*MAX_PDSCH_UE_PER_TTI];
+            ue_grp_info[i].pUePrmIdxs = &ue_index_info[i * MAX_PDSCH_UES_PER_GROUP];
             ue_grp_info[i].pDmrsDynPrm = &ue_dmrs_info[i];
             ue_grp_info[i].rbBitmap = &(ue_rb_bitmap[i][0]);
             ue_grp_idx_bfw_id_map[i] = 0;
@@ -609,6 +631,101 @@ struct pdsch_params : public ch_params
             pmw_idx_cache.clear();
         }
         num_csirs_info = 0;
+    }
+
+    /**
+     * Register a new UE-group on @p local_cell_idx and return the BFW slot it is
+     * assigned, maintaining the ue_grp_idx_bfw_id_map / nue_grps_per_cell /
+     * nUeGrps invariant so callers no longer read-then-write the raw arrays:
+     *   - the assigned BFW slot is the pre-increment nue_grps_per_cell[cell];
+     *   - ue_grp_idx_bfw_id_map[grp_idx] records that slot;
+     *   - both cell_grp_info.nUeGrps and nue_grps_per_cell[cell] are bumped.
+     *
+     * @param[in] local_cell_idx  Cell ordinal within this cell group.
+     * @param[in] grp_idx         UE-group index being created (== current nUeGrps).
+     * @return  BFW slot assigned to the new group. Return value must be checked.
+     * @throws  gsl::fail_fast when a @c gsl_Expects contract fails.
+     *          `sdk_options` sets @c gsl_CONFIG_CONTRACT_VIOLATION_THROWS
+     *          (see cmake/CompileOptions.cmake), so these checks throw rather
+     *          than abort in-place. This method is therefore not @c noexcept.
+     *          A @c noexcept caller (including PdschPduParser::setup_ue_group)
+     *          will @c std::terminate on that throw — intended: a corrupt
+     *          group/cell index must not continue on the slot path.
+     */
+    [[nodiscard]] uint32_t register_new_ue_group(uint32_t local_cell_idx,
+                                                 uint32_t grp_idx)
+    {
+        gsl_Expects(local_cell_idx < MAX_CELLS_PER_CELL_GROUP);
+        gsl_Expects(grp_idx < MAX_PDSCH_UE_GROUPS);
+        // The new group is appended at the current count, so grp_idx must equal
+        // nUeGrps; otherwise the map/count would drift and index the wrong entry.
+        gsl_Expects(grp_idx == cell_grp_info.nUeGrps);
+        const uint32_t bfw_slot          = nue_grps_per_cell[local_cell_idx];
+        ue_grp_idx_bfw_id_map[grp_idx]   = bfw_slot;
+        ++cell_grp_info.nUeGrps;
+        ++nue_grps_per_cell[local_cell_idx];
+        return bfw_slot;
+    }
+
+    /**
+     * BFW slot previously assigned to an existing UE-group.
+     *
+     * @param[in] grp_idx  UE-group index to look up.
+     * @pre  @p grp_idx is a live group: @c grp_idx < cell_grp_info.nUeGrps
+     *       (and therefore @c grp_idx < MAX_PDSCH_UE_GROUPS).
+     * @return  BFW slot from ue_grp_idx_bfw_id_map. Return value must be checked.
+     * @throws  gsl::fail_fast when a @c gsl_Expects contract fails.
+     *          See @ref register_new_ue_group for the throw / @c noexcept-caller
+     *          terminate policy.
+     */
+    [[nodiscard]] uint32_t bfw_slot_for_group(uint32_t grp_idx) const
+    {
+        gsl_Expects(grp_idx < MAX_PDSCH_UE_GROUPS);
+        gsl_Expects(grp_idx < cell_grp_info.nUeGrps);
+        return ue_grp_idx_bfw_id_map[grp_idx];
+    }
+
+    /**
+     * Register the codeword currently being populated and advance the counter.
+     *
+     * Records the codeword's self-index in @c ue_cw_index_info[nCws] and
+     * increments @c cell_grp_info.nCws, so callers populate @c ue_cw_info at the
+     * current @c nCws and then hand the index-table / counter invariant to its
+     * owner instead of writing @c ue_cw_index_info and bumping @c nCws by hand.
+     *
+     * @pre @c ue_cw_info at the current @c nCws has already been populated.
+     * @throws gsl::fail_fast when a @c gsl_Expects contract fails.
+     *         See @ref register_new_ue_group for the throw / @c noexcept-caller
+     *         terminate policy.
+     */
+    void register_codeword()
+    {
+        const auto cw_idx = static_cast<uint16_t>(cell_grp_info.nCws);
+        gsl_Expects(cw_idx < static_cast<uint16_t>(MAX_PDSCH_UE_CW_PER_TTI));
+        ue_cw_index_info[cw_idx] = cw_idx;
+        ++cell_grp_info.nCws;
+    }
+
+    /**
+     * Unregister the most recently registered codeword and roll back the counter.
+     *
+     * Mirrors @c register_codeword(): decrements @c cell_grp_info.nCws and
+     * subtracts the rolled-back codeword's @c tbSize from @p cw_byte_offset, so
+     * callers hand the whole roll-back invariant to its owner instead of
+     * decrementing @c nCws and adjusting the byte offset by hand.
+     *
+     * @param[in,out] cw_byte_offset Caller's running TB byte offset to roll back.
+     * @pre @c cell_grp_info.nCws > 0.
+     * @throws gsl::fail_fast when a @c gsl_Expects contract fails.
+     *         See @ref register_new_ue_group for the throw / @c noexcept-caller
+     *         terminate policy.
+     */
+    void unregister_codeword(uint32_t& cw_byte_offset)
+    {
+        gsl_Expects(cell_grp_info.nCws > 0u);
+        --cell_grp_info.nCws;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+        cw_byte_offset -= ue_cw_info[cell_grp_info.nCws].tbSize;
     }
 };
 
@@ -668,6 +785,7 @@ struct pdcch_params : public ch_params
 
 struct pdcch_group_params: public ch_params {
     coreset_group_t csets_group;
+    bool had_ul_dci{false};   //!< Slot carried a UL_DCI.req; selects the FAPI message id in error reports
 
     explicit pdcch_group_params() {
         //Note - all other channels manage these lists on per-cell basis
@@ -680,6 +798,7 @@ struct pdcch_group_params: public ch_params {
     {
         csets_group.nCoresets = 0;
         csets_group.nDcis = 0;
+        had_ul_dci = false;
         cell_index_list.clear();
         phy_cell_index_list.clear();
     }
@@ -750,20 +869,160 @@ struct pbch_group_params : public ch_params
         phy_cell_index_list.clear();
     }
 };
-using uci_params_t = std::array<cuphyPucchUciPrm_t, CUPHY_PUCCH_F3_MAX_UCI>;
+using uci_params_t = std::vector<cuphyPucchUciPrm_t>;
 using uci_params_fmt_t = std::array<uci_params_t, MAX_PUCCH_FORMAT>;
 using ul_tti_handle_list_t = std::vector<uint32_t>;
+
+/// \brief Runtime PUCCH per-slot capacity helpers.
+/// Internal carrier for the four configured aggregate PUCCH UCI capacities.
+/// This is a CP/slot-command convenience constructed explicitly from config
+/// (and from the matching flat fields of cuphyPucchStatPrms_t); it is NOT a
+/// public cuPHY type. Per-slot, shared across all cells of the group; 0
+/// disables that format.
+struct pucch_capacity final
+{
+    uint16_t nMaxF0UciGrps{0};
+    uint16_t nMaxF1UciGrps{0};
+    uint16_t nMaxF2Ucis{0};
+    uint16_t nMaxF3Ucis{0};
+    uint16_t nMaxF4Ucis{0};
+};
+
+/// Largest supported configured PUCCH capacity. This uniform bound uses the
+/// F1 group size, the largest UCI-per-group factor, so every derived count
+/// remains representable by the cuPHY uint16_t interfaces.
+inline constexpr uint16_t MAX_PUCCH_CONFIGURED_CAPACITY =
+    static_cast<uint16_t>(UINT16_MAX / CUPHY_PUCCH_F1_MAX_UCI_PER_GRP);
+
+/// Returns whether every configured PUCCH format capacity is safe for the
+/// uint16_t cuPHY interface. A common bound deliberately simplifies the
+/// configuration contract across formats.
+inline constexpr bool is_valid_pucch_capacity(pucch_capacity capacity) noexcept
+{
+    return capacity.nMaxF0UciGrps <= MAX_PUCCH_CONFIGURED_CAPACITY
+        && capacity.nMaxF1UciGrps <= MAX_PUCCH_CONFIGURED_CAPACITY
+        && capacity.nMaxF2Ucis <= MAX_PUCCH_CONFIGURED_CAPACITY
+        && capacity.nMaxF3Ucis <= MAX_PUCCH_CONFIGURED_CAPACITY
+        && capacity.nMaxF4Ucis <= MAX_PUCCH_CONFIGURED_CAPACITY;
+}
+
+/// Per-channel layout for PUCCH slot-command storage (the first channel whose
+/// storage is sized from runtime configuration).
+struct pucch_layout
+{
+    pucch_capacity capacity{};
+};
+
+// Extension points for future runtime-sized channels: each gets a nested
+// layout in slot_command_layout below so adding runtime sizing to a channel
+// never changes slot_command's/cell_group_command's construction signature.
+struct pusch_layout {};
+struct pdsch_layout {};
+struct pdcch_layout {};
+struct prach_layout {};
+struct srs_layout {};
+
+/// One extensible, validated slot-command layout. Constructed ONCE at the
+/// configuration boundary (where the PHY module obtains runtime sizing) and
+/// reused for every entry of the slot-command ring, so all storage is
+/// allocated during initialization -- never in the real-time slot path.
+/// Use named nested fields, not positional aggregate initialization.
+struct slot_command_layout
+{
+    uint32_t max_cells{};
+
+    pusch_layout  pusch{};
+    pdsch_layout  pdsch{};
+    pucch_layout  pucch{};
+    pdcch_layout  pdcch{};
+    prach_layout  prach{};
+    srs_layout    srs{};
+};
+
+///
+/// Persistent (constructor-time) PUCCH UCI capacities are the explicitly
+/// configured aggregate totals carried by ::pucch_capacity (per-slot, shared
+/// across all cells of the group). Per-run validation counts parsed PDUs
+/// against these same configured totals -- there is no per-cell heuristic
+/// and no derivation from the active cell count. The single capacity function
+/// is kept here so the slot-command side and the FAPI validator cannot
+/// diverge.
+///
+/// Results are computed in `size_t` so intermediate products cannot overflow
+/// before vector sizing. The per-format configured maxima are `uint16_t`; the
+/// derived UCI totals (F0/F1 groups * per-group limit) and combined sums
+/// (F2+F3) are computed in `size_t` and validated against the actual
+/// destination type at each use site -- do NOT assume they fit `uint16_t`.
+///
+/// F0/F1 capacity is a group count; the per-group UCI limit
+/// (CUPHY_PUCCH_F{0,1}_MAX_UCI_PER_GRP) is a real per-group membership
+/// constraint and necessarily multiplies the group count for worst-case
+/// descriptor/output and slot-command UCI storage. It is NOT a per-cell
+/// heuristic. F2/F3/F4 capacity is a flat UCI count; F4 has its own aggregate
+/// total (cuPHY has no F4 decoder, so this only sizes slot-command storage
+/// and validation, not decode buffers).
+namespace detail {
+
+/// PUCCH per-format UCI capacity for the configured aggregate totals
+/// `cap`, dispatched on `format_type`. The format indices match the
+/// ::UL_TTI_PUCCH_FORMAT_* enumeration values (0..4) but are taken as plain
+/// integers here to avoid pulling the FAPI header into the generic
+/// slot-command interface. Returns `size_t` so the F0/F1 group*per-group
+/// product cannot overflow before vector sizing.
+inline constexpr std::size_t pucch_uci_capacity(uint8_t format_type, pucch_capacity cap) noexcept
+{
+    switch (format_type)
+    {
+        case 0: // UL_TTI_PUCCH_FORMAT_0
+            return static_cast<std::size_t>(cap.nMaxF0UciGrps) * CUPHY_PUCCH_F0_MAX_UCI_PER_GRP;
+        case 1: // UL_TTI_PUCCH_FORMAT_1
+            return static_cast<std::size_t>(cap.nMaxF1UciGrps) * CUPHY_PUCCH_F1_MAX_UCI_PER_GRP;
+        case 2: // UL_TTI_PUCCH_FORMAT_2
+            return static_cast<std::size_t>(cap.nMaxF2Ucis);
+        case 3: // UL_TTI_PUCCH_FORMAT_3
+            return static_cast<std::size_t>(cap.nMaxF3Ucis);
+        case 4: // UL_TTI_PUCCH_FORMAT_4 (own aggregate total; cuPHY has no F4 decoder)
+            return static_cast<std::size_t>(cap.nMaxF4Ucis);
+        default:
+            return 0U;
+    }
+}
+
+/// Largest PUCCH per-format UCI capacity for the configured totals `cap`.
+inline constexpr std::size_t pucch_max_uci_capacity(pucch_capacity cap) noexcept
+{
+    return std::max({pucch_uci_capacity(0, cap),
+                     pucch_uci_capacity(1, cap),
+                     pucch_uci_capacity(2, cap),
+                     pucch_uci_capacity(3, cap),
+                     pucch_uci_capacity(4, cap)});
+}
+
+} // namespace detail
+
 struct pucch_params : public ch_params
 {
-    std::array<uint16_t, CUPHY_PUCCH_F3_MAX_UCI> rnti_list;
     uci_params_fmt_t params;
     cuphyPucchCellGrpDynPrm_t grp_dyn_pars;
-    cuphyPucchCellDynPrm_t dyn_pars[CUPHY_PUCCH_F3_MAX_UCI];
+    std::vector<cuphyPucchCellDynPrm_t> dyn_pars;
     std::array <ul_tti_handle_list_t, MAX_PUCCH_FORMAT> scf_ul_tti_handle_list;
-    explicit pucch_params()
+
+    pucch_capacity capacity{};
+
+    explicit pucch_params(uint32_t nMaxCells, const pucch_layout& layout)
+        : capacity(layout.capacity)
+        , params{uci_params_t(detail::pucch_uci_capacity(0, layout.capacity)),
+                 uci_params_t(detail::pucch_uci_capacity(1, layout.capacity)),
+                 uci_params_t(detail::pucch_uci_capacity(2, layout.capacity)),
+                 uci_params_t(detail::pucch_uci_capacity(3, layout.capacity)),
+                 uci_params_t(detail::pucch_uci_capacity(4, layout.capacity))}
+        , dyn_pars(nMaxCells)
     {
+        // No blanket init-time capacity guard: real destination-type
+        // constraints are validated at each buffer/vector sizing site. 0 is
+        // valid and means that format is disabled.
         grp_dyn_pars.nCells = 0;
-        grp_dyn_pars.pCellPrms = dyn_pars;
+        grp_dyn_pars.pCellPrms = dyn_pars.data();
 
         grp_dyn_pars.nF0Ucis = 0;
         grp_dyn_pars.pF0UciPrms = nullptr;
@@ -780,12 +1039,13 @@ struct pucch_params : public ch_params
         grp_dyn_pars.nF4Ucis = 0;
         grp_dyn_pars.pF4UciPrms = nullptr;
 
-        scf_ul_tti_handle_list[0].reserve(CUPHY_PUCCH_F0_MAX_GRPS * CUPHY_PUCCH_F0_MAX_UCI_PER_GRP);
-        scf_ul_tti_handle_list[1].reserve(CUPHY_PUCCH_F1_MAX_GRPS * CUPHY_PUCCH_F1_MAX_UCI_PER_GRP);
-        scf_ul_tti_handle_list[2].reserve(CUPHY_PUCCH_F2_MAX_UCI);
-        scf_ul_tti_handle_list[3].reserve(CUPHY_PUCCH_F3_MAX_UCI);
-        cell_index_list.reserve(CUPHY_PUCCH_F3_MAX_UCI);
-        phy_cell_index_list.reserve(CUPHY_PUCCH_F3_MAX_UCI);
+        scf_ul_tti_handle_list[0].reserve(detail::pucch_uci_capacity(0, layout.capacity));
+        scf_ul_tti_handle_list[1].reserve(detail::pucch_uci_capacity(1, layout.capacity));
+        scf_ul_tti_handle_list[2].reserve(detail::pucch_uci_capacity(2, layout.capacity));
+        scf_ul_tti_handle_list[3].reserve(detail::pucch_uci_capacity(3, layout.capacity));
+        scf_ul_tti_handle_list[4].reserve(detail::pucch_uci_capacity(4, layout.capacity));
+        cell_index_list.reserve(nMaxCells);
+        phy_cell_index_list.reserve(nMaxCells);
     }
 
     void reset() noexcept
@@ -847,8 +1107,8 @@ struct srs_params : public ch_params
     cuphyUeSrsPrm_t         ue_info[MAX_SRS_UE_PER_TTI * MAX_CELLS_PER_CELL_GROUP];
     uint8_t*                srs_chest_buffer[MAX_SRS_UE_PER_TTI * MAX_CELLS_PER_CELL_GROUP];
     /* Keeps tracks of the number of valid max SRS.IND index in the slot per cell*/
-    int                     num_srs_ind_indexes[MAX_CELLS_PER_CELL_GROUP];
-    nv_ipc_msg_t            srs_indications[MAX_CELLS_PER_CELL_GROUP][MAX_SRS_IND_PER_SLOT];
+    int                     num_srs_ind_indexes[MAX_CELLS_PER_CELL_GROUP]{};
+    nv_ipc_msg_t            srs_indications[MAX_CELLS_PER_CELL_GROUP][MAX_SRS_IND_PER_SLOT]{};
     /* To keep track of number of SRS PDUs per SRS-ind per slot per cell */
     int                     num_srs_pdus_per_srs_ind[MAX_CELLS_PER_CELL_GROUP][MAX_SRS_IND_PER_SLOT];
 
@@ -887,6 +1147,23 @@ struct srs_params : public ch_params
             }
         }
     }
+    // Consumed descriptors have already been cleared. Take each unsent descriptor
+    // before returning it, so a partial transport release is never retried.
+    template <typename Release>
+    void release_unsent_indications(Release release)
+    {
+        for(std::size_t cell = 0; cell < cell_grp_info.nCells && cell < cell_index_list.size(); ++cell)
+        {
+            const int last = num_srs_ind_indexes[cell];
+            for(int index = 0; index <= last && index < MAX_SRS_IND_PER_SLOT; ++index)
+            {
+                auto& desc = srs_indications[cell][index];
+                if(desc.msg_buf != nullptr)
+                    release(cell_index_list[cell], std::exchange(desc, {}));
+            }
+        }
+    }
+
     void reset() noexcept
     {
         cell_grp_info.nCells = 0;
@@ -921,6 +1198,9 @@ struct bfw_params : public ch_params
     cuphyBfwDataOut_t dataOutH;
     cuphyBfwDataOut_t dataOutD;
     cuphySrsChEstBuffInfo_t chEstInfo[MAX_CELLS_MU_MIMO_ENABLE * MAX_DL_UL_BF_UE_PER_TTI * MAX_DL_UL_BF_UE_GROUPS];
+    std::array<float, MAX_CELLS_MU_MIMO_ENABLE * MAX_DL_UL_BF_UE_PER_TTI * MAX_DL_UL_BF_UE_GROUPS> ue_snr_db{}; //!< Per-UE ML-BFW target SNR in dB.
+                                                                                                             /*!< Densely indexed by prevUeGrpChEstInfoBufIdx + aggr_ue_cnt because pUeSnrDb is positional. */
+                                                                                                             /*!< A non-finite value means FAPI omitted SNR and routes the complete invocation to rZF; otherwise ignored by rZF. */
     uint8_t* pBfwCoefH[MAX_CELLS_MU_MIMO_ENABLE * MAX_DL_UL_BF_UE_GROUPS];
     uint8_t* pBfwCoefD[MAX_CELLS_MU_MIMO_ENABLE * MAX_DL_UL_BF_UE_GROUPS];
     cuphyBfwUeGrpPrm_t ue_grp_info[MAX_CELLS_MU_MIMO_ENABLE * MAX_DL_UL_BF_UE_GROUPS];
@@ -952,6 +1232,7 @@ struct bfw_params : public ch_params
             ue_grp_info[i].pBfLayerPrm = &pBfLayerPrm[i*BFW_COEF_COMP_N_MAX_LAYERS_PER_USER_GRP];
         bfw_dyn_info.pUeGrpPrms = ue_grp_info;
         dataIn.pChEstInfo = chEstInfo;
+        dataIn.nChEstInfo = static_cast<uint32_t>(sizeof(chEstInfo) / sizeof(chEstInfo[0]));
         dataOutH.pBfwCoef = pBfwCoefH;
         dataOutD.pBfwCoef = pBfwCoefD;
         for(uint8_t cellIdx=0; cellIdx < MAX_CELLS_MU_MIMO_ENABLE; cellIdx++)
@@ -1103,6 +1384,8 @@ template <> struct type_traits <channel_type::PRACH> {using type = prach_params;
 template <> struct type_traits <channel_type::SRS> {using type = srs_params; };
 template <> struct type_traits <channel_type::CSI_RS> {using type = csirs_params; };
 template <> struct type_traits <channel_type::BFW> {using type = bfw_params; };
+// PUSCH_ULPI reuses pusch_params; it has no dedicated params struct of its own.
+template <> struct type_traits <channel_type::PUSCH_ULPI> {using type = pusch_params; };
 
 // ru_type::MULTI_SECT_MODE 23-2 max beams for 192 max UCI groups https://nvbugs/4158154 BFW uses 1096
 inline constexpr size_t MAX_BEAMS = 64;
@@ -1329,7 +1612,14 @@ struct slot_info_
         section_id_ready.store(false);
     }
 
-    void reset() noexcept
+    /**
+     * Reset reusable UL ordering scratch without touching DL CSI-RS overlap data.
+     * Only use directly for the per-ring/channel/cell UL scratch owned by
+     * PHY_module. Its parsers and merge consume PRBs and symbol indices, not
+     * overlap_csirs_port_info. Real slot-command buffers must use reset().
+     * Preserve vector capacity and the existing count/readiness reset semantics.
+     */
+    void reset_ul_order_scratch() noexcept
     {
         for(int i = 0; i < OFDM_SYMBOLS_PER_SLOT; ++i)
         {
@@ -1344,6 +1634,11 @@ struct slot_info_
         prbs_size = 0;
         alt_csirs_prb_info_list_size = 0;
         section_id_ready.store(false);
+    }
+
+    void reset() noexcept
+    {
+        reset_ul_order_scratch();
 
         // Clean overlap_csirs_port_info array
         for(std::size_t i = 0; i < MAX_PRB_INFO; ++i)
@@ -1363,7 +1658,6 @@ struct phy_slot_params
     std::unique_ptr<pdcch_params> pdcch_ul;
     std::unique_ptr<pdcch_params> pdcch_dl;
     std::unique_ptr<pbch_params> pbch;
-    std::unique_ptr<pucch_params> pucch;
     std::unique_ptr<prach_params> prach;
     std::unique_ptr<csirs_params> csi_rs;
     std::unique_ptr<srs_params> srs;
@@ -1459,12 +1753,6 @@ struct cell_sub_command
         return params.pbch.get();
     }
 
-    [[nodiscard]] pucch_params* get_pucch_params()
-    {
-        create_if(channel_type::PUCCH);
-        return params.pucch.get();
-    }
-
     [[nodiscard]] prach_params* get_prach_params()
     {
         create_if(channel_type::PRACH);
@@ -1531,11 +1819,6 @@ struct cell_sub_command
                     params.pbch = std::make_unique<pbch_params>();
                 }
                 break;
-                case channel_type::PUCCH:
-                {
-                    params.pucch = std::make_unique<pucch_params>();
-                }
-                break;
                 case channel_type::PRACH:
                 {
                     params.prach = std::make_unique<prach_params>();
@@ -1556,6 +1839,8 @@ struct cell_sub_command
                     params.bfw = std::make_unique<bfw_params>();
                 }
                 break;
+                // PUSCH_ULPI does not have a separate params struct; handled by the PUSCH aggregator path.
+                case channel_type::PUSCH_ULPI:
                 default:
                 break;
             }
@@ -1737,12 +2022,23 @@ struct cell_group_command
     channel_vec channels;
     uint8_t channel_array_size;
     fh_prepare_callback_params fh_params;
+
+    /** Constructs a command with full per-cell storage and disabled dynamic channel capacities. */
     cell_group_command():
+    cell_group_command([] {
+        slot_command_layout layout{};
+        layout.max_cells = MAX_CELLS_PER_CELL_GROUP;
+        return layout;
+    }())
+    {
+    }
+
+    explicit cell_group_command(const slot_command_layout& layout):
     pusch(std::make_unique<pusch_params>()),
     pdsch(std::make_unique<pdsch_params>()),
     pdcch(std::make_unique<pdcch_group_params>()),
     pbch(std::make_unique<pbch_group_params>()),
-    pucch(std::make_unique<pucch_params>()),
+    pucch(std::make_unique<pucch_params>(layout.max_cells, layout.pucch)),
     prach(std::make_unique<prach_params>()),
     csirs(std::make_unique<csirs_params>()),
     srs(std::make_unique<srs_params>()),
@@ -1938,6 +2234,40 @@ struct cell_group_command
         }
     }
 
+    /**
+     * @brief Inverse of @c create_if: removes @p ch from @c channels[] and @c channel_idx[].
+     *
+     * Later channels shift down one slot, so @c channels[] stays dense and in
+     * registration order, and @c channel_array_size drops by one. The channel's
+     * params are left untouched.
+     *
+     * @param[in] ch  Channel to remove.
+     * @return true when @p ch was registered and is now removed; false when it
+     *         was not registered or its index was out of range. Return value
+     *         must be checked.
+     */
+    [[nodiscard]] bool unregister_if(const channel_type ch) noexcept
+    {
+        if (ch >= channel_type::CHANNEL_MAX)
+        {
+            return false;
+        }
+        const uint32_t idx = channel_idx[ch];
+        if (idx == channel_type::NONE || idx >= channel_array_size)
+        {
+            return false;
+        }
+        for (uint32_t i = idx; i + 1u < channel_array_size; ++i)
+        {
+            channels[i] = channels[i + 1u];
+            channel_idx[channels[i]] = i;
+        }
+        channels[channel_array_size - 1u] = channel_type::NONE;
+        --channel_array_size;
+        channel_idx[ch] = channel_type::NONE;
+        return true;
+    }
+
     void reset() noexcept
     {
         channel_array_size = 0;
@@ -1994,6 +2324,11 @@ struct slot_command
     cell_group_command cell_groups;
     nanoseconds tick_original;
 
+    explicit slot_command(const slot_command_layout& layout)
+        : cells(layout.max_cells)          // slot_command sizes its own cells vector
+        , cell_groups(layout)
+    {}
+
     /// Reset all sub-commands and tick_original so this slot_command entry can be reused.
     ///
     /// Release fence: all reset writes above are ordered before any subsequent
@@ -2035,6 +2370,23 @@ struct ul_output_msg_buffer
                                                                            cell_ipc_msgs[0] mirrors ipc_msg/data_buf for cell 0;
                                                                            cell_ipc_msgs[1..num_cells-1] hold pre-allocated messages for other cells. */
     bool zero_copy{}; //!< True when L1 D2H wrote directly into the nvIPC data buffer(s)
+    std::array<int32_t, UL_MAX_CELLS_PER_SLOT> cell_index_list{}; /*!< Cell index of the messages of cell c, recorded
+                                                                    when they are allocated. A release uses it to pick
+                                                                    the nvIPC transport, so a buffer left over from an
+                                                                    earlier slot goes back to the transport it came
+                                                                    from even if the current slot has other cells. */
+    std::array<uint32_t, UL_MAX_CELLS_PER_SLOT> transport_generation{}; /*!< nvIPC reset generation of the transport of
+                                                                           cell c when its messages were allocated. After
+                                                                           an nvIPC reset the handles are stale: they are
+                                                                           dropped, not released or sent. */
+
+    // Per-cell CRC, UCI and RX_PE_NOISE_VARIANCE indication messages allocated in PUSCH setup, so
+    // the UL callback does not allocate them. A sender clears msg_buf when it takes one;
+    // release_ul_ind_msgs() returns the rest.
+    uint32_t num_ind_cells{}; //!< Number of cells with pre-allocated indication messages
+    std::array<nv_ipc_msg_t, UL_MAX_CELLS_PER_SLOT> crc_ipc_msgs{}; //!< Pre-allocated CRC.indication message of each cell position
+    std::array<nv_ipc_msg_t, UL_MAX_CELLS_PER_SLOT> uci_ipc_msgs{}; //!< Pre-allocated UCI.indication message of each cell position
+    std::array<nv_ipc_msg_t, UL_MAX_CELLS_PER_SLOT> pn_ipc_msgs{};  //!< Pre-allocated RX_PE_NOISE_VARIANCE.indication message of each cell position
 
     void reset()
     {
@@ -2047,6 +2399,12 @@ struct ul_output_msg_buffer
         num_cells   = 0;
         cell_ipc_msgs.fill({});
         zero_copy   = false;
+        cell_index_list.fill(0);
+        transport_generation.fill(0);
+        num_ind_cells = 0;
+        crc_ipc_msgs.fill({});
+        uci_ipc_msgs.fill({});
+        pn_ipc_msgs.fill({});
     }
 };
 
@@ -2099,7 +2457,7 @@ using ul_uci_early_callback = void (*)(void* context,
 using ul_srs_callback = void (*)(void* context,
                                  ul_output_msg_buffer&,
                                  const slot_indication&,
-                                 const srs_params&,
+                                 srs_params&, // Callback consumes the reserved SRS.IND descriptors.
                                  ::cuphySrsDataOut_t const*,
                                  ::cuphySrsStatPrms_t const*,
                                  const std::array<bool,UL_MAX_CELLS_PER_SLOT>&);
@@ -2165,8 +2523,6 @@ using dl_tx_error = void (*)(void* context,
 
 using l1_exit_error = std::function<void(uint16_t,uint16_t,std::array<uint32_t,DL_MAX_CELLS_PER_SLOT>&,uint8_t)>;
 
-using tx_data_release_callback = void(*)(void* context, uint16_t sfn, uint8_t slot);
-
 struct dl_slot_callbacks
 {
     dl_slot_callback callback_fn;
@@ -2180,8 +2536,6 @@ struct dl_slot_callbacks
     dl_tx_error dl_tx_error_fn;
     void* dl_tx_error_fn_context{};  //!< Context pointer for dl_tx_error_fn
     l1_exit_error l1_exit_error_fn;
-    tx_data_release_callback tx_data_release_fn{};
-    void* tx_data_release_fn_context{};  //!< Context pointer for tx_data_release_fn
 };
 
 struct callbacks {

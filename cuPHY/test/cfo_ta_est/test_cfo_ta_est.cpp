@@ -296,6 +296,90 @@ protected:
         cudaDeviceSynchronize();
     }
 
+    // Channel whose every H(t1)*conj(H(t0)) sample is 1+0j. The CFO phasor is then
+    // angle-only, so it stays correct even when padding threads count some samples
+    // twice. The correlation sum stored in tCfoPhaseRot must have magnitude
+    // nRxAnt * 12 * nPrb.
+    void ExpectCfoCorrelationMagnitude(uint8_t nRxAnt, uint8_t nLayers, uint16_t nPrb)
+    {
+        const uint16_t nUeGrps       = 1;
+        const uint8_t  dmrsAddlnPos  = 1;
+        const uint32_t nChest        = static_cast<uint32_t>(dmrsAddlnPos) + 1;
+        const uint32_t nFreq         = static_cast<uint32_t>(nPrb) * CUPHY_N_TONES_PER_PRB;
+        const uint32_t nMaxPrb       = nPrb;
+
+        SetupCfoTaEst(nUeGrps, nMaxPrb);
+        ConfigureUeGroup(0, 1, nLayers, nPrb, dmrsAddlnPos);
+        ConfigureBsAntennas(0, nRxAnt);
+        SetElementTypes(0, CUPHY_C_32F, CUPHY_C_32F);
+
+        constexpr uint8_t  DMRS_SYMBOL_0              = 2;
+        constexpr uint8_t  DMRS_SYMBOL_1              = 11;
+        constexpr uint32_t SUBCARRIER_SPACING_KHZ     = 30;
+        constexpr float    CFO_CORRELATION_TOLERANCE  = 1.0e-3f;
+
+        cuphyPuschRxUeGrpPrms_t& ueGrp = drvdUeGrpPrmsCpu[0];
+        ueGrp.enableCfoCorrection       = 1;
+        ueGrp.enableToEstimation        = 1;
+        ueGrp.enableWeightedAverageCfo  = 0;
+        ueGrp.dmrsMaxLen                = 1;
+        ueGrp.dmrsSymLoc[0]             = DMRS_SYMBOL_0;
+        ueGrp.dmrsSymLoc[1]             = DMRS_SYMBOL_1;
+        ueGrp.scsKHz                    = SUBCARRIER_SPACING_KHZ;
+        ueGrp.nUeLayers[0]              = nLayers;
+        ueGrp.ueIdxs[0]                 = 0;
+        for(uint8_t layer = 0; layer < nLayers; ++layer)
+        {
+            ueGrp.ueGrpLayerToUeIdx[layer] = 0;
+        }
+
+        cuphy::tensor_device tHEst(CUPHY_C_32F, nRxAnt, nLayers, static_cast<int>(nFreq), static_cast<int>(nChest), cuphy::tensor_flags::align_tight);
+        const std::vector<cuComplex> hHost(static_cast<size_t>(nRxAnt) * nLayers * nFreq * nChest, make_cuComplex(1.0f, 0.0f));
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(tHEst.addr(), hHost.data(), hHost.size() * sizeof(cuComplex), cudaMemcpyHostToDevice));
+
+        cuphy::tensor_device tCfoPhaseRot(CUPHY_C_32F, CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST, nLayers, nUeGrps, cuphy::tensor_flags::align_tight);
+        cuphy::tensor_device tTaPhaseRot(CUPHY_C_32F, nLayers, nUeGrps, cuphy::tensor_flags::align_tight);
+        cuphy::tensor_device tCfoEst(CUPHY_C_32F, MAX_ND_SUPPORTED, /*nUes=*/1, cuphy::tensor_flags::align_tight);
+        cuphy::tensor_device tTaEst(CUPHY_R_32F, /*nUes=*/1, cuphy::tensor_flags::align_tight);
+        cuphy::tensor_device tCfoHz(CUPHY_R_32F, /*nUes=*/1, cuphy::tensor_flags::align_tight);
+        cuphy::tensor_device tSync(CUPHY_R_32U, nUeGrps, cuphy::tensor_flags::align_tight);
+        ASSERT_EQ(cudaSuccess, cudaMemset(tCfoPhaseRot.addr(), 0, tCfoPhaseRot.desc().get_size_in_bytes()));
+        ASSERT_EQ(cudaSuccess, cudaMemset(tTaPhaseRot.addr(), 0, tTaPhaseRot.desc().get_size_in_bytes()));
+        ASSERT_EQ(cudaSuccess, cudaMemset(tSync.addr(), 0, tSync.desc().get_size_in_bytes()));
+
+        const auto bindTensor = [](cuphy::tensor_device& tensor, auto& info) {
+            cuphyTensorPrm_t prm{};
+            prm.desc  = tensor.desc().handle();
+            prm.pAddr = tensor.addr();
+            copyTensorPrm2Info(prm, info);
+        };
+        bindTensor(tHEst, ueGrp.tInfoHEst);
+        bindTensor(tCfoPhaseRot, ueGrp.tInfoCfoPhaseRot);
+        bindTensor(tTaPhaseRot, ueGrp.tInfoTaPhaseRot);
+        bindTensor(tCfoEst, ueGrp.tInfoCfoEst);
+        bindTensor(tTaEst, ueGrp.tInfoTaEst);
+        bindTensor(tCfoHz, ueGrp.tInfoCfoHz);
+        bindTensor(tSync, ueGrp.tInfoCfoTaEstInterCtaSyncCnt);
+
+        const cuphyStatus_t status = RunCfoTaEst(nUeGrps, nMaxPrb);
+        ASSERT_EQ(CUPHY_STATUS_SUCCESS, status);
+
+        const size_t nPhaseElem = tCfoPhaseRot.desc().get_size_in_bytes() / sizeof(cuComplex);
+        std::vector<cuComplex> phaseHost(nPhaseElem);
+        ASSERT_EQ(cudaSuccess, cudaMemcpy(phaseHost.data(), tCfoPhaseRot.addr(), phaseHost.size() * sizeof(cuComplex), cudaMemcpyDeviceToHost));
+
+        const float    expected    = static_cast<float>(nRxAnt) * static_cast<float>(CUPHY_N_TONES_PER_PRB) * static_cast<float>(nPrb);
+        const int32_t  layerStride = ueGrp.tInfoCfoPhaseRot.strides[1];
+        for(uint8_t layer = 0; layer < nLayers; ++layer)
+        {
+            const cuComplex accum = phaseHost[static_cast<size_t>(layerStride) * layer];
+            EXPECT_NEAR(accum.x, expected, CFO_CORRELATION_TOLERANCE);
+            EXPECT_NEAR(accum.y, 0.0f, CFO_CORRELATION_TOLERANCE);
+        }
+
+        FreeResources();
+    }
+
     // Test parameters and resources
     cudaStream_t cuStream;
     bool         enableCpuToGpuDescrAsyncCpy = false;
@@ -418,6 +502,27 @@ TEST_F(CfoTaEstTest, CfoTaEstLowMimoKernelComprehensiveTest)
     // 6. Testing with both CFO and TA estimation enabled
     // This covers the full execution path in the kernel
     TestConfiguration("Full CFO and TA estimation", 2, 4, 2, CUPHY_C_32F, CUPHY_C_32F, CUPHY_STATUS_SUCCESS);
+}
+
+// Counts each antenna/tone sample once. Fails when the last warp's padding threads
+// repeat samples (3-7 Rx). 1, 2, and 8 Rx have no padding and pass either way.
+TEST_F(CfoTaEstTest, CfoCorrelationMagnitudeCountsEachSampleOnce)
+{
+    for(uint8_t nRxAnt = 1; nRxAnt <= 8; ++nRxAnt)
+    {
+        SCOPED_TRACE("nRxAnt=" + std::to_string(nRxAnt) + " nPrb=8");
+        ExpectCfoCorrelationMagnitude(nRxAnt, /*nLayers=*/1, /*nPrb=*/8);
+    }
+
+    {
+        SCOPED_TRACE("partial final PRB block");
+        ExpectCfoCorrelationMagnitude(/*nRxAnt=*/4, /*nLayers=*/1, /*nPrb=*/3);
+    }
+
+    {
+        SCOPED_TRACE("two thread blocks");
+        ExpectCfoCorrelationMagnitude(/*nRxAnt=*/4, /*nLayers=*/1, /*nPrb=*/10);
+    }
 }
 
 // main()

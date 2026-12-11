@@ -73,6 +73,28 @@ cuphyStatus_t CUPHYWINAPI cuphyUpdatePdschDmrsParams(PdschDmrsParams * h_dmrs_pa
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
 
+    const auto* const cell_group = dyn_params->pCellGrpDynPrm;
+    if ((cell_group == nullptr) ||
+        (cell_group->nCells > PDSCH_MAX_CELLS_PER_CELL_GROUP) ||
+        (cell_group->nUes > PDSCH_MAX_UES_PER_CELL_GROUP) ||
+        (cell_group->nUeGrps > PDSCH_MAX_UE_GROUPS_PER_CELL_GROUP)) {
+        NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT,
+                   "cuphyUpdatePdschDmrsParams invalid cell-group limits: nCells={} (max {}), nUes={} (max {}), nUeGrps={} (max {})",
+                   cell_group == nullptr ? 0U : cell_group->nCells,
+                   PDSCH_MAX_CELLS_PER_CELL_GROUP,
+                   cell_group == nullptr ? 0U : cell_group->nUes,
+                   PDSCH_MAX_UES_PER_CELL_GROUP,
+                   cell_group == nullptr ? 0U : cell_group->nUeGrps,
+                   PDSCH_MAX_UE_GROUPS_PER_CELL_GROUP);
+        return CUPHY_STATUS_INVALID_ARGUMENT;
+    }
+
+    if ((cell_group->nUeGrps != 0U) && (cell_group->pUeGrpPrms == nullptr)) {
+        NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT,
+                   "cuphyUpdatePdschDmrsParams missing UE group array");
+        return CUPHY_STATUS_INVALID_ARGUMENT;
+    }
+
     if (pdsch_ue_group_params) {
         //Reset all skipped REs for all symbols to zero for all UE groups FIXME won't work now that this is moved to Run
         memset(pdsch_ue_group_params, 0, sizeof(PdschUeGrpParams) * dyn_params->pCellGrpDynPrm->nUeGrps);
@@ -101,8 +123,24 @@ cuphyStatus_t CUPHYWINAPI cuphyUpdatePdschDmrsParams(PdschDmrsParams * h_dmrs_pa
 #endif
 
     // The CSI-RS re-map, if CSI-RS parameters, are present, should only be updated once per UE-group, and not by each UE in that UE group separately.
-    for (int UE_group_idx = 0; UE_group_idx < dyn_params->pCellGrpDynPrm->nUeGrps; UE_group_idx++) {
+    for (uint16_t UE_group_idx = 0; UE_group_idx < dyn_params->pCellGrpDynPrm->nUeGrps; UE_group_idx++) {
         cuphyPdschUeGrpPrm_t* ue_group = &dyn_params->pCellGrpDynPrm->pUeGrpPrms[UE_group_idx];
+
+        if ((ue_group->nUes == 0U) || (ue_group->nUes > MAX_DL_LAYERS) ||
+            (ue_group->pUePrmIdxs == nullptr) || (cell_group->pCwPrms == nullptr)) {
+            NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT,
+                       "cuphyUpdatePdschDmrsParams invalid UE group {}: nUes={} (valid range 1-{})",
+                       UE_group_idx, ue_group->nUes, MAX_DL_LAYERS);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
+
+        const auto first_TB_id = ue_group->pUePrmIdxs[0];
+        if ((first_TB_id >= cell_group->nUes) || (first_TB_id >= cell_group->nCws)) {
+            NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT,
+                       "cuphyUpdatePdschDmrsParams UE group {} has invalid TB index {}",
+                       UE_group_idx, first_TB_id);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
 
         cuphyPdschCellDynPrm_t* cell   = ue_group->pCellPrm;
         uint16_t dyn_cell = cell->cellPrmDynIdx;
@@ -130,8 +168,6 @@ cuphyStatus_t CUPHYWINAPI cuphyUpdatePdschDmrsParams(PdschDmrsParams * h_dmrs_pa
         uint32_t current_symbol_offset = current_symbol_index * static_cell_params->nPrbDlBwp * CUPHY_N_TONES_PER_PRB + ue_group->startPrb * CUPHY_N_TONES_PER_PRB;
         int data_symbol = 0, dmrs_symbol = 0;
 
-        int first_TB_id = ue_group->pUePrmIdxs[0];
-
         // Set tb_idx field
         if (pdsch_ue_group_params) {
             pdsch_ue_group_params[UE_group_idx].tb_idx = first_TB_id;
@@ -158,8 +194,14 @@ cuphyStatus_t CUPHYWINAPI cuphyUpdatePdschDmrsParams(PdschDmrsParams * h_dmrs_pa
         }
 
 
-        for (int UE_idx = 0; UE_idx < ue_group->nUes; UE_idx++) {
-            int TB_id = ue_group->pUePrmIdxs[UE_idx];
+        for (uint16_t UE_idx = 0; UE_idx < ue_group->nUes; UE_idx++) {
+            const auto TB_id = ue_group->pUePrmIdxs[UE_idx];
+            if ((TB_id >= cell_group->nUes) || (TB_id >= cell_group->nCws)) {
+                NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT,
+                           "cuphyUpdatePdschDmrsParams UE group {} has invalid TB index {}",
+                           UE_group_idx, TB_id);
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
             h_dmrs_params[TB_id].ueGrp_idx = UE_group_idx;
             h_dmrs_params[TB_id].su_mimo = (ue_group->nUes == 1);
 

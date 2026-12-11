@@ -131,7 +131,7 @@ struct ULRXWorkerContext
     PeerHandles     peers;
     OrderEntity*    order_entities[kOrderEntityNum];
     GDR             exit_flag;
-    struct doca_rx_items d_rxq_info[fh_gen::kMaxCells];
+    doca_rx_items_t d_rxq_info[fh_gen::kMaxCells];
     uint16_t*       expected_rx_prbs_d;
     uint16_t        expected_rx_prbs_h[MAX_LAUNCH_PATTERN_SLOTS][fh_gen::kMaxCells];
     bool            has_expected_rx_prbs[MAX_LAUNCH_PATTERN_SLOTS];

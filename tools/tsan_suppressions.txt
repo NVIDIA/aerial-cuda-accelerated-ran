@@ -40,5 +40,8 @@ race:SeqLockedBuffer::read
 
 # fmtlog uses a lock-free SPSC queue between the caller thread and its bg_fmtlog collector.
 # The queue relies on atomic fences that TSAN cannot see without whole-library instrumentation.
+# Access stacks often show only fmt::detail::copy_str_* (fmtlog frames are inlined).
 race:fmtlogT
+race:fmtlogDetailT
 race:fmt::*::detail::buffer
+race:fmt::*::detail::copy_str

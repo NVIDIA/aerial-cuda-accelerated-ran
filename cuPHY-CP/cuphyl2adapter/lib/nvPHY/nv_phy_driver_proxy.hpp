@@ -21,8 +21,10 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <tl/expected.hpp>
 
 #include "slot_command/slot_command.hpp"
+#include "slot_command/pucch_capacity_config.hpp"
 #include "nv_phy_utils.hpp"
 #include "nvlog.hpp"
 
@@ -62,11 +64,16 @@ public:
     static void make(phydriver_handle phy_driver, mplane_config& conf);
     
     /**
-     * @brief Create and initialize the singleton for standalone testing
-     * @param cfg Thread configuration (optional)
-     * @param max_cell_num Maximum number of cells to support
+     * Create and initialize the singleton for standalone operation (no cuphydriver).
+     * @param[in] cfg              Thread configuration (optional).
+     * @param[in] max_cell_num     Maximum number of cells to support.
+     * @param[in] pdsch_tb_source  Cached @c PdschTbSource; default DriverH2D.
+     * @param[in] pucch_overrides  Optional aggregate totals; absent fields use processing-cell defaults.
      */
-    static void make(thread_config* cfg = nullptr, int max_cell_num = MAX_CELLS_PER_SLOT);
+    static void make(thread_config* cfg = nullptr,
+                     int max_cell_num = MAX_CELLS_PER_SLOT,
+                     PdschTbSource pdsch_tb_source = PdschTbSource::DriverH2D,
+                     slot_command_api::pucch_capacity_overrides pucch_overrides = {});
 
     /**
      * @brief Create a PHY cell with full configuration
@@ -112,15 +119,28 @@ public:
      * Pass EnqueueSkipMask::SKIP_DL_CPLANE when C-plane work has already been performed
      * by the store-and-replay path (task_dlc before EOM).
      *
-     * @param command   Slot command containing PHY work to process.
-     * @param skip_mask Categories to exclude; defaults to SKIP_NONE.
+     * @param[in] command   Slot command containing PHY work to process.
+     * @param[in] skip_mask Categories to exclude; defaults to SKIP_NONE.
      * @return 0 on success, non-zero on error.
+     * @thread_safety Safe after @c PHYDriverProxy::make().
      */
     [[nodiscard]] int l1_enqueue_phy_work(slot_command& command,
                                           EnqueueSkipMask skip_mask = EnqueueSkipMask::SKIP_NONE);
+
 #ifdef ENABLE_FAPI_STORE_REPLAY
     /**
-     * Enqueue PHY work using caller-bound early slot maps (direct C-plane path).
+     * Hand back the early DL/UL slot maps of a slot that enqueues no channel work.
+     *
+     * Thin proxy over ::l1_release_unused_early_slot_maps(). Used when publish skips
+     * l1_enqueue_phy_work() for a slot with no channel. A null driver (simulator) has no
+     * maps to release, so this does nothing.
+     *
+     * @param[in] slot_map_dl Early DL slot map of the slot; null if none.
+     * @param[in] slot_map_ul Early UL slot map of the slot; null if none.
+     */
+    void l1_release_unused_early_slot_maps(void* slot_map_dl, void* slot_map_ul);
+    /**
+     * @brief Enqueue PHY work using caller-bound early slot maps (direct C-plane path).
      *
      * Store-replay overload of l1_enqueue_phy_work(): forwards to ::l1_enqueue_phy_work() with
      * use_bound_early_maps set, so the driver uses the DL/UL early slot maps supplied here
@@ -135,6 +155,7 @@ public:
      * @param[in] bound_early_slot_map_ul Bound early UL slot map; null if not provided.
      *                                    Ownership is not transferred (non-owning pointer).
      * @return 0 on success, non-zero on error.
+     * @thread_safety Safe after @c PHYDriverProxy::make().
      */
     [[nodiscard]] int l1_enqueue_phy_work(slot_command& command,
                                           EnqueueSkipMask skip_mask,
@@ -148,15 +169,16 @@ public:
      * Wrapper over cuphydriver l1_push_new_dl_task(). The caller passes a work-function
      * pointer with task_work_function-compatible signature without including task.hpp.
      *
-     * @param ts_exec_ns  Execution timestamp in nanoseconds (from std::chrono::system_clock).
-     * @param name        Human-readable task name for diagnostics.
-     * @param fn          Work function — signature must match task_work_function.
-     * @param arg         Opaque arg passed through to the work function.
-     * @param first_cell  First-cell parameter forwarded to Task::init().
-     * @param num_cells   Num-cells parameter forwarded to Task::init().
-     * @param num_tasks   Num-tasks parameter forwarded to Task::init().
-     * @param desired_wid Worker affinity; use INVALID_WORKER_ID for any free DL worker.
+     * @param[in] ts_exec_ns  Execution timestamp in nanoseconds (from std::chrono::system_clock).
+     * @param[in] name        Human-readable task name for diagnostics.
+     * @param[in] fn          Work function — signature must match task_work_function.
+     * @param[in] arg         Opaque arg passed through to the work function.
+     * @param[in] first_cell  First-cell parameter forwarded to Task::init().
+     * @param[in] num_cells   Num-cells parameter forwarded to Task::init().
+     * @param[in] num_tasks   Num-tasks parameter forwarded to Task::init().
+     * @param[in] desired_wid Worker affinity; use INVALID_WORKER_ID for any free DL worker.
      * @return true on success; false if task allocation failed.
+     * @thread_safety Safe after @c PHYDriverProxy::make().
      */
     [[nodiscard]] bool l1_push_new_dl_task(uint64_t ts_exec_ns, const char* name,
                                            l1_task_work_fn_t fn, void* arg,
@@ -164,20 +186,23 @@ public:
                                            worker_id desired_wid);
 
     /**
-     * @brief Allocate a Task from the driver pool, initialise, and push onto the UL queue.
+     * @brief Allocate a Task from the driver pool, initialise, and push onto the UL TaskList.
      *
-     * Wrapper over cuphydriver l1_push_new_ul_task(). UL tasks are dispatched to UL
-     * workers, keeping them independent from the DL worker pool.
+     * Wrapper over cuphydriver l1_push_new_ul_task(). This entry point always
+     * targets UL workers. It does not describe all L2A UL work: on the
+     * STORE_REPLAY path, UL C-plane batches use this list, but UL channel-aggr
+     * (PUSCH/PUCCH/PRACH/SRS/UL_BFW) is pushed with @c l1_push_new_dl_tasks_bulk.
      *
-     * @param ts_exec_ns  Execution timestamp in nanoseconds (from std::chrono::system_clock).
-     * @param name        Human-readable task name for diagnostics.
-     * @param fn          Work function — signature must match task_work_function.
-     * @param arg         Opaque arg passed through to the work function.
-     * @param first_cell  First-cell parameter forwarded to Task::init().
-     * @param num_cells   Num-cells parameter forwarded to Task::init().
-     * @param num_tasks   Num-tasks parameter forwarded to Task::init().
-     * @param desired_wid Worker affinity; use INVALID_WORKER_ID for any free UL worker.
-     * @return true on success; false if task allocation failed.
+     * @param[in] ts_exec_ns  Execution timestamp in nanoseconds (from std::chrono::system_clock).
+     * @param[in] name        Human-readable task name for diagnostics.
+     * @param[in] fn          Work function — signature must match task_work_function.
+     * @param[in] arg         Opaque arg passed through to the work function.
+     * @param[in] first_cell  First-cell parameter forwarded to Task::init().
+     * @param[in] num_cells   Num-cells parameter forwarded to Task::init().
+     * @param[in] num_tasks   Num-tasks parameter forwarded to Task::init().
+     * @param[in] desired_wid Worker affinity; use INVALID_WORKER_ID for any free UL worker.
+     * @return @c true on success; @c false if task allocation failed.
+     * @thread_safety Safe after @c PHYDriverProxy::make().
      */
     [[nodiscard]] bool l1_push_new_ul_task(uint64_t ts_exec_ns, const char* name,
                                            l1_task_work_fn_t fn, void* arg,
@@ -185,26 +210,34 @@ public:
                                            worker_id desired_wid);
 
     /**
-     * @brief Allocate, initialise, and push a batch of DL tasks under a single lock.
+     * @brief Allocate, initialise, and push a batch of tasks onto the DL TaskList under a single lock.
      *
      * Wrapper over cuphydriver l1_push_new_dl_tasks_bulk(). Captures a single
      * timestamp before the call; all tasks in the batch share @p ts_exec_ns.
+     * On the STORE_REPLAY path L2A also pushes UL channel-aggr TaskSpecs
+     * here (PUSCH/PUCCH/PRACH/SRS/UL_BFW). UL C-plane batches stay on the
+     * UL TaskList.
      *
-     * @param ts_exec_ns  Shared execution timestamp in nanoseconds.
-     * @param specs       Non-owning view of TaskSpec descriptors; specs.size()
-     *                    must be <= TaskSpec::BULK_MAX.
+     * @param[in] ts_exec_ns  Shared execution timestamp in nanoseconds.
+     * @param[in] specs       Non-owning view of TaskSpec descriptors; specs.size()
+     *                        must be <= TaskSpec::BULK_MAX.
      * @return Number of tasks successfully pushed.
+     * @thread_safety Safe after @c PHYDriverProxy::make().
      */
     [[nodiscard]] int l1_push_new_dl_tasks_bulk(uint64_t ts_exec_ns,
                                                 std::span<const TaskSpec> specs);
 
     /**
-     * @brief Mirrors l1_push_new_dl_tasks_bulk() for the UL worker pool.
+     * @brief Allocate, initialise, and push a batch of tasks onto the UL TaskList under a single lock.
      *
-     * @param ts_exec_ns  Shared execution timestamp in nanoseconds.
-     * @param specs       Non-owning view of TaskSpec descriptors; specs.size()
-     *                    must be <= TaskSpec::BULK_MAX.
+     * STORE_REPLAY UL C-plane uses per-task @c l1_push_new_ul_task, not this
+     * bulk helper. UL channel-aggr is pushed with @c l1_push_new_dl_tasks_bulk.
+     *
+     * @param[in] ts_exec_ns  Shared execution timestamp in nanoseconds.
+     * @param[in] specs       Non-owning view of TaskSpec descriptors; specs.size()
+     *                        must be <= TaskSpec::BULK_MAX.
      * @return Number of tasks successfully pushed.
+     * @thread_safety Safe after @c PHYDriverProxy::make().
      */
     [[nodiscard]] int l1_push_new_ul_tasks_bulk(uint64_t ts_exec_ns,
                                                 std::span<const TaskSpec> specs);
@@ -351,43 +384,59 @@ public:
     void  l1_copy_TB_to_gpu_buf(uint16_t cell_id, uint8_t * tb_buff, uint8_t ** gpu_buff_ref, uint32_t tb_len, uint8_t slot_index, uint16_t sfn = 0);
 
     /**
-     * @brief Phase 1 TB H2D staging — see @c l1_stage_tb_h2d in cuphydriver.
+     * Resolve the PDSCH TB GPU pointer — see @c l1_stage_tb_h2d in cuphydriver.
      *
-     * Stages one cell's TB data for a subsequent batched H2D copy.  Must be
-     * called once per cell that has TX_DATA before @c l1_launch_tb_h2d is
-     * called for the same ring slot.
+     * Does not fill the driver memcpy helper. Must be called once per cell
+     * that has TX_DATA before the L2A PDSCH aggr worker submits
+     * @c l1_submit_tb_h2d.
      *
+     * @param[in]  phy_cell_id  Physical cell id.
+     * @param[in]  shm_src      TB source bytes in shared memory; must remain valid for the call.
+     * @param[in]  slot_index   Ring slot index for buffer management.
+     * @param[out] gpu_buf_out  Receives the staged GPU buffer pointer on success.
+     * @return CUPHY_STATUS_SUCCESS on success; CUPHY_STATUS_INVALID_ARGUMENT if
+     *         the driver is not initialised, @p shm_src's size would narrow past
+     *         @c uint32_t, the cell is not found, or the GPU buffer is unavailable.
+     *         Marked [[nodiscard]] — the caller must check this return value.
      * @pre  Called on the **message thread** only; not thread-safe.
-     * @pre  The ring slot identified by @p slot_index must not have a Phase 2
-     *       launch in progress.
-     *
-     * @return CUPHY_STATUS_* encoded as @c int.
      */
-    [[nodiscard]] int l1_stage_tb_h2d(uint16_t phy_cell_id,
-                                     const uint8_t* shm_src,
-                                     uint32_t       len,
-                                     uint8_t        slot_index,
-                                     uint8_t**      gpu_buf_out);
+    [[nodiscard]] int l1_stage_tb_h2d(uint16_t                 phy_cell_id,
+                                     std::span<const uint8_t> shm_src,
+                                     uint8_t                  slot_index,
+                                     uint8_t**                gpu_buf_out);
 
     /**
-     * @brief Phase 2 batched TB H2D launch — see @c l1_launch_tb_h2d in cuphydriver.
+     * Submit packed TB H2D copies — see @c l1_submit_tb_h2d in cuphydriver.
      *
-     * Kicks off the batched async memcpy for all cells staged via
-     * @c l1_stage_tb_h2d in the current ring slot.  Must be called exactly
-     * once per slot, after all Phase 1 calls for that slot have completed.
+     * Called from the L2A PDSCH aggr worker. Does not wait. The slot-keyed
+     * COMPLETE event is recorded even when the batched memcpy fails.
      *
-     * @pre  Called on the **message thread** only; not thread-safe.
-     * @pre  All Phase 1 (@c l1_stage_tb_h2d) calls for this slot must have
-     *       returned successfully before this call.
-     *
+     * @param[in] sfn     Slot SFN (logging).
+     * @param[in] slot    Slot index within the radio frame (event index).
+     * @param[in] copies  Dense copy list packed from the TX_DATA ring.
      * @return CUPHY_STATUS_* encoded as @c int.
+     * @pre Called from an L2A PDSCH aggr worker that is already a CUDA client
+     *      of the copy-manager context.
      */
-    [[nodiscard]] int l1_launch_tb_h2d(uint16_t slot_in_frame);
+    [[nodiscard]] int l1_submit_tb_h2d(uint16_t                        sfn,
+                                       uint8_t                         slot,
+                                       std::span<const l1_tb_h2d_copy> copies);
 
     /**
      * @brief True if the dedicated H2D copy thread is enabled (YAML @c enable_h2d_copy_thread).
      */
     [[nodiscard]] bool l1_get_h2d_copy_thread_enable() const noexcept;
+    /**
+     * Cached @c PdschTbSource from construction (driver YAML or standalone @c make).
+     * Immutable for the process.
+     * @return @c PdschTbSource::DriverH2D (CPU_DATA + H2D into @c pdsch_tb_buffer) or
+     *         @c PdschTbSource::L2StagedGpuData (NVIPC GPU_DATA already on device; skip alloc/H2D).
+     *         Callers must check the result ([[nodiscard]]).
+     */
+    [[nodiscard]] PdschTbSource l1_pdsch_tb_source() const noexcept
+    {
+        return pdsch_tb_source_;
+    }
     int l1_cv_mem_bank_update(uint32_t cell_id,uint16_t rnti, uint16_t buffer_idx, uint16_t reportType, uint16_t startPrbGrp,uint32_t srsPrbGrpSize,uint16_t numPrgs,
         uint8_t nGnbAnt,uint8_t nUeAnt,uint32_t offset, uint8_t* srsChEsts, uint16_t startValidPrg, uint16_t nValidPrg);
     int l1_cv_mem_bank_retrieve_buffer(uint32_t cell_id,uint16_t rnti, uint16_t buffer_idx, uint16_t reportType, uint8_t *pSrsPrgSize, uint16_t* pSrsStartPrg, uint16_t* pSrsStartValidPrg, uint16_t* pSrsNValidPrg, cuphyTensorDescriptor_t* descr, uint8_t** ptr);
@@ -397,13 +446,47 @@ public:
     int l1_mMIMO_enable_info(uint8_t *pMuMIMO_enable);
     int l1_enable_srs_info(uint8_t *pEnable_srs);
     uint32_t l1_get_cell_group_num();
+
+    /**
+     * Get the number of cell instances provisioned for standalone mode.
+     *
+     * This is the capacity supplied to the L2 adapter standalone constructor,
+     * typically from the number of entries in the YAML @c instances list. It
+     * is not the number of cells that the current build can safely process.
+     *
+     * @return Standalone cell capacity, or zero when backed by a real driver.
+     * The caller must check the returned value because this method is @c [[nodiscard]].
+     */
+    [[nodiscard]] uint32_t get_standalone_cell_capacity() const noexcept;
+
+    /**
+     * Get the number of cells the L2 adapter may process.
+     *
+     * A real driver supplies its configured cell-group count. In standalone
+     * mode, the provisioned capacity is limited by @c MAX_CELLS_PER_SLOT so
+     * per-cell storage and slot-processing loops remain in bounds.
+     *
+     * @return Configured processing cell count for the current proxy mode. The
+     * caller must check the returned value because this method is @c [[nodiscard]].
+     */
+    [[nodiscard]] uint32_t get_processing_cell_count();
+
+    [[nodiscard]] tl::expected<slot_command_api::pucch_capacity, int> l1_get_pucch_capacity();
     int l1_get_ch_segment_proc_enable_info(uint8_t* ch_seg_proc_enable);
     bool l1_incr_recovery_slots();
     bool l1_incr_all_obj_free_slots();
     void l1_reset_all_obj_free_slots();
     void l1_reset_recovery_slots();
     bool l1_get_aggr_obj_free_status();
-    int l1_storeDBTPdu(uint16_t cell_id, void*   data_buf);
+    /**
+     * Validate and store a static-beamforming DBT PDU in the fronthaul of @p cell_id.
+     *
+     * @param[in] cell_id Carrier index of the cell
+     * @param[in] dbt_pdu DBT PDU bytes, exactly as long as the buffer L2 sent
+     * @return void when stored, or when no PHY driver is attached (standalone mode); otherwise
+     *         why the PDU was not stored. Nothing is stored on failure.
+     */
+    [[nodiscard]] tl::expected<void, nv::DbtPduFault> l1_storeDBTPdu(uint16_t cell_id, std::span<const uint8_t> dbt_pdu);
     [[nodiscard]] int l1_resetDBTStorage(uint16_t cell_id);
     int l1_getBeamWeightsSentFlag(uint16_t cell_id, uint16_t beamIdx);
     int l1_setBeamWeightsSentFlag(uint16_t cell_id, uint16_t beamIdx);
@@ -426,13 +509,79 @@ public:
     int l1_get_send_static_bfw_wt_all_cplane();
     void l1_resetBatchedMemcpyBatches();
     uint8_t l1_get_enable_weighted_average_cfo();
-    [[nodiscard]] uint8_t l1_get_cplane_processing_dl_batch_size();
-    [[nodiscard]] uint8_t l1_get_cplane_processing_ul_batch_size();
-
     [[nodiscard]] bool l1_get_split_ul_cuda_streams();
 
+    /**
+     * @brief Return the worker_id for the DL worker at the given index.
+     *
+     * Mirrors @c ::l1_get_dl_worker_id. Does not consult
+     * @c enable_dl_core_affinity. For STORE_REPLAY C-plane pins use
+     * @c l1_get_dl_cplane_worker_id.
+     *
+     * @param[in] worker_index Zero-based DL worker index.
+     * @return Indexed DL @c worker_id, or @c INVALID_WORKER_ID if the driver
+     *         handle is null or @p worker_index is out of range.
+     * @thread_safety Safe after @c PHYDriverProxy::make().
+     */
     [[nodiscard]] worker_id l1_get_dl_worker_id(int worker_index);
+
+    /**
+     * @brief Return the worker_id for the UL worker at the given index.
+     *
+     * Mirrors @c ::l1_get_ul_worker_id. Does not apply a C-plane affinity gate.
+     *
+     * @param[in] worker_index Zero-based UL worker index.
+     * @return Indexed UL @c worker_id, or @c INVALID_WORKER_ID if the driver
+     *         handle is null or @p worker_index is out of range.
+     * @thread_safety Safe after @c PHYDriverProxy::make().
+     */
     [[nodiscard]] worker_id l1_get_ul_worker_id(int worker_index);
+
+    /**
+     * @brief Number of DL cores available for C-plane affinity.
+     *
+     * Mirrors @c ::l1_get_dl_cplane_worker_count. Stable after driver
+     * construction; callers may cache it.
+     *
+     * @return Pool size, or 0 if the driver handle is null.
+     * @thread_safety Safe after @c PHYDriverProxy::make().
+     */
+    [[nodiscard]] int l1_get_dl_cplane_worker_count() noexcept;
+
+    /**
+     * @brief worker_id for DL C-plane pool index @p worker_index.
+     *
+     * Mirrors @c ::l1_get_dl_cplane_worker_id (affinity + range gated).
+     *
+     * @param[in] worker_index Zero-based index in the DL C-plane pool.
+     * @return Pinned DL @c worker_id on success; @c INVALID_WORKER_ID if the
+     *         driver handle is null, affinity is off, or @p worker_index is
+     *         out of range.
+     * @thread_safety Safe after @c PHYDriverProxy::make().
+     */
+    [[nodiscard]] worker_id l1_get_dl_cplane_worker_id(int worker_index);
+
+    /**
+     * @brief Whether YAML @c enable_dl_core_affinity is set.
+     *
+     * Mirrors @c ::l1_dl_core_affinity_enabled. Init-time logging; pin
+     * decisions use @c l1_get_dl_cplane_worker_id.
+     *
+     * @return @c true if affinity is enabled; @c false if the driver handle
+     *         is null or the YAML flag is 0.
+     * @thread_safety Safe after @c PHYDriverProxy::make().
+     */
+    [[nodiscard]] bool l1_dl_core_affinity_enabled();
+
+    /**
+     * @brief Number of UL cores C-plane batches may land on.
+     *
+     * Mirrors @c ::l1_get_ul_cplane_worker_count. UL C-plane is never pinned.
+     *
+     * @return UL worker count, or 0 if the driver handle is null.
+     * @thread_safety Safe after @c PHYDriverProxy::make().
+     */
+    [[nodiscard]] int l1_get_ul_cplane_worker_count();
 
     /**
      * @brief Get the current state of DL TX notification
@@ -445,13 +594,25 @@ public:
 private:
     PHYDriverProxy(phydriver_handle driver, mplane_config const& config) :
         driver_(driver),
-        config_(config) {}
-
-    // Constructor for L2adapter_standalone test
-    PHYDriverProxy(int max_cell_num)
+        config_(config),
+        // Immutable after PhyDriverCtx construction — cache once.
+        pdsch_tb_source_(driver != nullptr
+                                     ? ::l1_pdsch_tb_source(driver)
+                                     : PdschTbSource::DriverH2D)
     {
-        driver_ = nullptr;
-        config_.resize(max_cell_num);
+    }
+
+    // Constructor for L2adapter standalone (no cuphydriver)
+    explicit PHYDriverProxy(int max_cell_num, PdschTbSource pdsch_tb_source,
+                            const slot_command_api::pucch_capacity_overrides& pucch_overrides)
+        : config_(max_cell_num)
+        , pdsch_tb_source_(pdsch_tb_source)
+        , standalone_pucch_capacity_(pucch_overrides.resolve(get_processing_cell_count()))
+    {
+        if (!slot_command_api::is_valid_pucch_capacity(standalone_pucch_capacity_))
+        {
+            throw std::invalid_argument("Invalid standalone PUCCH capacity");
+        }
         for (int i = 0; i < max_cell_num; i++)
         {
             // Set all default values to 0
@@ -486,8 +647,10 @@ public:
     }
 
 private:
-    phydriver_handle driver_;
-    mplane_config    config_;
+    phydriver_handle       driver_{nullptr};
+    mplane_config          config_;
+    const PdschTbSource    pdsch_tb_source_{PdschTbSource::DriverH2D};
+    const slot_command_api::pucch_capacity standalone_pucch_capacity_{};
 };
 } // namespace nv
 #endif // NV_PHY_DRIVER_PROXY_HPP_INCLUDED_

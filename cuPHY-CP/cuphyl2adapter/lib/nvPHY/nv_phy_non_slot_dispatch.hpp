@@ -45,19 +45,17 @@ namespace nv
 class PHY_module;
 
 /**
- * @brief Thread placement and priority settings for the low-priority worker itself.
+ * @brief Thread placement for the low-priority worker itself. It always runs SCHED_OTHER.
  */
 struct NonSlotLpWorkerConfig final {
     /// Effective worker thread configuration. Name is forced to "nonslot_lp".
     std::string name{"nonslot_lp"};
     /// CPU core to bind the worker to, or -1 when no affinity is configured.
     int cpu_affinity{-1};
-    /// Worker scheduling priority, or 0 when default scheduling is used.
-    int sched_priority{0};
 };
 
 /**
- * @brief Thread placement and priority settings for the low-priority non-slot worker.
+ * @brief Thread placement settings for the low-priority non-slot worker.
  */
 struct NonSlotLpThreadConfig final {
     /// Effective worker thread configuration.
@@ -80,17 +78,19 @@ struct NonSlotLpRuntime final {
     void (*process_item)(void* context, std::uint16_t cell_id, phy_mac_msg_desc& msg){nullptr};
     /// Release one RX descriptor owned by the executor.
     void (*rx_release)(void* context, phy_mac_msg_desc& msg) noexcept{nullptr};
+    /// Publish pending C-plane cell replaces. Called for publish-only work items.
+    void (*publish_cplane)(void* context){nullptr};
 };
 
 /**
  * Single source of truth for which non-slot FAPI messages the nonslot_lp worker owns.
  *
- * Returns true for exactly CONFIG/START/STOP. The dispatch gate in nv_phy_slot_dispatch.cpp
+ * Returns true for exactly CONFIG/START/STOP/CV_MEM_BANK_CONFIG. The dispatch gate in nv_phy_slot_dispatch.cpp
  * (is_parallel_nonslot_msg) delegates here, so the routing gate and the executor's ownership
  * filter cannot diverge. Declared here so the routing set is unit-testable.
  *
  * @param[in] msg_id SCF FAPI message type id to classify.
- * @return true if the message is owned by the nonslot_lp worker (CONFIG/START/STOP), false
+ * @return true if the message is owned by the nonslot_lp worker (CONFIG/START/STOP/CV_MEM_BANK_CONFIG), false
  *         otherwise. Return value must be checked.
  */
 [[nodiscard]] bool is_nonslot_lp_message(int32_t msg_id) noexcept;
@@ -98,7 +98,7 @@ struct NonSlotLpRuntime final {
 /**
  * @brief Low-priority executor for CONFIG/START/STOP non-slot FAPI work.
  *
- * Provides the execution substrate: a 64-entry bounded SPSC queue, ownership-transfer
+ * Provides the execution substrate: a 256-entry bounded SPSC queue, ownership-transfer
  * helper, worker lifecycle, wakeup, and shutdown drain logic. CONFIG/START/STOP
  * messages are routed here, off the message-processing thread, in the store-first path.
  *
@@ -107,8 +107,11 @@ struct NonSlotLpRuntime final {
  */
 class NonSlotLpExecutor final {
 public:
-    /// Maximum number of queued non-slot descriptors accepted by the executor.
-    static constexpr std::size_t kQueueCapacity = 64;
+    /// Maximum number of queued non-slot descriptors accepted by the executor. Sized above the
+    /// default nvIPC cpu_msg pool (200 buffers), which bounds the messages the MAC can have in
+    /// flight: testMAC sends ~23 CV_MEM_BANK_CONFIG.req per cell back to back, so a burst from
+    /// several cells configured at once must fit without being rejected.
+    static constexpr std::size_t kQueueCapacity = 256;
     /// Ring storage slots. One extra slot distinguishes full from empty.
     static constexpr std::size_t kQueueStorageSlots = kQueueCapacity + 1;
     /// Maximum cell ids tracked for duplicate CONFIG suppression.
@@ -164,6 +167,12 @@ public:
      */
     [[nodiscard]] bool enqueue(phy_mac_msg_desc& smsg);
     /**
+     * @brief Queue one publish-only work item for pending C-plane cell replaces.
+     * @return true when an item was pushed; false when one is already queued or the ring is full.
+     * @note Coalesced: at most one publish item is queued at a time. Takes no FAPI descriptor.
+     */
+    [[nodiscard]] bool enqueue_cplane_publish();
+    /**
      * @brief Current queued descriptor count.
      * @return Approximate SPSC queue depth observed through atomic head/tail indexes.
      */
@@ -192,6 +201,8 @@ private:
         uint16_t cell_id{0};
         /// RX descriptor whose buffers are released by the worker or shutdown drain.
         phy_mac_msg_desc msg{};
+        /// True for a publish-only item: no FAPI descriptor, only a C-plane publish.
+        bool publish_only{false};
     };
 
     /**
@@ -300,6 +311,8 @@ private:
     std::atomic<bool> first_overflow_logged_{false};
     /// One-shot saturation log guard, reset after the queue drains below threshold.
     std::atomic<bool> saturation_logged_{false};
+    /// Coalesces publish-only items: true while one is queued and not yet started.
+    std::atomic<bool> cplane_publish_queued_{false};
     /// Per-cell CONFIG queued/executing marks used to suppress testmac retries.
     std::array<std::atomic<bool>, kMaxTrackedConfigCells> config_inflight_{};
 };

@@ -1,0 +1,20 @@
+{
+  "d_max": 4,
+  "d_ue": 32,
+  "n_heads": 4,
+  "n_tx_layers": 1,
+  "d_ffn": 32,
+  "mu_mode": "sigmoid",
+  "mu_min": 0.01,
+  "mu_max": 1.0,
+  "input_mode": "conv_h",
+  "n_kv_heads": 1,
+  "t_per_ue": 2,
+  "local_hidden": 32,
+  "output_hidden": 64,
+  "local_depth": 2,
+  "output_depth": 2,
+  "h_conv_channels": 8,
+  "h_pool": "mean",
+  "rzf_lambda_c": 0.3
+}

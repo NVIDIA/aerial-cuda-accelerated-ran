@@ -22,6 +22,11 @@
 #include "cell.hpp"
 #include "data_lake.hpp"
 #include <optional>
+#include <span>
+#include "pusch_ulpi_split.hpp"
+#include "ulpia_st9_rx.hpp"
+
+struct ulpia_st10_ue_meas;  // ulpia_st10_rx.hpp
 
 /**
  * @class PhyPuschAggr
@@ -65,20 +70,22 @@ public:
     /// Module generic
     ////////////////////////////////////////////////////////////
     /**
-     * @brief Configures the PUSCH reception for the current slot (two-phase setup).
+     * Configures the PUSCH reception for the current slot (two-phase setup).
      *
      * Phase 1: Sets up UE parameters and queries HARQ buffer sizes from cuPHY.
      * Phase 2: Allocates and configures HARQ buffers after sizes are known.
      * Sets up input buffer pointers from UL order kernel (st1 buffers) and output buffer configuration.
      * Calls cuphySetupPuschRx() for both phases.
      *
-     * @param aggr_cell_list List of Cell objects being processed in this slot
-     * @param aggr_ulbuf_st1 List of UL input buffers (st1/o1) containing ordered PUSCH samples
-     * @param phase1_stream CUDA stream for phase 1 setup operations
-     * @param phase2_stream CUDA stream for phase 2 setup operations
+     * @param[in] aggr_cell_list List of Cell objects being processed in this slot
+     * @param[in] aggr_ulbuf_st1 List of UL input buffers (st1/o1) containing ordered PUSCH samples
+     * @param[in] aggr_ulbuf_tx_ulpia List of ULPI-A equalized IQ buffers (nullptr entries for legacy 7.2a cells)
+     * @param[in] aggr_ulbuf_reeinv List of ULPI-A ReeInv buffers (nullptr entries for legacy 7.2a cells)
+     * @param[in] phase1_stream CUDA stream for phase 1 setup operations
+     * @param[in] phase2_stream CUDA stream for phase 2 setup operations
      * @return 0 on success, -1 on failure (setup error)
      */
-    int setup(const std::vector<Cell *>& aggr_cell_list, const std::vector<ULInputBuffer *>& aggr_ulbuf_st1, cudaStream_t phase1_stream, cudaStream_t phase2_stream);
+    [[nodiscard]] int setup(const std::vector<Cell *>& aggr_cell_list, const std::vector<ULInputBuffer *>& aggr_ulbuf_st1, const std::vector<ULInputBuffer *>& aggr_ulbuf_tx_ulpia, const std::vector<ULInputBuffer *>& aggr_ulbuf_reeinv, cudaStream_t phase1_stream, cudaStream_t phase2_stream);
     
     /**
      * @brief Executes the PUSCH decoding processing on GPU (phase-based).
@@ -142,6 +149,16 @@ public:
      * @return true if early HARQ is present, false otherwise
      */
     bool isEarlyHarqPresent() {return getPuschDynParams()->pDataOut->isEarlyHarqPresent == 1;};
+
+    /**
+     * Reports if the current aggregate uses the ULPI-A functional split.
+     *
+     * @return true when `static_params.openRanFunctionalSplitOption` is `PUSCH_ULPIA`; otherwise false
+     */
+    [[nodiscard]] bool isUlpiaSplit() const noexcept
+    {
+        return static_params.openRanFunctionalSplitOption == PUSCH_ULPIA;
+    }
     
     /**
      * @brief Checks if front-loaded DMRS is present in the current slot.
@@ -169,11 +186,15 @@ public:
      *
      * @param cell_timeout_list Array indicating which cells timed out (1=timeout, 0=ok)
      * @param gpu_early_harq_timeout true if GPU early HARQ wait kernel timed out
+     * @param[in] aggr_cell_list Slot-map cells corresponding to the PCAP buffer vectors
      * @param aggr_ulbuf_pcap_capture List of buffers for PCAP capture of received data
      * @param aggr_ulbuf_pcap_capture_ts List of buffers for PCAP capture with timestamps
      * @return 0 on success, error code otherwise
      */
-    int validate(std::array<uint8_t,UL_MAX_CELLS_PER_SLOT>& cell_timeout_list,bool gpu_early_harq_timeout, const std::vector<ULInputBuffer *>& aggr_ulbuf_pcap_capture,  const std::vector<ULInputBuffer *>& aggr_ulbuf_pcap_capture_ts);
+    [[nodiscard]] int validate(std::array<uint8_t,UL_MAX_CELLS_PER_SLOT>& cell_timeout_list, bool gpu_early_harq_timeout,
+                 const std::vector<Cell *>& aggr_cell_list,
+                 const std::vector<ULInputBuffer *>& aggr_ulbuf_pcap_capture,
+                 const std::vector<ULInputBuffer *>& aggr_ulbuf_pcap_capture_ts);
     
     /**
      * @brief Post-processing callback after PUSCH decoding completes.
@@ -285,6 +306,70 @@ public:
      * @return Pointer to the PUSCH parameters for the current slot
      */
     slot_command_api::pusch_params* getDynParams();
+
+    /**
+     * @brief A cell's ULPI-A tensor extents and ST9 coverage this slot, from the slot command.
+     *
+     * Valid before setup(): the ULPI-A order task uses it to write 1/Ree with the strides that
+     * setup() gives cuPHY.
+     *
+     * @param[in] phyCellId Physical cell ID.
+     * @return Must be checked. The maxima and no ST9 coverage when the slot has no PUSCH for the cell.
+     */
+    [[nodiscard]] nv::PuschUlpiaSlotLayout getPuschUlpiaSlotLayout(uint16_t phyCellId);
+
+    /**
+     * @brief The UE groups of a ULPI-A cell this slot as ST9 ranges: PRBs, layers and UE group index.
+     *
+     * Valid before setup(), like getPuschUlpiaSlotLayout(): the ULPI-A order task passes them to the
+     * order kernel, which sums the ST9 values of each UE group into its post-EQ noise.
+     *
+     * @param[in]  phyCellId Physical cell ID.
+     * @param[out] ranges    Receives the cell's UE groups; groups past its size are left out.
+     * @return Must be checked. Ranges written; 0 when the slot has no PUSCH for the cell.
+     */
+    [[nodiscard]] uint32_t getPuschUlpiaSt9Ranges(uint16_t phyCellId, std::span<ulpia_st9_range> ranges);
+
+    /**
+     * @brief U-plane PRBs that the O-RU sends for a ULPI-A cell this slot: the completion target
+     * of the ULPI-A order kernel.
+     *
+     * Valid before setup(), like getPuschUlpiaSlotLayout(). Sums each UE group's PRBs x symbols x
+     * layers, with the group's layers the sum of its UEs' layers (see pusch_ulpia_expected_uplane_prbs()).
+     *
+     * @param[in] phyCellId Physical cell ID.
+     * @return Must be checked. 0 when the slot has no PUSCH for the cell.
+     */
+    [[nodiscard]] uint32_t getPuschUlpiaExpectedUplanePrbs(uint16_t phyCellId);
+
+    /**
+     * @brief Gives the next setup() the UCI DTX noise of a ULPI-A slot: one value per UE group, in
+     *        device memory, from the ULPI-A order kernel.
+     *
+     * setup() passes it to cuPHY once and then clears it, so a slot that does not set it gets cuPHY's
+     * own value.
+     *
+     * @param[in] noise_var_grp_d Device array indexed by UE group, or nullptr.
+     */
+    void setUlpiaNoiseVarGrp(float* noise_var_grp_d) noexcept { ulpia_noise_var_grp_d = noise_var_grp_d; }
+
+    /**
+     * @brief Writes a ULPI-A cell's PUSCH measurements (TA, CFO, RSRP, RSSI) from its ST10 records.
+     *
+     * On a ULPI-A cell cuPHY does not produce them (ulpia_meas_conv.hpp). Call after the cell's ULPI-A
+     * order kernel completes and before callback(): the L2 adapter reads them there.
+     *
+     * It also writes each UE's post-EQ noise from the ST9 noise of its UE group: cuPHY does not compute
+     * it on ULPI-A either.
+     *
+     * @param[in] cell          The ULPI-A cell.
+     * @param[in] records       The cell's ST10 records, or nullptr when the kernel did not run for the
+     *                          cell: every UE of the cell then gets the defaults. Not read when the
+     *                          cell has ST10 off: TA, CFO, RSRP and RSSI are then left as they are.
+     * @param[in] noise_var_grp The slot's post-EQ noise per UE group (host view), or nullptr when the
+     *                          kernel did not run: the UEs then get the default noise.
+     */
+    void fillUlpiaMeasurements(const Cell& cell, const ulpia_st10_ue_meas* records, const float* noise_var_grp);
     
     /**
      * @brief Retrieves the cuPHY PUSCH dynamic parameters structure.
@@ -391,8 +476,49 @@ public:
 #endif
 
 protected:
+    /**
+     * @brief The ULPI-A layout of the cell with cuPHY dynamic-parameter index @p cell_dyn_idx; see
+     *        getPuschUlpiaSlotLayout().
+     *
+     * @param[in] cell_dyn_idx cuPHY dynamic-parameter index of the cell.
+     * @return Must be checked. The maxima and no ST9 coverage when the slot has no PUSCH for the cell.
+     */
+    [[nodiscard]] nv::PuschUlpiaSlotLayout puschUlpiaSlotLayoutForDynIdx(uint16_t cell_dyn_idx);
+
+    /**
+     * @brief The cuPHY dynamic-parameter index of the cell this slot, from the slot command.
+     *
+     * Valid before setup().
+     *
+     * @param[in] phyCellId Physical cell ID.
+     * @return Must be checked. Nothing when the slot has no PUSCH for the cell.
+     */
+    [[nodiscard]] std::optional<uint16_t> puschUlpiaCellDynIdx(uint16_t phyCellId);
+
+    /**
+     * @brief UE group @p grp_idx of the slot as an ST9 range: its PRBs, its layer count (the sum of
+     *        its UEs' layers), and its index.
+     *
+     * The O-DU numbers the group's ports from 1 across all its UEs.
+     *
+     * @param[in] params  The slot's PUSCH parameters.
+     * @param[in] grp_idx UE group index in @p params.
+     * @return Must be checked. The UE group's ST9 range.
+     */
+    [[nodiscard]] static ulpia_st9_range puschUlpiaGroupSt9Range(const slot_command_api::pusch_params& params,
+                                                               uint16_t grp_idx);
+
+    /// UCI DTX noise for the next setup() (setUlpiaNoiseVarGrp()); setup() clears it.
+    float* ulpia_noise_var_grp_d{nullptr};
+
     ///< Tensor descriptors for PUSCH received sample data per cell
     cuphy::tensor_desc pusch_data_rx_desc[UL_MAX_CELLS_PER_SLOT];
+    ///< Tensor descriptors for ULPI-A equalized IQ per cell (pAddr bound from Cell tx_ulpia buffers in setup)
+    cuphy::tensor_desc pusch_ulpia_x_desc[UL_MAX_CELLS_PER_SLOT];
+    cuphyTensorPrm_t   tPrmX_ULPIA[UL_MAX_CELLS_PER_SLOT]{};
+    ///< Tensor descriptors for ULPI-A ReeInv per cell (pAddr bound from Cell ReeInv buffers in setup)
+    cuphy::tensor_desc pusch_ulpia_reeinv_desc[UL_MAX_CELLS_PER_SLOT];
+    cuphyTensorPrm_t   tPrmReeInv_ULPIA[UL_MAX_CELLS_PER_SLOT]{};
 
     ////////////////////////////////////////////
     //// cuPHY aggregate
@@ -505,6 +631,19 @@ protected:
     
     ///< GPU tensor for unshift sequence
     cuphy::tensor_device               tUnShiftSeq4;
+
+    cuphyPuschRkhsPrms_t                                    puschRkhsPrms{};              //!< RKHS channel-estimation parameters from cuPhyChEstCoeffs.h5.
+    cuphy::buffer<rkhsPrbPrms_t, cuphy::pinned_alloc>       cpuBufferRkhsPrbPrms;         //!< Pinned host buffer for RKHS PRB parameters.
+    cuphy::buffer<rkhsZpPrms_t, cuphy::pinned_alloc>        cpuBufferRkhsZpPrms;          //!< Pinned host buffer for RKHS zero-padding parameters.
+    std::vector<cuphy::tensor_device>                       rkhsCorrHalf;                 //!< GPU tensors for the half correlation matrix.
+    std::vector<cuphy::tensor_device>                       rkhsEigVecCob;                //!< GPU tensors for the eigenvector change of basis.
+    std::vector<cuphy::tensor_device>                       rkhsCorr;                     //!< GPU tensors for the full correlation matrix.
+    std::vector<cuphy::tensor_device>                       rkhsEigVal;                   //!< GPU tensors for eigenvalues.
+    std::vector<cuphy::tensor_device>                       rkhsInterpCob;                //!< GPU tensors for the interpolation change of basis.
+    std::vector<cuphy::tensor_device>                       rkhsZpInterpVec;              //!< GPU tensors for the zero-padding interpolation vector.
+    std::vector<cuphy::tensor_device>                       rkhsZpDmrsScEigenVec;         //!< GPU tensors for the DMRS subcarrier eigenvector.
+    std::vector<cuphy::tensor_device>                       rkhsSecondStageTwiddle;       //!< GPU tensors for second-stage FFT twiddle factors.
+    std::vector<cuphy::tensor_device>                       rkhsSecondStageFourierPerm;   //!< GPU tensors for second-stage Fourier permutation.
     
     ///< Static debug parameters (descrambling, HDF5 logging, forced CSI-2 bits)
     cuphyPuschStatDbgPrms_t            static_params_dbg;
@@ -734,11 +873,13 @@ protected:
      * @brief Attempts to acquire an external buffer from L2 for zero-copy D2H.
      *
      * Calls the registered alloc_fn callback to get a pre-allocated nvIPC data
-     * buffer. If successful and the buffer is large enough, overrides
-     * DataOut.pTbPayloads so that cudaMemcpyAsync writes directly into the IPC
-     * buffer, eliminating the subsequent std::copy in send_rx_data_indication.
+     * buffer. If successful and the buffer is large enough, D2H writes into that
+     * buffer. YAML pusch_pack_tb_d2h_to_fapi (global, default 0) selects per-PDU
+     * payload-only packing vs develop per-cell/bulk D2H + FAPI memmove.
      *
-     * Falls back silently to the internal bTbPayloads buffer on failure.
+     * Falls back to the internal bTbPayloads buffer on failure (logged at WARN).
+     * If the previous buffer cannot be returned to L2, it stays held: this call
+     * does not allocate another one. callback() and cleanup() retry the release.
      */
     void acquireExternalTbBuffer();
 

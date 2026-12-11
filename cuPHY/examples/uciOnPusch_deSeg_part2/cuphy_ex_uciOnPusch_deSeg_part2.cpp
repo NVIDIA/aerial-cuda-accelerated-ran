@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -146,8 +146,11 @@ int main(int argc, char* argv[])
         uint32_t maxNPrbAlloc = getMaxNPrbAlloc(pStatPrms);
         uint32_t maxNCbs = getMaxNCbs(pStatPrms);
         uint32_t maxNCbsPerTb = getMaxNCbsPerTb(pStatPrms);
-        PuschRx::expandFrontEndParameters(&dynApiDataset.puschDynPrm, pStatPrms, drvdUeGrpPrmsBuffer.addr(), subSlotProcessingFrontLoadedDmrsEnabled, maxDmrsMaxLen, enableRssiMeasurement, maxNPrbAlloc);
-        PuschRx::expandBackEndParameters(&dynApiDataset.puschDynPrm, pStatPrms, drvdUeGrpPrmsBuffer.addr(), tbPrmsCpu_buffer.addr(), ldpcPrms, maxNCbs, maxNCbsPerTb);
+        uint32_t nMaxPrb = 0;
+        const cuphyStatus_t frontEndStatus = PuschRx::expandFrontEndParameters(&dynApiDataset.puschDynPrm, pStatPrms, drvdUeGrpPrmsBuffer.addr(), subSlotProcessingFrontLoadedDmrsEnabled, maxDmrsMaxLen, enableRssiMeasurement, maxNPrbAlloc, nMaxPrb);
+        if(CUPHY_STATUS_SUCCESS != frontEndStatus) throw cuphy::cuphy_exception(frontEndStatus);
+        const cuphyStatus_t backEndStatus = PuschRx::expandBackEndParameters(&dynApiDataset.puschDynPrm, pStatPrms, drvdUeGrpPrmsBuffer.addr(), tbPrmsCpu_buffer.addr(), ldpcPrms, maxNCbs, maxNCbsPerTb);
+        if(CUPHY_STATUS_SUCCESS != backEndStatus) throw cuphy::cuphy_exception(backEndStatus);
 
         //------------------------------------------------------------------
         // Load CSI-P2 parameters
@@ -263,7 +266,7 @@ int main(int argc, char* argv[])
                                                                  cuStrmMain.handle());
 
 
-        // if(CUPHY_STATUS_SUCCESS != setupStatus) throw cuphy::cuphy_exception(setupStatus);
+        if(CUPHY_STATUS_SUCCESS != setupStatus) throw cuphy::cuphy_exception(setupStatus);
         if(!enableCpuToGpuDescrAsyncCpy) {
             cudaMemcpyAsync(dynDescrBufGpu.addr(), dynDescrBufCpu.addr(), dynDescrSizeBytes, cudaMemcpyHostToDevice, cuStrmMain.handle());
             cudaStreamSynchronize(cuStrmMain.handle());

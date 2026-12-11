@@ -71,7 +71,7 @@ SRS_CHAN_EST_COEFF_VAR: 1e-3
 SCS: 30000
 
 #SLOT_INTERVAL_NS: 500
-SLOT_INTERVAL_NS: 1000000000      # Time slot interval in nanoseconds. Set to 1 second for debugging
+SLOT_INTERVAL_NS: 1000000000      # Time slot interval in nanoseconds. Overridden by run_cumac_muuegrp_test.sh (SLOT_INTERVAL_NS env; default 1 s, 2 s only for 6 cells / 64 antennas / 256 UEs)
 
 # CUDA kernel config
 NUM_BLOCKS_PER_ROW_CHAN_OR_MAT: 8 # number of blocks per row of channel orthogonality matrix, optimal value is 2 for V1 kernel, 8 for V2 kernel

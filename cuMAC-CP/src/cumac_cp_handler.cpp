@@ -81,6 +81,17 @@ using namespace std::chrono;
         }                                                                                                                               \
     } while (0);
 
+// Like CHECK_VALUE_EQUAL_ERR, but also counts the mismatch in err_cnt so the caller can reject the configuration.
+#define CHECK_VALUE_EQUAL_COUNT_ERR(v1, v2, err_cnt)                                                                                    \
+    do                                                                                                                                  \
+    {                                                                                                                                   \
+        if ((v1) != (v2))                                                                                                               \
+        {                                                                                                                               \
+            (err_cnt)++;                                                                                                                \
+            NVLOGE_FMT(TAG, AERIAL_CUMAC_CP_EVENT, "{} line {}: values not equal: {}={}, {}={}", __func__, __LINE__, #v1, v1, #v2, v2); \
+        }                                                                                                                               \
+    } while (0);
+
 #define CHECK_VALUE_MAX_ERR(val, max)                                                                                                                                                 \
     do                                                                                                                                                                                \
     {                                                                                                                                                                                 \
@@ -543,6 +554,65 @@ int cumac_cp_handler::load_ue_pair_static_buffers(sfn_slot_t ss, cudaStream_t st
     return 0;
 }
 
+// The buffer offsets and element counts in an SCH_TTI.req are supplied by the L2 peer and cannot be trusted.
+// Return the muUeGrpInfo object only if it lies entirely inside the IPC data buffer and its element counts fit
+// the fixed capacity of the request, otherwise nullptr.
+static cumac_muUeGrp_req_info_t* get_mu_ue_grp_info(const nv_ipc_msg_t& msg, uint32_t offset, bool enable_gpu_share)
+{
+    if (msg.data_buf == nullptr || msg.data_len <= 0)
+    {
+        return nullptr;
+    }
+
+    const uint64_t nbytes = static_cast<uint64_t>(cumac_muUeGrp_req_info_size(enable_gpu_share));
+    if (static_cast<uint64_t>(offset) + nbytes > static_cast<uint64_t>(msg.data_len))
+    {
+        return nullptr;
+    }
+
+    cumac_muUeGrp_req_info_t* info = reinterpret_cast<cumac_muUeGrp_req_info_t*>(static_cast<uint8_t*>(msg.data_buf) + offset);
+
+    // numSrsInfo scales the MU-MIMO pairing kernel grid and bounds every loop over the SRS info array, whose
+    // capacity is MAX_NUM_UE_SRS_INFO_PER_SLOT entries. Same for the UE info array.
+    const uint16_t num_srs_info = info->numSrsInfo;
+    const uint16_t num_ue_info  = info->numUeInfo;
+    if (num_srs_info > MAX_NUM_UE_SRS_INFO_PER_SLOT || num_ue_info > MAX_NUM_SRS_UE_PER_CELL)
+    {
+        return nullptr;
+    }
+    return info;
+}
+
+// Check the per-entry fields that the MU-MIMO pairing kernels use as array indices: the SRS UE id selects a row of
+// the channel orthogonality matrix (MAX_NUM_SRS_UE_PER_CELL rows) and the antenna count selects ports within a UE.
+static bool validate_mu_ue_grp_srs_info(const cumac_muUeGrp_req_info_t& info, bool enable_gpu_share)
+{
+    for (uint16_t i = 0; i < info.numSrsInfo; i++)
+    {
+        uint16_t id;
+        uint8_t  nUeAnt;
+        if (enable_gpu_share)
+        {
+            const cumac_muUeGrp_req_srs_info_msh_t& e = reinterpret_cast<const cumac_muUeGrp_req_srs_info_msh_t*>(info.payload)[i];
+            id     = e.id;
+            nUeAnt = e.nUeAnt;
+        }
+        else
+        {
+            const cumac_muUeGrp_req_srs_info_t& e = reinterpret_cast<const cumac_muUeGrp_req_srs_info_t*>(info.payload)[i];
+            id     = e.id;
+            nUeAnt = e.nUeAnt;
+        }
+        if (id >= MAX_NUM_SRS_UE_PER_CELL || nUeAnt > MAX_NUM_UE_ANT_PORT)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUMAC_CP_EVENT, "{}: invalid SRS info {}/{}: id={} (max {}) nUeAnt={} (max {})",
+                    __func__, i, info.numSrsInfo, id, MAX_NUM_SRS_UE_PER_CELL - 1, static_cast<uint32_t>(nUeAnt), MAX_NUM_UE_ANT_PORT);
+            return false;
+        }
+    }
+    return true;
+}
+
 int cumac_cp_handler::load_ue_pair_shared_memory(sfn_slot_t ss, std::vector<struct nv::phy_mac_msg_desc>& tti_reqs)
 {
     nanoseconds ts_start = duration_cast<nanoseconds>(system_clock::now().time_since_epoch());
@@ -555,8 +625,13 @@ int cumac_cp_handler::load_ue_pair_shared_memory(sfn_slot_t ss, std::vector<stru
         {
             cumac_sch_tti_req_t& head = *reinterpret_cast<cumac_sch_tti_req_t*>(tti_reqs[cell_id].msg_buf);
             cumac_tti_req_payload_t& req = head.payload;
-            uint8_t *data_buf_base = reinterpret_cast<uint8_t *>(tti_reqs[cell_id].data_buf);
-            cumac_muUeGrp_req_info_t* muUeGrpInfo = reinterpret_cast<cumac_muUeGrp_req_info_t*>(data_buf_base + req.offsets.muUeGrpInfo);
+            cumac_muUeGrp_req_info_t* muUeGrpInfo = get_mu_ue_grp_info(tti_reqs[cell_id], req.offsets.muUeGrpInfo, configs.enable_gpu_share);
+            if (muUeGrpInfo == nullptr)
+            {
+                NVLOGE_FMT(TAG, AERIAL_CUMAC_CP_EVENT, "{}: SFN {}.{} cell_id={} invalid muUeGrpInfo offset={} data_len={}",
+                    __func__, ss.u16.sfn, ss.u16.slot, cell_id, req.offsets.muUeGrpInfo, tti_reqs[cell_id].data_len);
+                continue;
+            }
             total_num_srs_ue += muUeGrpInfo->numSrsInfo;
             if (configs.enable_gpu_share)
             {
@@ -622,8 +697,13 @@ int cumac_cp_handler::load_ue_pair_shared_memory(sfn_slot_t ss, std::vector<stru
     {
         cumac_sch_tti_req_t& head = *reinterpret_cast<cumac_sch_tti_req_t*>(tti_reqs[cell_id].msg_buf);
         cumac_tti_req_payload_t& req = head.payload;
-        uint8_t *data_buf_base = reinterpret_cast<uint8_t *>(tti_reqs[cell_id].data_buf);
-        cumac_muUeGrp_req_info_t* muUeGrpInfo = reinterpret_cast<cumac_muUeGrp_req_info_t*>(data_buf_base + req.offsets.muUeGrpInfo);
+        cumac_muUeGrp_req_info_t* muUeGrpInfo = get_mu_ue_grp_info(tti_reqs[cell_id], req.offsets.muUeGrpInfo, configs.enable_gpu_share);
+        if (muUeGrpInfo == nullptr)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUMAC_CP_EVENT, "{}: SFN {}.{} cell_id={} invalid muUeGrpInfo offset={} data_len={}",
+                __func__, ss.u16.sfn, ss.u16.slot, cell_id, req.offsets.muUeGrpInfo, tti_reqs[cell_id].data_len);
+            return -1;
+        }
         total_num_srs_ue += muUeGrpInfo->numSrsInfo;
     }
 
@@ -650,9 +730,15 @@ int cumac_cp_handler::load_ue_pair_shared_memory(sfn_slot_t ss, std::vector<stru
         }
 
         cumac_sch_tti_req_t& head = *reinterpret_cast<cumac_sch_tti_req_t*>(tti_reqs[cIdx].msg_buf);
-        uint8_t *data_buf_base = reinterpret_cast<uint8_t *>(tti_reqs[cIdx].data_buf);
         cumac_tti_req_payload_t& req = head.payload;
-        cumac_muUeGrp_req_info_t* muUeGrpInfo = reinterpret_cast<cumac_muUeGrp_req_info_t*>(data_buf_base + req.offsets.muUeGrpInfo);
+        cumac_muUeGrp_req_info_t* muUeGrpInfo = get_mu_ue_grp_info(tti_reqs[cIdx], req.offsets.muUeGrpInfo, configs.enable_gpu_share);
+        if (muUeGrpInfo == nullptr)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUMAC_CP_EVENT, "{}: SFN {}.{} cell_id={} group_ue_id={} invalid muUeGrpInfo offset={} data_len={}",
+                __func__, ss.u16.sfn, ss.u16.slot, cIdx, group_ue_id, req.offsets.muUeGrpInfo, tti_reqs[cIdx].data_len);
+            err_count++;
+            continue;
+        }
 
         if (srs_info_idx >= muUeGrpInfo->numSrsInfo)
         {
@@ -699,6 +785,10 @@ int cumac_cp_handler::check_config_params()
     memset(&group_params, 0, sizeof(group_params));
     group_params.sigmaSqrd = 1.0; // Default; per-TTI value is taken from SCH_TTI.request in on_sch_tti_request
 
+    // Dimensions that size the shared group buffers. All group buffers are sized from cell 0, so every other
+    // cell must report identical values; a mismatch is fatal and the CONFIG is rejected.
+    int dim_err_count = 0;
+
     for (int cell_id = 0; cell_id < configs.cell_num; cell_id++)
     {
         cumac_cell_configs_t &cell = cell_configs[cell_id];
@@ -737,17 +827,17 @@ int cumac_cp_handler::check_config_params()
         }
         else
         {
-            CHECK_VALUE_EQUAL_ERR(group_params.nPrbGrp, cell.nMaxPrg);
+            CHECK_VALUE_EQUAL_COUNT_ERR(group_params.nPrbGrp, cell.nMaxPrg, dim_err_count);
 
-            CHECK_VALUE_EQUAL_ERR(group_params.nBsAnt, cell.nMaxBsAnt);
-            CHECK_VALUE_EQUAL_ERR(group_params.nUeAnt, cell.nMaxUeAnt);
+            CHECK_VALUE_EQUAL_COUNT_ERR(group_params.nBsAnt, cell.nMaxBsAnt, dim_err_count);
+            CHECK_VALUE_EQUAL_COUNT_ERR(group_params.nUeAnt, cell.nMaxUeAnt, dim_err_count);
 
             CHECK_VALUE_EQUAL_ERR(group_params.W, 12 * cell.scSpacing * cell.nPrbPerPrg);
 
-            CHECK_VALUE_EQUAL_ERR(group_params.maxNumUePerCell, cell.nMaxActUePerCell);
+            CHECK_VALUE_EQUAL_COUNT_ERR(group_params.maxNumUePerCell, cell.nMaxActUePerCell, dim_err_count);
             CHECK_VALUE_EQUAL_ERR(group_params.betaCoeff, cell.betaCoeff);
 
-            CHECK_VALUE_EQUAL_ERR(group_params.numUeSchdPerCellTTI, cell.nMaxSchUePerCell);
+            CHECK_VALUE_EQUAL_COUNT_ERR(group_params.numUeSchdPerCellTTI, cell.nMaxSchUePerCell, dim_err_count);
             CHECK_VALUE_EQUAL_ERR(group_params.precodingScheme, cell.precoderType);
             CHECK_VALUE_EQUAL_ERR(group_params.receiverScheme, cell.receiverType);
             CHECK_VALUE_EQUAL_ERR(group_params.allocType, cell.allocType);
@@ -763,6 +853,18 @@ int cumac_cp_handler::check_config_params()
             CHECK_VALUE_EQUAL_ERR(cell_configs[0].blerTarget, cell.blerTarget);
         }
     }
+
+    if (dim_err_count > 0)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUMAC_CP_EVENT, "{}: {} cell dimension mismatch(es) against cell 0, reject the configuration", __func__, dim_err_count);
+        config_rejected = true;
+        return -1;
+    }
+
+    // Dimensions are consistent, but setup below (buffer sizing, task init) can still fail. Keep the CONFIG
+    // asserted as rejected until every step succeeds; it is cleared only on the successful return path, so a
+    // later failure leaves config_rejected set and on_config_request()/handle_slot_msg() still reject the slot.
+    config_rejected = true;
 
     nanoseconds ts_start = duration_cast<nanoseconds>(system_clock::now().time_since_epoch());
 
@@ -818,6 +920,9 @@ int cumac_cp_handler::check_config_params()
     nanoseconds ts_end = duration_cast<nanoseconds>(system_clock::now().time_since_epoch());
     NVLOGC_FMT(TAG, "{}: buffer allocated: group_buf_size={} duration={}ns nCells={} nUe={} nPrbGrp={} nBsAnt={} nUeAnt={} betaCoeff={}", __func__,
             group_buf_size, ts_end.count() - ts_start.count(), group_params.nCell, group_params.nUe, group_params.nPrbGrp, group_params.nBsAnt, group_params.nUeAnt, group_params.betaCoeff);
+
+    // All checks and setup succeeded: accept this CONFIG sequence.
+    config_rejected = false;
     return 0;
 }
 
@@ -1298,7 +1403,7 @@ void cumac_cp_handler::on_config_request(nv_ipc_msg_t& msg) {
     }
 
     auto resp = cumac_init_msg_header<cumac_config_resp_t>(&msg_desc, CUMAC_CONFIG_RESPONSE, msg.cell_id);
-    resp->error_code = 0;
+    resp->error_code = config_rejected ? -1 : 0;
 
     NVLOGI_FMT(TAG, "SEND: cell_id={} msg_id=0x{:02X} {}", msg.cell_id, msg_desc.msg_id, get_cumac_msg_name(msg_desc.msg_id));
 
@@ -1395,7 +1500,7 @@ void cumac_cp_handler::cell_copy_task(nv_ipc_msg_t &msg, cumac_task *task)
 }
 
 // This function is called in cell_id order
-void cumac_cp_handler::on_sch_tti_request(nv_ipc_msg_t& msg, cumac_task* task)
+int cumac_cp_handler::on_sch_tti_request(nv_ipc_msg_t& msg, cumac_task* task)
 {
     uint16_t cell_id = msg.cell_id;
     sfn_slot_t ss_msg = nv_ipc_get_sfn_slot(&msg);
@@ -1404,21 +1509,21 @@ void cumac_cp_handler::on_sch_tti_request(nv_ipc_msg_t& msg, cumac_task* task)
     {
         NVLOGE_FMT(TAG, AERIAL_CUMAC_CP_EVENT, "SFN {}.{} cell_id={} task == nullptr", ss_msg.u16.sfn, ss_msg.u16.slot,
                 cell_id);
-        return;
+        return -1;
     }
 
     if (msg.msg_buf == nullptr || msg.msg_len < static_cast<int>(sizeof(cumac_sch_tti_req_t)))
     {
         NVLOGE_FMT(TAG, AERIAL_CUMAC_CP_EVENT, "{}: invalid SCH_TTI.req cell_id={} msg_len={}", __func__, cell_id,
                 msg.msg_len);
-        return;
+        return -1;
     }
 
     if (cell_id >= group_params.nCell || cell_id >= cell_configs.size())
     {
         NVLOGE_FMT(TAG, AERIAL_CUMAC_CP_EVENT, "{}: invalid SCH_TTI.req cell_id={} nCell={} cell_configs={}",
                 __func__, cell_id, group_params.nCell, cell_configs.size());
-        return;
+        return -1;
     }
 
     nv::phy_mac_transport& transp = transport(cell_id);
@@ -1436,7 +1541,7 @@ void cumac_cp_handler::on_sch_tti_request(nv_ipc_msg_t& msg, cumac_task* task)
                    "{}: SFN {}.{} cell_id={} invalid zero maxima for enabled 4T4R: nMaxActUePerCell={} nMaxBsAnt={} nMaxUeAnt={} nPrbGrp={}",
                    __func__, head.sfn, head.slot, cell_id, cfg.nMaxActUePerCell, cfg.nMaxBsAnt, cfg.nMaxUeAnt,
                    group_params.nPrbGrp);
-        return;
+        return -1;
     }
 
     if (cfg.nMaxActUePerCell > 0 && req.nActiveUe > cfg.nMaxActUePerCell)
@@ -1444,7 +1549,7 @@ void cumac_cp_handler::on_sch_tti_request(nv_ipc_msg_t& msg, cumac_task* task)
         NVLOGE_FMT(TAG, AERIAL_CUMAC_CP_EVENT,
                 "{}: SFN {}.{} cell_id={} nActiveUe={} exceeds nMaxActUePerCell={}", __func__, head.sfn, head.slot,
                 cell_id, req.nActiveUe, cfg.nMaxActUePerCell);
-        return;
+        return -1;
     }
 
     if ((cfg.nMaxBsAnt > 0 && req.nBsAnt > cfg.nMaxBsAnt) ||
@@ -1455,7 +1560,36 @@ void cumac_cp_handler::on_sch_tti_request(nv_ipc_msg_t& msg, cumac_task* task)
                 "{}: SFN {}.{} cell_id={} invalid dims nBsAnt={}/{} nUeAnt={}/{} nPrbGrp={}/{}", __func__, head.sfn,
                 head.slot, cell_id, req.nBsAnt, cfg.nMaxBsAnt, req.nUeAnt, cfg.nMaxUeAnt, req.nPrbGrp,
                 group_params.nPrbGrp);
-        return;
+        return -1;
+    }
+
+    // The group buffers are sized from group_params, not from this cell's own configuration: the dimensions
+    // used to copy the request data must never exceed them.
+    if (req.nBsAnt > group_params.nBsAnt || req.nUeAnt > group_params.nUeAnt || req.nPrbGrp > group_params.nPrbGrp)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUMAC_CP_EVENT,
+                "{}: SFN {}.{} cell_id={} dims exceed group buffers nBsAnt={}/{} nUeAnt={}/{} nPrbGrp={}/{}", __func__,
+                head.sfn, head.slot, cell_id, req.nBsAnt, group_params.nBsAnt, req.nUeAnt, group_params.nUeAnt,
+                req.nPrbGrp, group_params.nPrbGrp);
+        return -1;
+    }
+
+    // Validate the muUeGrpInfo location, element counts and SRS UE ids before anything is copied or dereferenced.
+    if ((req.taskBitMask & (0x1 << CUMAC_TASK_MU_UE_GRP)) != 0U)
+    {
+        const cumac_muUeGrp_req_info_t* mu_info = get_mu_ue_grp_info(msg, req.offsets.muUeGrpInfo, configs.enable_gpu_share);
+        if (mu_info == nullptr)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUMAC_CP_EVENT, "{}: SFN {}.{} cell_id={} invalid muUeGrpInfo offset={} data_len={} (or numSrsInfo/numUeInfo out of range)",
+                    __func__, head.sfn, head.slot, cell_id, req.offsets.muUeGrpInfo, msg.data_len);
+            return -1;
+        }
+        if (!validate_mu_ue_grp_srs_info(*mu_info, configs.enable_gpu_share))
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUMAC_CP_EVENT, "{}: SFN {}.{} cell_id={} invalid SRS info in muUeGrpInfo, drop SCH_TTI.req",
+                    __func__, head.sfn, head.slot, cell_id);
+            return -1;
+        }
     }
 
     task->taskBitMask = req.taskBitMask;
@@ -1608,6 +1742,8 @@ void cumac_cp_handler::on_sch_tti_request(nv_ipc_msg_t& msg, cumac_task* task)
 
     NVLOGI_FMT(TAG, "SFN {}.{} RECV: SCH_TTI.req cell_id={} taskBitMask=0x{:X} cellID={} ULDLSch={} nActiveUe={} nBsAnt={} nUeAnt={} group: nCell={} nActiveUe={} nUe={}",
         head.sfn, head.slot, cell_id, req.taskBitMask, req.cellID, req.ULDLSch, req.nActiveUe, req.nBsAnt, req.nUeAnt, grpPrms->nCell, grpPrms->nActiveUe, grpPrms->nUe);
+
+    return 0;
 }
 
 void cumac_cp_handler::print_cumac_cp_thrput(uint64_t slot_counter)
@@ -1783,9 +1919,9 @@ void cumac_cp_handler::handle_slot_msg(nv::phy_mac_msg_desc &msg_desc, sfn_slot_
 
     nv::phy_mac_transport& transp = transport(msg_desc.cell_id);
 
-    if (configured_cell_num < configs.cell_num)
+    if (configured_cell_num < configs.cell_num || config_rejected)
     {
-        NVLOGW_FMT(TAG, "SFN {}.{} cell_id={} msg_id=0x{:02X} {} skip before all cells configured",
+        NVLOGW_FMT(TAG, "SFN {}.{} cell_id={} msg_id=0x{:02X} {} skip before all cells configured (or configuration rejected)",
             ss_msg.u16.sfn, ss_msg.u16.slot, msg_desc.cell_id, msg_desc.msg_id, get_cumac_msg_name(msg_desc.msg_id));
         transp.rx_release(msg_desc);
         return;

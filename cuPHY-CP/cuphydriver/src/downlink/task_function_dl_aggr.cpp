@@ -43,10 +43,13 @@
 #include "cuphy_pti.hpp"
 #include <optional>
 #include <cstdint>
+#include <limits>
+#include <fmt/compile.h>
 #include "scf_5g_fapi.h"
 #include "app_config.hpp"
 #ifdef ENABLE_FAPI_STORE_REPLAY
 #include "direct_uplane_modcomp.hpp"
+#include "../common/framework_cplane_service.hpp"
 #endif
 
 #define SIGNAL_COMPLETION_W_EVENTS 1
@@ -204,6 +207,12 @@ int task_work_function_debug(Worker* worker, void* param, int first_cell, int nu
     // Compression DL Buf is the first dlbuf FIXME: create a compression object
     DLOutputBuffer *compression_dlbuf = nullptr;
     DLOutputBuffer *prepare_tx_dlbuf_per_nic[MAX_NUM_OF_NIC_PORT_SUPPORTED] = {nullptr};
+    // Mirror the compression task gate: runCompression() is only called when at least one
+    // DL channel aggregator is present (line 1353: if(pdsch||csirs||pdcch_dl||pbch)).
+    // When this is false (e.g. BFW-only slot with cells), waitCompressionStart() must
+    // not be called — compression_is_queued will never be set to true.
+    bool const has_dl_channels = slot_map->aggr_pdsch != nullptr || slot_map->aggr_pdcch_dl != nullptr
+                                 || slot_map->aggr_pbch != nullptr || slot_map->aggr_csirs != nullptr;
     CuphyPtiSetIndexScope cuphy_pti_index_scope(slot);
     int num_dlc_tasks = slot_map->getNumDlcTasks();
     std::array<std::string,MAX_NUM_OF_NIC_PORT_SUPPORTED> nic_name_arr;
@@ -256,10 +265,17 @@ int task_work_function_debug(Worker* worker, void* param, int first_cell, int nu
     }
 
     ti.add("Wait DL Gpu Comm End"); // Synchronize end of GPU Comm Task
-    if(slot_map->waitDlGpuCommEnd() < 0) {
+    // A late upstream stage is a stall, not a fault: keep the slot map and let L1_RECOVERY
+    // drain it. L2A exits L1 if recovery outlasts its limit.
+    while(slot_map->waitDlGpuCommEnd() < 0)
+    {
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "waitDlGpuCommEnd returned error for SFN {}.{} Map {}", sfn, slot, slot_map->getId());
-        EXIT_L1(EXIT_FAILURE);
-    }    
+        if(pExitHandler.test_exit_in_flight())
+        {
+            return -1;
+        }
+        ENTER_L1_RECOVERY_CAUSE(TAG, "DL_GPU_COMM_WAIT_TIMEOUT SFN {}.{} Map {}", sfn, slot, slot_map->getId());
+    }
 
     // Wait for PrePrepare only on NICs that actually ran GPU Comm (tx_v size > 0).
     // Waiting on prepare_tx_dlbuf_per_nic[0] alone is wrong for multi-NIC, and waiting on a
@@ -291,29 +307,32 @@ int task_work_function_debug(Worker* worker, void* param, int first_cell, int nu
         }
     }
 
-    //Wait for compression to start
-    ti.add("Compression Start Wait");
-    if(compression_dlbuf->waitCompressionStart() != 0)
+    //Wait for compression to start — only when DL channels were scheduled
+    if(has_dl_channels)
     {
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Task DL {} Map {} got COMPRESSION DL wait start error", task_num , slot_map->getId());
-        return -1;
-    }
-    else
-    {
-        t_2=Time::nowNs();
-    }
+        ti.add("Compression Start Wait");
+        if(compression_dlbuf->waitCompressionStart() != 0)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Task DL {} Map {} got COMPRESSION DL wait start error", task_num , slot_map->getId());
+            return -1;
+        }
+        else
+        {
+            t_2=Time::nowNs();
+        }
 
-    //Wait for compression to stop
-    ti.add("Compression Wait");
-    PUSH_RANGE_PHYDRV("DL WAIT COMP", 3);
-    slot_map->timings.start_t_dl_compression_compl = Time::nowNs();
-    if(compression_dlbuf->waitCompressionStop() != 0)
-    {
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Task DL {} Map {} got COMPRESSION DL wait error", task_num , slot_map->getId());
-        return -1;
+        //Wait for compression to stop
+        ti.add("Compression Wait");
+        PUSH_RANGE_PHYDRV("DL WAIT COMP", 3);
+        slot_map->timings.start_t_dl_compression_compl = Time::nowNs();
+        if(compression_dlbuf->waitCompressionStop() != 0)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Task DL {} Map {} got COMPRESSION DL wait error", task_num , slot_map->getId());
+            return -1;
+        }
+        slot_map->timings.end_t_dl_compression_compl = Time::nowNs();
+        POP_RANGE_PHYDRV;
     }
-    slot_map->timings.end_t_dl_compression_compl = Time::nowNs();
-    POP_RANGE_PHYDRV;
 
     //ti.add("Prepare Tracing"); // Could consider adding this extra tag here to measure effect of event queries
     //NVLOGC_FMT(TAG, "Prepare tracing start");
@@ -335,7 +354,7 @@ int task_work_function_debug(Worker* worker, void* param, int first_cell, int nu
                 {
                     slot_map->timings.prepare_execution_duration1[i] = 0.0;
                     slot_map->timings.prepare_execution_duration2[i] = 0.0;
-                    slot_map->timings.prepare_execution_duration3[i] = 0.0;                    
+                    slot_map->timings.prepare_execution_duration3[i] = 0.0;
                     NVLOGE_FMT(TAG,AERIAL_CUPHYDRV_API_EVENT,"Debug Task Prepare kernel wait ERROR on Map {}! Wait timeout after {} ns",slot_map->getId(),wait_thresh_t.count());
                     return -1;
                 }
@@ -343,7 +362,11 @@ int task_work_function_debug(Worker* worker, void* param, int first_cell, int nu
                     slot_map->timings.prepare_execution_duration1[i] = prepare_tx_dlbuf_per_nic[i]->getPrepareExecutionTime1();
                     slot_map->timings.prepare_execution_duration2[i] = prepare_tx_dlbuf_per_nic[i]->getPrepareExecutionTime2();
                     slot_map->timings.prepare_execution_duration3[i] = prepare_tx_dlbuf_per_nic[i]->getPrepareExecutionTime3();
-                    slot_map->timings.prePrepare_to_compression_gap[i] = (float)(t_2.count()-t_1.count())/1000.0;                
+                    if(has_dl_channels)
+                    {
+                        slot_map->timings.prePrepare_to_compression_gap[i] =
+                            static_cast<float>(t_2.count()-t_1.count())/1000.0;
+                    }
                 }
             }
         }
@@ -356,8 +379,10 @@ int task_work_function_debug(Worker* worker, void* param, int first_cell, int nu
         }
     }
 
-    slot_map->timings.channel_to_compression_gap = compression_dlbuf->getChannelToCompressionGap();
-    slot_map->timings.compression_execution_duration = compression_dlbuf->getCompressionExecutionTime();
+    if(has_dl_channels) {
+        slot_map->timings.channel_to_compression_gap = compression_dlbuf->getChannelToCompressionGap();
+        slot_map->timings.compression_execution_duration = compression_dlbuf->getCompressionExecutionTime();
+    }
     //NVLOGC_FMT(TAG, "Prepare tracing end");
 
     ti.add("Trigger synchronize");
@@ -513,10 +538,12 @@ int task_work_function_dl_aggr_bfw(Worker* worker, void* param, int first_cell, 
             ti.add("Signal Completion");
             if(dlbfw->signalRunCompletionEvent(false))
             {
-                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "DL BFW signalCompletion returned error SFN {}.{}\n", sfn, slot);
-                goto exit_error;
+                // cuEventRecord failure is not a recoverable DL slot. Do not return and leave
+                // channel completion unpublished for a later timeout.
+                NVLOGF_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "DL BFW signalCompletion returned error SFN {}.{} line {}: pipeline failed, exit", sfn, slot, __LINE__);
+                EXIT_L1(EXIT_FAILURE);
             }
-            pdctx->recordDlBFWCompletion(slot);
+            pdctx->recordDlBFWCompletion(sfn, slot);
         }
         PHYDRIVER_CATCH_EXCEPTIONS_FATAL_EXIT()
     }
@@ -595,10 +622,7 @@ int task_work_function_dl_aggr_1_pdsch(Worker* worker, void* param, int first_ce
     PhyDriverCtx*                                                                pdctx    = StaticConversion<PhyDriverCtx>(slot_map->getPhyDriverHandler()).get();
     t_ns                                                                         start_t_1, start_t_2, start_tx;
     t_ns end_time;
-    int                                                                          sfn = 0, slot = 0;
     PhyPdschAggr* pdsch = slot_map->aggr_pdsch;
-    sfn = slot_map->getSlot3GPP().sfn_;
-    slot = slot_map->getSlot3GPP().slot_;
     std::optional<CuphyCuptiScopedExternalId> cuphy_cupti_scoped_external_id;
     if (pdctx->cuptiTracingEnabled()) {
         cuphy_cupti_scoped_external_id.emplace(slot_map->getSlot3GPP().t0_);
@@ -669,8 +693,10 @@ int task_work_function_dl_aggr_1_pdsch(Worker* worker, void* param, int first_ce
             if(pdsch->signalRunCompletion())
 #endif
             {
-                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "PDSCH signalCompletion returned error");
-                goto exit_error;
+                // cuEventRecord failure is not a recoverable DL slot. Do not return and leave
+                // channel completion unpublished for a later timeout.
+                NVLOGF_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "PDSCH signalCompletion returned error line {}: pipeline failed, exit", __LINE__);
+                EXIT_L1(EXIT_FAILURE);
             }
         }
         PHYDRIVER_CATCH_EXCEPTIONS_FATAL_EXIT()
@@ -695,18 +721,10 @@ int task_work_function_dl_aggr_1_pdsch(Worker* worker, void* param, int first_ce
     //             << " Task duration " << Time::NsToUs(start_t_2 - start_t_1).count() << " us "
     //             << " Exec time in " << Time::NsToUs(slot_map->getTaskTsExec(task_num) - start_t_1).count() << " us on CPU " << (int)cpu;
 
-    if (pdctx->getDlCb(dl_cb) && dl_cb.tx_data_release_fn)
-    {
-        dl_cb.tx_data_release_fn(dl_cb.tx_data_release_fn_context, sfn, slot);
-    }
     return 0;
 
 //FIXME: abort the whole DL slot in case of error
 exit_error:
-    if (pdctx->getDlCb(dl_cb) && dl_cb.tx_data_release_fn)
-    {
-        dl_cb.tx_data_release_fn(dl_cb.tx_data_release_fn_context, sfn, slot);
-    }
     return -1;
 }
 
@@ -720,7 +738,6 @@ int task_work_function_dl_aggr_control(Worker* worker, void* param, int first_ce
     SlotMapDl*                                                                   slot_map = (SlotMapDl*)param;
     PhyDriverCtx*                                                                pdctx    = StaticConversion<PhyDriverCtx>(slot_map->getPhyDriverHandler()).get();
     PhyPdcchAggr* pdcch_dl = slot_map->aggr_pdcch_dl;
-    PhyPdcchAggr* pdcch_ul  = slot_map->aggr_pdcch_ul;
     PhyPbchAggr*  pbch      = slot_map->aggr_pbch;
     PhyCsiRsAggr* csirs     = slot_map->aggr_csirs;
     int tasks = 0;
@@ -747,7 +764,6 @@ int task_work_function_dl_aggr_control(Worker* worker, void* param, int first_ce
     }
 
     if (pdcch_dl == nullptr &&
-        pdcch_ul == nullptr &&
         pbch     == nullptr &&
         csirs    == nullptr) {
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Control task called with no active control channels");
@@ -768,21 +784,6 @@ int task_work_function_dl_aggr_control(Worker* worker, void* param, int first_ce
                 pdcch_dl->setSetupStatus(CH_SETUP_DONE_NO_ERROR);
             POP_RANGE_PHYDRV;
             slot_map->timings.end_t_dl_pdcchdl_setup[0] = Time::nowNs();
-            tasks++;
-        }
-
-        ti.add("PDCCH_UL Setup");
-        if (pdcch_ul != nullptr) {
-            PUSH_RANGE_PHYDRV((std::string("DL PDCCH UL Setup") + map_str).c_str(), 2);
-            slot_map->timings.start_t_dl_pdcchul_setup[0] = Time::nowNs();
-            if (pdcch_ul->setup(slot_map->aggr_cell_list, slot_map->aggr_dlbuf_list)) {
-                NVLOGW_FMT(TAG, "PDCCH UL setup returned error for Map {}", slot_map->getId());
-                pdcch_ul->setSetupStatus(CH_SETUP_DONE_ERROR);
-            }
-            else
-                pdcch_ul->setSetupStatus(CH_SETUP_DONE_NO_ERROR);
-            POP_RANGE_PHYDRV;
-            slot_map->timings.end_t_dl_pdcchul_setup[0] = Time::nowNs();
             tasks++;
         }
 
@@ -838,41 +839,14 @@ int task_work_function_dl_aggr_control(Worker* worker, void* param, int first_ce
             if(pdcch_dl->signalRunCompletion())
     #endif
             {
-                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "PDCCH DL signalCompletion returned error");
-                return -1;
+                // cuEventRecord failure is not a recoverable DL slot. Do not return and leave
+                // channel completion unpublished for a later timeout.
+                NVLOGF_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "PDCCH DL signalCompletion returned error line {}: pipeline failed, exit", __LINE__);
+                EXIT_L1(EXIT_FAILURE);
             }
 
             POP_RANGE_PHYDRV;
             slot_map->timings.end_t_dl_pdcchdl_run[0] = Time::nowNs();
-        }
-
-        ti.add("PDCCH_UL Run");
-        if (pdcch_ul != nullptr) {
-            PUSH_RANGE_PHYDRV((std::string("DL PDCCH UL Run") + map_str).c_str(), 2);
-            slot_map->timings.start_t_dl_pdcchul_run[0] = Time::nowNs();
-            if (pdcch_ul->run()) {
-                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "PDCCH UL run returned error for Map {}",slot_map->getId());
-                pdcch_ul->setRunStatus(CH_RUN_DONE_ERROR);
-                slot_map->getCellMplaneIdxList(cell_idx_list,&cell_count);
-                if(pdctx->getDlCb(dl_cb))
-                {
-                    dl_cb.dl_tx_error_fn(dl_cb.dl_tx_error_fn_context, slot_map->getSlot3GPP(),SCF_FAPI_UL_DCI_REQUEST,SCF_ERROR_CODE_L1_DL_CH_ERROR,cell_idx_list,cell_count);
-                }
-            }
-            else
-                pdcch_ul->setRunStatus(CH_RUN_DONE_NO_ERROR);
-    #if SIGNAL_COMPLETION_W_EVENTS
-            if(pdcch_ul->signalRunCompletionEvent(false))
-    #else
-            if(pdcch_ul->signalRunCompletion())
-    #endif
-            {
-                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "PDCCH UL signalCompletion returned error");
-                return -1;
-            }
-
-            POP_RANGE_PHYDRV;
-            slot_map->timings.end_t_dl_pdcchul_run[0] = Time::nowNs();
         }
 
         ti.add("PBCH Run");
@@ -897,8 +871,10 @@ int task_work_function_dl_aggr_control(Worker* worker, void* param, int first_ce
             if(pbch->signalRunCompletion())
     #endif
             {
-                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "PBCH signalCompletion returned error");
-                return -1;
+                // cuEventRecord failure is not a recoverable DL slot. Do not return and leave
+                // channel completion unpublished for a later timeout.
+                NVLOGF_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "PBCH signalCompletion returned error line {}: pipeline failed, exit", __LINE__);
+                EXIT_L1(EXIT_FAILURE);
             }
 
             POP_RANGE_PHYDRV;
@@ -927,8 +903,10 @@ int task_work_function_dl_aggr_control(Worker* worker, void* param, int first_ce
             if(csirs->signalRunCompletion())
     #endif
             {
-                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "CSIRS signalCompletion returned error");
-                return -1;
+                // cuEventRecord failure is not a recoverable DL slot. Do not return and leave
+                // channel completion unpublished for a later timeout.
+                NVLOGF_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "CSIRS signalCompletion returned error line {}: pipeline failed, exit", __LINE__);
+                EXIT_L1(EXIT_FAILURE);
             }
 
             POP_RANGE_PHYDRV;
@@ -1201,13 +1179,18 @@ int task_work_function_cplane(Worker* worker, void* param, int task_num, int fir
             {
                 if(cplane_tx_err_cell_count>0)
                 {
-                    auto* pdcch_ul = slot_map->aggr_pdcch_ul;
-                    auto* bfw = slot_map->aggr_dlbfw;
+                    // Precedence unchanged: uplink grants outrank beamforming
+                    // weights outrank DL_TTI. The weights arm is now reachable --
+                    // it used to be guarded by a PDCCH_UL pointer being non-null,
+                    // which is the opposite of a weights-only slot.
                     auto msg_id = SCF_FAPI_DL_TTI_REQUEST;
-                    if (!pdcch_ul)
+                    if (slot_map->had_ul_dci)
                     {
                         msg_id = SCF_FAPI_UL_DCI_REQUEST;
-                    } else if (!bfw)
+                    }
+                    else if (slot_map->aggr_dlbfw && !slot_map->aggr_pdcch_dl
+                             && !slot_map->aggr_pdsch && !slot_map->aggr_pbch
+                             && !slot_map->aggr_csirs)
                     {
                         msg_id = SCF_FAPI_DL_BFW_CVI_REQUEST;
                     }
@@ -1252,7 +1235,6 @@ int task_work_function_dl_aggr_1_compression(Worker* worker, void* param, int fi
     int                                                                          sfn = 0, slot = 0;
     PhyPdschAggr* pdsch = slot_map->aggr_pdsch;
     PhyPdcchAggr* pdcch_dl = slot_map->aggr_pdcch_dl;
-    PhyPdcchAggr* pdcch_ul = slot_map->aggr_pdcch_ul;
     PhyPbchAggr*  pbch = slot_map->aggr_pbch;
     PhyCsiRsAggr* csirs = slot_map->aggr_csirs;
     PhyDlBfwAggr* dlbfw = slot_map->aggr_dlbfw;
@@ -1280,7 +1262,7 @@ int task_work_function_dl_aggr_1_compression(Worker* worker, void* param, int fi
     cudaStream_t first_strm;
     int local_cell_cnt = 0;
     int first_valid_cell = 0;
-    int valid_cell_idx = 0;
+    int valid_cell_cnt = 0;
     int num_dlc_tasks = slot_map->getNumDlcTasks();
     // num_tasks_to_wait is precomputed by l1_enqueue_phy_work (honours EnqueueSkipMask),
     // replacing the former inline formula (DLBFW + FHCb + Compression + CPU Doorbell + DL3 BufCleanup + DLC + UPlane prepare).
@@ -1321,7 +1303,7 @@ int task_work_function_dl_aggr_1_compression(Worker* worker, void* param, int fi
     std::array<compression_params, NUM_USER_DATA_COMPRESSION_METHODS> cparams_array{};
     
     // Populate compression parameters for all cells, grouped by compression method
-    valid_cell_idx = populateCompressionParams(cparams_array, slot_map, pdctx, first_cell, num_cells);
+    valid_cell_cnt = populateCompressionParams(cparams_array, slot_map, pdctx, first_cell, num_cells);
 
     // For compression additionally wait for all enabled DL channel and GPU init comms
     // tasks to end. GPU init comms prepares the PRB buffers needed by compression
@@ -1332,23 +1314,33 @@ int task_work_function_dl_aggr_1_compression(Worker* worker, void* param, int fi
     }
 
 #ifdef ENABLE_FAPI_STORE_REPLAY
-    if (pdctx->isFapiToCplaneDirect()) {
-        // Framework batch path skips TaskDLFHCb (SKIP_DL_FHCB); C-plane completion is
-        // signaled via atom_dl_cplane_info_for_uplane_rdy_count in send_dl_cplane.
-        ti.add("Wait Direct CPlane");
-        if (slot_map->waitPeerUpdateDone() < 0) {
-            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                "waitPeerUpdateDone returned error before direct modcomp H2D");
-            goto exit_error;
-        }
+    {
+        // Guard: only wait for peer-update when the framework C-plane service is active
+        // and will actually signal atom_dl_cplane_info_for_uplane_rdy_count via
+        // send_dl_cplane().  When the stub is linked (AERIAL_FRAMEWORK_AVAILABLE=OFF),
+        // is_active() returns false and l1_send_dl_cplane_from_stored_msg() is a no-op —
+        // waitPeerUpdateDone() would spin for the full 8 ms timeout and fail.
+        auto* cplane_svc = pdctx->getFrameworkCPlaneService();
+        const bool direct_cplane_active = pdctx->isFapiToCplaneDirect()
+                                          && cplane_svc && cplane_svc->is_active();
+        if (direct_cplane_active) {
+            // Framework batch path skips TaskDLFHCb (SKIP_DL_FHCB); C-plane completion is
+            // signaled via atom_dl_cplane_info_for_uplane_rdy_count in send_dl_cplane.
+            ti.add("Wait Direct CPlane");
+            if (slot_map->waitPeerUpdateDone() < 0) {
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                    "waitPeerUpdateDone returned error before direct modcomp H2D");
+                goto exit_error;
+            }
 
-        ti.add("Direct Modcfg H2D");
-        if (const auto ec = issue_direct_modcomp_config_copies(
-                slot_map, first_cell, num_cells,
-                static_cast<CUstream>(first_strm))) {
-            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
-                "direct C-plane modcomp H2D failed: {}", ec.message());
-            goto exit_error;
+            ti.add("Direct Modcfg H2D");
+            if (const auto ec = issue_direct_modcomp_config_copies(
+                    slot_map, first_cell, num_cells,
+                    static_cast<CUstream>(first_strm))) {
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT,
+                    "direct C-plane modcomp H2D failed: {}", ec.message());
+                goto exit_error;
+            }
         }
     }
 #endif
@@ -1375,15 +1367,6 @@ int task_work_function_dl_aggr_1_compression(Worker* worker, void* param, int fi
     }
 
 #if SIGNAL_COMPLETION_W_EVENTS
-    if (pdcch_ul && pdcch_ul->waitRunCompletionGPUEvent(first_strm, pdctx->getDlCtx())) {
-#else
-    if (pdcch_ul && pdcch_ul->waitRunCompletionGPU(wait_eq_dl, first_strm)) {
-#endif
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "PDCCH UL waitRunCompletionGPU returned error");
-        goto exit_error;
-    }
-
-#if SIGNAL_COMPLETION_W_EVENTS
     if (csirs && csirs->waitRunCompletionGPUEvent(first_strm, pdctx->getDlCtx())) {
 #else
     if (csirs && csirs->waitRunCompletionGPU(wait_eq_dl, first_strm)) {
@@ -1401,7 +1384,7 @@ int task_work_function_dl_aggr_1_compression(Worker* worker, void* param, int fi
         goto exit_error;
     }
 
-    if(pdsch||csirs||pdcch_dl||pdcch_ul||pbch)
+    if(pdsch||csirs||pdcch_dl||pbch)
     {
         //Record that the channels have completed
         ti.add("Record Channels Done");
@@ -1413,10 +1396,17 @@ int task_work_function_dl_aggr_1_compression(Worker* worker, void* param, int fi
         }
 
         ti.add("Wait DL Gpu Comm End"); // Synchronize end of GPU Comm Task
-        if(slot_map->waitDlGpuCommEnd() < 0) {
-            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "waitDlGpuCommEnd returned error");
-            EXIT_L1(EXIT_FAILURE);
-        }        
+        // A late upstream stage is a stall, not a fault: keep the slot map and let L1_RECOVERY
+        // drain it. L2A exits L1 if recovery outlasts its limit.
+        while(slot_map->waitDlGpuCommEnd() < 0)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "waitDlGpuCommEnd returned error for SFN {}.{} Map {}", sfn, slot, slot_map->getId());
+            if(pExitHandler.test_exit_in_flight())
+            {
+                goto exit_error;
+            }
+            ENTER_L1_RECOVERY_CAUSE(TAG, "DL_GPU_COMM_WAIT_TIMEOUT SFN {}.{} Map {}", sfn, slot, slot_map->getId());
+        }
 
         // Wait for GPU init comms prepare to finish making the buffers needed for compression
         // Note: this event is in another stream and another context!!!
@@ -1443,13 +1433,42 @@ int task_work_function_dl_aggr_1_compression(Worker* worker, void* param, int fi
         //// Compression
         /////////////////////////////////////////////////////////////////////////////////////
         ti.add("Compression Run");
+
         PUSH_RANGE_PHYDRV((std::string("DL COMPRESS") + std::to_string(slot_map->getId())).c_str(), 2);
         slot_map->timings.start_t_dl_compression_cuda = Time::nowNs();
+
+        // Ready flags of the NICs with U-plane TX. With event nodes in the compression graph, the graph sets them
+        // after the stop event (kernel_multiple_writes node); otherwise they are set on the stream after compression.
+        CompressionKernelGraphHelper* compression_graph_helper = USE_COMPRESSION_KERNEL_GRAPH ? pdctx->getCompressionKernelGraph(static_cast<uint32_t>(slot_map->getSlot3GPP().slot_)) : nullptr;
+        const bool ready_flags_in_graph = (compression_graph_helper != nullptr) && compression_graph_helper->has_event_nodes;
+        std::array<uint32_t*, MAX_NUM_OF_NIC_PORT_SUPPORTED> ready_flags{};
+        uint32_t num_ready_flags = 0;
+        if(pdctx->gpuCommDlEnabled())
+        {
+            for(int i = 0; i < MAX_NUM_OF_NIC_PORT_SUPPORTED; ++i)
+            {
+                if(prepare_tx_dlbuf_per_nic[i] && slot_map->tx_v_for_slot_map[i].size)
+                {
+                    ready_flags[num_ready_flags++] = prepare_tx_dlbuf_per_nic[i]->getReadyFlag();
+                }
+            }
+            if(ready_flags_in_graph && num_ready_flags == 0)
+            {
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "No ready flag to set after compression for Map {}", slot_map->getId());
+            }
+        }
         
+        // A slot with DL channels should have at least one cell to compress. If not, log an error but still call runCompression
+        // to record start/end for compression events and set compression_is_queued others depend on.
+        if(valid_cell_cnt == 0)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "No cell to compress for Map {} although DL channels are present", slot_map->getId());
+        }
+
         // Run batched compression for all compression methods
         // The array contains compression params for all 7 compression methods (indexed by aerial_fh::UserDataCompressionMethod)
-        // runCompression and launch_kernel_compression will process only those methods that have cells (num_cells > 0)
-        if(compression_dlbuf->runCompression(cparams_array, pdctx->getDlCtx(), first_strm))
+        // runCompression and launch_compression_kernels_or_graph will process only those methods that have cells (num_cells > 0)
+        if(compression_dlbuf->runCompression(cparams_array, pdctx->getDlCtx(), first_strm, compression_graph_helper, std::span<uint32_t* const>{ready_flags.data(), num_ready_flags}))
         {
             NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "COMPRESSION cell returned error");
             goto exit_error;
@@ -1458,14 +1477,19 @@ int task_work_function_dl_aggr_1_compression(Worker* worker, void* param, int fi
         slot_map->timings.end_t_dl_compression_cuda = Time::nowNs();
         POP_RANGE_PHYDRV
 
-        ti.add("Set Ready Flag");
-        if(pdctx->gpuCommDlEnabled()) {
+        // With the ready flags set by the compression graph there is no separate Set Ready Flag step to time
+        if(pdctx->gpuCommDlEnabled() && !ready_flags_in_graph) {
+            ti.add("Set Ready Flag");
             /* Notify GComm output buffer is ready — only for NICs that are waiting on ready_flag */
+#if USE_MULTIPLE_WRITES_READY_FLAG_KERNEL
+            compression_dlbuf->setReadyFlags(first_strm, ready_flags.data(), num_ready_flags);
+#else
             for(int i = 0; i < MAX_NUM_OF_NIC_PORT_SUPPORTED; ++i)
             {
                 if(prepare_tx_dlbuf_per_nic[i] && slot_map->tx_v_for_slot_map[i].size)
                     prepare_tx_dlbuf_per_nic[i]->setReadyFlag(first_strm);
             }
+#endif
         }
     }
 
@@ -1481,6 +1505,23 @@ int task_work_function_dl_aggr_1_compression(Worker* worker, void* param, int fi
 
 //FIXME: abort the whole DL slot in case of error
 exit_error:
+    // Compression failed before writing the ready flag: this slot's GPU comm trigger kernel
+    // would spin on it forever and wedge the DL stream. Release it from the host (no CUDA
+    // call). The slot's already-queued U-plane then goes out late; L2 has the error for it.
+    if(pdctx->gpuCommDlEnabled())
+    {
+        for(int i = 0; i < MAX_NUM_OF_NIC_PORT_SUPPORTED; ++i)
+        {
+            // Every reserved buffer: tx_v_for_slot_map is written by GPU comm prepare, which may not
+            // have run yet. A flag released for an unused buffer is reset by its next reserve().
+            if(prepare_tx_dlbuf_per_nic[i] != nullptr)
+            {
+                NVLOGW_FMT(TAG, "SFN {}.{} Map {} NIC {}: compression failed, releasing GPU comm ready flag",
+                           sfn, slot, slot_map->getId(), i);
+                prepare_tx_dlbuf_per_nic[i]->releaseReadyFlagFromHost();
+            }
+        }
+    }
     pdctx->dl_aggr_compression_task.unlock();
     return -1;
 }
@@ -1526,7 +1567,6 @@ int task_work_function_dl_aggr_2(Worker* worker, void* param, int first_cell, in
     int                                                                          sfn = 0, slot = 0;
     PhyPdschAggr* pdsch = slot_map->aggr_pdsch;
     PhyPdcchAggr* pdcch_dl = slot_map->aggr_pdcch_dl;
-    PhyPdcchAggr* pdcch_ul = slot_map->aggr_pdcch_ul;
     PhyPbchAggr* pbch = slot_map->aggr_pbch;
     PhyCsiRsAggr* csirs = slot_map->aggr_csirs;
     struct slot_command_api::slot_indication slot_ind = slot_map->getSlot3GPP();
@@ -1595,7 +1635,19 @@ int task_work_function_dl_aggr_2(Worker* worker, void* param, int first_cell, in
                 dlbuf, t_ns(SYMBOL_DURATION_NS),
                 batchedMemcpyHelper))
             {
-                EXIT_L1(EXIT_FAILURE); //This should not happen
+                // prepareUPlanePackets already logged the overflow. Drop this
+                // cell only; keep preparing the remaining cells in this task.
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Task DL Aggr {} Map {} cell {} prepareUPlanePackets rejected the slot", task_num, slot_map->getId(), i);
+                dlbuf->getTxMsgContainer().num = 0;
+                dlbuf->getTxMsgContainer().txrq = nullptr;
+                dlbuf->getTxMsgContainer().txrq_gpu = nullptr;
+                if(pdctx->gpuCommDlEnabled())
+                {
+                    pdctx->setGpuCommsCtx();
+                    dlbuf->clearPrbPtrs();
+                }
+                slot_map->timings.end_t_dl_uprep[i] = Time::nowNs();
+                continue;
             }
         }
 
@@ -1644,20 +1696,6 @@ int task_work_function_dl_aggr_2(Worker* worker, void* param, int first_cell, in
             goto cleanup;
         }
         slot_map->timings.end_t_dl_pdcchdl_compl[0] = Time::nowNs();
-        POP_RANGE
-        // NVSLOGD(TAG)  << "Task DL " << task_num << " Map " << slot_map->getId() << " PDSCH " << (long int)pdsch->getId() << " COMPLETED cell " << cell_ptr->getPhyId();
-    }
-
-    if(pdcch_ul != nullptr)
-    {
-        PUSH_RANGE_PHYDRV("DL WAIT PDCCH UL", 3);
-        slot_map->timings.start_t_dl_pdcchul_compl[0] = Time::nowNs();
-        if(pdcch_ul->waitRunCompletion(4 * 1000 * 1000) != 0)
-        {
-            NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Task DL Aggr {} Map {} got PDCCH UL wait error", task_num, slot_map->getId());
-            goto cleanup;
-        }
-        slot_map->timings.end_t_dl_pdcchul_compl[0] = Time::nowNs();
         POP_RANGE
         // NVSLOGD(TAG)  << "Task DL " << task_num << " Map " << slot_map->getId() << " PDSCH " << (long int)pdsch->getId() << " COMPLETED cell " << cell_ptr->getPhyId();
     }
@@ -1717,9 +1755,13 @@ int task_work_function_dl_aggr_2(Worker* worker, void* param, int first_cell, in
         DLOutputBuffer* dlbuf = slot_map->aggr_dlbuf_list[i];
         if(cell_ptr == nullptr || dlbuf == nullptr) continue;
 
+        struct umsg_fh_tx_msg& txmsg = dlbuf->getTxMsgContainer();
+        // A rejected prepare clears txrq so this cell is not transmitted.
+        if(txmsg.txrq == nullptr) continue;
+
         PUSH_RANGE_PHYDRV("DL UPL TX", 3);
         slot_map->timings.start_t_dl_utx[i] = Time::nowNs();
-        fhproxy->UserPlaneSendPackets(cell_ptr->getPeerId(), dlbuf->getTxMsgContainer());
+        fhproxy->UserPlaneSendPackets(cell_ptr->getPeerId(), txmsg);
         slot_map->timings.end_t_dl_utx[i] = Time::nowNs();
         POP_RANGE_PHYDRV
     }
@@ -1803,7 +1845,6 @@ int task_work_function_dl_aggr_2_gpu_comm(Worker* worker, void* param, int first
     int                                                                          sfn = 0, slot = 0;
     PhyPdschAggr* pdsch = slot_map->aggr_pdsch;
     PhyPdcchAggr* pdcch_dl = slot_map->aggr_pdcch_dl;
-    PhyPdcchAggr* pdcch_ul = slot_map->aggr_pdcch_ul;
     PhyPbchAggr* pbch = slot_map->aggr_pbch;
     PhyCsiRsAggr* csirs = slot_map->aggr_csirs;
     PhyDlBfwAggr* dlbfw = slot_map->aggr_dlbfw;
@@ -1861,7 +1902,7 @@ int task_work_function_dl_aggr_2_gpu_comm(Worker* worker, void* param, int first
         slot_map->waitPeerUpdateDone();
     }
 
-    if(pdsch||pdcch_dl||pdcch_ul||pbch||csirs)
+    if(pdsch||pdcch_dl||pbch||csirs)
     {
         /////////////////////////////////////////////////////////////////////////////////////
         //// U-Plane
@@ -1920,7 +1961,17 @@ int task_work_function_dl_aggr_2_gpu_comm(Worker* worker, void* param, int first
                     dlbuf, t_ns(SYMBOL_DURATION_NS),
                     batchedMemcpyHelper))
                 {
-                    EXIT_L1(EXIT_FAILURE); //This should not happen
+                    // Drop this cell only. goto cleanup would skip setDlGpuCommEnd()
+                    // and stall waiters in compression / L1 recovery.
+                    // Clear prb_ptrs: GpuComm::do_prepare only memsets cells in the
+                    // TX batch, and compression still reads dlbuf->getPrbPtrs().
+                    NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Task DL Aggr {} Map {} cell {} prepareUPlanePackets rejected the slot", task_num, slot_map->getId(), i);
+                    dlbuf->getTxMsgContainer().num = 0;
+                    dlbuf->getTxMsgContainer().txrq = nullptr;
+                    dlbuf->getTxMsgContainer().txrq_gpu = nullptr;
+                    dlbuf->clearPrbPtrs();
+                    slot_map->timings.end_t_dl_uprep[i] = Time::nowNs();
+                    continue;
                 }
             }
 
@@ -1933,6 +1984,10 @@ int task_work_function_dl_aggr_2_gpu_comm(Worker* worker, void* param, int first
             {
                 NVLOGF_FMT(TAG,AERIAL_CUPHYDRV_API_EVENT,"Number of tx req is more than max for NIC {} {}",
                             slot_map->tx_v_for_slot_map[nic_index].nic_name.c_str(), nic_index);
+                continue;
+            }
+
+            if(txmsg.txrq_gpu == nullptr) {
                 continue;
             }
 
@@ -2039,7 +2094,6 @@ int task_work_function_dl_aggr_2_gpu_comm(Worker* worker, void* param, int first
 
     if(pdsch != nullptr)
     {
-
         //Wait here till H2D copy is completed before trigerring callback
         ti.add("PDSCH TB H2D Wait");
         start_t = Time::nowNs();
@@ -2149,10 +2203,17 @@ NVLOGD_FMT(TAG,"starting cpudb");
     }
 
     ti.add("Wait DL Comp End"); // Synchronize end of Compression Task
-    if(slot_map->waitDlCompEnd() < 0) {
-        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "waitDlCompEnd returned error");
-        EXIT_L1(EXIT_FAILURE);
-    }     
+    // A late upstream stage is a stall, not a fault: keep the slot map and let L1_RECOVERY
+    // drain it. L2A exits L1 if recovery outlasts its limit.
+    while(slot_map->waitDlCompEnd() < 0)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "waitDlCompEnd returned error for SFN {}.{} Map {}", sfn, slot, slot_map->getId());
+        if(pExitHandler.test_exit_in_flight())
+        {
+            return -1;
+        }
+        ENTER_L1_RECOVERY_CAUSE(TAG, "DL_COMP_WAIT_TIMEOUT SFN {}.{} Map {}", sfn, slot, slot_map->getId());
+    }
 
     ti.add("Get Prepare Tx DL Buf");
     for(int i = first_cell; i < first_cell + num_cells && i < slot_map->getNumCells(); i++)
@@ -2248,10 +2309,9 @@ int task_work_function_dl_aggr_3_buf_cleanup(Worker* worker, void* param, int fi
     int                                                                          sfn = 0, slot = 0;
     PhyPdschAggr* pdsch = slot_map->aggr_pdsch;
     PhyPdcchAggr* pdcch_dl = slot_map->aggr_pdcch_dl;
-    PhyPdcchAggr* pdcch_ul = slot_map->aggr_pdcch_ul;
     PhyPbchAggr*  pbch = slot_map->aggr_pbch;
     PhyCsiRsAggr* csirs = slot_map->aggr_csirs;
-    bool pdsch_cuphy_done=false,pdcch_dl_cuphy_done=false,pdcch_ul_cuphy_done=false,pbch_cuphy_done=false,csirs_cuphy_done=false,gpu_wait_error=false;
+    bool pdsch_cuphy_done=false,pdcch_dl_cuphy_done=false,pbch_cuphy_done=false,csirs_cuphy_done=false,gpu_wait_error=false;
     struct slot_command_api::slot_indication slot_ind = slot_map->getSlot3GPP();
     struct slot_command_api::oran_slot_ind slot_oran_ind = slot_command_api::to_oran_slot_format(slot_ind);
     sfn = slot_map->getSlot3GPP().sfn_;
@@ -2295,7 +2355,9 @@ int task_work_function_dl_aggr_3_buf_cleanup(Worker* worker, void* param, int fi
 
     if ((h_buffers_addr == nullptr) || (d_buffers_addr == nullptr)) {
         NVLOGE_FMT(TAG,AERIAL_CUPHYDRV_API_EVENT, "nullptr for h_buffers_addr or d_buffers_addr");
-        goto exit_error;
+        // Must run cleanup: slot_map->release.
+        gpu_wait_error = true;
+        goto cleanup;
     }
 
     for(int i = first_cell; i < first_cell + num_cells && i < slot_map->getNumCells(); i++)
@@ -2334,9 +2396,19 @@ int task_work_function_dl_aggr_3_buf_cleanup(Worker* worker, void* param, int fi
     // the DL buffers to be reused
     if(slot_map->getNumCells()>0)
     {
-
         CUDA_DRIVER_CHECK(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(d_buffers_addr), h_buffers_addr, sizeof(CleanupDlBufInfo) * slot_map->getNumCells(), first_strm));
-        launch_memset_kernel(pdctx->getMemsetKernelDl(), (void*)d_buffers_addr, slot_map->getNumCells(), max_buffer_size, first_strm);
+
+        const uint32_t dl_buf_idx = static_cast<uint32_t>(slot) & (DL_HELPER_MEMSET_BUFFERS_PER_CTX - 1);
+        auto memset_ret_value = launch_memset_kernel_or_graph(pdctx->getMemsetKernelDl(), (void*)d_buffers_addr, slot_map->getNumCells(), max_buffer_size, first_strm,
+                                 USE_MEMSET_KERNEL_GRAPH ? pdctx->getMemsetKernelGraphExec(dl_buf_idx) : nullptr,
+                                 USE_MEMSET_KERNEL_GRAPH ? pdctx->getMemsetKernelGraphNode(dl_buf_idx) : nullptr);
+        if(memset_ret_value != 0)
+        {
+            NVLOGE_FMT(TAG,AERIAL_CUPHYDRV_API_EVENT,  "launch_memset_kernel_or_graph returned an error");
+            // Only logging error for now; not going to cleanup or exit_error
+            // A failed graph launch or graph node update would imply per-cell DL buffers can contain invalid data. Going to exit will not improve that.
+            // Can consider adding a stats counter in the future, if additional observability beyond error logging is needed.
+        }
     }
 
     slot_map->addSlotEndTask();
@@ -2348,7 +2420,7 @@ int task_work_function_dl_aggr_3_buf_cleanup(Worker* worker, void* param, int fi
         NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "waitSlotEnd returned error");
         if(pdctx->getDlCb(dl_cb))
         {
-                auto msg_id = (pdcch_ul == nullptr)? SCF_FAPI_DL_TTI_REQUEST: SCF_FAPI_UL_DCI_REQUEST;
+                auto msg_id = slot_map->had_ul_dci ? SCF_FAPI_UL_DCI_REQUEST : SCF_FAPI_DL_TTI_REQUEST;
                 dl_cb.dl_tx_error_fn(dl_cb.dl_tx_error_fn_context, slot_ind,msg_id,SCF_ERROR_CODE_L1_DL_CPU_TASK_ERROR,cell_idx_list,cell_count);
         }
     }
@@ -2357,19 +2429,17 @@ int task_work_function_dl_aggr_3_buf_cleanup(Worker* worker, void* param, int fi
     //Channel wait loop
     pdsch_cuphy_done = (pdsch == nullptr);
     pdcch_dl_cuphy_done = (pdcch_dl == nullptr);
-    pdcch_ul_cuphy_done = (pdcch_ul == nullptr);
     pbch_cuphy_done = (pbch == nullptr);
     csirs_cuphy_done = (csirs == nullptr);
 
     start_t = Time::nowNs();
     slot_map->timings.start_t_dl_pdsch_compl[0]=start_t;
     slot_map->timings.start_t_dl_pdcchdl_compl[0]=start_t;
-    slot_map->timings.start_t_dl_pdcchul_compl[0]=start_t;
     slot_map->timings.start_t_dl_pbch_compl[0]=start_t;
     slot_map->timings.start_t_dl_csirs_compl[0]=start_t;
 
     ti.add("Wait cuPHY Channel Done");
-    while(!pdsch_cuphy_done || !pdcch_dl_cuphy_done || !pdcch_ul_cuphy_done || !pbch_cuphy_done || !csirs_cuphy_done)
+    while(!pdsch_cuphy_done || !pdcch_dl_cuphy_done || !pbch_cuphy_done || !csirs_cuphy_done)
     {
         if(!pdcch_dl_cuphy_done)
         {
@@ -2383,20 +2453,6 @@ int task_work_function_dl_aggr_3_buf_cleanup(Worker* worker, void* param, int fi
             else if(pdcch_dl_cuphy_done)
             {
                 slot_map->timings.end_t_dl_pdcchdl_compl[0]=Time::nowNs();
-            }
-        }
-        if(!pdcch_ul_cuphy_done)
-        {
-            pdcch_ul_cuphy_done=(pdcch_ul->waitRunCompletionEventNonBlocking()==1);
-            if(!pdcch_ul_cuphy_done && ((Time::nowNs()-start_t)>channel_wait_th))
-            {
-                NVLOGE_FMT(TAG,AERIAL_CUPHYDRV_API_EVENT,"PDCCH UL wait ERROR on Map {}! Wait timeout after {} ns",slot_map->getId(),channel_wait_th.count());
-                gpu_wait_error=true;
-                goto cleanup;
-            }
-            else if(pdcch_ul_cuphy_done)
-            {
-                slot_map->timings.end_t_dl_pdcchul_compl[0]=Time::nowNs();
             }
         }
         if(!pbch_cuphy_done)
@@ -2473,7 +2529,7 @@ cleanup:
     {
         if(pdctx->getDlCb(dl_cb))
         {
-                auto msg_id = (!pdcch_ul_cuphy_done)? SCF_FAPI_DL_TTI_REQUEST : SCF_FAPI_UL_DCI_REQUEST;
+                auto msg_id = slot_map->had_ul_dci ? SCF_FAPI_UL_DCI_REQUEST : SCF_FAPI_DL_TTI_REQUEST;
                 dl_cb.dl_tx_error_fn(dl_cb.dl_tx_error_fn_context, slot_ind,msg_id,SCF_ERROR_CODE_L1_DL_GPU_ERROR,cell_idx_list,cell_count);
         }
     }
@@ -2498,10 +2554,6 @@ cleanup:
     ti.add("End Task");
 
     return 0;
-
-exit_error:
-    return -1;
-
 }
 
 //NOTE 1 : The default path now invokes the below task which is fanned out across multiple threads/cores, task_work_function_dl_aggr_2_gpu_comm_tx task and not the "task_work_function_dl_aggr_2_gpu_comm" task.
@@ -2622,7 +2674,18 @@ int task_work_function_dl_aggr_2_gpu_comm_prepare(Worker* worker, void* param, i
                 dlbuf->getModCompressionTempConfig(),
                 dlbuf, t_ns(SYMBOL_DURATION_NS),
                 batchedMemcpyHelper)) {
-                EXIT_L1(EXIT_FAILURE);
+                // The TX task sends txrq_gpu. Drop this cell's request so a
+                // partial list is not transmitted, and keep preparing the
+                // other cells. EXIT_L1 here would take down every cell.
+                // Clear prb_ptrs: GpuComm::do_prepare only memsets cells in the
+                // TX batch, and compression still reads dlbuf->getPrbPtrs().
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "Task DL Aggr_2 {} Prepare Map {} cell {} prepareUPlanePackets rejected the slot", task_num, slot_map->getId(), i);
+                dlbuf->getTxMsgContainer().num = 0;
+                dlbuf->getTxMsgContainer().txrq = nullptr;
+                dlbuf->getTxMsgContainer().txrq_gpu = nullptr;
+                dlbuf->clearPrbPtrs();
+                slot_map->timings.end_t_dl_uprep[i] = Time::nowNs();
+                continue;
             }
 
             // Setup PRB info
@@ -2739,6 +2802,10 @@ int task_work_function_dl_aggr_2_gpu_comm_tx(Worker* worker, void* param, int fi
             continue;
         }
 
+        if(txmsg.txrq_gpu == nullptr) {
+            continue;
+        }
+
         const std::uint32_t cell_idx = static_cast<std::uint32_t>(cell_ptr->getIdx());
         slot_map->tx_v_for_slot_map[nic_index].nic_name = cell_ptr->getNicName();
         if(!stamp_gpu_request_cell_idx(txmsg.txrq_gpu, cell_idx, slot_map->getSlot3GPP().sfn_, slot)) {
@@ -2811,6 +2878,9 @@ int task_work_function_dl_aggr_2_gpu_comm_tx(Worker* worker, void* param, int fi
 
     // Handle PDSCH callback if needed
     if(slot_map->aggr_pdsch != nullptr && !slot_map->pdsch_cb_done) {
+        char nvtx_name[sizeof("DL CALLBACK") +
+                       std::numeric_limits<decltype(slot_map->getId())>::digits10 + 1];
+        *fmt::format_to(nvtx_name, FMT_COMPILE("DL CALLBACK{}"), slot_map->getId()) = '\0';
         ti.add("PDSCH TB H2D Wait");
         t_ns start_t = Time::nowNs();
         t_ns h2d_wait_th(pdctx->geth2d_copy_wait_th());
@@ -2829,7 +2899,7 @@ int task_work_function_dl_aggr_2_gpu_comm_tx(Worker* worker, void* param, int fi
         }
 
         ti.add("PDSCH Callback");
-        PUSH_RANGE_PHYDRV((std::string("DL CALLBACK") + std::to_string(slot_map->getId())).c_str(), 3);
+        PUSH_RANGE_PHYDRV(nvtx_name, 3);
         slot_map->timings.start_t_dl_callback = Time::nowNs();
         slot_map->aggr_pdsch->callback(slot_map->getSlot3GPP());
         slot_map->timings.end_t_dl_callback = Time::nowNs();
@@ -2840,10 +2910,18 @@ int task_work_function_dl_aggr_2_gpu_comm_tx(Worker* worker, void* param, int fi
     ti.add("Metric Update");
     for(int i = first_cell; i < first_cell + num_cells && i < slot_map->getNumCells(); i++) {
         Cell* cell_ptr = slot_map->aggr_cell_list[i];
-        cell_ptr->updateMetric(CellMetric::kDlSlotsTotal, 1);
-
         DLOutputBuffer* dlbuf = slot_map->aggr_dlbuf_list[i];
         if(cell_ptr == nullptr || dlbuf == nullptr) continue;
+
+        cell_ptr->updateMetric(CellMetric::kDlSlotsTotal, 1);
+
+        // Mirror the U-plane prepare condition above: txrq_gpu is only valid
+        // for cells that had aggr_slot_info this slot.  Otherwise the handle is
+        // still null (never prepared) or stale from an earlier slot.
+        if(slot_map->aggr_slot_info[i] == nullptr) {
+            continue;
+        }
+
         struct umsg_fh_tx_msg& txmsg = dlbuf->getTxMsgContainer();
         fhproxy->UpdateTxMetricsGpuComm(cell_ptr->getPeerId(), txmsg);
     }

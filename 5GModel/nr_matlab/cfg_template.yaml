@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -147,6 +147,7 @@ pdsch:
   payload: []
   idxUE: 0.0
   idxUeg: 0.0
+  nlAbove16: 0.0
 csirs:
 - BWPSize: 273.0
   BWPStart: 0.0
@@ -275,7 +276,7 @@ Chan:
   SNR: 40.0
   delay: 0.0
   CFO: 0.0
-  model_source: MATLAB5Gtoolbox
+  model_source: custom
   simplifiedDelayProfile: 1.0
   gain: 1.0
 Interf_Chan:
@@ -388,6 +389,7 @@ SimCtrl:
     fakeSNRdBForZf: 36.0
     enableCfoEstimation: 1.0
     enableCfoCorrection: 1.0
+    enableWeightedAverageCfo: 0.0
     enableToEstimation: 1.0
     enableToCorrection: 0.0
     enableDftSOfdm: 0.0
@@ -418,6 +420,7 @@ SimCtrl:
   fp_flag_pusch_demapper_out_llr: 0.0
   fp_flag_pusch_ldpc_decoder: 0.0
   forceRxZero: 0.0
+  forceRxVal: 0.0
   useCuphySoftDemapper: 2.0
   checkSrsHestErr: 0.0
   forceCsiPart2Length: 0.0
@@ -450,14 +453,16 @@ SimCtrl:
   bfw: {compressBitWidth: 9.0, beta: 16384.0, enable_prg_chest: 0.0}
   subslot_proc_option: 0.0
   normalize_pusch_tx_power_over_layers: 0.0
-  negTV: {enable: 0.0}
+  negTV:
+    enable: 0.0
+    channel: []
   enable_UL_Rx_RF_impairments: 0.0
   enable_DL_Tx_RF_impairments: 0.0
   enable_EVM_calculation: 0.0
   UL_Rx_power_scaling_dB: 0.0
   enable_normalize_Xtf_perUeg: 0.0
   enable_multi_csiP2_fapiv3: 0.0
-  nCsi2Maps: 3.0
+  nCsi2Maps: 4.0
   MAX_NUM_CSI1_PRM: 4.0
   MAX_NUM_CSI2_MAPS: 4.0
   MAX_NUM_CSI2_REPORTS: 16.0
@@ -465,7 +470,7 @@ SimCtrl:
   - [1.0]
   - [2.0]
   - [1.0]
-  - [0.0]
+  - [1.0]
   csi2Maps_part1PrmSizes:
   - [2.0]
   - [0.0]
@@ -479,7 +484,7 @@ SimCtrl:
   - [0.0]
   - [0.0]
   - [0.0]
-  - [0.0]
+  - [2.0]
   - [0.0]
   - [0.0]
   - [0.0]
@@ -487,19 +492,22 @@ SimCtrl:
   - [2.0]
   - [3.0]
   - [2.0]
-  - [0.0]
+  - [2.0]
   csi2Maps_bufferStartIdxs:
   - [0.0]
   - [4.0]
   - [12.0]
-  - [0.0]
+  - [16.0]
   csi2Maps_buffer: [5.0, 5.0, 4.0, 4.0, 4.0, 8.0, 10.0, 5.0, 2.0, 11.0, 20.0, 8.0,
-    8.0, 8.0, 3.0, 3.0]
+    8.0, 8.0, 3.0, 3.0, 5.0, 7.0, 8.0, 11.0]
   enable_static_dynamic_beamforming: 0.0
   num_static_beamIdx: 1024.0
   num_TRX_beamforming: 64.0
+  nPort_enable_csirs_compression: 33.0
   timeline: {pusch_seg0_Tchan_start_offset: 1000.0, pusch_seg0_Tchan_duration: 4500.0,
     pusch_seg1_Tchan_start_offset: 1000.0, pusch_seg1_Tchan_duration: 2000.0}
+  usePuschRxForPdsch: 0.0
+  enableUlDlCoSim: 0.0
 RF:
   ref_impedance_ohm: 50.0
   noise_floor_dBmPerHz: -174.0
@@ -587,6 +595,7 @@ pusch:
   flagCsiPart2: 0.0
   part2SizeMapping: [5.0, 5.0, 4.0, 4.0]
   prgSize: 273.0
+  enable_prg_chest: 0.0
   csiPart2BitLength: 255.0
   calcCsi2Size_csi2MapIdx:
   - [0.0]
@@ -820,5 +829,5 @@ pusch:
   nCsi2Reports: 0.0
   foForgetCoeff: 0.0
   foCompensationBuffer: 1.0
-  ldpcEarlyTerminationPerUe: 0
-  ldpcMaxNumItrPerUe: 10
+  ldpcEarlyTerminationPerUe: 0.0
+  ldpcMaxNumItrPerUe: 10.0

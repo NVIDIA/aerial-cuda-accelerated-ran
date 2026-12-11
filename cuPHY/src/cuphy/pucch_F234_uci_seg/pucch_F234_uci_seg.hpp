@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -45,10 +45,15 @@ struct pucchF234UciSegDynDescr
     uint16_t nF2Ucis;
     uint16_t nF3Ucis;
 
+    // Configured F2 capacity (fixed at creation). The kernel uses this to compute
+    // the F3 partition offset within uciPrmsArray: F2 entries occupy
+    // [0..nF2MaxUcis), F3 entries occupy [nF2MaxUcis..nF2MaxUcis+nF3MaxUcis).
+    uint16_t nF2MaxUcis;
+
     uint8_t*  pUciPayloadsGpu;
 
-    perUciPrmsF234UciSeg_t F2PerUciPrmsArray[CUPHY_PUCCH_F2_MAX_UCI];
-    perUciPrmsF234UciSeg_t F3PerUciPrmsArray[CUPHY_PUCCH_F3_MAX_UCI];
+    // Trailing FAM partitioned into F2 then F3 (runtime-sized).
+    perUciPrmsF234UciSeg_t uciPrmsArray[];
 };
 typedef struct pucchF234UciSegDynDescr pucchF234UciSegDynDescr_t;
 
@@ -61,7 +66,7 @@ typedef struct pucchF234UciSegKernelArgs pucchF234UciSegKernelArgs_t;
 class pucchF234UciSeg : public cuphyPucchF234UciSeg
 {
 public:
-    pucchF234UciSeg();
+    pucchF234UciSeg(uint16_t nF2MaxUcis, uint16_t nF3MaxUcis);
     ~pucchF234UciSeg() = default;
     pucchF234UciSeg(pucchF234UciSeg const&)            = delete;
     pucchF234UciSeg& operator=(pucchF234UciSeg const&) = delete;
@@ -83,7 +88,13 @@ public:
                       uint16_t                         nF3Ucis,
                       cuphyPucchF234UciSegLaunchCfg_t* pLaunchCfg);
 
-    static void getDescrInfo(size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes);
+    // Capacity-aware sizing: descriptor sized for nF2MaxUcis + nF3MaxUcis entries.
+    static void getDescrInfo(uint16_t nF2MaxUcis, uint16_t nF3MaxUcis,
+                               size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes);
 
     pucchF234UciSegKernelArgs_t m_kernelArgs;
+
+    // Runtime maximum F2/F3 UCI counts (fixed at creation from nMaxCellsPerSlot).
+    uint16_t m_nF2MaxUcis{0};
+    uint16_t m_nF3MaxUcis{0};
 };

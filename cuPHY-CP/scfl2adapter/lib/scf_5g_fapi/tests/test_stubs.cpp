@@ -42,19 +42,6 @@
 #include "scf_5g_slot_commands_pdcch.hpp"
 #include "aerial-fh-driver/oran.hpp"
 
-int validate_srs_pdu_l1_limits(const scf_fapi_srs_pdu_t&,
-                               nv::srs_limit_error_t& error)
-{
-    if (error.parsed < slot_command_api::MAX_SRS_PDU_PER_SLOT)
-    {
-        ++error.parsed;
-        return VALID_FAPI_PDU;
-    }
-
-    ++error.errors;
-    return INVALID_FAPI_PDU;
-}
-
 // 4 KiB is large enough for every nv_ipc message the parser tests construct
 // (FAPI header + UL_TTI request + SRS PDU < 4 KiB). The real nvIPC pool size
 // varies per pool id; these tests never exercise pool-size-dependent behavior,
@@ -425,39 +412,3 @@ void update_prb_sym_list(slot_command_api::slot_info_t&       list,
 }
 
 } // namespace scf_5g_fapi
-
-// Declared at global scope in scf_5g_fapi_ul_validate.hpp (gated by
-// ENABLE_L2_SLT_RSP). Production impl lives in scf_5g_fapi_ul_validate.cpp;
-// tests provide this minimal stub so the per-format counter accounting in
-// parse_pucch_pdu_common can be exercised without linking the validator TU.
-int validate_pucch_pdu_l1_limits(const scf_fapi_pucch_pdu_t& pdu, nv::pucch_limit_error_t& error)
-{
-    switch (pdu.format_type)
-    {
-        case UL_TTI_PUCCH_FORMAT_0:
-            if (error.pf0_parsed == 0xFFu) { ++error.pf0_errors; return INVALID_FAPI_PDU; }
-            ++error.pf0_parsed;
-            break;
-        case UL_TTI_PUCCH_FORMAT_1:
-            if (error.pf1_parsed == 0xFFu) { ++error.pf1_errors; return INVALID_FAPI_PDU; }
-            ++error.pf1_parsed;
-            break;
-        case UL_TTI_PUCCH_FORMAT_2:
-            if (error.pf2_parsed == 0xFFFFu) { ++error.pf2_errors; return INVALID_FAPI_PDU; }
-            ++error.pf2_parsed;
-            break;
-        case UL_TTI_PUCCH_FORMAT_3:
-            if (error.pf3_parsed == 0xFFFFu) { ++error.pf3_errors; return INVALID_FAPI_PDU; }
-            ++error.pf3_parsed;
-            break;
-        case UL_TTI_PUCCH_FORMAT_4:
-            if (error.pf4_parsed == 0xFFFFu) { ++error.pf4_errors; return INVALID_FAPI_PDU; }
-            ++error.pf4_parsed;
-            break;
-        default:
-            break;
-    }
-    return VALID_FAPI_PDU;
-
-
-}

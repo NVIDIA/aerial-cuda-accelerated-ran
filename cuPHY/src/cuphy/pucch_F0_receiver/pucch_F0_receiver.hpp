@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -150,14 +150,19 @@ struct pucchF0UciGrpPrms
 };
 typedef struct pucchF0UciGrpPrms pucchF0UciGrpPrms_t;
 
-// Pucch F0 reciever dynamic descriptor
+// Pucch F0 receiver dynamic descriptor.
+// uciGrpPrms is a trailing flexible array member whose runtime length is the
+// configured capacity (pucchF0Rx::m_nMaxGrps, derived from nMaxCellsPerSlot).
+// The host-side H2D copy therefore transfers offsetof(uciGrpPrms) +
+// numUciGrps*sizeof(pucchF0UciGrpPrms_t) bytes, not sizeof(pucchF0RxDynDescr).
+// The kernel indexes uciGrpPrms[i] exactly as before (no extra indirection).
 struct pucchF0RxDynDescr
 {
-    pucchF0UciGrpPrms_t         uciGrpPrms[CUPHY_PUCCH_F0_MAX_GRPS]; // parameters
     cuphyPucchF0F1UciOut_t*     pF0UcisOut;                          // output uci buffer
     cuphyPucchCellPrm_t*        pCellPrms;                           // RX Antennas, slot num, hopping id and input slot buffer
     uint16_t                    numUciGrps;
     uint8_t                     enableUlRxBf;
+    pucchF0UciGrpPrms_t         uciGrpPrms[];                        // parameters (trailing FAM, runtime-sized)
 };
 typedef struct pucchF0RxDynDescr pucchF0RxDynDescr_t;
 
@@ -173,7 +178,7 @@ typedef struct
 class pucchF0Rx : public cuphyPucchF0Rx
 {
 public:
-    pucchF0Rx(cudaStream_t strm);
+    pucchF0Rx(uint16_t nMaxGrps, cudaStream_t strm);
     ~pucchF0Rx()                           = default;
     pucchF0Rx(pucchF0Rx const&)            = delete;
     pucchF0Rx& operator=(pucchF0Rx const&) = delete;
@@ -199,9 +204,16 @@ public:
                       cuphyPucchF0RxLaunchCfg_t* pLaunchCfg);
 
 
-    static void getDescrInfo(size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes);
+    // Capacity-aware sizing: descriptor sized for nMaxGrps UCI groups.
+    static void getDescrInfo(uint16_t nMaxGrps, size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes);
 
     pucchF0KernelArgs_t m_kernelArgs{};
+
+    // Configured aggregate max F0 UCI groups per slot (fixed at creation from
+    // cuphyPucchStatPrms_t::nMaxF0UciGrps; 0 = F0 disabled). Shared pool across
+    // all cells of the group; NOT derived from cell count. Bounds the host-side
+    // overflow guard in setup() and the H2D copy size.
+    uint16_t m_nMaxGrps{0};
 
    private:
       static bool isConstMemInited;

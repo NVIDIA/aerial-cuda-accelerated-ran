@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -50,19 +50,6 @@ namespace ldpc2
 // 19  |           x                             |
 //     | - - - - - - - - - - - - - - - - - - - - |
 //
-template <typename T, int Z, int COL_INDEX, int SHIFT>
-inline __device__ int app_address(const LDPC_kernel_params& params)
-{
-    constexpr int BASE_OFFSET = ((COL_INDEX * Z) + (SHIFT % Z)) * sizeof(T);
-    constexpr int WRAP_INDEX  = (Z - (SHIFT % Z));
-    int idx                   =  BASE_OFFSET + (threadIdx.x * sizeof(T));
-    if(threadIdx.x >= WRAP_INDEX)
-    {
-        idx -= (Z * sizeof(T));
-        //idx -= params.z4;
-    }
-    return idx;
-}
 
 template <typename T, int Z, int COL_INDEX, int SHIFT>
 inline __device__ int app_address()

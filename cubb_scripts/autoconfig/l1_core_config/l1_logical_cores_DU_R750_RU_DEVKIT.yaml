@@ -54,7 +54,6 @@ ul_worker_threads: [2.0.1,3.0.1]
 dl_worker_threads: [4.0.1,5.0.1,6.0.1]
 l2a_timer_thread: 7.0.1
 l2a_message_processing_thread: 7.0.1
-l2a_nonslot_lp_thread: 0.0.1 #Note: low-priority non-slot worker, co-located on low-priority core
 dl_debug_thread: 8.0.1 #Note: set to -1 to disable
 l2a_pcap_capture_thread: 9.0.1
 

@@ -19,7 +19,7 @@ The **Aerial CUDA-Accelerated RAN** SDK includes:
 - **GPU-Accelerated MAC Scheduler (cuMAC)**: High-performance L2 scheduler acceleration for resource allocation and scheduling
 - **Python API (pyAerial)**: Python bindings for AI/ML research and integration with frameworks like TensorFlow and Sionna
 - **5G Reference Models (5GModel)**: MATLAB-based 5G waveform generation and test vector creation based on 3GPP specifications
-- **Containerized Environment**: Docker-based development and deployment with pre-built containers
+- **Containerized Environment**: Docker-based development and deployment; the container image is built from this repository
 
 ### Repository Structure
 
@@ -47,7 +47,13 @@ aerial-cuda-accelerated-ran/
 
 ## Getting Started
 
-### Using Pre-Built Container (Recommended)
+### Third-party software and materials
+
+This project will download and install additional third-party open source software projects. Review the license terms of these open source projects before use.
+
+The container build recipes also retrieve separately licensed NVIDIA software. See the notice and disclaimer in [LICENSE](LICENSE).
+
+### Building and Using the Container
 
 ```bash
 # Clone repository
@@ -57,6 +63,10 @@ cd aerial-cuda-accelerated-ran
 # Enable git LFS and pull files
 sudo apt install git-lfs && git lfs pull
 
+# Build the container image once, on the machine that will run it (about 10 minutes).
+# See cuPHY-CP/container/README.md for the prerequisites.
+(cd cuPHY-CP/container && ./build_base.sh && ./build_devel.sh)
+
 # Start interactive development container
 ./cuPHY-CP/container/run_aerial.sh
 
@@ -64,14 +74,22 @@ sudo apt install git-lfs && git lfs pull
 ./testBenches/phase4_test_scripts/build_aerial_sdk.sh
 ```
 
-- Container versions available at [NVIDIA NGC](https://catalog.ngc.nvidia.com/orgs/nvidia/teams/aerial/containers/aerial-cuda-accelerated-ran)
+### Running the Control-Plane Unit Tests
+
+The control-plane (cuPHY-CP) unit and integration tests run with CTest inside the container, on a server with an
+NVIDIA GPU. For the presets, filters, test vectors and side effects, see
+[Running the control-plane tests](cmake/README.md#running-the-control-plane-tests-ctest).
+
+The [Quickstart Guide](https://docs.nvidia.com/aerial/) in the documentation covers the same steps for a provisioned server.
+
+- For a persistent/detached container and attach workflow, see `AGENTS.md` -> Container -> Detached mode.
 
 ### Further Information
 
 Visit the full documentation at [NVIDIA Docs Hub](https://docs.nvidia.com/aerial/)
 
 ## Contribution Guidelines
-- Aerial is not accepting contributions at this time.
+- This project is currently not accepting contributions.
 
 ## Security
 - Vulnerability disclosure: [SECURITY.md](SECURITY.md)
@@ -85,6 +103,11 @@ Visit the full documentation at [NVIDIA Docs Hub](https://docs.nvidia.com/aerial
 
 ## License
 This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENSE) file for details.
+
+The agent skill in `skills/aerial-sdk-troubleshooting/` is dual-licensed under
+CC-BY-4.0 AND Apache-2.0. See [the skill LICENSE](skills/aerial-sdk-troubleshooting/LICENSE)
+for the copyright notice, scope, and full license texts. All other repository
+content remains licensed under Apache 2.0 as described in [LICENSE](LICENSE).
 
 **Note**: Some dependencies may have different licenses. See [ATTRIBUTION.rst](ATTRIBUTION.rst) for third-party attributions in the source repository.
 

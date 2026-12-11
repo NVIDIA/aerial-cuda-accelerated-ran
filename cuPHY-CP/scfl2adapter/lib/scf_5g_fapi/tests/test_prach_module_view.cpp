@@ -46,6 +46,7 @@
 #include "nv_phy_fapi_msg_common.hpp"
 #include "nv_phy_limit_errors.hpp"
 #include "scf_5g_fapi.h"
+#include "slot_command/slot_command_test_layout.hpp"
 
 namespace
 {
@@ -74,7 +75,7 @@ struct MockPrachModuleView final
     int     static_pusch_slot_{-1};
     uint8_t lbrm_            {0};
 
-    mutable slot_command_api::slot_command     slot_cmd_{};
+    mutable slot_command_api::slot_command slot_cmd_{slot_command_api::make_test_slot_command_layout()};
     mutable slot_command_api::cell_sub_command cell_sub_cmd_{};
     mutable nv::phy_config_option              config_opt_{};
     mutable nv::pucch_dtx_t_list               dtx_{};

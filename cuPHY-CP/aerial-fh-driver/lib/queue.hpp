@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -56,6 +56,22 @@ public:
      * @return Queue identifier
      */
     uint16_t get_id() const;
+
+    /**
+     * Get the queue ID to use when programming DOCA Flow rules.
+     *
+     * For CPU-managed queues this is the normal DPDK queue id (== get_id()).
+     * For GPU/GPUNetIO-managed queues this is the logical queue id registered
+     * via doca_eth_rxq_apply_queue_id() (doca_rx_h.flow_queue_id), because DOCA Flow's HWS engine programs the
+     * firmware directly and does NOT consult the mlx5 PMD's external RX
+     * queue id map. Using get_id() or dpdk_queue_idx (which lives in the
+     * MLX5_EXTERNAL_RX_QUEUE_ID_MIN range, 0xFC00+) for a GPU queue causes
+     *   "Failed to get RX queue information - logical queue id <N> not exist"
+     * during pipe creation.
+     *
+     * @return Queue identifier usable as fwd.rss.queues_array[i] in DOCA Flow.
+     */
+    uint16_t get_doca_flow_queue_id() const;
 
     /**
      * Get DOCA RX items handle for GPU-accelerated RX

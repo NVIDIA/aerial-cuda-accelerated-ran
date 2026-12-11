@@ -36,7 +36,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <iomanip>
+#include <optional>
+#include "ulpi_profile.hpp"
 #include <slot_command/slot_command.hpp>
+#include <wise_enum/wise_enum.h>
+#include <span>
+#include "dbt_pdu_layout.hpp"
 #include "aerial-fh-driver/api.hpp"
 #include "constant.hpp"
 #include <QAM_param.cuh>
@@ -118,6 +123,25 @@ typedef int (*worker_routine)(phydriverwrk_handle, void*);
  * @{
  */
 
+/// One TDD-pattern slot mirrored from the initial CONFIG.request. A start of -1
+/// means that direction has no symbols.
+struct cell_tdd_slot_symbols
+{
+    int8_t dl_start{-1};
+    uint8_t dl_symbols{0};
+    int8_t ul_start{-1};
+    uint8_t ul_symbols{0};
+};
+
+/// TDD symbol pattern for one cell. slot_count 0 means the initial CONFIG.request
+/// did not apply SLOT_CONFIG.
+struct cell_tdd_symbol_pattern
+{
+    static constexpr std::size_t kMaxSlots = 80;
+    uint16_t slot_count{0};
+    std::array<cell_tdd_slot_symbols, kMaxSlots> slots{};
+};
+
 /******************************************************************/ /**
  * @brief Hold cell cuPHY info
  *
@@ -143,6 +167,8 @@ struct cell_phy_info
     std::array<int32_t, 8> prach_freq_offsets{};                ///< ORAN C-plane freqOffset per FD occasion (already-converted values)
     uint8_t prach_seq_length{};                                 ///< PRACH sequence length (0=long L_RA=839, 1=short L_RA=139)
     uint32_t dl_freq_abs_a_khz{};                               ///< Absolute frequency of DL Point A in kHz (CONFIG_TLV_DL_FREQ)
+    uint32_t ul_freq_abs_a_khz{};                               ///< Absolute frequency of UL Point A in kHz (CONFIG_TLV_UL_FREQ)
+    cell_tdd_symbol_pattern tdd_pattern{}; ///< TDD rows from the initial CONFIG.request
 
     /**
      * @brief Precoding matrix metadata for one PMI index.
@@ -155,8 +181,8 @@ struct cell_phy_info
     std::vector<std::vector<uint8_t>> bfw_dbt_pdu_payloads{};    ///< Static BFW DBT PDU payloads from CONFIG.request (mMIMO only)
 
     cuphySrsChEstAlgoType_t srs_chest_algo_type;                ///< SRS channel estimation algorithm type selector
-    uint8_t srs_chest_tol2_normalization_algo_type;             ///< SRS to L2 normalization algorithm type (0=disabled, 1=constant scaler, 2=auto)
-    float srs_chest_tol2_constant_scaler;                       ///< Constant scaling factor for SRS to L2 normalization (when type=1)
+    uint8_t srs_chest_tol2_normalization_algo_type;             ///< SRS to L2 normalization algorithm type (0=constant scaling, 1=peak value normalization)
+    float srs_chest_tol2_constant_scaler;                       ///< Constant scaling factor for SRS to L2 normalization (when type=0)
     uint8_t bfw_power_normalization_alg_selector;               ///< Beamforming weights power normalization algorithm selector
     uint8_t pusch_aggr_factor;                                  ///< Number of TTI slots aggregated for PUSCH bundling
 };
@@ -184,7 +210,7 @@ struct direct_bfw_cvi_record final {
     uint16_t sfn{};                     ///< 3GPP frame where BFW was computed (0-1023).
     uint16_t slot{};                    ///< 3GPP slot where BFW was computed.
 
-    uint16_t target_pdu_index{};        ///< PDSCH/PUSCH PDU ordinal this group beamforms.
+    uint16_t target_pdu_index{};        //!< FAPI BFW pduIndex (UE-group order in the BFW PDU).
     uint16_t rnti{};                    ///< UE RNTI from the CVI request.
     uint16_t rb_start{};                ///< CVI PRB range start index.
     uint16_t rb_size{};                 ///< CVI PRB range size in PRBs.
@@ -290,10 +316,15 @@ struct cell_mplane_info
     int fs_offset_ul;                                           ///< UL full-scale offset for power scaling
     int exponent_ul;                                            ///< UL block floating point exponent
     int max_amp_ul;                                             ///< UL maximum amplitude for scaling
+
+    /// Derived from the cell's ulpi_profile YAML name. 0 = legacy PUSCH; 1 = ULPI-A (GT-13274).
+    uint8_t                            ulpi_flags{ULPI_FLAGS_DISABLED};
+    std::optional<ulpi_profile_config> ulpi_profile{};          ///< Set only when ulpi_flags is 1
 };
 
 static constexpr char CELL_PARAM_RU_TYPE[] = "ru_type";                                        ///< Cell parameter key: Radio Unit type
 static constexpr char CELL_PARAM_DST_MAC_ADDR[] = "dst_mac_addr";                              ///< Cell parameter key: Destination MAC address
+static constexpr char CELL_PARAM_SRC_MAC_ADDR[] = "src_mac_addr";                              ///< Cell parameter key: Source (O-DU) MAC address
 static constexpr char CELL_PARAM_VLAN_ID[] = "vlan_id";                                        ///< Cell parameter key: VLAN identifier
 static constexpr char CELL_PARAM_PCP[] = "pcp";                                                ///< Cell parameter key: Priority Code Point (VLAN priority)
 static constexpr char CELL_PARAM_COMPRESSION_BITS[] = "compression_bits";                      ///< Cell parameter key: Compression bit width
@@ -351,6 +382,17 @@ struct h2d_copy_thread_config{
  */
 typedef struct h2d_copy_prepone_info h2d_copy_prepone_info_t;
 
+/// YAML @c pdsch_tb_source for @c context_config::pdsch_tb_source.
+/// Values: @c l1_h2d (0) or @c l2_gpu_data (1).
+/// Default @c DriverH2D = CPU_DATA + H2D.
+WISE_ENUM_CLASS((PdschTbSource, std::uint8_t),
+    DriverH2D,        //!< 0: L1 copies CPU_DATA H2D into pdsch_tb_buffer (gpu buffer allocated by L1)
+    L2StagedGpuData); //!< 1: L2 staged NVIPC GPU_DATA; skip alloc and H2D (gpu buffer allocated by L2)
+
+/// Default CUDA stream priority of the PUSCH STREAM1 streams (YAML @c pusch_stream1_priority).
+/// A lower value is a higher priority.
+inline constexpr int PUSCH_STREAM1_PRIORITY_DEFAULT = -2;
+
 /******************************************************************/ /**
  * @brief Configure a new instance of cuPHYDriver
  *
@@ -364,8 +406,6 @@ struct context_config
     bool validation;                                            ///< Enable validation mode for testing
     bool cplane_disable;                                        ///< Disable C-plane processing (U-plane only mode)
     bool fapi_to_cplane_direct{};                                  ///< FAPI to C-plane direct path (bypass FH Callback; C-Plane/GPU Prepare no-op; direct PartialUplaneSlotInfo fill)
-    uint16_t cplane_processing_dl_batch_size{};                 ///< EOM DL C-plane batch size (cells per batch), 0/invalid means single batch
-    uint16_t cplane_processing_ul_batch_size{};                 ///< EOM UL C-plane batch size (cells per batch), 0/invalid means single batch
 
     std::vector<struct cell_mplane_info> cell_mplane_list;      ///< List of cell management plane configurations
 
@@ -392,6 +432,8 @@ struct context_config
     uint32_t ul_srs_aggr3_task_launch_offset_ns;                ///< SRS aggregation task 3 launch offset from T0 (ns)
     uint32_t ul_srs_task1_order_launch_offset_ns{};           ///< SRS task1 order/channel launch offset from T0 (ns), gpu_init_comms_via_cpu path
     uint32_t ul_order_timeout_gpu_srs_ns;                       ///< UL packet ordering GPU timeout for SRS in nanoseconds
+    uint32_t ul_order_timeout_gpu_ulpia_ns;                     ///< UL packet ordering GPU timeout for ULPI-A in nanoseconds (0=use default)
+    uint32_t ul_order_timeout_first_pkt_gpu_ulpia_ns;           ///< UL packet ordering GPU first-packet timeout for ULPI-A (0=ULPIA_ORDER_KERNEL_FIRST_PKT_TIMEOUT_NS)
     uint32_t ul_order_timeout_cpu_ns;                           ///< UL packet ordering CPU timeout in nanoseconds
     uint32_t ul_order_timeout_log_interval_ns;                  ///< Logging interval for UL ordering timeouts (ns)
     uint8_t ul_order_timeout_gpu_log_enable;                    ///< Enable logging for UL ordering GPU timeouts (0=disabled, 1=enabled)
@@ -442,6 +484,7 @@ struct context_config
 
     uint8_t pusch_workCancelMode;                               ///< PUSCH work cancellation mode (0=no cancel, 1=cancel on late arrival)
     uint8_t enable_pusch_tdi;                                   ///< Enable PUSCH time domain interpolation (0=disabled, 1=enabled)
+    uint8_t enable_pusch_pack_tb_d2h_to_fapi{};                 ///< Global: pack PUSCH TB D2H payload-only into FAPI-tight nvIPC (0=develop per-cell D2H+memmove, 1=per-PDU D2H; missing YAML key defaults to 0)
     uint8_t enable_pusch_cfo;                                   ///< Enable PUSCH carrier frequency offset estimation (0=disabled, 1=enabled)
     uint8_t select_pusch_eqcoeffalgo;                           ///< PUSCH equalization coefficient algorithm selector
     uint8_t select_pusch_chestalgo;                             ///< PUSCH channel estimation algorithm selector
@@ -460,7 +503,14 @@ struct context_config
     uint8_t enable_cpu_init_comms;                              ///< Enable CPU initiated communication buffers (0=disabled, 1=enabled)
 
     uint8_t mPuxchPolarDcdrListSz;                              ///< PUCCH Polar decoder list size (number of decoders)
+    // Aggregate per-slot PUCCH UCI capacities (shared pool across all cells
+    // of the group); 0 disables that format. NOT derived from cell count.
+    // One PUCCH aggregate-capacity value object (defaults to disabled; the
+    // controller copies the configured value from the YAML parser).
+    slot_command_api::pucch_capacity pucch_cap{};
     std::string mPuschrxChestFactorySettingsFilename;           ///< PUSCH receiver channel estimation factory settings filename
+    bool m_ml_bfw_enable{false};                               ///< Master DL ML-BFW switch; false selects rZF and ignores the settings filename
+    std::string m_ml_bfw_config_filename{};                     ///< Required when ML-BFW is enabled; relative paths resolve against cuBB_SDK
 
     uint8_t fix_beta_dl;                                        ///< Use fixed beta value for DL scaling (0=dynamic, 1=fixed)
 
@@ -482,17 +532,19 @@ struct context_config
     uint8_t enable_l1_param_sanity_check;                       ///< Enable L1 parameter sanity checking (0=disabled, 1=enabled)
 
     struct h2d_copy_thread_config h2d_cpy_th_cfg;               ///< Host-to-device copy thread configuration
+    PdschTbSource pdsch_tb_source{PdschTbSource::DriverH2D}; ///< YAML @c pdsch_tb_source; default DriverH2D = CPU_DATA + H2D.
 
     uint8_t mMIMO_enable;                                       ///< Enable massive MIMO (mMIMO) processing (0=disabled, 1=enabled)
     uint8_t enable_srs;                                         ///< Enable SRS (Sounding Reference Signal) processing (0=disabled, 1=enabled)
     uint16_t max_ul_antenna_ports{0};                         ///< Max UL antenna ports = max(PUSCH,PUCCH,PRACH,SRS) eAxC count over cells (from YAML)
-    uint16_t max_dl_antenna_ports{0};                         ///< Max DL antenna ports = max(PDCCH,PDSCH,CSI_RS,PBCH) eAxC count over cells (from YAML)
+    uint16_t max_dl_antenna_ports{0};                         ///< Max DL antenna ports = max(PDCCH,PDSCH,CSI_RS,PBCH) eAxC count over cells, floored to the 16-port OAM headroom and capped at MAX_DL_EAXCIDS
     uint8_t enable_dl_core_affinity;                            ///< Enable DL core affinity for task distribution (0=disabled, 1=enabled)
     uint8_t dlc_core_packing_scheme;                            ///< DL C-plane core packing scheme (0=default, 1=fixed per-cell, 2=dynamic workload-based)
     uint8_t ue_mode;                                            ///< Enable User Equipment emulation mode (0=gNodeB, 1=UE mode)
     std::vector<uint8_t> dl_validation_cores;                   ///< CPU cores for DL validation worker threads
     uint32_t aggr_obj_non_avail_th;                             ///< Aggregation object non-availability threshold (ns)
     uint8_t split_ul_cuda_streams;                              ///< Split UL processing across multiple CUDA streams (0=single stream, 1=split)
+    int pusch_stream1_priority{PUSCH_STREAM1_PRIORITY_DEFAULT}; ///< CUDA stream priority of PHASE1/PHASE2_SPLIT_STREAM1 (lower value = higher priority)
     uint8_t serialize_pucch_pusch;                              ///< Serialize PUCCH and PUSCH processing (0=parallel, 1=serialized)
     std::vector<uint32_t> dl_wait_th_list;                      ///< List of DL wait thresholds per stage (ns)
     uint32_t sendCPlane_timing_error_th_ns;                     ///< C-plane send timing error threshold (ns)
@@ -522,8 +574,8 @@ struct context_config
     std::string pcap_logger_file_save_dir;                      ///< Directory path for saving PCAP files
 
     uint8_t srs_chest_algo_type;                                ///< SRS channel estimation algorithm type selector
-    uint8_t srs_chest_tol2_normalization_algo_type;             ///< SRS to L2 normalization algorithm type (0=disabled, 1=constant scaler, 2=auto)
-    float   srs_chest_tol2_constant_scaler;                     ///< Constant scaling factor for SRS to L2 normalization (when type=1)
+    uint8_t srs_chest_tol2_normalization_algo_type;             ///< SRS to L2 normalization algorithm type (0=constant scaling, 1=peak value normalization)
+    float   srs_chest_tol2_constant_scaler;                     ///< Constant scaling factor for SRS to L2 normalization (when type=0)
     uint8_t bfw_power_normalization_alg_selector;               ///< Beamforming weights power normalization algorithm selector
     float   bfw_beta_prescaler;                                 ///< Beamforming beta prescaling factor
     uint32_t total_num_srs_chest_buffers;                       ///< Total number of SRS channel estimate buffers in global pool
@@ -539,6 +591,11 @@ struct context_config
     uint8_t bfw_c_plane_chaining_mode;                          ///< Beamforming C-plane message chaining mode
     bool enable_tx_notification;                                ///< Enable TX completion notifications (false=disabled, true=enabled)
     uint8_t notify_ul_harq_buffer_release;                      ///< Enable UL HARQ buffer release notifications (0=disabled, 1=enabled)
+    uint32_t pusch_tb_d2h_pace_chunk_bytes;                     ///< PUSCH TB payload D2H pacing: max bytes per chunk (0=pacing disabled)
+    uint32_t pusch_tb_d2h_pace_gap_ns;                          ///< PUSCH TB payload D2H pacing: GPU gap between chunks in ns (0=pacing disabled)
+    uint32_t pdsch_tb_h2d_pace_chunk_bytes;                     ///< PDSCH TB H2D pacing: max bytes per chunk (0=pacing disabled)
+    uint32_t pdsch_tb_h2d_pace_gap_ns;                          ///< PDSCH TB H2D pacing: GPU gap between chunks in ns (0=pacing disabled)
+    uint16_t pdsch_tb_h2d_pace_slot_mask;                       ///< PDSCH TB H2D pacing: bit k paces slots with slot % 10 == k (0=pacing disabled)
 };
 
 struct ReleasedHarqBuffer {
@@ -871,6 +928,12 @@ constexpr EnqueueSkipMask operator~(EnqueueSkipMask a) noexcept
 }
 /// @}
 
+/// l1_enqueue_phy_work() return when an aggregated channel object, a UL/DL buffer or an
+/// order kernel object is unavailable for the slot. L2 reports it with ERROR.indication.
+inline constexpr int L1_ENQUEUE_ERR_OBJ_UNAVAILABLE = -2;
+/// DL enqueue failed after UL took ownership of its slot buffers.
+inline constexpr int L1_ENQUEUE_ERR_UL_QUEUED = -3;
+
 /**
  * @brief Enqueue PHY work for the current slot.
  *
@@ -893,7 +956,9 @@ constexpr EnqueueSkipMask operator~(EnqueueSkipMask a) noexcept
  * @param[in] bound_early_slot_map_ul (@c ENABLE_FAPI_STORE_REPLAY only) Caller-bound early UL
  *                      slot map; consulted iff @p use_bound_early_maps. May be null.
  *
- * @return 0 on success, non-zero on error; return value must be checked.
+ * @return 0 on success, @c L1_ENQUEUE_ERR_OBJ_UNAVAILABLE when a processing object or
+ *         buffer is unavailable, @c L1_ENQUEUE_ERR_UL_QUEUED if only UL took ownership,
+ *         other non-zero on error; return value must be checked.
  */
 [[nodiscard]] int l1_enqueue_phy_work(phydriver_handle pdh,
                                       slot_command_api::slot_command* sc,
@@ -906,29 +971,118 @@ constexpr EnqueueSkipMask operator~(EnqueueSkipMask a) noexcept
 #endif
                                       );
 
+#ifdef ENABLE_FAPI_STORE_REPLAY
+/**
+ * Hand back the early C-plane slot maps of a slot that enqueues no channel work.
+ *
+ * A slot whose channels all drop out is not passed to l1_enqueue_phy_work(), so nothing
+ * else releases the early DL/UL maps leased for it. This releases them, as the error path
+ * of l1_enqueue_phy_work() does. A map whose C-plane batches are still running is released
+ * by the last of them.
+ *
+ * @param[in] pdh                cuPHYDriver handler.
+ * @param[in] early_slot_map_dl  Early DL slot map leased for the slot; null if none.
+ * @param[in] early_slot_map_ul  Early UL slot map leased for the slot; null if none.
+ */
+void l1_release_unused_early_slot_maps(phydriver_handle pdh, SlotMapDl* early_slot_map_dl, SlotMapUl* early_slot_map_ul);
+#endif // ENABLE_FAPI_STORE_REPLAY
+
 
 /**
- * @brief Return the worker_id for DL worker at the given index.
+ * @brief Return the worker_id for the DL worker at the given index.
  *
- * Returns INVALID_WORKER_ID (0) if worker affinity is disabled or the
- * index is out of range.
+ * Does not consult YAML @c enable_dl_core_affinity: a disabled-affinity
+ * caller still receives the indexed DL worker. For STORE_REPLAY C-plane
+ * pins, use @c l1_get_dl_cplane_worker_id, which gates on affinity and
+ * the C-plane pool size.
  *
- * @param[in] pdh          cuPHYDriver handler.
+ * @param[in] pdh          cuPHYDriver handle.
  * @param[in] worker_index Zero-based DL worker index.
- *
- * @return worker_id for use in Task::init(); return value must be checked.
+ * @return Indexed DL @c worker_id. @c INVALID_WORKER_ID (0) if @p pdh is
+ *         null, or if @p worker_index is out of range (@c getDLWorkerID
+ *         warns and returns 0).
+ * @thread_safety Safe after @c PhyDriverCtx construction. Worker layout is
+ *                not mutated after that.
  */
 [[nodiscard]] worker_id l1_get_dl_worker_id(phydriver_handle pdh, int worker_index);
 
 /**
- * @brief Return the worker_id for UL worker at the given index.
+ * @brief Return the worker_id for the UL worker at the given index.
  *
- * @param[in] pdh          cuPHYDriver handler.
+ * Does not apply a C-plane affinity gate.
+ *
+ * @param[in] pdh          cuPHYDriver handle.
  * @param[in] worker_index Zero-based UL worker index.
- *
- * @return worker_id for use in Task::init(); return value must be checked.
+ * @return Indexed UL @c worker_id. @c INVALID_WORKER_ID (0) if @p pdh is
+ *         null, or if @p worker_index is out of range (@c getULWorkerID
+ *         warns and returns 0).
+ * @thread_safety Safe after @c PhyDriverCtx construction. Worker layout is
+ *                not mutated after that.
  */
 [[nodiscard]] worker_id l1_get_ul_worker_id(phydriver_handle pdh, int worker_index);
+
+/**
+ * @brief Number of DL cores available for C-plane affinity.
+ *
+ * Same value as the legacy @c dl_channel_worker_count helper
+ * (@c num_dl_workers minus TX/doorbell offset, or 1 in single-worker
+ * STORE_REPLAY). Not @c get_num_dlc_tasks (legacy task-body count).
+ * Stable after @c PhyDriverCtx construction; callers may cache it.
+ *
+ * @param[in] pdh cuPHYDriver handle.
+ * @return Pool size. 0 if @p pdh is null, or if the layout has no
+ *         C-plane-eligible DL cores (@c num_dl_workers <= offset and
+ *         not single-worker STORE_REPLAY).
+ * @thread_safety Safe after @c PhyDriverCtx construction. Worker layout is
+ *                not mutated after that.
+ */
+[[nodiscard]] int l1_get_dl_cplane_worker_count(phydriver_handle pdh);
+
+/**
+ * @brief worker_id for DL C-plane pool index @p worker_index.
+ *
+ * Stable after @c PhyDriverCtx construction for a given @p worker_index.
+ *
+ * @param[in] pdh          cuPHYDriver handle.
+ * @param[in] worker_index Zero-based index in @c [0, l1_get_dl_cplane_worker_count).
+ * @return Pinned DL @c worker_id on success; @c INVALID_WORKER_ID if @p pdh
+ *         is null, YAML @c enable_dl_core_affinity is off, or @p worker_index
+ *         is out of range of @c l1_get_dl_cplane_worker_count (range is
+ *         checked before @c getDLWorkerID, so that path's OOB warning is not
+ *         reached).
+ * @thread_safety Safe after @c PhyDriverCtx construction. Worker layout and
+ *                YAML affinity are not mutated after that.
+ */
+[[nodiscard]] worker_id l1_get_dl_cplane_worker_id(phydriver_handle pdh, int worker_index);
+
+/**
+ * @brief Whether YAML @c enable_dl_core_affinity is set.
+ *
+ * Pin decisions for STORE_REPLAY DL C-plane should use
+ * @c l1_get_dl_cplane_worker_id, which already combines this flag with
+ * the pool range. This getter exists for init-time logging.
+ *
+ * @param[in] pdh cuPHYDriver handle.
+ * @return @c true if affinity is enabled; @c false if @p pdh is null or the
+ *         YAML flag is 0.
+ * @thread_safety Safe after @c PhyDriverCtx construction. YAML affinity is
+ *                not mutated after that.
+ */
+[[nodiscard]] bool l1_dl_core_affinity_enabled(phydriver_handle pdh);
+
+/**
+ * @brief Number of UL cores C-plane batches may land on.
+ *
+ * Equals @c getNumULWorkers(). UL C-plane is never pinned; batches are
+ * pushed with @c INVALID_WORKER_ID onto the UL TaskList. Stable after
+ * @c PhyDriverCtx construction; callers may cache it.
+ *
+ * @param[in] pdh cuPHYDriver handle.
+ * @return UL worker count, or 0 if @p pdh is null.
+ * @thread_safety Safe after @c PhyDriverCtx construction. Worker layout is
+ *                not mutated after that.
+ */
+[[nodiscard]] int l1_get_ul_cplane_worker_count(phydriver_handle pdh);
 
 /**
  * @brief Get the configured CPU task tracing mode for this driver context.
@@ -1477,11 +1631,12 @@ void l1_copy_TB_to_gpu_buf_thread_offload(phydriver_handle pdh, uint16_t phy_cel
 void l1_copy_TB_to_gpu_buf_thread_func(phydriver_handle pdh, std::stop_token st);
 
 /******************************************************************/ /**
- * @brief Phase 1 — stage one TB H2D descriptor (CPU-side batch accumulation).
+ * @brief Resolve the PDSCH TB GPU pointer for one cell (CPU-only).
  *
- * Resolves the PDSCH TB GPU pointer, sets @c enable_prepone_h2d_cpy, and appends
- * a host-to-device copy descriptor via @c PhyDriverCtx::updateBatchedMemcpyInfo().
- * No CUDA stream work is submitted; safe on the L2 message thread.
+ * Validates arguments and writes the destination GPU pointer. Does not
+ * mutate the batched-memcpy helper or @c enable_prepone_h2d_cpy.
+ * Host @p shm_src / @p len remain validity checks so a caller cannot
+ * resolve a TB with no host payload.
  *
  * @param[in]  pdh          Driver handle.
  * @param[in]  phy_cell_id  Physical cell id (same as @c l1_copy_TB_to_gpu_buf_thread_offload).
@@ -1499,23 +1654,52 @@ void l1_copy_TB_to_gpu_buf_thread_func(phydriver_handle pdh, std::stop_token st)
                                   uint8_t          slot_index,
                                   uint8_t**        gpu_buf_out);
 
-/******************************************************************/ /**
- * @brief Phase 2 — enqueue batched TB H2D on the driver H2D stream and record completion.
- *
- * Sequence: @c setCtx(), record start event, @c performBatchedMemcpy(),
- * @c resetBatchedMemcpyBatches(), record complete event.
- * The completion event is the same one @c phypdsch_aggr waits on before launching PDSCH kernels.
- *
- * @note On @c performBatchedMemcpy() failure the complete event is intentionally **not** recorded.
- *       This allows the downstream @c cudaStreamWaitEvent in @c phypdsch_aggr to time out,
- *       surfacing the true root cause rather than letting PDSCH run with corrupt TB data.
- *
- * @param[in] pdh            Driver handle.
- * @param[in] slot_in_frame  Slot index within the radio frame (same as @c slot_indication::slot_).
- * @return 0 (@c CUPHY_STATUS_SUCCESS) on success; non-zero @c cuphyStatus_t on DMA failure.
- *         Return value must be checked.
+/**
+ * @brief One TB H2D copy descriptor for @c l1_submit_tb_h2d.
  */
-[[nodiscard]] int l1_launch_tb_h2d(phydriver_handle pdh, uint16_t slot_in_frame);
+struct l1_tb_h2d_copy final
+{
+    uint8_t*       dst{};
+    const uint8_t* src{};
+    uint32_t       len{};
+};
+
+/******************************************************************/ /**
+ * @brief Submit packed TB H2D copies on the driver H2D stream (no wait).
+ *
+ * Sequence: @c setCtx(), record start event keyed by @p slot, fill the
+ * slot-keyed batched-memcpy helper (TB ring index, @c slot % PDSCH_MAX_GPU_BUFFS),
+ * @c performBatchedMemcpy(), always @c resetBatchedMemcpyBatches(), then
+ * record the complete event unconditionally (success or DMA failure), then
+ * @c setPreponeEnabled(true) and signal @c cudaEventRecDone so
+ * @c PhyPdschAggr::setup's existing prepone wait joins this stream.
+ * Concurrent submits for distinct TB-ring indices do not share a helper.
+ *
+ * COMPLETE is recorded even on DMA failure so a later @c cuEventQuery or
+ * @c cuStreamWaitEvent on the slot-keyed event cannot observe a stale
+ * completion from a prior occupant of @c slot % 10.
+ *
+ * Empty @p copies returns @c CUPHY_STATUS_SUCCESS before @p pdh is validated,
+ * with no CUDA. @p copies.size() larger than @c DL_MAX_CELLS_PER_SLOT is
+ * rejected with no CUDA.
+ *
+ * @param[in] pdh     Driver handle.
+ * @param[in] sfn     Slot SFN (logging).
+ * @param[in] slot    Slot index within the radio frame (event index).
+ * @param[in] copies  Dense copy list packed by the L2A PDSCH aggr worker from the ring.
+ * @return 0 (@c CUPHY_STATUS_SUCCESS) on success, including when @p copies is empty
+ *         (returned before @p pdh is validated). @c CUPHY_STATUS_INVALID_ARGUMENT
+ *         if @p copies is non-empty and @p pdh is null, or if @p copies.size()
+ *         exceeds @c DL_MAX_CELLS_PER_SLOT; otherwise non-zero @c cuphyStatus_t
+ *         on DMA failure.
+ *         Return value must be checked.
+ * @thread_safety Must be called from an L2A PDSCH aggr worker that is already
+ *                a client of the copy-manager CUDA context.
+ */
+[[nodiscard]] int l1_submit_tb_h2d(phydriver_handle              pdh,
+                                   uint16_t                      sfn,
+                                   uint8_t                       slot,
+                                   std::span<const l1_tb_h2d_copy> copies);
 
 /******************************************************************/ /**
  * @brief Query whether the dedicated H2D copy thread is enabled (YAML @c enable_h2d_copy_thread).
@@ -1525,6 +1709,18 @@ void l1_copy_TB_to_gpu_buf_thread_func(phydriver_handle pdh, std::stop_token st)
  *         or if @c pdctx is null. Return value must be checked.
  */
 [[nodiscard]] bool l1_get_h2d_copy_thread_enable(phydriver_handle pdh);
+
+/******************************************************************/ /**
+ * Query PDSCH TB source policy (YAML @c pdsch_tb_source).
+ *
+ * When @c PdschTbSource::L2StagedGpuData, L2A must not H2D from NVIPC @c GPU_DATA into @c pdsch_tb_buffer.
+ *
+ * @param[in] pdh  Driver handle (resolved to @c PhyDriverCtx via @c StaticConversion).
+ * @return Cached policy from @c PhyDriverCtx. Callers must check the result ([[nodiscard]]).
+ *         If @c pdh is null, logs an error and returns
+ *         @c PdschTbSource::DriverH2D (callers must not treat that as a successful query).
+ */
+[[nodiscard]] PdschTbSource l1_pdsch_tb_source(phydriver_handle pdh);
 
 /******************************************************************/ /**
  * @brief Set H2D copy completion flag for current slot
@@ -1632,7 +1828,8 @@ int l1_cv_mem_bank_update_buffer_state(phydriver_handle pdh, uint32_t cell_id, u
  * @param[out] srs_chest_buff_state Output: Current buffer state
  *
  * @return
- * \p 0 on success, negative on error
+ * \p 0 on success, \p -ENOENT if the cell has no buffer pool (e.g. released by
+ * cell stop while a slot is in flight), \p -1 on other errors
  *
  * @sa ::l1_cv_mem_bank_update_buffer_state
  */
@@ -1725,6 +1922,30 @@ int l1_enable_srs_info(phydriver_handle pdh, uint8_t *pEnable_srs);
 int l1_get_cell_group_num(phydriver_handle pdh, uint8_t *cell_group_num);
 
 /******************************************************************/ /**
+ * Gets the configured aggregate PUCCH UCI capacities.
+ *
+ * Retrieves the per-slot aggregate PUCCH UCI capacities (shared pool across
+ * all cells of the group) resolved during configuration from defaults and
+ * optional YAML overrides. Each output is 0 when that format is disabled.
+ * This getter returns the resolved totals without recomputing them.
+ *
+ * @param[in]  pdh               cuPHYDriver handler
+ * @param[out] p_max_f0_uci_grps Max F0 UCI groups per slot (0 = F0 disabled)
+ * @param[out] p_max_f1_uci_grps Max F1 UCI groups per slot (0 = F1 disabled)
+ * @param[out] p_max_f2_ucis     Max F2 UCIs per slot (0 = F2 disabled)
+ * @param[out] p_max_f3_ucis     Max F3 UCIs per slot (0 = F3 disabled)
+ * @param[out] p_max_f4_ucis     Max F4 UCIs per slot (0 = F4 disabled; slot-command storage/validator only)
+ *
+ * @return 0 on success, or -1 if pdh or any output pointer is null.
+ */
+int l1_get_pucch_capacity(phydriver_handle pdh,
+                          uint16_t* p_max_f0_uci_grps,
+                          uint16_t* p_max_f1_uci_grps,
+                          uint16_t* p_max_f2_ucis,
+                          uint16_t* p_max_f3_ucis,
+                          uint16_t* p_max_f4_ucis);
+
+/******************************************************************/ /**
  * @brief Get channel segmentation processing enable status
  *
  * Retrieves whether channel segmentation processing is enabled for the context.
@@ -1748,30 +1969,6 @@ int l1_get_ch_segment_proc_enable_info(phydriver_handle pdh, uint8_t* ch_seg_pro
  * \p Weighted average CFO enable flag (0=disabled, 1=enabled)
  */
 uint8_t l1_get_enable_weighted_average_cfo(phydriver_handle pdh);
-
-/******************************************************************/ /**
- * @brief Get configured DL C-plane batch size (cells per batch)
- *
- * Retrieves the context-configured DL C-plane batch size from cuphydriver.
- *
- * @param[in] pdh cuPHYDriver handler
- *
- * @return
- * \p DL C-plane batch size (0 means invalid/sentinel -> one batch behavior)
- */
-[[nodiscard]] uint8_t l1_get_cplane_processing_dl_batch_size(phydriver_handle pdh);
-
-/******************************************************************/ /**
- * @brief Get configured UL C-plane batch size (cells per batch)
- *
- * Retrieves the context-configured UL C-plane batch size from cuphydriver.
- *
- * @param[in] pdh cuPHYDriver handler
- *
- * @return
- * \p UL C-plane batch size (0 means invalid/sentinel -> one batch behavior)
- */
-[[nodiscard]] uint8_t l1_get_cplane_processing_ul_batch_size(phydriver_handle pdh);
 
 /******************************************************************/ /**
  * @brief Get DL TX notification enable status
@@ -1816,12 +2013,17 @@ int l1_get_send_static_bfw_wt_all_cplane(phydriver_handle pdh);
  *
  * @param[in] pdh cuPHYDriver handler
  * @param[in] cell_id Cell identifier
- * @param[in] data_buf Pointer to DBT PDU data buffer
+ * @param[in] dbt_pdu DBT PDU bytes, exactly as long as the buffer L2 sent
  *
- * @return
- * \p 0 on success, -1 on error
+ * @return `tl::expected<void, nv::DbtPduFault>{}` when the whole table is stored
+ * @return `tl::unexpected<nv::DbtPduFault>` when validation or storage fails; nothing is stored.
+ *         Callers read the fault with `.error()`. `nv::DbtPduFault::error` is one of:
+ *         - `nv::DbtPduError::TooShort` — PDU shorter than the header; `value` is bytes required
+ *         - `nv::DbtPduError::Truncated` — PDU shorter than its announced beam entries; `value` is bytes required
+ *         - `nv::DbtPduError::BeamIdOutOfRange` — a beamIdx outside the static beam ID range; `value` is that beamIdx
+ *         - `nv::DbtPduError::NoFronthaul` — no fronthaul proxy for this driver; `value` is 0
  */
-int l1_storeDBTPduInFH(phydriver_handle pdh, uint16_t cell_id, void* data_buf);
+[[nodiscard]] tl::expected<void, nv::DbtPduFault> l1_storeDBTPduInFH(phydriver_handle pdh, uint16_t cell_id, std::span<const uint8_t> dbt_pdu);
 
 /******************************************************************/ /**
  * @brief Reset DBT storage in fronthaul
@@ -2125,6 +2327,70 @@ bool l1_get_split_ul_cuda_streams(phydriver_handle pdh);
                                            bool precoding_enabled);
 
 /******************************************************************/ /**
+ * @brief Install one cell into the CPlaneGenerator
+ *
+ * Replaces the cell's generator config and, on the cell's first install,
+ * creates its C-plane TX queue and (mMIMO) BFW record rings.
+ * Only active when fapi_to_cplane_direct is true.
+ *
+ * @param[in] pdh cuPHYDriver handler
+ * @param[in] cell_id SDK cell index (Cell::getIdx())
+ * @param[in] bf_enabled Beamforming enabled flag
+ * @param[in] precoding_enabled Precoding enabled flag
+ *
+ * @return
+ * \p 0 on success, non-zero on error; return value must be checked.
+ */
+[[nodiscard]] int l1_install_cplane_cell(phydriver_handle pdh,
+                                         uint16_t cell_id,
+                                         bool bf_enabled,
+                                         bool precoding_enabled);
+
+/// try_reinstall_cplane_cell return when the caller must retry (send holds the cell,
+/// a newer arm arrived, or install_cell failed within the bounded retry budget).
+/// Matches CplaneReplaceResult::Busy.
+inline constexpr int L1_CPLANE_REPLACE_BUSY = 1;
+
+/******************************************************************/ /**
+ * @brief Mark one cell so C-plane send skips it until try_reinstall.
+ *
+ * Sets the service pending bit only. The caller enqueues the publish item.
+ * Only active when fapi_to_cplane_direct is true.
+ *
+ * @param[in] pdh cuPHYDriver handler
+ * @param[in] cell_id SDK cell index (Cell::getIdx())
+ *
+ * @return 0 when the bit is set or the service is disabled, -1 when the cell
+ *         is not in the shell.
+ */
+[[nodiscard]] int l1_arm_cplane_replace(phydriver_handle pdh, uint16_t cell_id);
+
+/******************************************************************/ /**
+ * @brief Reinstall one cell when no C-plane send is inside it.
+ *
+ * @param[in] pdh cuPHYDriver handler
+ * @param[in] cell_id SDK cell index (Cell::getIdx())
+ *
+ * @return 0 when the replace committed or nothing is pending,
+ *         L1_CPLANE_REPLACE_BUSY when the caller must retry (pending remains set),
+ *         negative when the cell/shell is not usable, or install retries are
+ *         exhausted (pending cleared; C-plane stays blocked until the next arm).
+ */
+[[nodiscard]] int l1_try_reinstall_cplane_cell(phydriver_handle pdh, uint16_t cell_id);
+
+/******************************************************************/ /**
+ * @brief Pending C-plane replace bitmask.
+ *
+ * One bit per cell index. The message thread loads this on SLOT.indication
+ * and enqueues one publish item when it is non-zero. Send skips a cell while
+ * its bit is set.
+ *
+ * @param[in] pdh cuPHYDriver handler
+ * @return The pending bitmask, or 0 when the driver or the service is absent.
+ */
+[[nodiscard]] std::uint64_t l1_cplane_replace_pending(phydriver_handle pdh) noexcept;
+
+/******************************************************************/ /**
  * Record one prior-slot direct BFW CVI completion for C-plane consumption.
  *
  * Routes a producer-built BFW completion record into the FrameworkCPlaneService
@@ -2155,6 +2421,10 @@ class SlotMapUl;
  * @param[in] transaction_id C-plane generator transaction id for this batch.
  * @param[in] slot_map_dl Slot map used for DL C-plane completion accounting; may be null.
  *
+ * Single-section DL send time comes from the cell TDD pattern installed by the
+ * initial CONFIG.request, indexed by this slot. The emitted DL section stays on the
+ * FAPI PDU. A slot with no DL region keeps FAPI timing.
+ *
  * @return
  * \p 0 on success, non-zero on error; return value must be checked.
  */
@@ -2171,6 +2441,9 @@ class SlotMapUl;
  * @param[in] ul_tti Stored UL_TTI.request descriptor; must be non-null.
  * @param[in] transaction_id C-plane generator transaction id for this batch.
  * @param[in] slot_map_ul Slot map used for UL C-plane completion accounting; may be null.
+ *
+ * The UL single-section span comes from the cell TDD pattern installed by the
+ * initial CONFIG.request, indexed by this slot.
  *
  * @return
  * \p 0 on success, non-zero on error; return value must be checked.
@@ -2189,6 +2462,7 @@ class SlotMapUl;
  * \p true when direct FAPI-to-C-plane mode is enabled, \p false otherwise.
  */
 [[nodiscard]] bool l1_is_fapi_to_cplane_direct(phydriver_handle pdh);
+
 
 /**
  * @brief Signal completion of one DL C-plane batch contribution.

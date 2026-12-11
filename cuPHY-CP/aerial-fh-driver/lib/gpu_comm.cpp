@@ -95,6 +95,52 @@ GpuComm::GpuComm(Nic* nic) :
         THROW_FH(-1, "Failed to resolve GPU communication CUDA kernel handles");
     gpu_comm_warmup(cstream_);
     gpu_comm_warmup(cstream_pkt_copy_);
+
+#if CUDA_VERSION >= 12040
+    // Determine if green context is used
+    // Will use that to determine if we need to temporarily remove event nodes from CUDA graphs pre CUDA 13.4 in GC mode.
+    CUgreenCtx green_ctx{};
+    CUDA_DRIVER_CHECK_NON_FATAL(cuStreamGetGreenCtx(cstream_, &green_ctx));
+    m_use_green_ctx_ = (green_ctx != nullptr);
+#endif
+
+#if CUDA_VERSION >= 13040
+    // Early exit with an error if built with CTK >= 13.4 but running on an older driver (not recommended)
+    int driver_version = 0;
+    CUDA_DRIVER_CHECK_NON_FATAL(cuDriverGetVersion(&driver_version));
+    if(driver_version < 13040)
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUDA_API_EVENT, "CUDA driver too old: it supports CUDA {}.{}, but this build (CUDA toolkit {}.{}) needs a driver supporting CUDA >= 13.4 for graph event record nodes associated with a context. Upgrade the driver or build with a CUDA < 13.4 toolkit.", driver_version / 1000, (driver_version % 1000) / 10, CUDA_VERSION / 1000, (CUDA_VERSION % 1000) / 10);
+        THROW_FH(-1, "CUDA driver older than 13.4; graph event record nodes unsupported");
+    }
+#endif
+
+#if GPU_COMM_USE_GRAPH
+    const auto& fh_info = getNic()->get_fronthaul()->get_info();
+
+    // Skip creating graphs if fh_info.dl_cuda_ctx is nullptr.
+    // Should only be the case if PhyDriver is minimal for tests like DL-C
+    m_is_minimal_phydriver_ = (fh_info.dl_cuda_ctx == nullptr);
+    if(m_is_minimal_phydriver_)
+    {
+        NVLOGC_FMT(TAG, "PhyDriver is minimal; Skipping send_prepare and send_trigger graph creation");
+    }
+    else
+    {
+        // For CUDA < 13.4, send() falls back to the legacy prepare path whenever a green
+        // context is detected (event-record nodes can't be pinned to a context pre-13.4).
+        // Skip building the send-prepare graph in that case too, matching the runtime fallback.
+#if CUDA_VERSION < 13040
+        if(!m_use_green_ctx_)
+        {
+            build_send_prepare_graph();
+        }
+#else
+        build_send_prepare_graph();
+#endif
+        build_send_trigger_graph();
+    }
+#endif
     unsigned int flags = CU_EVENT_DISABLE_TIMING;
 
     for (int sym = 0; sym < pkt_copy_done_evt.size(); sym++) {
@@ -125,6 +171,33 @@ GpuComm::GpuComm(Nic* nic) :
 GpuComm::~GpuComm()
 {
     bf_db_host_ = nullptr;
+#if GPU_COMM_USE_GRAPH
+    if(send_prepare_.graph_exec)
+    {
+        CUDA_DRIVER_CHECK_NON_FATAL(cuGraphExecDestroy(send_prepare_.graph_exec));
+    }
+    if(send_prepare_.graph)
+    {
+        CUDA_DRIVER_CHECK_NON_FATAL(cuGraphDestroy(send_prepare_.graph));
+    }
+    if(send_trigger_.graph_exec)
+    {
+        CUDA_DRIVER_CHECK_NON_FATAL(cuGraphExecDestroy(send_trigger_.graph_exec));
+    }
+    if(send_trigger_.graph)
+    {
+        CUDA_DRIVER_CHECK_NON_FATAL(cuGraphDestroy(send_trigger_.graph));
+    }
+    if(graph_placeholder_evt_)
+    {
+        CUDA_DRIVER_CHECK_NON_FATAL(cuEventDestroy(graph_placeholder_evt_));
+    }
+    if(send_trigger_.compr_placeholder_evt)
+    {
+        CUDA_DRIVER_CHECK_NON_FATAL(cuEventDestroy(send_trigger_.compr_placeholder_evt));
+    }
+#endif
+
     CUDA_DRIVER_CHECK_NON_FATAL(cuMemFreeHost(host_pinned_error_flag));
     CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(cstream_));
     CUDA_DRIVER_CHECK_NON_FATAL(cuStreamDestroy(cstream_pkt_copy_));
@@ -492,14 +565,6 @@ int GpuComm::send(TxRequestGpuPercell *pTxRequestGpuPercell, uint32_t hdr_len, u
             }
         }
 
-        //Create event that lets us know when comms sequence starts
-        if(prb_info.enable_prepare_tracing) {
-            CUDA_DRIVER_CHECK_NON_FATAL(cuEventRecord(prb_info.comm_start_evt, cstream_));
-        }
-        launch_memset_kernel(pTxRequestGpuPercell->size, max_buffer_size, cleanup, cstream_);
-        if(prb_info.enable_prepare_tracing) {
-            CUDA_DRIVER_CHECK_NON_FATAL(cuEventRecord(prb_info.comm_copy_evt, cstream_));
-        }
         //NVLOGC_FMT(TAG, "GpuComm after memset launch");
 
         //FIXME: super ugly but functional for the moment
@@ -526,42 +591,80 @@ int GpuComm::send(TxRequestGpuPercell *pTxRequestGpuPercell, uint32_t hdr_len, u
                                                                                     requests[cell]->flow_d_info,
                                             requests[cell]->flow_sym_d_info,
                                             requests[cell]->block_count,
-                                                                                    requests[cell]->flow_hdr_size_info,
+                                            requests[cell]->d_flow_hdr_size_info != nullptr
+                                                ? requests[cell]->d_flow_hdr_size_info
+                                                : requests[cell]->flow_hdr_size_info,
                                                                                     requests[cell]->flow_d_ecpri_seq_id,
                                                                                     requests[cell]->flow_d_hdr_template_info,
                                             requests[cell]->max_num_prb_per_symbol,
                                             pkt_start_debug[cidx]};
         }
 
-        ret = gpucomm_pre_prepare_send(prepare, cstream_);
-        if(ret) {
-            NVLOGE_FMT(TAG, AERIAL_DPDK_API_EVENT, "GpuComm pre prepare send failed on GPU");
-            return -1;
-        }
+#if GPU_COMM_USE_GRAPH
+        // CUDA < 13.4 cannot associate a graph event-record node with a specific context
+        // (CUgraphNodeParams::eventRecord.ctx does not exist pre-13.4), so an event node
+        // built in gpu-comm's context can misbehave under green contexts. Until then, fall
+        // back to the legacy per-kernel-launch path at runtime whenever a green context is
+        // detected; CUDA >= 13.4 always uses the graph path.
+#if CUDA_VERSION < 13040
+        const bool use_graph_prepare = !m_is_minimal_phydriver_ && !m_use_green_ctx_ ;
+#else
+        const bool use_graph_prepare = !m_is_minimal_phydriver_;
+#endif
+        if (use_graph_prepare) {
+            ret = send_prepare_graph_update_and_launch(
+                pTxRequestGpuPercell->size, max_buffer_size, cleanup,
+                prepare,
+                prb_info);
+            if(ret)
+            {
+                NVLOGE_FMT(TAG, AERIAL_DPDK_API_EVENT, "GpuComm send_prepare_graph_update_and_launch failed!");
+                return -1;
+            }
+        } else
+#endif
+        {
+            // Legacy per-kernel-launch path: used unconditionally when GPU_COMM_USE_GRAPH
+            // is off, and as the CUDA < 13.4 + green-context runtime fallback above.
+            if(prb_info.enable_prepare_tracing) {
+                CUDA_DRIVER_CHECK_NON_FATAL(cuEventRecord(prb_info.comm_start_evt, cstream_));
+            }
+            launch_memset_kernel(pTxRequestGpuPercell->size, max_buffer_size, cleanup, cstream_);
+            if(prb_info.enable_prepare_tracing) {
+                CUDA_DRIVER_CHECK_NON_FATAL(cuEventRecord(prb_info.comm_copy_evt, cstream_));
+            }
 
-        // Used to tell compression it can go
-        // Note: compression waits on this event
-        if (prb_info.comm_preprep_stop_evt != nullptr) {
-            MemtraceDisableScope md;
-            CUDA_DRIVER_CHECK_NON_FATAL(cuEventRecord(prb_info.comm_preprep_stop_evt, cstream_));
-        }
+            ret = gpucomm_pre_prepare_send(prepare, cstream_);
+            if(ret) {
+                NVLOGE_FMT(TAG, AERIAL_DPDK_API_EVENT, "GpuComm pre prepare send failed on GPU");
+                return -1;
+            }
 
-        ret = gpucomm_prepare_send(prepare, cstream_);
-        if(ret) {
-            NVLOGE_FMT(TAG, AERIAL_DPDK_API_EVENT, "GpuComm prepare send failed on GPU");
-            return -1;
-        }
+            // Used to tell compression it can go
+            // Note: compression waits on this event
+            if (prb_info.comm_preprep_stop_evt != nullptr) {
+                MemtraceDisableScope md;
+                CUDA_DRIVER_CHECK_NON_FATAL(cuEventRecord(prb_info.comm_preprep_stop_evt, cstream_));
+            }
 
-        if (prb_info.comm_stop_evt != nullptr) {
-            MemtraceDisableScope md;
-            CUDA_DRIVER_CHECK_NON_FATAL(cuEventRecord(prb_info.comm_stop_evt, cstream_));
+            ret = gpucomm_prepare_send(prepare, cstream_);
+            if(ret) {
+                NVLOGE_FMT(TAG, AERIAL_DPDK_API_EVENT, "GpuComm prepare send failed on GPU");
+                return -1;
+            }
+
+            if (prb_info.comm_stop_evt != nullptr) {
+                MemtraceDisableScope md;
+                CUDA_DRIVER_CHECK_NON_FATAL(cuEventRecord(prb_info.comm_stop_evt, cstream_));
+            }
         }
     }
+
 
     // Trigger waits on compression_stop. With multi-NIC + WQ concurrency 1, queuing this
     // before other NICs have recorded PrePrepare deadlocks the GpuComm workqueue.
     // Callers use PrepareOnly then TriggerOnly across NICs to avoid that.
-    if(do_trigger && getNic()->get_fronthaul()->get_info().enable_gpu_comm_via_cpu==0)
+    if(do_trigger && getNic()->get_fronthaul()->get_info().enable_gpu_comm_via_cpu==0 && (!m_is_minimal_phydriver_))
     {
         TriggerParams trigger{};
         trigger.ready_flag  = prb_info.ready_flag;
@@ -573,24 +676,36 @@ int GpuComm::send(TxRequestGpuPercell *pTxRequestGpuPercell, uint32_t hdr_len, u
                                         requests[cell]->d_slot_info};
         }
 
+#if GPU_COMM_USE_GRAPH
+        ret = send_trigger_graph_update_and_launch(trigger, prb_info);
+
+#if CUDA_VERSION < 13040
+        if(m_use_green_ctx_)
+        {
+            if (!ret && prb_info.trigger_end_evt != nullptr) {
+                MemtraceDisableScope md;
+                CUDA_DRIVER_CHECK_NON_FATAL(cuEventRecord(prb_info.trigger_end_evt, cstream_));
+            }
+        }
+#endif
+#else
         if (prb_info.compression_stop_evt != nullptr) {
             CUDA_DRIVER_CHECK_NON_FATAL(cuStreamWaitEvent(cstream_, prb_info.compression_stop_evt, 0));
         }
 
         ret = gpucomm_trigger_send(trigger, cstream_, nic_->is_cx6());
 
-        if(ret) {
-            NVLOGE_FMT(TAG, AERIAL_DPDK_API_EVENT, "GpuComm trigger send failed on GPU");
-            return -1;
-        }
-
-
-        if (prb_info.trigger_end_evt != nullptr) {
+        if (!ret && prb_info.trigger_end_evt != nullptr) {
             MemtraceDisableScope md;
             CUDA_DRIVER_CHECK_NON_FATAL(cuEventRecord(prb_info.trigger_end_evt, cstream_));
         }
-    }
+#endif
 
+        if(ret) {
+            NVLOGE_FMT(TAG, AERIAL_DPDK_API_EVENT, "GpuComm trigger send failed!");
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -805,6 +920,32 @@ int gpucomm_trigger_send(TriggerParams &params, cudaStream_t cstream, bool cx6)
     NVLOGI_FMT(TAG, "resolve_gpu_comm_kernels: DOCA GPU communication is disabled, skipping");
     return true;
 }
+
+#if GPU_COMM_USE_GRAPH
+void GpuComm::build_send_prepare_graph()
+{
+    NVLOGW_FMT(TAG, "build_send_prepare_graph called but DOCA GPU communication is disabled");
+}
+
+void GpuComm::build_send_trigger_graph()
+{
+    NVLOGW_FMT(TAG, "build_send_trigger_graph called but DOCA GPU communication is disabled");
+}
+
+int GpuComm::send_prepare_graph_update_and_launch(int num_cells, size_t max_buffer_size,
+                                                  CleanupParams& cleanup, PrepareParams& prepare,
+                                                  const PreparePRBInfo& prb_info)
+{
+    NVLOGW_FMT(TAG, "send_prepare_graph_update_and_launch called but DOCA GPU communication is disabled");
+    return 0;
+}
+
+int GpuComm::send_trigger_graph_update_and_launch(TriggerParams& trigger, const PreparePRBInfo& prb_info)
+{
+    NVLOGW_FMT(TAG, "send_trigger_graph_update_and_launch called but DOCA GPU communication is disabled");
+    return 0;
+}
+#endif // GPU_COMM_USE_GRAPH
 
 #endif // !ENABLE_DOCA_GPU_COMM
 

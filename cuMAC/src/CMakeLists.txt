@@ -95,6 +95,8 @@ option(CUMAC_ENABLE_KERNEL_TIME_MEASURE
 find_package(Eigen3 REQUIRED)
 
 add_library(cumac ${CUMAC_SOURCES})
+# Heavy target: multiCellScheduler.cu is a measured compile-memory heavy TU.  Pool-bounded.
+cuphy_target_compile_pool(cumac "${ACAR_CUDA_POOL_NAME}")
 set_property(TARGET cumac PROPERTY POSITION_INDEPENDENT_CODE ON)
 if (BUILD_SHARED_LIBS)
     set_property(TARGET cumac PROPERTY CUDA_SEPARABLE_COMPILATION ON)
@@ -118,3 +120,8 @@ target_compile_options(cumac PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:
                        >)
 
 # install(TARGETS cumac DESTINATION lib)
+
+# Optional internal-only components (not part of the public release).
+if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/internal/CMakeLists.txt)
+    add_subdirectory(internal)
+endif()

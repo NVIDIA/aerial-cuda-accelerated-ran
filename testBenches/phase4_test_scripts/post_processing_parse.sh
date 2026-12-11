@@ -30,6 +30,7 @@ cuBB_SDK=${cuBB_SDK:-$(realpath $SCRIPT_DIR/../..)}
 
 # Load shared defaults
 source "$SCRIPT_DIR/post_processing_defaults.cfg"
+PARSE_ENGINE=${AERIAL_POSTPROC_PARSE_ENGINE:-$PARSE_ENGINE}
 
 MAX_DURATION=$PERFMETRICS_MAX_DURATION
 MMIMO_FLAG=""
@@ -55,6 +56,7 @@ show_usage() {
     echo "  --mmimo                Enable mMIMO mode (-e flag to cicd_parse.py)"
     echo "  --max-duration <sec>   Max duration to process (default: $MAX_DURATION)"
     echo "  --num-proc <n>         Number of processing threads (default: $NUM_PROC)"
+    echo "  --parse-engine <name>  Parse engine: legacy, chunked or auto (default: $PARSE_ENGINE)"
     echo "  -h, --help             Show this help message"
     echo
     echo "Examples:"
@@ -100,6 +102,14 @@ while [[ $# -gt 0 ]]; do
             NUM_PROC="$2"
             shift 2
             ;;
+        --parse-engine)
+            if [[ -z "$2" || "$2" == -* ]]; then
+                echo "Error: Missing value for --parse-engine option"
+                exit 1
+            fi
+            PARSE_ENGINE="$2"
+            shift 2
+            ;;
         -h|--help)
             show_usage
             exit 0
@@ -142,6 +152,14 @@ if [[ $PERF_METRICS -eq 0 && $LATENCY_SUMMARY -eq 0 ]]; then
     exit 1
 fi
 
+case "$PARSE_ENGINE" in
+    legacy|chunked|auto) ;;
+    *)
+        echo "Error: Invalid parse engine '$PARSE_ENGINE' (expected legacy, chunked or auto)"
+        exit 1
+        ;;
+esac
+
 # Validate input files exist
 if [[ ! -f "$PHY_LOG" ]]; then
     echo "Error: PHY log file not found: $PHY_LOG"
@@ -181,7 +199,9 @@ OVERALL_EXIT_CODE=0
 if [[ $PERF_METRICS -eq 1 ]]; then
     echo "=== Parsing for Performance Metrics ==="
     echo "Output folder: $OUTPUT_FOLDER/binary/"
+    echo "Parse engine: $PARSE_ENGINE"
 
+    AERIAL_POSTPROC_PARSE_ENGINE="$PARSE_ENGINE" \
     python3 "$CICD_PARSE" "$PHY_LOG" "$TESTMAC_LOG" "$RU_LOG" \
         -o "$OUTPUT_FOLDER/binary" \
         -f PerfMetrics \
@@ -203,6 +223,7 @@ if [[ $LATENCY_SUMMARY -eq 1 ]]; then
     echo "=== Parsing for Latency Summary (NICD) ==="
     echo "Output folder: $OUTPUT_FOLDER/binary_ls/"
 
+    AERIAL_POSTPROC_PARSE_ENGINE="$PARSE_ENGINE" \
     python3 "$CICD_PARSE" "$PHY_LOG" "$TESTMAC_LOG" "$RU_LOG" \
         -o "$OUTPUT_FOLDER/binary_ls" \
         -f LatencySummary \

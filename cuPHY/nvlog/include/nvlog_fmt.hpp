@@ -79,6 +79,58 @@ struct fmt::formatter<T, std::enable_if_t<std::is_enum_v<T>, char>> : fmt::forma
         return base::format(to_underlying(value), ctx);
     }
 };
+
+// =============================================================================
+// Generic formatter for fluent::NamedType strong wrappers
+// =============================================================================
+// Allows logging strong types (e.g. nv::MacCellId, nv::PhyCellId) directly in
+// NVLOG_FMT without .get():
+//   NVLOGC_FMT(TAG, "cell: {}", phy_cell_id);  // prints the underlying value
+//
+// Same approach as the enum formatter above: inherit the underlying type's
+// formatter (format specs like {:x} keep working) and forward value.get().
+// Zero runtime cost. fmtlog queues decayed copies of log arguments, so a
+// NamedType must stay trivially copyable (static_asserts next to the aliases).
+// =============================================================================
+#if __has_include(<NamedType/named_type.hpp>)
+#include <NamedType/named_type.hpp>
+
+template <typename T, typename Parameter, template <typename> class... Skills>
+struct fmt::formatter<fluent::NamedType<T, Parameter, Skills...>, char> : fmt::formatter<T>
+{
+    using base = fmt::formatter<T>;  //!< Inherit formatting logic from underlying type
+
+    /**
+     * Parse format specifications at compile time
+     *
+     * Delegates to the base formatter for the underlying type T,
+     * so specs like {:x}, {:d} behave exactly as for T.
+     *
+     * @param[in,out] ctx Format parse context containing format spec string
+     * @return Iterator to end of parsed format specification
+     */
+    constexpr auto parse(format_parse_context& ctx) -> decltype(ctx.begin())
+    {
+        return base::parse(ctx);
+    }
+
+    /**
+     * Format a NamedType as its underlying value
+     *
+     * Forwards value.get() to the base formatter for T. Zero-cost:
+     * the wrapper and T share the same representation.
+     *
+     * @param[in] value The NamedType value to format
+     * @param[in,out] ctx Format context for output
+     * @return Iterator to end of formatted output
+     */
+    template <typename FormatContext>
+    auto format(const fluent::NamedType<T, Parameter, Skills...>& value, FormatContext& ctx) const -> decltype(ctx.out())
+    {
+        return base::format(value.get(), ctx);
+    }
+};
+#endif // __has_include(<NamedType/named_type.hpp>)
 #endif
 #include <unistd.h>
 #include "memtrace.h"
@@ -154,7 +206,7 @@ inline void EXIT_APP(int val)
         MemtraceDisableScope md; \
         NVLOG_FMT_EVT(fmtlog::FAT, component_id, event_level, format_fmt, ##__VA_ARGS__); \
         ::pExitHandler.test_trigger_exit(__FILE__, __LINE__, format_fmt); \
-    } while(0)
+    } while(0) \
     _Pragma("vcast_dont_instrument_end") \
 
 #define EXIT_L1(val) \
@@ -171,7 +223,23 @@ inline void EXIT_APP(int val)
         } \
     } while(0)
 
-#define ENTER_L1_RECOVERY() {::pExitHandler.set_exit_handler_flag(exit_handler::l1_state::L1_RECOVERY);}
+#define ENTER_L1_RECOVERY() {(void)::pExitHandler.try_transition_l1_state(exit_handler::l1_state::L1_RUNNING, exit_handler::l1_state::L1_RECOVERY);}
+
+// Enter L1_RECOVERY from L1_RUNNING and log the cause on the console. The transition is a
+// compare-exchange: a no-op once L1 is already recovering or exiting, so spinning callers log
+// once and a concurrent L1_EXIT is never overwritten.
+// With L1_RECOVERY disabled (enable_l1_recovery: 0, the default) the cause is a fatal exit
+// instead, so the stall that triggered it is not masked.
+#define ENTER_L1_RECOVERY_CAUSE(component_id, cause_fmt, ...) do { \
+    if (::pExitHandler.l1_recovery_enabled()) { \
+        if (::pExitHandler.try_transition_l1_state(exit_handler::l1_state::L1_RUNNING, \
+                                                   exit_handler::l1_state::L1_RECOVERY)) { \
+            NVLOGC_FMT(component_id, "[L1_RECOVERY] ENTER cause=" cause_fmt, ##__VA_ARGS__); \
+        } \
+    } else if (::pExitHandler.get_l1_state() == exit_handler::l1_state::L1_RUNNING) { \
+        NVLOGF_FMT(component_id, AERIAL_SYSTEM_API_EVENT, "[L1_RECOVERY] disabled, exiting on cause=" cause_fmt, ##__VA_ARGS__); \
+    } \
+} while(0)
 
 #define NVLOG_FMT(log_level, component_id, format_fmt, ...) do { \
     static_assert(nvlog_component_is_valid(component_id),"Component ID (TAG) doesn't exist"); \
@@ -349,6 +417,7 @@ inline constexpr nvlog_component_ids g_nvlog_component_ids[] {
     {247, "DRV.WAVGCFO_POOL"},
     {248, "DRV.PERF_METRICS"},
     {249, "DRV.H2D_MGR"},
+    {250, "DRV.ULPIA_PACKET_SUMMARY"},
 
     // cuphyl2adapter
     {300, "L2A"},
@@ -455,6 +524,12 @@ inline constexpr nvlog_component_ids g_nvlog_component_ids[] {
     {700, "COMP"},
     {701, "COMP.QAMTEST"},
     {702, "COMP.MODTEST"},
+
+    // cuPHY-CP/oran
+    {750, "ORAN"},
+    {751, "ORAN.CPLANE"},
+    {752, "ORAN.BUFFER"},
+    {753, "ORAN.FAPI"},
 
     // cuphyoam
     {800, "OAM"},
@@ -564,12 +639,12 @@ constexpr const char * nvlog_get_component_name(std::string_view name)
 
 constexpr int nvlog_get_component_id(int id)
 {
-    for(int i = 0; i < NVLOG_FMTLOG_NUM_TAGS; ++i)
+    for(size_t i = 0; i < NVLOG_FMTLOG_NUM_TAGS; ++i)
     {
         auto &c = g_nvlog_component_ids[i];
         if (id == c.id)
         {
-            return i;
+            return static_cast<int>(i);
         }
     }
     return 0;
@@ -577,12 +652,12 @@ constexpr int nvlog_get_component_id(int id)
 
 constexpr int nvlog_get_component_id(std::string_view name)
 {
-    for(int i = 0; i < NVLOG_FMTLOG_NUM_TAGS; ++i)
+    for(size_t i = 0; i < NVLOG_FMTLOG_NUM_TAGS; ++i)
     {
         auto &c = g_nvlog_component_ids[i];
         if (name == c.name)
         {
-            return i;
+            return static_cast<int>(i);
         }
     }
     return 0;

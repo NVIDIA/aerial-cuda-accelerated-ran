@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -34,12 +34,17 @@ usage() {
     echo "  --cell_id ID        Cell ID to send zero U-plane [0-19]"
     echo "  --cell_mask MASK    Cell bitmask to set"
     echo "  --channel_id ID     Channel ID [1-4] (default: 1)"
+    echo "                      1: PUSCH"
+    echo "                      2: PRACH"
+    echo "                      3: PUCCH"
+    echo "                      4: SRS"
     echo "  --help              Show this help message"
     echo
     echo "Example:"
-    echo "  $0 --cell_id 0                                  # Send zero U-plane for cell 0, channel 1"
-    echo "  $0 --cell_mask 3                                # Send zero U-plane for cells 0 and 1, channel 1"
-    echo "  $0 --cell_id 0 --channel_id 2                  # Send zero U-plane for cell 0, channel 2"
+    echo "  $0 --cell_id 0                                  # Send zero U-plane for cell 0, PUSCH (channel 1)"
+    echo "  $0 --cell_mask 3                                # Send zero U-plane for cells 0 and 1, PUSCH"
+    echo "  $0 --cell_id 0 --channel_id 1                  # Zero PUSCH U-plane (triggers DU CRC error)"
+    echo "  $0 --cell_id 0 --channel_id 2                  # Zero PRACH U-plane for cell 0"
     echo "  $0 --server_ip 192.168.1.100 --cell_id 1       # Use specific server"
 }
 

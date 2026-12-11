@@ -159,17 +159,18 @@ public:
 class RadioResource : public TrafficObserver
 {
 protected:
-    cumac::cumacCellGrpUeStatus* api_ue_status;
+    uint32_t* buffer_size = nullptr; //!< Per-flow buffer depth in bytes, host memory
 public:
-    RadioResource(cumac::cumacCellGrpUeStatus* ue_status){
-        api_ue_status = ue_status;
+    RadioResource(cumac::cumacCellGrpUeStatus* ue_status) : RadioResource(ue_status->bufferSize) {}
+    explicit RadioResource(uint32_t* ue_buffer_size){
+        buffer_size = ue_buffer_size;
     }
     virtual void UpdateApi(){
         int max_idx = -1;
         uint32_t max_size = 0;
         for(int i = 0; i < traffic_flows.size(); i++)
         {
-            auto& idx_buffer_size = api_ue_status->bufferSize[i];
+            auto& idx_buffer_size = buffer_size[i];
             idx_buffer_size += traffic_flows[i].MoveBytes();
             NVLOGD_FMT(NVLOG_TRAFFIC, "Flow {} has {} bytes",i,idx_buffer_size);
   
@@ -186,24 +187,6 @@ public:
         UpdateApi();
     }
 };
-
-class RadioResourceGpu : public RadioResource{
-private:
-    cumac::cumacCellGrpUeStatus* api_ue_status_gpu;
-public:
-    RadioResourceGpu(cumac::cumacCellGrpUeStatus* ue_status_cpu, cumac::cumacCellGrpUeStatus* ue_status_gpu) : RadioResource(ue_status_cpu) {
-    api_ue_status_gpu = ue_status_gpu;
-}
-void SetGpuApi(cumac::cumacCellGrpUeStatus* api){
-    api_ue_status_gpu = api;
-}
-void UpdateApi(){
-    RadioResource::UpdateApi();
-    CUDA_CHECK_ERR(cudaMemcpy(api_ue_status_gpu->bufferSize, api_ue_status->bufferSize, traffic_flows.size()*sizeof(uint32_t), cudaMemcpyHostToDevice));
-}
-
-};
-
 
 class TrafficGenerator
 {

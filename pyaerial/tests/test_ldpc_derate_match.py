@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,6 +17,8 @@
 # Ensure that all the test vectors are available in TEST_VECTOR_DIR.
 import glob
 import itertools
+from collections.abc import Callable
+
 import pytest
 from pytest import TEST_VECTOR_DIR
 
@@ -24,6 +26,7 @@ import cupy as cp
 import h5py as h5
 import numpy as np
 
+from aerial.phy5g.config import PuschConfig
 from aerial.phy5g.ldpc import LdpcDeRateMatch
 
 
@@ -38,7 +41,7 @@ test_case_numbers = [7018, 7019, 7020, 7021, 7022, 7023, 7026, 7027, 7028, 7029,
                      7128, 7129, 7130, 7131, 7132, 7133, 7134, 7135, 7136, 7137, 7138, 7139, 7140,
                      7141, 7142, 7143, 7144, 7145, 7146, 7147, 7148, 7149, 7150, 7151, 7152, 7153,
                      7201, 7202, 7203, 7204, 7205, 7206, 7207, 7208, 7209, 7210, 7211, 7212, 7213,
-                     7214, 7215, 7216, 7217, 7218, 7219, 7220, 7221, 7222, 7223, 7225, 7227, 7229,
+                     7214, 7215, 7216, 7217, 7218, 7219, 7220, 7221, 7222, 7223, 7224, 7225, 7227, 7229,
                      7230, 7231, 7232, 7233, 7242, 7249, 7251, 7252, 7253, 7254, 7255, 7256, 7258,
                      7259, 7301, 7302, 7303, 7304, 7305, 7306, 7346, 7347]
 
@@ -51,7 +54,12 @@ all_cases = list(itertools.product(test_case_numbers, [True, False]))
     all_cases,
     ids=[f"{test_case_number} - cuPy: {h2d}" for test_case_number, h2d in all_cases]
 )
-def test_ldpc_derate_match(pusch_config, cuda_stream, test_case_number, h2d):
+def test_ldpc_derate_match(
+        pusch_config,
+        compact_pusch_llrs: Callable[[np.ndarray, PuschConfig], np.ndarray],
+        cuda_stream,
+        test_case_number,
+        h2d):
     """Test LdpcDeRateMatch."""
     filename = glob.glob(TEST_VECTOR_DIR + f"TVnr_{test_case_number}_PUSCH_gNB_CUPHY_s*.h5")[0]
     try:
@@ -67,7 +75,10 @@ def test_ldpc_derate_match(pusch_config, cuda_stream, test_case_number, h2d):
     input_llrs = []
     for ue_grp_idx in range(num_ue_grps):
         input_llrs.append(
-            np.array(input_file[f"reference_eqOutLLRs{ue_grp_idx}"]).transpose(3, 2, 1, 0)
+            compact_pusch_llrs(np.array(
+                input_file[f"reference_eqOutLLRs{ue_grp_idx}"],
+                dtype=np.float32,
+            ).transpose(3, 2, 1, 0), pusch_configs[ue_grp_idx])
         )
 
     # Reference output.
@@ -78,7 +89,10 @@ def test_ldpc_derate_match(pusch_config, cuda_stream, test_case_number, h2d):
     for ue_idx in range(num_ues):
         num_code_blocks = tb_pars["nCb"][ue_idx]
         output_llrs.append(
-            np.array(input_file[f"reference_rmOutLLRs{ue_idx}"]).reshape(num_code_blocks, -1).T
+            np.array(
+                input_file[f"reference_rmOutLLRs{ue_idx}"],
+                dtype=np.float32,
+            ).reshape(num_code_blocks, -1).T
         )
 
     # Run the derate matching.

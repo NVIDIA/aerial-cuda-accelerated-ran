@@ -13,9 +13,16 @@
 % See the License for the specific language governing permissions and
 % limitations under the License.
 
-function errFlag = genLP_POC2(caseSet, cellCountToGenerate)
+function errFlag = genLP_POC2(caseSet, cellCountToGenerate, useCompactDefault)
+% useCompactDefault selects compact_cells when no explicit count is supplied.
+% An explicit count overrides full/compact counts and must not exceed config_cells.
 
 compact_TC = perfPatternTvYaml('compact_case_set');
+if nargin < 3
+    useCompactDefault = false;
+else
+    validateattributes(useCompactDefault, {'logical'}, {'scalar'}, mfilename, 'useCompactDefault');
+end
 
 if nargin < 2
     cellCountToGenerate = [];
@@ -27,10 +34,9 @@ elseif ~isempty(cellCountToGenerate)
     end
 end
 
-% Which per-pattern cell count bounds the launch pattern: the full set only
-% generates full_cells TVs per config block, the compact set compact_cells.
-% genLP_POC2 must not reference more cells than were generated.
-useCompactCells = false;
+% Full/compact counts supply defaults; explicit requests may use any count
+% within config_cells without clamping or repeating TVs.
+useCompactCells = useCompactDefault;
 if nargin == 0
     TcToTest = 'full';
 elseif nargin >= 1
@@ -67,6 +73,12 @@ end
     PUSCH_PUCCH_PRACH_SRS = {'PUSCH', 'PUCCH', 'PRACH', 'SRS'};
     PUCCH_PRACH = {'PUCCH', 'PRACH'};
     Special_PUSCH_PUCCH_PRACH = {'Special!', 'PUSCH', 'PUCCH', 'PRACH'};
+
+    % Pattern 107 FDD: simultaneous DL and UL in every slot.
+    FDD_DLUL = {'PDSCH', 'PDCCH_DL', 'PDCCH_UL', 'CSI_RS', 'PUSCH', 'PUCCH'};
+    FDD_DLUL_PRACH = {'PDSCH', 'PDCCH_DL', 'PDCCH_UL', 'CSI_RS', 'PUSCH', 'PUCCH', 'PRACH'};
+    FDD_DLUL_NO_CSI = {'PDSCH', 'PDCCH_DL', 'PDCCH_UL', 'PUSCH', 'PUCCH'};
+    FDD_DLUL_NO_CSI_PRACH = {'PDSCH', 'PDCCH_DL', 'PDCCH_UL', 'PUSCH', 'PUCCH', 'PRACH'};
     
     SSB_PDCCHDLUL = {'PBCH', 'PDCCH_DL', 'PDCCH_UL'};
     PDCCHDLUL = {'PDCCH_DL', 'PDCCH_UL'};
@@ -411,7 +423,7 @@ end
     channels_V(35) = {PUSCH};  % slot 34
     channels_V(36) = {PUSCH};  % slot 35
 
-    % Pattern 103: multichannel, 40-slot frame (SFN%2=0 + SFN%2=1)
+    % Pattern 103: multichannel, 40-slot frame (SFN%2=0 + SFN%2=1); also used by patterns 109 and 110
     channels_103 = {1, 40};
     % Frame 0 (SFN%2=0): D slots have CSI-RS
     channels_103(1:3)   = {PDSCH_PDCCHDLUL_CSI, PDSCH_PDCCHDLUL_CSI, PDSCH_PDCCHDLUL_CSI};
@@ -433,6 +445,15 @@ end
     channels_103(35)    = {PUSCH_PUCCH};        % slot 34
     channels_103(36)    = {PUSCH_PUCCH_PRACH};  % slot 35
     channels_103(37:40) = {PDSCH_PDCCHDLUL_CSI, PDSCH_PDCCHDLUL_CSI, PDSCH_PDCCHDLUL_CSI, PDSCH_PDCCHDLUL_CSI};
+
+    % Pattern 107: 20-slot FDD cycle, PRACH in zero-based slots 1, 6, 11, 16.
+    channels_107 = {1, 20};
+    channels_107(1:10) = {FDD_DLUL, FDD_DLUL_PRACH, FDD_DLUL, FDD_DLUL, FDD_DLUL, ...
+                          FDD_DLUL, FDD_DLUL_PRACH, FDD_DLUL, FDD_DLUL, FDD_DLUL};
+    channels_107(11:20) = {FDD_DLUL_NO_CSI, FDD_DLUL_NO_CSI_PRACH, FDD_DLUL_NO_CSI, ...
+                           FDD_DLUL_NO_CSI, FDD_DLUL_NO_CSI, FDD_DLUL_NO_CSI, ...
+                           FDD_DLUL_NO_CSI_PRACH, FDD_DLUL_NO_CSI, FDD_DLUL_NO_CSI, ...
+                           FDD_DLUL_NO_CSI};
 
     %% pattern config
     % Pattern rows live in perf_pattern/perf_pattern_helper.yaml and included pattern files. Channel layouts remain here
@@ -462,6 +483,7 @@ end
     channelMap('channels_U') = channels_U;
     channelMap('channels_V') = channels_V;
     channelMap('channels_103') = channels_103;
+    channelMap('channels_107') = channels_107;
 
     [CFG, fullCellCount, compactCellCount, S_SLOT_CFG, BFW_CFG, BFW_SRS_BIND_CFG, OVERRIDE_CFG] = perfPatternTvYaml('poc2_cfg', channelMap);
 
@@ -493,6 +515,19 @@ if isnumeric(TcToTest)
     end
 end
 
+% Validate explicit counts for both direct calls and genPerfPattern calls.
+% full_cells/compact_cells are defaults; config_cells is the hard limit.
+% Reject oversized requests before parfor can write files for any pattern.
+if ~isempty(cellCountToGenerate) && cellCountToGenerate > 0
+    for n = 1:nCases
+        patternNum = CFG{n, 1};
+        if (isnumeric(TcToTest) && ismember(patternNum, TcToTest)) || ...
+           (~isnumeric(TcToTest) && TcToTest == "full")
+            perfPatternTvYaml('validate_cell_count', sprintf('%.10g', patternNum), cellCountToGenerate);
+        end
+    end
+end
+
 parfor n = 1:nCases
     patternNum = CFG{n, 1}; 
     if (isnumeric(TcToTest) && ismember(patternNum, TcToTest)) || ... 
@@ -503,20 +538,14 @@ parfor n = 1:nCases
         dlTvIdx2Delta = CFG{n, 5};
         ulTvIdx = CFG{n, 6};
         channels =  CFG{n, 7};
-        % Only full_cells (full set) / compact_cells (compact set) TVs per config
-        % block are generated, so the launch pattern can reference at most that
-        % many cells. config_cells (nTvCell) stays for the S-slot check below.
+        % Full/compact counts are defaults only. Keep nTvCell as the config-block
+        % stride even when an explicit count overrides the defaults.
         if useCompactCells
             nGenCell = compactCellCount{n};
         else
             nGenCell = fullCellCount{n};
         end
         if isempty(cellCountToGenerate)
-            nCellToGenerate = nGenCell;
-        elseif cellCountToGenerate > nGenCell
-            warning('genLP_POC2:CellCountClamped', ...
-                    'Requested %d cells for pattern %.10g but only %d cells were generated; generating %d cells.', ...
-                    cellCountToGenerate, patternNum, nGenCell, nGenCell);
             nCellToGenerate = nGenCell;
         else
             nCellToGenerate = cellCountToGenerate;
@@ -552,6 +581,7 @@ parfor n = 1:nCases
         
         override_cfg = OVERRIDE_CFG(cell2mat(OVERRIDE_CFG(:, 1)) == patternNum, :);
 
+        cell_bandwidth_combinations = [];
         if patternType == "CA"
             
             if length(nTvCell) == 2
@@ -2017,8 +2047,43 @@ elseif patternType == "4TR_pusch_prach"
     end
     [UL_TV_1{1:sum(nCell)}]=deal(UL_TV{6,1:sum(nCell)});
 
+elseif patternType == "4TR_allChan_fdd20_107"
+    % Pattern 107: two DL groups and four UL groups across a 20-slot FDD cycle.
+    prachSlots = [2, 7, 12, 17];
+    for slot = 1:20
+        cell_idx = 1;
+        bandwidth_num = length(nCell);
+        for b = 1:bandwidth_num
+            for cell_idx_in_b = 1:nCell(b)
+                if slot <= 10
+                    dlGroupOffset = 0;
+                    if ismember(slot, prachSlots)
+                        ulGroupOffset = nTvCell(b);
+                    else
+                        ulGroupOffset = 0;
+                    end
+                else
+                    dlGroupOffset = nTvCell(b);
+                    if ismember(slot, prachSlots)
+                        ulGroupOffset = 3*nTvCell(b);
+                    else
+                        ulGroupOffset = 2*nTvCell(b);
+                    end
+                end
+
+                dlTvIdx = cell_idx_in_b + dlTvIdx1{b}(1) - 1 + dlGroupOffset;
+                ulTvIndex = cell_idx_in_b + ulTvIdx(b) - 1 + ulGroupOffset;
+                DL_TV{slot, cell_idx} = sprintf('TVnr_DLMIX_%04d_gNB_FAPI_s0.h5', dlTvIdx);
+                UL_TV{slot, cell_idx} = sprintf('TVnr_ULMIX_%04d_gNB_FAPI_s0.h5', ulTvIndex);
+                cell_idx = cell_idx + 1;
+            end
+        end
+    end
+    [UL_TV_1{1:sum(nCell)}] = deal(UL_TV{1, 1:sum(nCell)});
+
 elseif patternType == "4TR_allChan_103"
     % Pattern 103: 3 DL TV groups + 4 UL TV groups, 40-slot frame
+    % Patterns 109 and 110 (heterogeneous traffic) use the same TV group layout
     % DL Group A (offset 0):          SFN%2=0 D slots (frame 1) — PDCCH + PDSCH sym1-12 + TRS + CQI
     % DL Group B (offset nCell):      SFN%2=1 D slots (frame 2) — PDCCH + PDSCH sym1-13 + TRS
     % DL Group C (offset 2*nCell):    S slots (both frames) — PDCCH + PDSCH sym1-5
@@ -2375,14 +2440,13 @@ if(exist('UL_TV_1'))
 end
 
 % add static harq proc id config
-if (ismember(patternNum, [69, 69.1, 69.2, 69.3, 69.4, 71, 73, 75, 77, 79, 79.1, 79.2, 81.1, 81.2, 81.3, 81.4, 83.1, 83.2, 83.3, 83.4, 85, 87, 89, 91, 101, 101.1, 102, 102.1, 201]))
+if (ismember(patternNum, [69, 69.1, 69.2, 69.3, 69.4, 71, 73, 75, 77, 79, 79.1, 79.2, 81.1, 81.2, 81.3, 81.4, 83.1, 83.2, 83.3, 83.4, 85, 87, 89, 91, 101, 101.1, 102, 102.1, 107, 201]))
     LP.config_static_harq_proc_id = 1.0;
 end
 
 LP = init_launchPattern(LP, nSlot, sum(nCell));
 
 LP = gen_launchPattern(LP, sum(nCell), nSlot, DL_TV, UL_TV, channels, patternNum);
-
 
 LPfilename = sprintf('F08');
 for b = 1:length(nCell)
@@ -2422,7 +2486,12 @@ function LP = gen_launchPattern(LP, nCell, nSlot, DL_TV, UL_TV, channels, patter
 for idxCell = 1:nCell
     for slot = 1:nSlot
         slotInFrame = mod(slot,20);
-        if ismember(slotInFrame, [5,6,15,16])
+        if patternNum == 107
+            dlChannels = cellstr(DL_TV{slot, idxCell});
+            ulChannels = cellstr(UL_TV{slot, idxCell});
+            LP.SCHED{slot}.config{idxCell}.channels = [dlChannels, ulChannels];
+            LP.SCHED{slot}.config{idxCell}.type = channels{slot};
+        elseif ismember(slotInFrame, [5,6,15,16])
             % Handle empty or numeric UL_TV entries
             if isempty(UL_TV{slot, idxCell}) || isnumeric(UL_TV{slot, idxCell})
                 LP.SCHED{slot}.config{idxCell}.channels = {};

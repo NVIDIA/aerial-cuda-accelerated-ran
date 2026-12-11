@@ -47,6 +47,7 @@ PhyUlBfwAggr::PhyUlBfwAggr(
     channel_name.assign("UL_BFW");//TODO :Assign DLBFW equivalent
 
     data_in.pChEstInfo = (cuphySrsChEstBuffInfo_t*) calloc(slot_command_api::MAX_SRS_CHEST_BUFFERS, sizeof(cuphySrsChEstBuffInfo_t));
+    data_in.nChEstInfo = slot_command_api::MAX_SRS_CHEST_BUFFERS;
     for(int i = 0; i < slot_command_api::MAX_SRS_CHEST_BUFFERS; i++)
     {
         #if 0
@@ -129,12 +130,14 @@ int PhyUlBfwAggr::createPhyObj()
 }
 
 PhyUlBfwAggr::~PhyUlBfwAggr(){
-    
-    cuphyStatus_t status = cuphyDestroyBfwTx(*(handle.get()));
-    if(status != CUPHY_STATUS_SUCCESS)
+    if(*handle)
     {
-        NVLOGE_FMT(TAG, AERIAL_CUPHY_API_EVENT, "Error! cuphyDestroyBfwTx = {}", cuphyGetErrorString(status));
-        // PHYDRIVER_THROW_EXCEPTIONS(-1, "cuphyDestroyBfwTx");
+        const cuphyStatus_t status = cuphyDestroyBfwTx(*handle);
+        if(status != CUPHY_STATUS_SUCCESS)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CUPHY_API_EVENT, "Error! cuphyDestroyBfwTx = {}", cuphyGetErrorString(status));
+            // PHYDRIVER_THROW_EXCEPTIONS(-1, "cuphyDestroyBfwTx");
+        }
     }
 };
 
@@ -256,4 +259,3 @@ int PhyUlBfwAggr::validate() {
 #endif    
     return ret;
 }
-

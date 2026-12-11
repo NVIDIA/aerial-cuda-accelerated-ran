@@ -25,9 +25,11 @@ echo $SCRIPT starting...
 cd $SCRIPT_DIR
 source ./versions.sh
 
-if [[ "$AERIAL_VERSION_TAG" == "$(unset AERIAL_VERSION_TAG && source ./setup.sh && echo $AERIAL_VERSION_TAG)" ]]
+# With a registry in AERIAL_REPO, the default tag names the image that run_aerial.sh pulls; building
+# under it would overwrite that image, so a custom tag is required. An empty AERIAL_REPO names a local image only.
+if [[ -n "$AERIAL_REPO" && "$AERIAL_VERSION_TAG" == "$(unset AERIAL_VERSION_TAG && source ./setup.sh && echo $AERIAL_VERSION_TAG)" ]]
 then
-    echo "Error: Do not run this script without setting the AERIAL_VERSION_TAG variable"
+    echo "Error: AERIAL_REPO is set to a registry. Set AERIAL_VERSION_TAG to a custom tag so that the registry image is not overwritten"
     exit 1
 fi
 

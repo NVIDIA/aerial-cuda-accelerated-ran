@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -257,8 +257,44 @@ switch Chan.type
             % aligns with the cluster angle assumptions. The Tx and Rx will
             % be swapped at the end if UL is configurated.
             cdl = nrCDLChannel;
-            cdl.DelayProfile = Chan.DelayProfile;
-            cdl.DelaySpread = Chan.DelaySpread;
+            hasInitialPhases = isfield(Chan, 'CDL2_InitialPhases');
+            hasRayCoupling = isfield(Chan, 'CDL2_RayCoupling');
+            if xor(hasInitialPhases, hasRayCoupling)
+                error(['CDL2_InitialPhases and CDL2_RayCoupling must ', ...
+                    'be provided together.'])
+            elseif hasInitialPhases
+                if ~strcmp(Chan.DelayProfile, 'CDL_customized') || ...
+                        ~isfield(Chan, 'CDL_DPA') || ...
+                        ~isfield(Chan, 'CDL_PCP')
+                    error(['An explicit CDL realization requires ', ...
+                        'DelayProfile=''CDL_customized'', CDL_DPA, ', ...
+                        'and CDL_PCP.'])
+                end
+                DPA = double(Chan.CDL_DPA);
+                PCP = double(Chan.CDL_PCP);
+                cdl.DelayProfile = 'Custom';
+                cdl.PathDelays = DPA(:, 1).' * Chan.DelaySpread;
+                cdl.AveragePathGains = DPA(:, 2).';
+                cdl.AnglesAoA = DPA(:, 3).';
+                cdl.AnglesAoD = DPA(:, 4).';
+                cdl.AnglesZoA = DPA(:, 5).';
+                cdl.AnglesZoD = DPA(:, 6).';
+                cdl.AngleSpreads = [PCP(2), PCP(1), PCP(4), PCP(3)];
+                cdl.XPR = PCP(5);
+                cdl.RayCoupling = Chan.CDL2_RayCoupling;
+                cdl.InitialPhases = Chan.CDL2_InitialPhases;
+                if isfield(Chan, 'CDL_LOSPathIndex') && ...
+                        Chan.CDL_LOSPathIndex > 0
+                    error('initChan:UnsupportedCustomCdlLos', ...
+                        ['Custom CDL LOS fixtures are not mapped to ', ...
+                         'nrCDLChannel in this branch.']);
+                end
+                cdl.HasLOSCluster = false;
+                cdl.NumStrongestClusters = 0;
+            else
+                cdl.DelayProfile = Chan.DelayProfile;
+                cdl.DelaySpread = Chan.DelaySpread;
+            end
             cdl.CarrierFrequency = SysPar.carrier.carrierFreq*1e9; % carrier freq in Hz
             cdl.MaximumDopplerShift = Chan.MaximumDopplerShift;
             cdl.SampleRate = Chan.f_samp;
@@ -290,9 +326,10 @@ switch Chan.type
         elseif strcmp(Chan.model_source, 'sionna')  
             eval("Chan = initSionnaChan(SysPar, Chan);")
         elseif strcmp(Chan.model_source, 'custom')
-            Chan = genCDL(Chan, SysPar);
+            Chan = genCDL2(Chan, SysPar);
         else
-            error('To use CDL channel model, you need to set Chan.model_source to MATLAB5Gtoolbox or sionna.')
+            error(['To use the CDL channel model, set Chan.model_source ', ...
+                'to MATLAB5Gtoolbox, custom, or sionna.'])
         end
     case {'UMi','UMa','RMa'}
         if strcmp(Chan.model_source, 'sionna')  

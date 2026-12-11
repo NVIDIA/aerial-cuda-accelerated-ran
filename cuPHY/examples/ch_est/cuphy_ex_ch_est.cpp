@@ -98,13 +98,13 @@ int main(int argc, char* argv[])
         cudaStreamSynchronize(cuStrmMain.handle()); // synch to ensure data copied
         if (not trtYamlInput.empty()) {
             if (not std::filesystem::exists(trtYamlInput)) {
-                NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "TrtEngine YAML config file:{} - no such file",
+                NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "Chest factory YAML config file:{} - no such file",
                            trtYamlInput);
                 return -1;
             }
             staticApiDataset.puschStatPrms.puschrxChestFactorySettingsFilename = trtYamlInput.c_str();
             
-            NVLOGC_FMT(NVLOG_PUSCH, "TrtEngine YAML config file:{}", trtYamlInput);
+            NVLOGC_FMT(NVLOG_PUSCH, "Chest factory YAML config file:{}", trtYamlInput);
         }
 
         //----------------------------------------------------------------
@@ -130,9 +130,11 @@ int main(int argc, char* argv[])
         bool subSlotProcessingFrontLoadedDmrsEnabled = true;
         uint8_t maxDmrsMaxLen = 1;
         uint32_t maxNPrbAlloc = getMaxNPrbAlloc(&staticApiDataset.puschStatPrms);
-        PuschRx::expandFrontEndParameters(&dynApiDataset.puschDynPrm, &staticApiDataset.puschStatPrms,
+        uint32_t nMaxPrb = 0;
+        const cuphyStatus_t frontEndStatus = PuschRx::expandFrontEndParameters(&dynApiDataset.puschDynPrm, &staticApiDataset.puschStatPrms,
                                           drvdUeGrpPrmsCpuBuffer.addr(), subSlotProcessingFrontLoadedDmrsEnabled, maxDmrsMaxLen,
-                                          enableRssiMeasurement, maxNPrbAlloc);
+                                          enableRssiMeasurement, maxNPrbAlloc, nMaxPrb);
+        if(CUPHY_STATUS_SUCCESS != frontEndStatus) throw cuphy::cuphy_exception(frontEndStatus);
 
         //------------------------------------------------------------------
         // Allocate ChEst output tensor arrays in device memory
@@ -140,7 +142,10 @@ int main(int argc, char* argv[])
         std::vector<cuphy::tensor_device> tHEstArray;
         std::vector<cuphy::tensor_device> tLSEstArray;
         std::vector<cuphy::tensor_device> tDmrsDelayMean;
-        std::vector<cuphy::tensor_device> tDmrsAccumArray;
+        cuphy::tensor_device              tDmrsAccum(CUPHY_C_32F,
+                                                     nUeGrps,
+                                                     cuphy::tensor_flags::align_tight);
+        tDmrsAccum.fill<cuComplex>({0.0f, 0.0f}, cuStrmMain.handle());
 
         ///////////////////////const uint32_t maxPrbBlocks = div_round_up<uint32_t>(MAX_N_PRBS_SUPPORTED, CUPHY_PUSCH_RX_CH_EST_DELAY_EST_PRB_CLUSTER_SIZE);
 
@@ -195,11 +200,8 @@ int main(int argc, char* argv[])
             tPrms.pAddr = tDmrsDelayMean[i].addr();
             copyTensorPrm2Info(tPrms, drvdUeGrpPrmsCpu.tInfoDmrsDelayMean);
 
-            tDmrsAccumArray.push_back(
-                cuphy::tensor_device(CUPHY_C_32F, 2, cuphy::tensor_flags::align_tight));
-            tDmrsAccumArray[i].fill<cuComplex>({0.0f, 0.0f}, cuStrmMain.handle());
-            tPrms.desc  = tDmrsAccumArray[i].desc().handle();
-            tPrms.pAddr = tDmrsAccumArray[i].addr();
+            tPrms.desc  = tDmrsAccum.desc().handle();
+            tPrms.pAddr = static_cast<cuComplex*>(tDmrsAccum.addr()) + i;
             copyTensorPrm2Info(tPrms, drvdUeGrpPrmsCpu.tInfoDmrsAccum);
 
             copyTensorPrm2Info(dynApiDataset.DataIn.pTDataRx[cellPrmDynIdx], drvdUeGrpPrmsCpu.tInfoDataRx);
@@ -244,7 +246,8 @@ int main(int argc, char* argv[])
         constexpr bool enableCpuToGpuDescrAsyncCpy = false; // True: static descriptors copied from CPU to GPU at creation.
                                                             // False: static descriptors populated in CPU. Caller needs to copy.
         constexpr bool enableEarlyHarqProc = false;
-        auto kernelBuilder = ch_est::factory::createPuschRxChEstKernelBuilder();
+        auto kernelBuilder =
+            ch_est::factory::createPuschRxChEstKernelBuilder(chEstSettings.chEstAlgo);
         auto [puschRxChEst, statusCreate] = ch_est::factory::createPuschRxChEst(kernelBuilder.get(),
                                                                                chEstSettings,
                                                                                enableEarlyHarqProc,

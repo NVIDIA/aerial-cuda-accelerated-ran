@@ -157,7 +157,11 @@ struct c2v_cache_register_core
         static_assert(ROW_DEGREE == row_degree<BG, CHECK_IDX>::value,
                       "APP address size incorrect for row degree");
         c2v_t c2v;
-        if(CHECK_IDX < 4)
+        // if constexpr, not if: the branch not taken must not be
+        // INSTANTIATED either, or a row-degree constraint that holds only for
+        // one storage class (the extension pack's degree <= 7) is checked
+        // against the other class's rows.
+        if constexpr (CHECK_IDX < 4)
         {
             c2v.template process_row<CHECK_IDX, TKernelParams, c2v_storage_core_t>(params,
                                                                                    app,

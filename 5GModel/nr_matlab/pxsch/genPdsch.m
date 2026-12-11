@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -446,9 +446,7 @@ for idxPdu = 1:nPdu
     str = strcat('tb',num2str(tb_idx),'_layer_mapped');
     hdf5_write_nv_exp(h5File, str, uint8(txData.TbLayerMapped)); % stores 1 bit per entry
     str = strcat('tb',num2str(tb_idx),'_qams');
-    hdf5_write_nv_exp(h5File, str, txData.Qams_scaled);
-    str = strcat('tb',num2str(tb_idx),'_qams_fp16');
-    hdf5_write_nv(h5File, str, txData.Qams_scaled,'fp16');
+    hdf5_write_nv_exp(h5File, str, txData.Qams_scaled, 'fp16');
     str = strcat('tb',num2str(tb_idx),'_PM_W');
     hdf5_write_nv(h5File, str, complex(single(PdschParams.PM_W)), 'fp16');
     tbCrc_buffer = uint32(tbCrc_buffer);
@@ -494,21 +492,11 @@ hdf5_write_nv_exp(h5File, 'cw_pars', cw_pars);
 hdf5_write_nv_exp(h5File, 'cellGrpDyn_pars', cellGrpDyn_pars);
 hdf5_write_nv_exp(h5File, 'csirs_pars', csirs_pars);
 
-hdf5_write_nv_exp(h5File, 'Xtf', Xtf);
-hdf5_write_nv_exp(h5File, 'Xtf_remap', uint8(Xtf_remap)); % should always be 0/1
+% Match cuPHY PDSCH TX output (CUPHY_C_16F); HDF5 converts MATLAB double to fp16.
+hdf5_write_nv_exp(h5File, 'Xtf', Xtf, 'fp16');
 
 hdf5_write_nv_exp(h5File, 'tbCrcBuffer', tbCrc_buffer);
 hdf5_write_nv_exp(h5File, 'InputData', uint8(InputData));
-
-global SimCtrl
-bypassComp = SimCtrl.genTV.bypassComp;
-if ~bypassComp
-    [cSamples_uint8, X_tf_fp16] = oranCompress(Xtf, 0); % generate ORAN compressed samples
-    hdf5_write_nv(h5File, 'X_tf_fp16', X_tf_fp16, 'fp16');
-    for k=1:length(SimCtrl.oranComp.iqWidth)
-        hdf5_write_nv(h5File, ['X_tf_cSamples_bfp',num2str(SimCtrl.oranComp.iqWidth(k))], uint8(cSamples_uint8{k}));
-    end
-end
 
 H5F.close(h5File);
 

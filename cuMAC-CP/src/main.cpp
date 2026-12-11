@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -28,6 +28,7 @@
 #include "nv_utils.h"
 
 #include "nv_phy_utils.hpp"
+#include "cuda_driver_utils/cuda_driver_utils.hpp"
 #include "cumac_cp_configs.hpp"
 #include "cumac_app.hpp"
 #include "msg_recv.hpp"
@@ -262,6 +263,10 @@ int main(int argc, char* argv[])
         pthread_setname_np(pthread_self(), "cumac_cp");
 
         cumac_cp_configs* configs = new cumac_cp_configs(yaml_root);
+
+        // Make the configured device's primary context current before constructing
+        // CUDA-using members of cumac_receiver.
+        PrimaryCtxGuard cuda_context(configs->gpu_id);
 
         cumac_receiver receiver(yaml_root, *configs);
         receiver.start();

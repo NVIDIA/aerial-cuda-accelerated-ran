@@ -25,6 +25,7 @@ from aerial import pycuphy  # type: ignore
 from aerial.util.cuda import CudaStream
 from aerial.phy5g.api import Array
 from aerial.phy5g.config import PuschConfig
+from aerial.phy5g.ldpc.util import get_pusch_rate_match_lengths
 
 
 class LdpcDeRateMatch(Generic[Array]):
@@ -65,14 +66,16 @@ class LdpcDeRateMatch(Generic[Array]):
             redundancy_versions: List[int] = None,
             ndis: List[int] = None,
             cinits: List[int] = None,
-            ue_grp_idx: List[int] = None) -> List[Array]:
+            ue_grp_idx: List[int] = None,
+            num_dmrs_cdm_grps_no_data: List[int] = None) -> List[Array]:
         """LDPC derate matching function.
 
         Args:
             input_llrs (List[Array]): Input LLRs as a N x 1 array with dtype
                 `np.float32`, where N is the number of LLRs coming from the equalizer. Ordering
                 of this input data is `bitsPerQam x numLayers x numSubcarriers x numDataSymbols`.
-                One entry per UE group.
+                One entry per UE group. CDM-1 inputs must contain the compacted data REs,
+                including data on DMRS symbols, as returned by ChannelEqualizer.
             pusch_configs (List[PuschConfig]): List of PUSCH configuration objects, one per UE
                 group. If this argument is given, the rest are ignored. If not given, all other
                 arguments need to be given.
@@ -86,6 +89,8 @@ class LdpcDeRateMatch(Generic[Array]):
             ndis (List[int]): New data indicator per UE.
             cinits (List[int]): The `c_init` value used for initializing scrambling for each UE.
             ue_grp_idx (List[int]): The UE group index for each UE. Default is one-to-one mapping.
+            num_dmrs_cdm_grps_no_data (List[int]): Number of DMRS CDM groups without data,
+                per UE. Defaults to two when PUSCH configurations are not supplied.
 
         Returns:
             List[Array]: Derate matched LLRs for each UE.
@@ -105,6 +110,7 @@ class LdpcDeRateMatch(Generic[Array]):
             cinits = []
             rate_match_lengths = []
             ue_grp_idx = []
+            num_dmrs_cdm_grps_no_data = []
             for idx, pusch_config in enumerate(pusch_configs):
                 tb_sizes += [ue_config.tb_size * 8 for ue_config in pusch_config.ue_configs]
                 code_rates += [ue_config.code_rate / 10240.
@@ -118,16 +124,10 @@ class LdpcDeRateMatch(Generic[Array]):
                     for ue_config in pusch_config.ue_configs
                 ]
 
-                num_data_sym = (np.array(pusch_config.dmrs_syms[
-                    pusch_config.start_sym:pusch_config.start_sym + pusch_config.num_symbols
-                ]) == 0).sum()
                 num_ues = len(pusch_config.ue_configs)
-                rate_match_lengths += [
-                    num_data_sym * pusch_config.ue_configs[ue].mod_order * pusch_config.num_prbs *
-                    12 * pusch_config.ue_configs[ue].layers
-                    for ue in range(num_ues)
-                ]
+                rate_match_lengths += get_pusch_rate_match_lengths(pusch_config)
                 ue_grp_idx += [idx for _ in range(num_ues)]
+                num_dmrs_cdm_grps_no_data += [pusch_config.num_dmrs_cdm_grps_no_data] * num_ues
 
         # Make sure all parameters are given in this case.
         else:
@@ -151,6 +151,17 @@ class LdpcDeRateMatch(Generic[Array]):
                 num_ues = len(tb_sizes)
                 ue_grp_idx = list(range(num_ues))  # Default is one-to-one mapping.
 
+        if num_dmrs_cdm_grps_no_data is None:
+            num_dmrs_cdm_grps_no_data = [2] * len(tb_sizes)
+        if len(num_dmrs_cdm_grps_no_data) != len(tb_sizes):
+            raise ValueError("One DMRS CDM group count is required per UE.")
+
+        # HDF5 configs can carry narrow NumPy integers. Use Python integers for
+        # allocation arithmetic so lengths are not coerced to uint8/uint16.
+        mod_orders = [int(value) for value in mod_orders]
+        num_layers = [int(value) for value in num_layers]
+        rate_match_lengths = [int(value) for value in rate_match_lengths]
+
         # Arrange the input data as cuPHY wants it.
         derate_match_inputs = []
         for idx, input_llr in enumerate(input_llrs):
@@ -160,29 +171,12 @@ class LdpcDeRateMatch(Generic[Array]):
             assert rate_match_lengths[ue_idx] <= (4 * 273 * 12 * 14 * 8), \
                 "Maximum rate matching length exceeded!"
 
-            if input_llr.ndim in (1, 2) or (input_llr.ndim == 4 and
-                                            input_llr.shape[0] == mod_orders[ue_idx]):
-                if input_llr.ndim == 2 and input_llr.shape[1] > 1:
-                    raise ValueError("Invalid input data dimensions!")
+            group_layers = sum(num_layers[i] for i, group in enumerate(ue_grp_idx) if group == idx)
+            num_data_re = rate_match_lengths[ue_idx] // (mod_orders[ue_idx] * num_layers[ue_idx])
+            num_columns = int(num_data_re * group_layers)
 
-                # The cuPHY derate matcher pads all inputs to 256-QAM as it supports MU-MIMO, and
-                # different users may be different modulation order. We add this padding here.
-                with self._cuda_stream:
-                    derate_match_input = \
-                        cp.zeros(
-                            (8, int(rate_match_lengths[ue_idx] / mod_orders[ue_idx])),
-                            dtype=cp.float16, order='F'
-                        )
-                    derate_match_input[:mod_orders[ue_idx], :] = \
-                        input_llr.reshape((mod_orders[ue_idx], -1), order='F')
-
-            elif input_llr.ndim != 4 or input_llr.shape[0] != 8:
-                raise ValueError("Invalid input data dimensions!")
-
-            else:
-                derate_match_input = input_llr
-
-            derate_match_inputs.append(derate_match_input)
+            derate_match_inputs.append(
+                self._prepare_llrs(input_llr, mod_orders[ue_idx], num_columns))
 
         # Wrap CuPy arrays into pycuphy types.
         derate_match_inputs = [pycuphy.CudaArrayHalf(llr) for llr in derate_match_inputs]
@@ -197,7 +191,8 @@ class LdpcDeRateMatch(Generic[Array]):
             [np.uint32(rv) for rv in redundancy_versions],
             [np.uint32(ndi) for ndi in ndis],
             [np.uint32(cinit) for cinit in cinits],
-            [np.uint32(idx) for idx in ue_grp_idx]
+            [np.uint32(idx) for idx in ue_grp_idx],
+            [np.uint8(count) for count in num_dmrs_cdm_grps_no_data]
         )
 
         with self._cuda_stream:
@@ -206,3 +201,26 @@ class LdpcDeRateMatch(Generic[Array]):
                 derate_matched_llrs = [elem.get(order='F') for elem in derate_matched_llrs]
 
         return derate_matched_llrs
+
+    def _prepare_llrs(self, input_llr: cp.ndarray, mod_order: int,
+                      num_columns: int) -> cp.ndarray:
+        """Validate an LLR allocation and pad its modulation dimension if needed."""
+        if input_llr.ndim == 4 and input_llr.shape[0] == 8:
+            # Equalizer output is already padded, including for 256-QAM and MU-MIMO.
+            if input_llr.size != 8 * num_columns:
+                raise ValueError("Input LLR size does not match the PUSCH resource allocation.")
+            return input_llr
+
+        if input_llr.ndim in (1, 2) or (input_llr.ndim == 4 and input_llr.shape[0] == mod_order):
+            if input_llr.ndim == 2 and input_llr.shape[1] > 1:
+                raise ValueError("Invalid input data dimensions!")
+            if input_llr.size != mod_order * num_columns:
+                raise ValueError("Input LLR size does not match the PUSCH resource allocation.")
+
+            # cuPHY reserves eight bits per QAM symbol for every UE group.
+            with self._cuda_stream:
+                padded = cp.zeros((8, num_columns), dtype=cp.float16, order='F')
+                padded[:mod_order, :] = input_llr.reshape((mod_order, -1), order='F')
+            return padded
+
+        raise ValueError("Invalid input data dimensions!")

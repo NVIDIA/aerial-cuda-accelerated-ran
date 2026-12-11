@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,8 +16,15 @@
  */
 
  #include "uciOnPusch_csi2Ctrl.hpp"
+ #include "uciOnPusch_csi2Validation.hpp"
 
-static __device__ __constant__ float    d_betaOffsetCsiMapping[19]    = {1.125, 1.250, 1.375, 1.625, 1.750, 2.000, 2.250, 2.500, 2.875, 3.125, 3.500, 4.000, 5.000, 6.250, 8.000, 10.000, 12.625, 15.875, 20.000};
+static __device__ __constant__ float    d_betaOffsetCsiMapping[]    = {1.125, 1.250, 1.375, 1.625, 1.750, 2.000, 2.250, 2.500, 2.875, 3.125, 3.500, 4.000, 5.000, 6.250, 8.000, 10.000, 12.625, 15.875, 20.000};
+static_assert(sizeof(d_betaOffsetCsiMapping) / sizeof(d_betaOffsetCsiMapping[0]) == CUPHY_BETA_OFFSET_CSI_TABLE_SIZE);
+
+constexpr uint32_t maxCsi2Bits = CUPHY_MAX_N_CSI2_WORDS * 32U;
+constexpr uint16_t rejectedCsi2Size = maxCsi2Bits + 1U;
+
+static_assert(CUPHY_MAX_N_CSI2_REPORTS_PER_UE * uint32_t{UINT16_MAX} < UINT32_MAX);
 
  __global__ void uciOnPuschCsi2CtrlKernel(uciOnPuschCsi2CtrlDynDescr_t* pDesc)
  {
@@ -103,7 +110,6 @@ static __device__ __constant__ float    d_betaOffsetCsiMapping[19]    = {1.125, 
     //const uint8_t            isLi               = cellStatPrms.isLi;
 
     uint8_t rank = 0;
-    uint8_t powFactor = 1<<(nRanksBits-1);
 
  
     if(forcedNumCsi2Bits > 0)
@@ -111,7 +117,16 @@ static __device__ __constant__ float    d_betaOffsetCsiMapping[19]    = {1.125, 
         *pNumCsi2Bits = forcedNumCsi2Bits;
     }else if((enableCsiP2Fapiv3 == 1))
     {
-        uint16_t nCsi2Bits = 0;
+        const uint16_t nCsi2Maps = cellStatPrms.nCsi2Maps;
+        const uint32_t csi2MapBufferSize = cellStatPrms.csi2MapBufferSize;
+        uint32_t nCsi2Bits = 0;
+        // Reject missing buffers once, without reading report metadata or payload.
+        // No map storage is needed when there are no reports.
+        if(nCsi2Reports != 0 && (pCsi2MapPrmsGpu == nullptr || pCsi2MapBufferGpu == nullptr))
+        {
+            nCsi2Bits = rejectedCsi2Size;
+            nCsi2Reports = 0;
+        }
         for(int csi2ReportIdx = 0; csi2ReportIdx < nCsi2Reports; csi2ReportIdx++)
         {
             // paramaters used to compute bitlength of this csi2 report:
@@ -151,15 +166,50 @@ static __device__ __constant__ float    d_betaOffsetCsiMapping[19]    = {1.125, 
 
             // use the aggregated CSI-P1 prms to lookup CSI-P2 size:
             uint16_t csi2sizeMapIdx   =  calcCsi2SizePrm.csi2sizeMapIdx;
-            uint32_t csi2MapStartIdx  =  pCsi2MapPrmsGpu[csi2sizeMapIdx].csi2MapStartIdx;
-            nCsi2Bits                +=  pCsi2MapBufferGpu[csi2MapStartIdx + aggrCsi1Prms];
+            // Standalone setup has no CPU mirror of the cell's GPU map metadata.
+            // Reject the index before reading that array. The application supplies
+            // the actual map-buffer capacity in its static cell configuration.
+            if(csi2sizeMapIdx >= nCsi2Maps)
+            {
+                nCsi2Bits = rejectedCsi2Size;
+                break;
+            }
+            const auto& map = pCsi2MapPrmsGpu[csi2sizeMapIdx];
+            const uint32_t mapStart = map.csi2MapStartIdx;
+            // Check the remaining capacity before adding: a selected entry that
+            // fits cannot overflow uint32_t. The full declared span need not fit.
+            uint16_t csi2Size = rejectedCsi2Size;
+            if(mapStart < csi2MapBufferSize && aggrCsi1Prms < map.csi2MapSize &&
+               aggrCsi1Prms < csi2MapBufferSize - mapStart)
+            {
+                csi2Size = pCsi2MapBufferGpu[mapStart + aggrCsi1Prms];
+            }
+            // An invalid selection remains rejecting after later valid reports.
+            nCsi2Bits += csi2Size;
 
      //       printf("\n\n nCsi2Bits = %d \n\n", nCsi2Bits);
         }
-        *pNumCsi2Bits = nCsi2Bits;
-    }else
-
+        if(nCsi2Bits > maxCsi2Bits)
+        {
+            // Do not publish a partial size or leave a decoder from the
+            // previous slot enabled when decoded data cannot be used.
+            *pNumCsi2Bits = 0;
+            perTbPrms.nBitsCsi2 = 0;
+            perTbPrms.G_csi2 = 0;
+            perTbPrms.G = perTbPrms.G_schAndCsi2;
+            perTbPrms.csi2Flag = 0;
+            spxCwPrms.exitFlag = 1;
+            rmCwPrms.exitFlag = 1;
+            polSegPrms.exitFlag = 1;
+            pPolCwPrms[2 * csi2Idx].exitFlag = 1;
+            pPolCwPrms[2 * csi2Idx + 1].exitFlag = 1;
+            return;
+        }
+        *pNumCsi2Bits = static_cast<uint16_t>(nCsi2Bits);
+    }
+    else
     {
+        uint8_t powFactor = 1 << (nRanksBits - 1);
         for (int i = 0; i < nRanksBits; i++) {
             if (rankBitOffsetRel + i == 8) {
                 pDecodedCsiPart1 += 1;
@@ -532,7 +582,7 @@ void uciOnPuschCsi2Ctrl::kernelSelect(uint16_t                            nCsi2U
  uciOnPuschCsi2Ctrl::uciOnPuschCsi2Ctrl()
  {}
 
- void uciOnPuschCsi2Ctrl::setup(uint16_t                             nCsi2Ues,                 
+ cuphyStatus_t uciOnPuschCsi2Ctrl::setup(uint16_t                    nCsi2Ues,
                                 uint16_t*                            pCsi2UeIdxsCpu,
                                 PerTbParams*                         pTbPrmsCpu,                   
                                 PerTbParams*                         pTbPrmsGpu,
@@ -553,7 +603,8 @@ void uciOnPuschCsi2Ctrl::kernelSelect(uint16_t                            nCsi2U
                                 cuphyUciOnPuschCsi2CtrlLaunchCfg_t*  pLaunchCfg,
                                 cudaStream_t                         strm)
 {
-
+    if(nCsi2Ues == 0 || nCsi2Ues > MAX_N_TBS_PER_CELL_GROUP_SUPPORTED)
+        return CUPHY_STATUS_INVALID_ARGUMENT;
     pCpuDynDesc->nCsi2Ues          = nCsi2Ues;
     pCpuDynDesc->forcedNumCsi2Bits = forcedNumCsi2Bits;
     pCpuDynDesc->enableCsiP2Fapiv3 = enableCsiP2Fapiv3;
@@ -572,7 +623,22 @@ void uciOnPuschCsi2Ctrl::kernelSelect(uint16_t                            nCsi2U
     for(int csi2Idx = 0; csi2Idx < nCsi2Ues; ++csi2Idx)
     {
         uint16_t ueIdx       = pCsi2UeIdxsCpu[csi2Idx];
-        uint16_t ueGrpIdx    = pTbPrmsCpu[ueIdx].userGroupIndex;
+        if(ueIdx >= MAX_N_TBS_PER_CELL_GROUP_SUPPORTED) return CUPHY_STATUS_INVALID_ARGUMENT;
+        const auto& tb = pTbPrmsCpu[ueIdx];
+        if(tb.betaOffsetCsi2 >= CUPHY_BETA_OFFSET_CSI_TABLE_SIZE || tb.userGroupIndex >= MAX_N_USER_GROUPS_SUPPORTED)
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        // Fold validation into the existing UE walk, before copies or CUDA calls.
+        if(enableCsiP2Fapiv3 == 1 && forcedNumCsi2Bits == 0)
+        {
+            if(tb.nCsi2Reports > CUPHY_MAX_N_CSI2_REPORTS_PER_UE) return CUPHY_STATUS_INVALID_ARGUMENT;
+            for(uint16_t report = 0; report < tb.nCsi2Reports; ++report)
+            {
+                if(!cuphy::validCsi2Report(tb.calcCsi2SizePrms[report], tb.nBitsCsi1,
+                                          CUPHY_MAX_NUM_CSI2_SIZE_MAPS_PER_CELL))
+                    return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
+        }
+        uint16_t ueGrpIdx    = tb.userGroupIndex;
         uint16_t statCellIdx = pUeGrpPrmsCpu[ueGrpIdx].statCellIdx;
 
         pCpuDynDesc->csi2ToBuffersMap[csi2Idx].ueIdx                 = ueIdx;
@@ -596,7 +662,7 @@ void uciOnPuschCsi2Ctrl::kernelSelect(uint16_t                            nCsi2U
 
    pLaunchCfg->kernelArgs[0]                       = &m_kernelArgs.pDynDescr;
    pLaunchCfg->kernelNodeParamsDriver.kernelParams = &(pLaunchCfg->kernelArgs[0]);
- 
+   return CUPHY_STATUS_SUCCESS;
 }
 
  void uciOnPuschCsi2Ctrl::getDescrInfo(size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)

@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,11 +14,10 @@
 % limitations under the License.
 
 % compile MATLAB function into C for acceleration.
-% Require MATLAB Coder toolbox, which is available in MATLAB2022b installed in aerial-dgx-a100-01 
+% Requires the MATLAB Coder toolbox in the supported MATLAB installation.
 % Refer to https://www.mathworks.com/help/coder/ref/codegen.html
 
 vectorType1 = coder.typeof(1, [1e9 1], [true false]); % the first argument is double, column vector of max length 1e9, with the first dimension variable-size.
 vectorType2 = coder.typeof(1, [1 1], [false false]);
 vectorType3 = coder.typeof(1, [1 1], [false false]);
 codegen util_quant_fp_vec -args {vectorType1, vectorType2, vectorType3}
-

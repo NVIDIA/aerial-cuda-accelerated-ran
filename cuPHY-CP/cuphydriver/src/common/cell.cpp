@@ -19,17 +19,53 @@
 #define TAG_STARTUP_TIMES (NVLOG_TAG_BASE_CUPHY_CONTROLLER + 5) // "CTL.STARTUP_TIMES"
 
 #include "cell.hpp"
+#include "aerial/casts/casts.hpp"
 #include "context.hpp"
 #include "constant.hpp"
+#include "pusch_ulpi_split.hpp"
+#include "order_kernel_ulpia_params.hpp"
+#include "ulpia_st9_rx.hpp"
+#include "ulpia_st10_rx.hpp"
+#include "ulpi_profile.hpp"
 #include "cuda_driver_utils/cuda_driver_utils.hpp"
 #include "aerial-fh-driver/doca_structs.hpp"
 #include <algorithm>
 #include <cmath>
 #include <unordered_set>
 #include <gsl-lite/gsl-lite.hpp>
+
+// The ULPI-A equalized IQ buffer is sized by the profile's layer ceiling and the order kernel
+// bounds its layer index by ORDER_KERNEL_ULPIA_MAX_LAYERS; the two must not drift apart.
+static_assert(ORDER_KERNEL_ULPIA_MAX_LAYERS == MAX_ULPI_LAYERS);
+// The ST10 decode cannot include ulpi_profile.hpp (device code); its copies must not drift.
+static_assert(ULPIA_ST10_NON_UE_ID == ULPI_UEID_NON_UE_SENTINEL);
+static_assert(ULPIA_ST10_MAX_LAYERS == MAX_ULPI_LAYERS);
 #include "ti_generic.hpp"
 
 #define PRINT_MEMORY_FOOTPRINT_IN_CTOR 1
+
+namespace {
+
+/// Seed a ULPI-A ReeInv buffer with the 5GModel reference value.
+///
+/// Nothing produces this buffer in Phase 1a — ST9, the O-RU's per-PRB 1/Ree report, is out
+/// of scope — so without a seed cuPHY's ULPI-A demapper scales its LLRs by uninitialised
+/// memory and every transport block fails CRC even when the equalized IQ is byte-correct.
+///
+/// The 5GModel TV's Ree_inv_ULPIA_input holds exactly two distinct values, 0 and 10000.0f,
+/// with the non-zeros covering only the scheduled (layer, PRB) sub-block. cuPHY reads just
+/// that sub-block, so filling the whole buffer with the non-zero value reproduces every
+/// element it will actually look at — the zeros are padding, not signal. When the cell
+/// decodes ST9, the ULPI-A order kernel writes the real per-PRB values; the order task first
+/// restores this seed on the slot's region, so a PRB without a report keeps it.
+void seed_reeinv_ulpia(ULInputBuffer& buf, std::size_t size_bytes)
+{
+    CUDA_DRIVER_CHECK(cuMemsetD32(reinterpret_cast<CUdeviceptr>(buf.getBufD()),
+                                  ULPIA_REEINV_SEED_BITS,
+                                  size_bytes / sizeof(uint32_t)));
+}
+
+} // namespace
 
 Cell::Cell(
     phydriver_handle            _pdh,
@@ -118,6 +154,9 @@ Cell::Cell(
     pusch_ldpc_algo_index        = static_cast<uint8_t>(_mplane.pusch_ldpc_algo_index);
     pusch_ldpc_flags             = static_cast<uint8_t>(_mplane.pusch_ldpc_flags);
     pusch_ldpc_use_half          = static_cast<uint8_t>(_mplane.pusch_ldpc_use_half);
+    ulpi_flags_                  = _mplane.ulpi_flags;
+    ulpi_profile_                = _mplane.ulpi_profile;
+    ul_gain_calibration_         = _mplane.ul_gain_calibration;
     pusch_nMaxPrb                = static_cast<uint16_t>(_mplane.pusch_nMaxPrb);
     pusch_nMaxRx                = static_cast<uint16_t>(_mplane.pusch_nMaxRx);
 
@@ -140,12 +179,24 @@ Cell::Cell(
             eAxC_list_uplink.push_back(eAxC);
         }
     }
+    publish_eaxc_snapshot();
 
     TI_GENERIC_ADD("registerPeer");
+    // Under fapi_to_cplane_direct, non-active NIC peers use a zero SA so
+    // Peer::adjust_src_mac_addr binds RX / Flow TX to that NIC's own MAC.
+    // The selected NIC keeps the configured Cell SA so C-plane TX
+    // (resolve_direct_cplane_src_mac) and U-plane RX rules stay consistent.
+    // OAM NIC moves switch nic_name / C-plane sender and set Cell SA to the
+    // destination o-du-mac — no flow-rule rebuild.
+    const bool per_nic_peer_sa = pdctx->isFapiToCplaneDirect();
     for(auto& nic : fh_proxy->getNicList())
     {
-        if(fh_proxy->registerPeer(mplane_id, nic2peer_map[nic], src_eth_addr, dst_eth_addr, vlan_tci, txq_count_uplane, dl_comp_meth, dl_bit_width, gDev->getId(), nic, &nic2doca_rxq_info_map[nic], &nic2doca_rxq_info_srs_map[nic], eAxC_list_uplink, (std::vector<uint16_t>&)geteAxCIdsSrs(), (std::vector<uint16_t>&)geteAxCIdsPdsch()))
+        const std::array<uint8_t, 6> peer_src =
+            (per_nic_peer_sa && nic != nic_name) ? std::array<uint8_t, 6>{} : src_eth_addr;
+        if(fh_proxy->registerPeer(mplane_id, nic2peer_map[nic], peer_src, dst_eth_addr, vlan_tci, txq_count_uplane, dl_comp_meth, dl_bit_width, gDev->getId(), nic, &nic2doca_rxq_info_map[nic], &nic2doca_rxq_info_srs_map[nic], &nic2doca_rxq_info_ulpia_map[nic], eAxC_list_uplink, const_cast<std::vector<uint16_t>&>(geteAxCIdsSrs()), geteAxCIdsUlpia(), isUlpiaCplaneRxEnabled(), const_cast<std::vector<uint16_t>&>(geteAxCIdsPdsch())))
+        {
             PHYDRIVER_THROW_EXCEPTIONS(-1, "Add Peer for cell returned error");
+        }
 
         TI_GENERIC_ADD("registerFlow");
         for(int channel = slot_command_api::channel_type::PDSCH_CSIRS; channel < slot_command_api::channel_type::CHANNEL_MAX; channel++)
@@ -190,9 +241,30 @@ Cell::Cell(
     {
         ulbuf_st2_list.push_back(std::make_unique<ULInputBuffer>(pdh, gDev, cell_id, UL_ST2_AP_BUF_SIZE * section_type_2_ant));
     }
+    if(ulpi_flags_ == ULPI_FLAGS_ENABLED)
+    {
+        std::size_t const tx_ulpia_buf_size = nv::pusch_ulpia_iq_buf_bytes(
+            static_cast<int>(ORAN_MAX_PRB),
+            static_cast<int>(MAX_ULPI_LAYERS));
+        std::size_t const reeinv_buf_size = nv::pusch_ulpia_reeinv_buf_bytes(
+            static_cast<int>(ORAN_MAX_PRB),
+            static_cast<int>(MAX_ULPI_LAYERS),
+            nv::kMaxDmrsSymbols);
+        for(int i = 0; i < ul_input_buffer_num_per_cell; i++)
+        {
+            ulbuf_tx_ulpia_list.push_back(std::make_unique<ULInputBuffer>(pdh, gDev, cell_id, tx_ulpia_buf_size));
+        }
+        for(int i = 0; i < ul_input_buffer_num_per_cell; i++)
+        {
+            ulbuf_reeinv_list.push_back(std::make_unique<ULInputBuffer>(pdh, gDev, cell_id, reeinv_buf_size));
+            seed_reeinv_ulpia(*ulbuf_reeinv_list.back(), reeinv_buf_size);
+        }
+    }
     ulbuf_st1_index     = 0;
     ulbuf_st2_index     = 0;
     ulbuf_st3_index     = 0;
+    ulbuf_tx_ulpia_index  = 0;
+    ulbuf_reeinv_index  = 0;
     dlbuf_index         = 0;
 
     if(pdctx->get_ul_pcap_capture_enable() == 1)
@@ -262,6 +334,23 @@ Cell::Cell(
     last_sem_idx_srs_order_h.reset(new dev_buf(1 * sizeof(uint32_t), gDev));
     mf.addGpuRegularSize(last_sem_idx_srs_order_h->size_alloc);
     CUDA_DRIVER_CHECK(cuMemsetD32(reinterpret_cast<CUdeviceptr>(last_sem_idx_srs_order_h->addr()), 0, 1));
+    next_slot_num_prb_ulpia.reset(new dev_buf(1 * sizeof(uint32_t), gDev));
+    mf.addGpuRegularSize(next_slot_num_prb_ulpia->size_alloc);
+    CUDA_DRIVER_CHECK(cuMemsetD32(reinterpret_cast<CUdeviceptr>(next_slot_num_prb_ulpia->addr()), 0, 1));
+    next_slot_cplane_rx_ulpia.reset(new dev_buf(sizeof(ulpia_cplane_rx_counts), gDev));
+    mf.addGpuRegularSize(next_slot_cplane_rx_ulpia->size_alloc);
+    static_assert(sizeof(ulpia_cplane_rx_counts) % sizeof(uint32_t) == 0);
+    CUDA_DRIVER_CHECK(cuMemsetD32(reinterpret_cast<CUdeviceptr>(next_slot_cplane_rx_ulpia->addr()), 0,
+                                  sizeof(ulpia_cplane_rx_counts) / sizeof(uint32_t)));
+    last_sem_idx_ulpia_rx_h.reset(new dev_buf(1 * sizeof(uint32_t), gDev));
+    mf.addGpuRegularSize(last_sem_idx_ulpia_rx_h->size_alloc);
+    CUDA_DRIVER_CHECK(cuMemsetD32(reinterpret_cast<CUdeviceptr>(last_sem_idx_ulpia_rx_h->addr()), 0, 1));
+    last_sem_idx_ulpia_order_h.reset(new dev_buf(1 * sizeof(uint32_t), gDev));
+    mf.addGpuRegularSize(last_sem_idx_ulpia_order_h->size_alloc);
+    CUDA_DRIVER_CHECK(cuMemsetD32(reinterpret_cast<CUdeviceptr>(last_sem_idx_ulpia_order_h->addr()), 0, 1));
+    order_kernel_ulpia_last_timeout_error_time_h.reset(new dev_buf(1 * sizeof(uint64_t), gDev));
+    mf.addGpuRegularSize(order_kernel_ulpia_last_timeout_error_time_h->size_alloc);
+    CUDA_DRIVER_CHECK(cuMemsetD32(reinterpret_cast<CUdeviceptr>(order_kernel_ulpia_last_timeout_error_time_h->addr()), 0, 2));
     order_kernel_last_timeout_error_time.reset(new dev_buf(1 * sizeof(uint64_t), gDev));
     mf.addGpuRegularSize(order_kernel_last_timeout_error_time->size_alloc);
     CUDA_DRIVER_CHECK(cuMemsetD32(reinterpret_cast<CUdeviceptr>(order_kernel_last_timeout_error_time->addr()), 0, 2));
@@ -333,13 +422,15 @@ Cell::Cell(
     
     TI_GENERIC_ADD("cudaMallocs");
     pdctx->getH2DCopyManager()->setCtx();
-    for(int i = 0; i < PDSCH_MAX_GPU_BUFFS ; i++)
+    if(pdctx->getPdschTbSource() == PdschTbSource::DriverH2D)
     {
-        CUdeviceptr dptr{};
-        CUDA_DRIVER_CHECK(cuMemAlloc(&dptr, tb_bytes));
-        pdsch_tb_buffer[i] = reinterpret_cast<void*>(static_cast<uintptr_t>(dptr));
-        mf.addGpuRegularSize(tb_bytes);
+        for(int i = 0; i < PDSCH_MAX_GPU_BUFFS ; i++)
+        {
+            CUDA_DRIVER_CHECK(cuMemAlloc(&pdsch_tb_buffer[i], tb_bytes));
+            mf.addGpuRegularSize(tb_bytes);
+        }
     }
+    // L2StagedGpuData: TB already in NVIPC GPU_DATA; skip local pdsch_tb_buffer alloc.
 
     TI_GENERIC_ADD("Print memory footprint");
 #if PRINT_MEMORY_FOOTPRINT_IN_CTOR
@@ -384,6 +475,30 @@ Cell::Cell(
         mf_acc.printMemoryFootprint();
         pdctx->wip_accum_mf.addMF(mf_acc);
         //pdctx->wip_accum_mf.printMemoryFootprint();
+        mf_acc.reset();
+    }
+
+    if(!ulbuf_tx_ulpia_list.empty())
+    {
+        ulbuf_tx_ulpia_list[0]->mf.printMemoryFootprint();
+        for(const auto& buf : ulbuf_tx_ulpia_list)
+        {
+            mf_acc.addMF(buf->mf);
+        }
+        mf_acc.printMemoryFootprint();
+        pdctx->wip_accum_mf.addMF(mf_acc);
+        mf_acc.reset();
+    }
+
+    if(!ulbuf_reeinv_list.empty())
+    {
+        ulbuf_reeinv_list[0]->mf.printMemoryFootprint();
+        for(const auto& buf : ulbuf_reeinv_list)
+        {
+            mf_acc.addMF(buf->mf);
+        }
+        mf_acc.printMemoryFootprint();
+        pdctx->wip_accum_mf.addMF(mf_acc);
         mf_acc.reset();
     }
 
@@ -468,6 +583,45 @@ void Cell::clearIOBuffers()
     #endif
     ulbuf_st2_list.clear();
     // NVSLOGD(TAG) << "UL Input buffers ST2 destroyed";
+
+    #if !PRINT_MEMORY_FOOTPRINT_IN_CTOR
+    if(!ulbuf_tx_ulpia_list.empty())
+    {
+        ulbuf_tx_ulpia_list[0]->mf.printMemoryFootprint();
+        for(const auto& buf : ulbuf_tx_ulpia_list)
+        {
+            mf_acc.addMF(buf->mf);
+        }
+        mf_acc.printMemoryFootprint();
+        mf_acc.reset();
+    }
+    #endif
+    ulbuf_tx_ulpia_list.clear();
+
+    #if !PRINT_MEMORY_FOOTPRINT_IN_CTOR
+    if(!ulbuf_reeinv_list.empty())
+    {
+        ulbuf_reeinv_list[0]->mf.printMemoryFootprint();
+        for(const auto& buf : ulbuf_reeinv_list)
+        {
+            mf_acc.addMF(buf->mf);
+        }
+        mf_acc.printMemoryFootprint();
+        mf_acc.reset();
+    }
+    #endif
+    ulbuf_reeinv_list.clear();
+
+    // Disabled path: Cell ctor cuMemAlloc'd pdsch_tb_buffer. Enabled leaves
+    // entries null (NVIPC GPU_DATA), so skip those.
+    for(int i = 0; i < PDSCH_MAX_GPU_BUFFS; i++)
+    {
+        if(pdsch_tb_buffer[i] != 0)
+        {
+            CUDA_DRIVER_CHECK_NON_FATAL(cuMemFree(pdsch_tb_buffer[i]));
+            pdsch_tb_buffer[i] = 0;
+        }
+    }
 }
 
 void Cell::clearULBuffers()
@@ -478,6 +632,8 @@ void Cell::clearULBuffers()
     // NVSLOGD(TAG) << "UL Input buffers ST2 destroyed";
     ulbuf_st3_list.clear();
     // NVSLOGD(TAG) << "UL Input buffers ST3 destroyed";
+    ulbuf_tx_ulpia_list.clear();
+    ulbuf_reeinv_list.clear();
 }
 
 void Cell::resetSemIndices()
@@ -526,6 +682,31 @@ void Cell::printCelleAxCIds()
             NVLOGC_FMT(TAG, "\t\t{}", eAxC_id);
 }
 
+void Cell::publish_eaxc_snapshot()
+{
+    const auto* current = eaxc_snapshot_.load(std::memory_order_acquire);
+    if (current != nullptr &&
+        current->pdsch == eAxC_ids[slot_command_api::channel_type::PDSCH] &&
+        current->pusch == eAxC_ids[slot_command_api::channel_type::PUSCH] &&
+        current->pucch == eAxC_ids[slot_command_api::channel_type::PUCCH] &&
+        current->prach == eAxC_ids[slot_command_api::channel_type::PRACH] &&
+        current->srs == eAxC_ids[slot_command_api::channel_type::SRS]) {
+        return;
+    }
+
+    auto snap = std::make_unique<EaxcSnapshot>();
+    snap->pdsch = eAxC_ids[slot_command_api::channel_type::PDSCH];
+    snap->pusch = eAxC_ids[slot_command_api::channel_type::PUSCH];
+    snap->pucch = eAxC_ids[slot_command_api::channel_type::PUCCH];
+    snap->prach = eAxC_ids[slot_command_api::channel_type::PRACH];
+    snap->srs = eAxC_ids[slot_command_api::channel_type::SRS];
+    const auto* raw = snap.get();
+    eaxc_snapshots_.push_back(std::move(snap));
+    // Release pairs with the acquire load in eaxc_snapshot() and with the
+    // acquire load of the previous snapshot at the start of this function.
+    eaxc_snapshot_.store(raw, std::memory_order_release);
+}
+
 int Cell::updateeAxCIds(std::unordered_map<int, std::vector<uint16_t>>& eaxcids_ch_map)
 {
     // Capture UL antenna counts before remapping so we only rebuild UL input
@@ -557,6 +738,7 @@ int Cell::updateeAxCIds(std::unordered_map<int, std::vector<uint16_t>>& eaxcids_
             eAxC_list_uplink.push_back(eAxC);
         }
     }
+    publish_eaxc_snapshot();
 
     std::unordered_set<uint16_t> desired_eaxcs;
     for(int channel = slot_command_api::channel_type::PDSCH_CSIRS; channel < slot_command_api::channel_type::CHANNEL_MAX; channel++)
@@ -719,6 +901,8 @@ int Cell::setPhyStatic(struct cell_phy_info& c_phy)
     prach_freq_offsets_ = c_phy.prach_freq_offsets;
     prach_seq_length_   = c_phy.prach_seq_length;
     dl_freq_abs_a_khz_  = c_phy.dl_freq_abs_a_khz;
+    ul_freq_abs_a_khz_  = c_phy.ul_freq_abs_a_khz;
+    tdd_pattern_        = c_phy.tdd_pattern;
     pmi_entries_        = c_phy.pmi_entries;
     bfw_dbt_pdu_payloads_ = c_phy.bfw_dbt_pdu_payloads;
 
@@ -924,6 +1108,66 @@ ULInputBuffer* Cell::getNextUlBufferST3()
     return ulbuf;
 }
 
+ULInputBuffer* Cell::getNextUlBufferTxUlpia()
+{
+    if(ulbuf_tx_ulpia_list.empty())
+    {
+        return nullptr;
+    }
+
+    ULInputBuffer* ulbuf = nullptr;
+    int             cnt   = 0;
+
+    PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(this->getPhyDriverHandler()).get();
+    uint8_t ul_input_buffer_num_per_cell = pdctx->getUlInputBufferPerCell();
+    mlock_ulbuf_tx_ulpia.lock();
+    while(ulbuf_tx_ulpia_list[ulbuf_tx_ulpia_index]->reserve() != 0 && cnt < ul_input_buffer_num_per_cell)
+    {
+        ulbuf_tx_ulpia_index = (ulbuf_tx_ulpia_index + 1) % ul_input_buffer_num_per_cell;
+        cnt++;
+    }
+
+    if(cnt < ul_input_buffer_num_per_cell)
+    {
+        ulbuf = ulbuf_tx_ulpia_list[ulbuf_tx_ulpia_index].get();
+        ulbuf_tx_ulpia_index = (ulbuf_tx_ulpia_index + 1) % ul_input_buffer_num_per_cell;
+    }
+
+    mlock_ulbuf_tx_ulpia.unlock();
+
+    return ulbuf;
+}
+
+ULInputBuffer* Cell::getNextUlBufferReeInv()
+{
+    if(ulbuf_reeinv_list.empty())
+    {
+        return nullptr;
+    }
+
+    ULInputBuffer* ulbuf = nullptr;
+    int             cnt   = 0;
+
+    PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(this->getPhyDriverHandler()).get();
+    uint8_t ul_input_buffer_num_per_cell = pdctx->getUlInputBufferPerCell();
+    mlock_ulbuf_reeinv.lock();
+    while(ulbuf_reeinv_list[ulbuf_reeinv_index]->reserve() != 0 && cnt < ul_input_buffer_num_per_cell)
+    {
+        ulbuf_reeinv_index = (ulbuf_reeinv_index + 1) % ul_input_buffer_num_per_cell;
+        cnt++;
+    }
+
+    if(cnt < ul_input_buffer_num_per_cell)
+    {
+        ulbuf = ulbuf_reeinv_list[ulbuf_reeinv_index].get();
+        ulbuf_reeinv_index = (ulbuf_reeinv_index + 1) % ul_input_buffer_num_per_cell;
+    }
+
+    mlock_ulbuf_reeinv.unlock();
+
+    return ulbuf;
+}
+
 ULInputBuffer* Cell::getUlBufferPcap()
 {
     return ul_pcap_capture_buffer.get();
@@ -976,6 +1220,16 @@ uint8_t Cell::getPrachSeqLength() const
 uint32_t Cell::getDlFreqAbsAKhz() const
 {
     return dl_freq_abs_a_khz_;
+}
+
+uint32_t Cell::getUlFreqAbsAKhz() const
+{
+    return ul_freq_abs_a_khz_;
+}
+
+const cell_tdd_symbol_pattern& Cell::getTddSymbolPattern() const
+{
+    return tdd_pattern_;
 }
 
 const std::vector<cell_phy_info::pmi_entry>& Cell::getPmiEntries() const
@@ -1098,6 +1352,26 @@ std::array<uint8_t, 6> Cell::getSrcEthAddr() const
     return src_eth_addr;
 }
 
+std::optional<std::array<uint8_t, 6>>
+Cell::getEffectivePeerSrcMac(const std::string& nic) const
+{
+    if (fh_proxy == nullptr)
+    {
+        return std::nullopt;
+    }
+    const auto it = nic2peer_map.find(nic);
+    if (it == nic2peer_map.end())
+    {
+        return std::nullopt;
+    }
+    return fh_proxy->getPeerSrcMacAddr(it->second, nic);
+}
+
+std::optional<std::array<uint8_t, 6>> Cell::getEffectivePeerSrcMac() const
+{
+    return getEffectivePeerSrcMac(nic_name);
+}
+
 std::array<uint8_t, 6> Cell::getDstEthAddr() const
 {
     return dst_eth_addr;
@@ -1146,6 +1420,11 @@ const std::vector<uint16_t>& Cell::geteAxCIdsPrach() const
 const std::vector<uint16_t>& Cell::geteAxCIdsSrs() const
 {
     return eAxC_ids[slot_command_api::channel_type::SRS];
+}
+
+const std::vector<uint16_t>& Cell::geteAxCIdsUlpia() const
+{
+    return eAxC_ids[slot_command_api::channel_type::PUSCH_ULPI];
 }
 
 std::vector<uint16_t>& Cell::geteAxCIdsUl()
@@ -1506,7 +1785,15 @@ int Cell::setNicName(std::string nic_name)
     }
     if(fh_proxy->checkIfNicExists(nic_name))
     {
-        this->nic_name    = nic_name;
+        PhyDriverCtx* pdctx = StaticConversion<PhyDriverCtx>(pdh).get();
+        const auto nic_idx = (pdctx != nullptr) ? pdctx->findNicIndexByName(nic_name) : std::nullopt;
+        if (!nic_idx.has_value())
+        {
+            NVLOGC_FMT(TAG, "{}: nic {} exists in FH but has no nic_configs_ index", __func__, nic_name);
+            return -1;
+        }
+        this->nic_name  = nic_name;
+        this->nic_index = *nic_idx;
     }
     else
     {
@@ -1708,9 +1995,31 @@ void Cell::rebuildULBuffers()
     {
         ulbuf_st2_list.push_back(std::make_unique<ULInputBuffer>(pdh, gDev, cell_id, UL_ST2_AP_BUF_SIZE * section_type_2_ant));
     }
+    if(ulpi_flags_ == ULPI_FLAGS_ENABLED)
+    {
+        std::size_t const tx_ulpia_buf_size = nv::pusch_ulpia_iq_buf_bytes(
+            static_cast<int>(ORAN_MAX_PRB),
+            static_cast<int>(MAX_ULPI_LAYERS));
+        std::size_t const reeinv_buf_size = nv::pusch_ulpia_reeinv_buf_bytes(
+            static_cast<int>(ORAN_MAX_PRB),
+            static_cast<int>(MAX_ULPI_LAYERS),
+            nv::kMaxDmrsSymbols);
+        for(int i = 0; i < ul_input_buffer_num_per_cell; i++)
+        {
+            ulbuf_tx_ulpia_list.push_back(std::make_unique<ULInputBuffer>(pdh, gDev, cell_id, tx_ulpia_buf_size));
+        }
+        for(int i = 0; i < ul_input_buffer_num_per_cell; i++)
+        {
+            ulbuf_reeinv_list.push_back(std::make_unique<ULInputBuffer>(pdh, gDev, cell_id, reeinv_buf_size));
+            seed_reeinv_ulpia(*ulbuf_reeinv_list.back(), reeinv_buf_size);
+        }
+    }
     ulbuf_st1_index     = 0;
     ulbuf_st2_index     = 0;
     ulbuf_st3_index     = 0;
+    ulbuf_tx_ulpia_index  = 0;
+    ulbuf_reeinv_index  = 0;
+    dlbuf_index         = 0;
     pending_ul_buf_resize_ = false;
 
     // Match historical updateeAxCIds behavior after UL buffer rebuild.
@@ -1762,6 +2071,31 @@ void Cell::rebuildULBuffers()
         //pdctx->wip_accum_mf.printMemoryFootprint();
         mf_acc.reset();
     }
+    
+    if(!ulbuf_tx_ulpia_list.empty())
+    {
+        ulbuf_tx_ulpia_list[0]->mf.printMemoryFootprint();
+        for(const auto& buf : ulbuf_tx_ulpia_list)
+        {
+            mf_acc.addMF(buf->mf);
+        }
+        mf_acc.printMemoryFootprint();
+        pdctx->wip_accum_mf.addMF(mf_acc);
+        mf_acc.reset();
+    }
+
+    if(!ulbuf_reeinv_list.empty())
+    {
+        ulbuf_reeinv_list[0]->mf.printMemoryFootprint();
+        for(const auto& buf : ulbuf_reeinv_list)
+        {
+            mf_acc.addMF(buf->mf);
+        }
+        mf_acc.printMemoryFootprint();
+        pdctx->wip_accum_mf.addMF(mf_acc);
+        mf_acc.reset();
+    }
+
 #endif
 }
 
@@ -1830,10 +2164,14 @@ void Cell::unlockRxQueue()
 
 static void parse_eth_addr(const std::string &eth_addr_str, std::array<uint8_t, 6> &eth_addr_bytes)
 {
-    char * pch = nullptr;
+    char *pch = nullptr;
+    char *saveptr = nullptr;
     int i=0, tmp=0;
 
-    pch = strtok (const_cast<char*>(eth_addr_str.c_str()),":");
+    // strtok_r needs a mutable buffer and local saveptr so concurrent OAM /
+    // CONFIG.req parses cannot share tokenizer state.
+    std::string eth_addr_copy = eth_addr_str;
+    pch = strtok_r(eth_addr_copy.data(), ":", &saveptr);
     while (pch != nullptr)
     {
         std::stringstream str;
@@ -1842,7 +2180,7 @@ static void parse_eth_addr(const std::string &eth_addr_str, std::array<uint8_t, 
         str << stok;
         str >> std::hex >> tmp;
         eth_addr_bytes[i] = static_cast<uint8_t>(tmp);
-        pch = strtok (nullptr,":");
+        pch = strtok_r(nullptr, ":", &saveptr);
         i++;
     }
 }
@@ -1872,9 +2210,32 @@ int Cell::updateCellConfig(
 )
 {
     NVLOGI_FMT(TAG, "{}: dst_eth_addr={} vlan_tci=0x{:X}", __func__, dst_eth_addr.c_str(), vlan_tci);
-    std::array<uint8_t, 6>  dst_eth_addr_bytes;
+    std::array<uint8_t, 6> dst_eth_addr_bytes{};
     parse_eth_addr(dst_eth_addr, dst_eth_addr_bytes);
-    return fh_proxy->updatePeer(nic2peer_map[nic_name], dst_eth_addr_bytes, vlan_tci,geteAxCIdsUl(),(std::vector<uint16_t>&)geteAxCIdsSrs());
+    const int ret = fh_proxy->updatePeer(nic2peer_map[nic_name], dst_eth_addr_bytes, vlan_tci, geteAxCIdsUl(), const_cast<std::vector<uint16_t>&>(geteAxCIdsSrs()));
+    if (ret != 0) [[unlikely]]
+    {
+        NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "{}: updatePeer failed rc={} dst_eth_addr={} vlan_tci=0x{:X}",
+                   __func__, ret, dst_eth_addr.c_str(), vlan_tci);
+        return ret;
+    }
+    // The direct C-plane generator reads these Cell fields. FH peer and flow
+    // headers are already updated; persist the same values for the next install.
+    this->dst_eth_addr = dst_eth_addr_bytes;
+    this->vlan_tci = vlan_tci;
+    return 0;
+}
+
+int Cell::updateSrcMacConfig(std::string src_eth_addr)
+{
+    NVLOGI_FMT(TAG, "{}: src_eth_addr={}", __func__, src_eth_addr.c_str());
+    // FAPI-to-C-plane direct: OAM syncs Cell::src_eth_addr to the selected
+    // peer's create-time SA (getEffectivePeerSrcMac). Generator prefers that
+    // peer SA; U-plane follows setNicName → nic2peer_map.
+    std::array<uint8_t, 6> src_eth_addr_bytes{};
+    parse_eth_addr(src_eth_addr, src_eth_addr_bytes);
+    this->src_eth_addr = src_eth_addr_bytes;
+    return 0;
 }
 
 int Cell::updateFhLenConfig(
@@ -1919,6 +2280,77 @@ struct doca_rx_items* Cell::docaGetRxqInfoSrs()
 uint16_t Cell::docaGetSemNumSrs()
 {
     return nic2doca_rxq_info_srs_map[nic_name].nitems;
+}
+
+struct doca_rx_items* Cell::docaGetRxqInfoUlpia()
+{
+    return &nic2doca_rxq_info_ulpia_map[nic_name];
+}
+
+uint16_t Cell::docaGetSemNumUlpia()
+{
+    return nic2doca_rxq_info_ulpia_map[nic_name].nitems;
+}
+
+uint32_t* Cell::getNextSlotNumPrbUlpia() const
+{
+    return aerial::casts::assume_cast<uint32_t>(next_slot_num_prb_ulpia->addr());
+}
+
+float Cell::getUlpiaSt9SinrScale() const
+{
+    return ulpi_profile_ ? std::pow(10.0F, ulpi_profile_->sinr_reference_level_config / 10.0F) : 1.0F;
+}
+
+uint8_t Cell::getUlpiaUeIdLayerBits() const
+{
+    return resolve_ulpi_ueid_layer_bits(ulpi_profile_ ? ulpi_profile_->ueid_layer_bits_configured : uint8_t{0});
+}
+
+uint16_t Cell::getUlpiaCarrierNumPrb() const
+{
+    return (phy_stat.nPrbUlBwp != 0) ? static_cast<uint16_t>(phy_stat.nPrbUlBwp) : static_cast<uint16_t>(ORAN_MAX_PRB);
+}
+
+ulpia_cplane_rx_counts* Cell::getNextSlotCplaneRxUlpia() const
+{
+    return aerial::casts::assume_cast<ulpia_cplane_rx_counts>(next_slot_cplane_rx_ulpia->addr());
+}
+
+uint32_t* Cell::getLastRxUlpiaItem()
+{
+    return aerial::casts::assume_cast<uint32_t>(last_sem_idx_ulpia_rx_h->addr());
+}
+
+uint32_t* Cell::getLastOrderedUlpiaItem()
+{
+    return aerial::casts::assume_cast<uint32_t>(last_sem_idx_ulpia_order_h->addr());
+}
+
+bool Cell::isUlpiaEnabled() const
+{
+    return ulpi_flags_ == ULPI_FLAGS_ENABLED;
+}
+
+bool Cell::isHealthyUlpia()
+{
+    return isHealthy();
+}
+
+uint16_t Cell::getULPIACompMeth() const
+{
+    return ulpi_profile_ ? static_cast<uint16_t>(ulpi_profile_->compression_method) : 0;
+}
+
+uint8_t Cell::getULPIABitWidth() const
+{
+    return ulpi_profile_ ? ulpi_profile_->iq_bitwidth : 0;
+}
+
+
+uint64_t* Cell::getOrderkernelUlpiaLastTimeoutErrorTimeItem()
+{
+    return aerial::casts::assume_cast<uint64_t>(order_kernel_ulpia_last_timeout_error_time_h->addr());
 }
 
 bfw_buffer_info* Cell::getBfwCoeffBuffer()

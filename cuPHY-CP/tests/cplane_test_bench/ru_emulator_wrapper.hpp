@@ -73,7 +73,7 @@ struct ru_emulator_bfw_pdu_t {
     uint16_t rb_start{};          //!< bfw_info.rbStart
     uint16_t rb_size{};           //!< bfw_info.rbSize
     uint16_t num_prgs{};          //!< bfw_info.numPRGs
-    uint16_t prg_size{};          //!< bfw_info.prgSize
+    uint16_t prg_size{};          //!< bfw_info.bfwPrbGrpSize (L2 FAPI prg_size)
     uint8_t  bfw_iq_bitwidth{};   //!< bfw_info.compressBitWidth
     uint16_t num_antenna_ports{}; //!< nGnbAnt (L_TRX)
 };

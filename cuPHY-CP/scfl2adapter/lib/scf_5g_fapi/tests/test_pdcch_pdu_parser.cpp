@@ -31,7 +31,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <span>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -40,6 +42,7 @@
 #include "nv_phy_config_option.hpp"
 #include "nv_phy_limit_errors.hpp"
 #include "scf_5g_fapi.h"
+#include "slot_command/slot_command_test_layout.hpp"
 
 namespace scf_5g_fapi::test
 {
@@ -91,7 +94,7 @@ struct MockDlModuleView final
     std::array<int32_t, 4>  carrier_ids_{3, 4, 5, 6};
     std::array<uint16_t, 4> phy_cell_ids_{77, 78, 79, 80};
 
-    mutable slot_command_api::slot_command     slot_cmd_{};
+    mutable slot_command_api::slot_command slot_cmd_{slot_command_api::make_test_slot_command_layout()};
     mutable slot_command_api::cell_sub_command cell_sub_cmd_{};
     mutable scf_5g_fapi::pm_weight_map_t       pm_map_{};
     mutable nv::phy_config_option              config_opt_{};
@@ -476,7 +479,7 @@ TEST(PdcchPduParser, Parse_PopulatesCellGroupsPdcch)
     ASSERT_TRUE(setup_params->cell_index_list.empty());
     ASSERT_TRUE(setup_params->phy_cell_index_list.empty());
 
-    ASSERT_TRUE(parser.parse(k_sfn, k_slot, pdu));
+    ASSERT_TRUE(parser.parse(k_sfn, k_slot, pdu, body.size()));
 
     const auto* params = view.slot_cmd_.cell_groups.pdcch.get();
     ASSERT_NE(params, nullptr);
@@ -737,7 +740,7 @@ TEST(PdcchPduParser, Parse_TemporarySymPrbInfoEnabled_CallsBridgeWithParsedState
     ASSERT_TRUE(setup_params->cell_index_list.empty());
     ASSERT_TRUE(setup_params->phy_cell_index_list.empty());
 
-    ASSERT_TRUE(parser.parse(k_sfn, k_slot, pdu));
+    ASSERT_TRUE(parser.parse(k_sfn, k_slot, pdu, body.size()));
 
     EXPECT_EQ(scf_5g_fapi::test::pdcch_sym_prb_info_stub_call_count(), 1u);
     EXPECT_EQ(scf_5g_fapi::test::pdcch_sym_prb_info_stub_bandwidth(),
@@ -865,7 +868,7 @@ TEST(PdcchPduParser, Parse_UlDciNonDirectCplane_EnablesTemporarySymPrbInfoBridge
     scf_5g_fapi::PdcchPduParser<MockDlModuleView> parser{view};
     parser.setup_cell(k_cell_index, 0u, !view.fapi_to_cplane_direct_enabled_);
 
-    ASSERT_TRUE(parser.parse(k_sfn, k_slot, pdu));
+    ASSERT_TRUE(parser.parse(k_sfn, k_slot, pdu, body.size()));
     EXPECT_EQ(scf_5g_fapi::test::pdcch_sym_prb_info_stub_call_count(), 1u);
     EXPECT_EQ(scf_5g_fapi::test::pdcch_sym_prb_info_stub_cell_index(),
               view.carrier_id_);
@@ -899,6 +902,370 @@ TEST(PdcchPduParser, Parse_UlDciDirectCplane_DisablesTemporarySymPrbInfoBridge)
     scf_5g_fapi::PdcchPduParser<MockDlModuleView> parser{view};
     parser.setup_cell(k_cell_index, 0u, !view.fapi_to_cplane_direct_enabled_);
 
-    ASSERT_TRUE(parser.parse(k_sfn, k_slot, pdu));
+    ASSERT_TRUE(parser.parse(k_sfn, k_slot, pdu, body.size()));
     EXPECT_EQ(scf_5g_fapi::test::pdcch_sym_prb_info_stub_call_count(), 0u);
 }
+
+// ---------------------------------------------------------------------------
+// L1-limit admission through DLSlotProcessor
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+constexpr uint16_t CORESET_CAPACITY = CUPHY_PDCCH_N_MAX_CORESETS_PER_CELL;
+constexpr uint16_t DCI_BOUND        = CUPHY_PDCCH_MAX_DCIS_PER_CORESET;
+constexpr uint16_t FIRST_RNTI       = 0x1000u; //!< The k-th DCI of the slot, in order, carries RNTI FIRST_RNTI + k.
+
+/// DCIs of each PDCCH PDU of one DL_TTI message.
+using PdcchMessageShape = std::vector<uint16_t>;
+
+/**
+ * Shape of a DL_TTI message whose PDCCH PDUs each carry one DCI.
+ *
+ * @param[in] n_pdus  PDCCH PDUs of the message.
+ *
+ * @return The message's shape.
+ */
+[[nodiscard]] PdcchMessageShape pdus_with_one_dci(const uint16_t n_pdus)
+{
+    return PdcchMessageShape(n_pdus, 1U);
+}
+
+/**
+ * Shape of a DL_TTI message whose declared DCIs go one past the cell's REPORT_BUDGET with its last PDU.
+ *
+ * @return CORESET_CAPACITY PDUs: all but the last declare DCI_BOUND DCIs, the last declares DCI_BOUND + 1.
+ */
+[[nodiscard]] PdcchMessageShape budget_crossing_shape()
+{
+    PdcchMessageShape shape(CORESET_CAPACITY - 1U, DCI_BOUND);
+    shape.push_back(static_cast<uint16_t>(DCI_BOUND + 1U));
+    return shape;
+}
+
+struct PdcchAdmissionCase final
+{
+    const char*                    name{};
+    bool                           enabled{true};
+    std::vector<PdcchMessageShape> messages;             //!< DL_TTI messages, all of cell 0.
+    uint16_t                       coresets{};           //!< CORESETs expected.
+    uint16_t                       dcis{};               //!< DCIs expected in the slot; 0 for one per CORESET.
+    uint16_t                       dropped{};            //!< Drops the cell's report counts: CORESET-rejected PDU 1 + its DCIs; over-budget its DCIs.
+    uint16_t                       first_dropped_rnti{}; //!< RNTI the report lists first.
+    bool                           truncate_last{};      //!< The last PDU ends after its fixed body, before its DCIs.
+    std::vector<uint16_t>          listed_rntis{};       //!< RNTIs the report lists, in order; checked only when the cell goes past REPORT_BUDGET (see PdcchL1LimitIdentities).
+};
+
+/**
+ * Table of PDCCH L1-limit admission cases.
+ *
+ * @return The PDCCH admission cases.
+ */
+std::vector<PdcchAdmissionCase> pdcch_admission_cases()
+{
+    return {
+        // A rejected PDU adds one for its CORESET and one for its DCI, as the legacy count does.
+        {.name               = "OverTheCoresetCapacityIsReported",
+         .messages           = {pdus_with_one_dci(CORESET_CAPACITY + 1U)},
+         .coresets           = CORESET_CAPACITY,
+         .dropped            = 2U,
+         .first_dropped_rnti = FIRST_RNTI + CORESET_CAPACITY},
+        {.name               = "DuplicatedMessagesShareTheCoresetCapacity",
+         .messages           = {pdus_with_one_dci(25U), pdus_with_one_dci(25U)},
+         .coresets           = CORESET_CAPACITY,
+         .dropped            = 2U * (50U - CORESET_CAPACITY),
+         .first_dropped_rnti = FIRST_RNTI + CORESET_CAPACITY},
+        // A rejected PDU whose size does not reach its first DCI reports RNTI 0.
+        {.name               = "TruncatedRejectedPduReportsNoRnti",
+         .messages           = {pdus_with_one_dci(CORESET_CAPACITY + 1U)},
+         .coresets           = CORESET_CAPACITY,
+         .dropped            = 2U,
+         .first_dropped_rnti = 0U,
+         .truncate_last      = true},
+        // Legacy: a PDU over the DCI bound keeps its CORESET, with its first DCI_BOUND DCIs. One such
+        // PDU alone stays under REPORT_BUDGET, so it is not reported.
+        {.name     = "PduOverTheDciBoundIsTruncatedNotDropped",
+         .messages = {PdcchMessageShape{DCI_BOUND + 1U}},
+         .coresets = 1U,
+         .dcis     = DCI_BOUND},
+        {.name     = "PduOverTheDciBoundKeepsItsFirstDcis",
+         .messages = {PdcchMessageShape{DCI_BOUND + 3U}},
+         .coresets = 1U,
+         .dcis     = DCI_BOUND},
+        // The cell's declared DCIs go one past REPORT_BUDGET with its last PDU. That PDU keeps its
+        // CORESET and its first DCI_BOUND DCIs; the report counts its DCI_BOUND + 1 declared DCIs and
+        // lists the one it truncates.
+        {.name               = "DeclaredDcisPastTheBudgetAreListed",
+         .messages           = {budget_crossing_shape()},
+         .coresets           = CORESET_CAPACITY,
+         .dcis               = CORESET_CAPACITY * DCI_BOUND,
+         .dropped            = DCI_BOUND + 1U,
+         .first_dropped_rnti = FIRST_RNTI + CORESET_CAPACITY * DCI_BOUND,
+         .listed_rntis       = {static_cast<uint16_t>(FIRST_RNTI + CORESET_CAPACITY * DCI_BOUND)}},
+        {.name     = "DisabledSlotAdmitsEveryPdu",
+         .enabled  = false,
+         .messages = {pdus_with_one_dci(CORESET_CAPACITY + 1U)},
+         .coresets = CORESET_CAPACITY + 1U},
+    };
+}
+
+class PdcchL1AdmissionTest : public testing::TestWithParam<PdcchAdmissionCase> {};
+
+} // namespace
+
+TEST_P(PdcchL1AdmissionTest, AdmitsUpToTheCellCapacityAndDropsWholePdus)
+{
+    const auto& c = GetParam();
+    scf_5g_fapi::test::reset_pdcch_sym_prb_info_stub_state();
+    MockDlModuleView view{};
+    auto slot = std::make_unique<scf_5g_fapi::SlotL1Admission>();
+    slot->begin_slot(c.enabled);
+
+    std::vector<FapiDlPdcchMsg> messages;
+    messages.reserve(c.messages.size());
+    std::vector<nv::phy_mac_msg_desc> descs;
+    uint16_t ordinal = 0U;
+    for (const auto& shape : c.messages)
+    {
+        std::vector<std::vector<uint8_t>> bodies;
+        for (const uint16_t n_dcis : shape)
+        {
+            PdcchPduParams pdu{};
+            for (uint16_t i = 0U; i < n_dcis; ++i)
+            {
+                PdcchDciParams dci{};
+                dci.rnti              = static_cast<uint16_t>(FIRST_RNTI + ordinal++);
+                dci.aggregation_level = 1u;
+                dci.payload_size_bits = 8u;
+                dci.payload           = {0x5Au};
+                pdu.dcis.push_back(dci);
+            }
+            bodies.push_back(build_pdcch_pdu_body(pdu));
+        }
+        if (c.truncate_last && !bodies.empty())
+        {
+            bodies.back().resize(sizeof(scf_fapi_pdcch_pdu_t));
+        }
+        const auto& msg = messages.emplace_back(uint16_t{42}, uint16_t{7}, bodies, uint16_t{0});
+        nv::NvDlTtiPduCounts counts{};
+        counts.by_type[DL_TTI_NPDUS_IDX_PDCCH] = static_cast<uint16_t>(shape.size());
+        slot->add_dl_tti(static_cast<uint16_t>(descs.size()), nv::PhyCellId{0}, counts);
+        descs.push_back(msg.desc);
+    }
+
+    scf_5g_fapi::DLSlotProcessor<MockDlModuleView> processor{view};
+    const auto result = processor.process<DL_TTI_PDU_TYPE_PDCCH>(
+        std::span<const nv::phy_mac_msg_desc>{descs}, {}, slot.get());
+
+    ASSERT_TRUE(result.has_value());
+    const auto& group = view.slot_cmd_.cell_groups.pdcch->csets_group;
+    EXPECT_EQ(group.nCoresets, c.coresets);
+    EXPECT_EQ(group.nDcis, c.dcis != 0U ? c.dcis : c.coresets);
+
+    std::size_t reports = 0U;
+    slot->for_each_report([&reports, &c](const scf_5g_fapi::L1LimitReport& report) {
+        ++reports;
+        EXPECT_EQ(report.cell().get(), 0);
+        EXPECT_EQ(report.request(), scf_5g_fapi::FapiRequest::DlTti);
+        EXPECT_EQ(report.error_code(), static_cast<uint8_t>(SCF_FAPI_PDCCH_L1_LIMIT_EXCEEDED));
+        EXPECT_EQ(report.dropped(), c.dropped);
+        std::vector<uint16_t> rntis;
+        report.for_each_pdu([&rntis](const scf_5g_fapi::RejectedPdu& pdu, uint8_t) { rntis.push_back(pdu.rnti); });
+        ASSERT_FALSE(rntis.empty());
+        EXPECT_EQ(rntis.front(), c.first_dropped_rnti);
+        if (!c.listed_rntis.empty())
+        {
+            EXPECT_EQ(rntis, c.listed_rntis);
+        }
+    });
+    EXPECT_EQ(reports, c.dropped > 0U ? 1U : 0U);
+}
+
+// The identity walk and the byte bound size each declared DCI, so they are checked on a PDU
+// built here, whatever the report budget is.
+namespace
+{
+
+/**
+ * Builds a PDCCH PDU body declaring DCIs that differ only in RNTI.
+ *
+ * The i-th DCI carries RNTI FIRST_RNTI + i.
+ *
+ * @param[in] n_dcis  Number of DCIs the body declares.
+ *
+ * @return The PDCCH PDU body bytes.
+ */
+std::vector<uint8_t> pdcch_body_with_numbered_dcis(const std::size_t n_dcis)
+{
+    PdcchDciParams dci{};
+    dci.aggregation_level = 1u;
+    dci.payload_size_bits = 8u;
+    dci.payload           = {0x5Au};
+    PdcchPduParams pdu{};
+    for (std::size_t i = 0U; i < n_dcis; ++i)
+    {
+        dci.rnti = static_cast<uint16_t>(FIRST_RNTI + i);
+        pdu.dcis.push_back(dci);
+    }
+    return build_pdcch_pdu_body(pdu);
+}
+
+} // namespace
+
+TEST(PdcchL1LimitIdentities, ListsEachDciPastTheCoresetBound)
+{
+    const auto n_dcis = static_cast<std::size_t>(CUPHY_PDCCH_MAX_DCIS_PER_CORESET) + 3U;
+    const auto body   = pdcch_body_with_numbered_dcis(n_dcis);
+    const auto& pdu   = *aerial::casts::assume_cast<const scf_fapi_pdcch_pdu_t>(body.data());
+
+    std::vector<uint16_t> rntis;
+    scf_5g_fapi::PdcchL1Limit::for_each_flagged_identity(
+        pdu, body.size(), [&rntis](const scf_5g_fapi::RejectedPdu& identity) { rntis.push_back(identity.rnti); });
+
+    std::vector<uint16_t> expected;
+    for (auto i = static_cast<std::size_t>(CUPHY_PDCCH_MAX_DCIS_PER_CORESET); i < n_dcis; ++i)
+    {
+        expected.push_back(static_cast<uint16_t>(FIRST_RNTI + i));
+    }
+    EXPECT_EQ(rntis, expected);
+}
+
+TEST(PdcchL1LimitIdentities, StopsAtADciWhoseHeaderRunsPastTheBytes)
+{
+    const auto bound  = static_cast<std::size_t>(CUPHY_PDCCH_MAX_DCIS_PER_CORESET);
+    const auto n_dcis = bound + 3U;
+    const auto body   = pdcch_body_with_numbered_dcis(n_dcis);
+    const auto& pdu   = *aerial::casts::assume_cast<const scf_fapi_pdcch_pdu_t>(body.data());
+
+    // The DCIs are identical, so each has the same size. Cut one byte into DCI bound+2's header.
+    const std::size_t dci_bytes = (body.size() - sizeof(scf_fapi_pdcch_pdu_t)) / n_dcis;
+    const std::size_t cut       = sizeof(scf_fapi_pdcch_pdu_t) + (bound + 2U) * dci_bytes + 1U;
+
+    std::vector<uint16_t> rntis;
+    scf_5g_fapi::PdcchL1Limit::for_each_flagged_identity(
+        pdu, cut, [&rntis](const scf_5g_fapi::RejectedPdu& identity) { rntis.push_back(identity.rnti); });
+
+    EXPECT_EQ(rntis, (std::vector<uint16_t>{static_cast<uint16_t>(FIRST_RNTI + bound),
+                                             static_cast<uint16_t>(FIRST_RNTI + bound + 1U)}));
+}
+
+TEST(PdcchL1LimitIdentities, FitsOnlyWhenEveryDeclaredDciLiesWithinTheBytes)
+{
+    const auto body = pdcch_body_with_numbered_dcis(static_cast<std::size_t>(CUPHY_PDCCH_MAX_DCIS_PER_CORESET) + 1U);
+    const auto& pdu = *aerial::casts::assume_cast<const scf_fapi_pdcch_pdu_t>(body.data());
+
+    // Over the DCI bound, but every DCI is there: admitted.
+    EXPECT_TRUE(scf_5g_fapi::PdcchL1Limit::fits(pdu, body.size()));
+    // The last DCI's payload byte is cut off.
+    EXPECT_FALSE(scf_5g_fapi::PdcchL1Limit::fits(pdu, body.size() - 1U));
+    // No DCI bytes at all.
+    EXPECT_FALSE(scf_5g_fapi::PdcchL1Limit::fits(pdu, sizeof(scf_fapi_pdcch_pdu_t)));
+}
+
+TEST(PdcchPduParser, Parse_DciRunningPastThePduBytesIsRejected)
+{
+    static constexpr uint16_t k_sfn        = 42u;
+    static constexpr uint16_t k_slot       = 7u;
+    static constexpr uint16_t k_cell_index = 1u;
+
+    MockDlModuleView view{};
+    const auto body = pdcch_body_with_numbered_dcis(3U);
+    const auto& pdu = *aerial::casts::assume_cast<const scf_fapi_pdcch_pdu_t>(body.data());
+
+    scf_5g_fapi::PdcchPduParser<MockDlModuleView> parser{view};
+    parser.setup_cell(static_cast<uint32_t>(k_cell_index), 0u, false);
+
+    // The last DCI's payload is cut off: the parser must not size DCIs past the bytes it has.
+    EXPECT_FALSE(parser.parse(k_sfn, k_slot, pdu, body.size() - 1U));
+
+    const auto* params = view.slot_cmd_.cell_groups.pdcch.get();
+    ASSERT_NE(params, nullptr);
+    EXPECT_EQ(params->csets_group.nCoresets, 0u);
+    EXPECT_EQ(params->csets_group.nDcis, 0u);
+}
+
+// A reused processor applies each call's own admission: a call without a slot
+// admission does not keep the previous call's, so the parsers apply their own
+// checks.
+namespace
+{
+
+/// The admission one process() call gets.
+enum class CallAdmission : uint8_t
+{
+    None,          //!< No slot admission.
+    PlansNoPdcch,  //!< An enabled slot that plans no PDCCH, so it rejects the PDU.
+    DisabledSlot,  //!< A disabled slot.
+};
+
+struct ProcessorReuseCase final
+{
+    const char*                name{};
+    std::vector<CallAdmission> calls;    //!< One process() call each, with one PDCCH PDU, in order.
+    std::vector<uint16_t>      coresets; //!< CORESETs in the slot command after each call.
+};
+
+/**
+ * Table of processor-reuse cases.
+ *
+ * @return The processor-reuse cases.
+ */
+std::vector<ProcessorReuseCase> processor_reuse_cases()
+{
+    return {
+        {.name     = "NoAdmissionAfterARejectingOne",
+         .calls    = {CallAdmission::PlansNoPdcch, CallAdmission::None},
+         .coresets = {0U, 1U}},
+        {.name     = "RejectingAdmissionAfterNone",
+         .calls    = {CallAdmission::None, CallAdmission::PlansNoPdcch},
+         .coresets = {1U, 1U}},
+        {.name     = "NoAdmissionAfterADisabledSlot",
+         .calls    = {CallAdmission::DisabledSlot, CallAdmission::None},
+         .coresets = {1U, 2U}},
+    };
+}
+
+class PdcchProcessorReuseTest : public testing::TestWithParam<ProcessorReuseCase> {};
+
+} // namespace
+
+TEST_P(PdcchProcessorReuseTest, EachCallUsesItsOwnAdmission)
+{
+    const auto& c = GetParam();
+    ASSERT_EQ(c.calls.size(), c.coresets.size());
+    scf_5g_fapi::test::reset_pdcch_sym_prb_info_stub_state();
+    MockDlModuleView view{};
+    PdcchDciParams dci{};
+    dci.rnti              = FIRST_RNTI;
+    dci.aggregation_level = 1u;
+    dci.payload_size_bits = 8u;
+    dci.payload           = {0x5Au};
+    PdcchPduParams pdu{};
+    pdu.dcis.assign(1U, dci);
+    const FapiDlPdcchMsg msg{uint16_t{42}, uint16_t{7}, {build_pdcch_pdu_body(pdu)}, uint16_t{0}};
+
+    scf_5g_fapi::DLSlotProcessor<MockDlModuleView> processor{view};
+    // Every call's slot outlives the test, so an admission a parser kept from an
+    // earlier call still refers to a live slot.
+    std::vector<std::unique_ptr<scf_5g_fapi::SlotL1Admission>> slots;
+    for (std::size_t k = 0U; k < c.calls.size(); ++k)
+    {
+        auto& slot = slots.emplace_back(std::make_unique<scf_5g_fapi::SlotL1Admission>());
+        slot->begin_slot(c.calls[k] == CallAdmission::PlansNoPdcch);
+        scf_5g_fapi::SlotL1Admission* const l1 = (c.calls[k] == CallAdmission::None) ? nullptr : slot.get();
+        ASSERT_TRUE(processor.process<DL_TTI_PDU_TYPE_PDCCH>(std::span{&msg.desc, 1U}, {}, l1).has_value())
+            << "call " << k;
+        EXPECT_EQ(view.slot_cmd_.cell_groups.pdcch->csets_group.nCoresets, c.coresets[k]) << "call " << k;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Reuse, PdcchProcessorReuseTest, testing::ValuesIn(processor_reuse_cases()),
+                         [](const testing::TestParamInfo<ProcessorReuseCase>& param_info) {
+                             return std::string{param_info.param.name};
+                         });
+
+INSTANTIATE_TEST_SUITE_P(Admission, PdcchL1AdmissionTest, testing::ValuesIn(pdcch_admission_cases()),
+                         [](const testing::TestParamInfo<PdcchAdmissionCase>& param_info) {
+                             return std::string{param_info.param.name};
+                         });

@@ -394,7 +394,7 @@ cfoTaEstLowMimoKernel_v2(const puschRxCfoTaEstDynDescr_t &dynDescr)
         // Fetch data for this iteration
         for(int32_t chEstTimeIdx = 0; chEstTimeIdx < nCHEST; chEstTimeIdx++)
         {
-            if((thrdIdxInTile < (CUPHY_N_TONES_PER_PRB*nRxAnt)) && (layerIdx2 < nLayers))
+            if((layerThrdIdx < (CUPHY_N_TONES_PER_PRB*nRxAnt)) && (layerIdx2 < nLayers))
             {
                 shHEst(bsAntIdx, layerIdx2, toneIdx, chEstTimeIdx) = type_convert<TComplexCompute>(tHEst(bsAntIdx, layerIdx2, startFreqIdx + toneIdx, chEstTimeIdx));
             }
@@ -413,7 +413,7 @@ cfoTaEstLowMimoKernel_v2(const puschRxCfoTaEstDynDescr_t &dynDescr)
         for(int32_t chEstTimeIdx = 0; chEstTimeIdx < nCHEST; chEstTimeIdx++)
         {    
             // Time phase ramp measurement
-            if((thrdIdxInTile < (CUPHY_N_TONES_PER_PRB*nRxAnt)) && (chEstTimeIdx < (nCHEST-1)))            
+            if((layerThrdIdx < (CUPHY_N_TONES_PER_PRB*nRxAnt)) && (chEstTimeIdx < (nCHEST-1)))            
             {
                 TComplexCompute chEst0 = shHEst(bsAntIdx, layerIdx2, toneIdx, chEstTimeIdx + 0);
                 TComplexCompute chEst1 = shHEst(bsAntIdx, layerIdx2, toneIdx, chEstTimeIdx + 1);

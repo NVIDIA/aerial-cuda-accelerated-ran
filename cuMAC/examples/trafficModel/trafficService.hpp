@@ -28,14 +28,18 @@ public:
     TrafficService(TrafficConfig& config, cumac::cumacCellGrpUeStatus* ue_status)
     {
         generator = std::make_unique<TrafficGenerator>(config);
-        radio_rsrc = std::make_unique<RadioResource>(ue_status);
-        generator->Attach(radio_rsrc.get());
+        radio_rsrc.push_back(std::make_unique<RadioResource>(ue_status));
+        generator->Attach(radio_rsrc.back().get());
     }
-    TrafficService(TrafficConfig& config, cumac::cumacCellGrpUeStatus* ue_status,cumac::cumacCellGrpUeStatus* ue_status_gpu)
+    // gpu_buffer_size: host buffer of the GPU scheduler path; it receives the same traffic as ue_status but is drained separately
+    TrafficService(TrafficConfig& config, cumac::cumacCellGrpUeStatus* ue_status, uint32_t* gpu_buffer_size)
     {
         generator = std::make_unique<TrafficGenerator>(config);
-        radio_rsrc = std::make_unique<RadioResourceGpu>(ue_status,ue_status_gpu);
-        generator->Attach(radio_rsrc.get());
+        radio_rsrc.push_back(std::make_unique<RadioResource>(ue_status));
+        radio_rsrc.push_back(std::make_unique<RadioResource>(gpu_buffer_size));
+        for (auto& rsrc : radio_rsrc) {
+            generator->Attach(rsrc.get());
+        }
     }
     void Update(int step=1)
     {
@@ -48,5 +52,5 @@ public:
     }
 private:
     std::unique_ptr<TrafficGenerator> generator;
-    std::unique_ptr<RadioResource> radio_rsrc;
+    std::vector<std::unique_ptr<RadioResource>> radio_rsrc;
 };

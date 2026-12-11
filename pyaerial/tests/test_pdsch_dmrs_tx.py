@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -149,8 +149,8 @@ def test_dmrs_tx_run(cuda_stream, test_case_number, cupy):
 
     dmrs_tx = DmrsTx(cuda_stream=cuda_stream, max_num_tbs=num_ues)
 
-    ref_buffer = np.array(input_file["Xtf"])
-    ref_buffer = ref_buffer["re"] + 1j * ref_buffer["im"]
+    xtf_ds = np.array(input_file["Xtf"])
+    ref_buffer = np.array(xtf_ds["re"], dtype=np.float32) + 1j * np.array(xtf_ds["im"], dtype=np.float32)
     if ref_buffer.ndim == 2:
         ref_buffer = ref_buffer[None]
     ref_buffer = ref_buffer.transpose(2, 1, 0).astype(np.complex64)

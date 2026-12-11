@@ -367,7 +367,7 @@ int PhyPrachAggr::deleteTempPhyObj()
 }
 
 PhyPrachAggr::StageConfigResult
-PhyPrachAggr::stageConfig(const std::uint16_t cell_id, const cell_phy_info& cell_pinfo)
+PhyPrachAggr::stageConfig(const cell_id_t cell_id, const cell_phy_info& cell_pinfo)
 {
     // Reserve to the live vectors' (pre-reserved) capacities once, so the copy
     // below and the grow-path insert in applyPrachUpdate reuse capacity instead of

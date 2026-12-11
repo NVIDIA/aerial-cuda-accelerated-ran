@@ -1,8 +1,24 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 8127e09..f0e3b18 100644
+index 8127e09..fa86b16 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -10,18 +10,19 @@ option(MI_PADDING           "Enable padding to detect heap block overflow (used
+@@ -1 +1,15 @@
++# Original mimalloc code:
++# Copyright (c) 2018-2021 Microsoft Corporation, Daan Leijen.
++# Licensed under the MIT license; see LICENSE for the full license text.
++#
++# NVIDIA modifications:
++# Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++#
++# NVIDIA-authored modifications in this file are licensed under the Apache
++# License, Version 2.0. See LICENSE-NVIDIA or
++# http://www.apache.org/licenses/LICENSE-2.0 for the license terms.
++#
++# The original mimalloc code remains licensed under MIT; see LICENSE.
++# Both MIT and Apache 2.0 terms apply to their respective portions.
++
+ cmake_minimum_required(VERSION 3.0)
+@@ -10,18 +24,19 @@ option(MI_PADDING           "Enable padding to detect heap block overflow (used
  option(MI_OVERRIDE          "Override the standard malloc interface (e.g. define entry points for malloc() etc)" ON)
  option(MI_XMALLOC           "Enable abort() call on memory allocation failure by default" OFF)
  option(MI_SHOW_ERRORS       "Show error and warning messages by default (only enabled by default in DEBUG mode)" OFF)
@@ -26,7 +42,7 @@ index 8127e09..f0e3b18 100644
  
  # deprecated options
  option(MI_CHECK_FULL        "Use full internal invariant checking in DEBUG mode (deprecated, use MI_DEBUG_FULL instead)" OFF)
-@@ -52,7 +53,7 @@ set(mi_sources
+@@ -52,7 +67,7 @@ set(mi_sources
  # Convenience: set default build type depending on the build directory
  # -----------------------------------------------------------------------------
  
@@ -35,7 +51,7 @@ index 8127e09..f0e3b18 100644
  if (NOT CMAKE_BUILD_TYPE)
    if ("${CMAKE_BINARY_DIR}" MATCHES ".*(D|d)ebug$" OR  MI_DEBUG_FULL)
      message(STATUS "No build type selected, default to: Debug")
-@@ -84,7 +85,7 @@ if(MI_OVERRIDE)
+@@ -84,7 +99,7 @@ if(MI_OVERRIDE)
        # use zone's on macOS
        message(STATUS "  Use malloc zone to override malloc (MI_OSX_ZONE=ON)")
        list(APPEND mi_sources src/alloc-override-osx.c)
@@ -44,7 +60,7 @@ index 8127e09..f0e3b18 100644
        if (NOT MI_OSX_INTERPOSE)
          message(STATUS "  WARNING: zone overriding usually also needs interpose (use -DMI_OSX_INTERPOSE=ON)")
        endif()
-@@ -150,12 +151,12 @@ if(MI_DEBUG_TSAN)
+@@ -150,12 +165,12 @@ if(MI_DEBUG_TSAN)
      list(APPEND mi_cflags -fsanitize=thread -g -O1)
      list(APPEND CMAKE_EXE_LINKER_FLAGS -fsanitize=thread)
    else()
@@ -60,7 +76,7 @@ index 8127e09..f0e3b18 100644
      if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
        message(STATUS "Build with undefined-behavior sanitizer (MI_DEBUG_UBSAN=ON)")
        list(APPEND mi_cflags -fsanitize=undefined -g -fno-sanitize-recover=undefined)
-@@ -165,10 +166,10 @@ if(MI_DEBUG_UBSAN)
+@@ -165,10 +180,10 @@ if(MI_DEBUG_UBSAN)
          set(MI_USE_CXX "ON")
        endif()
      else()
@@ -74,7 +90,7 @@ index 8127e09..f0e3b18 100644
    endif()
  endif()
  
-@@ -189,7 +190,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "AppleClang|Clang|GNU")
+@@ -189,7 +204,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "AppleClang|Clang|GNU")
    list(APPEND mi_cflags -Wall -Wextra -Wno-unknown-pragmas -fvisibility=hidden)
    if(NOT MI_USE_CXX)
      list(APPEND mi_cflags -Wstrict-prototypes)
@@ -83,7 +99,7 @@ index 8127e09..f0e3b18 100644
    if(CMAKE_C_COMPILER_ID MATCHES "AppleClang|Clang")
      list(APPEND mi_cflags -Wpedantic -Wno-static-in-inline)
    endif()
-@@ -219,19 +220,40 @@ if(WIN32)
+@@ -219,19 +234,40 @@ if(WIN32)
    list(APPEND mi_libraries psapi shell32 user32 advapi32 bcrypt)
  else()
    find_library(MI_LIBPTHREAD pthread)
@@ -127,7 +143,7 @@ index 8127e09..f0e3b18 100644
  # -----------------------------------------------------------------------------
  # Install and output names
  # -----------------------------------------------------------------------------
-@@ -243,7 +265,7 @@ set(mi_install_libdir   "${CMAKE_INSTALL_LIBDIR}")
+@@ -243,7 +279,7 @@ set(mi_install_libdir   "${CMAKE_INSTALL_LIBDIR}")
  # are either installed at top level, or use versioned directories for side-by-side installation (default)
  if (MI_INSTALL_TOPLEVEL)
    set(mi_install_objdir     "${CMAKE_INSTALL_LIBDIR}")
@@ -136,7 +152,7 @@ index 8127e09..f0e3b18 100644
    set(mi_install_cmakedir   "${CMAKE_INSTALL_LIBDIR}/cmake/mimalloc")
  else()
    set(mi_install_objdir     "${CMAKE_INSTALL_LIBDIR}/mimalloc-${mi_version}")       # for static library and object files
-@@ -304,6 +326,9 @@ if(MI_BUILD_SHARED)
+@@ -304,6 +340,9 @@ if(MI_BUILD_SHARED)
        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
        $<INSTALL_INTERFACE:${mi_install_incdir}>
    )
@@ -146,7 +162,7 @@ index 8127e09..f0e3b18 100644
    if(WIN32)
      # On windows copy the mimalloc redirection dll too.
      if(CMAKE_SIZEOF_VOID_P EQUAL 4)
-@@ -319,7 +344,7 @@ if(MI_BUILD_SHARED)
+@@ -319,7 +358,7 @@ if(MI_BUILD_SHARED)
      install(FILES "$<TARGET_FILE_DIR:mimalloc>/mimalloc-redirect${MIMALLOC_REDIRECT_SUFFIX}.dll" DESTINATION ${mi_install_libdir})
    endif()
  
@@ -155,7 +171,7 @@ index 8127e09..f0e3b18 100644
    install(EXPORT mimalloc DESTINATION ${mi_install_cmakedir})
  endif()
  
-@@ -392,6 +417,13 @@ if (MI_BUILD_TESTS)
+@@ -392,6 +431,13 @@ if (MI_BUILD_TESTS)
  
      add_test(NAME test-${TEST_NAME} COMMAND mimalloc-test-${TEST_NAME})
    endforeach()
@@ -177,10 +193,24 @@ index 0000000..65a769f
 @@ -0,0 +1 @@
 +Subproject commit 65a769ffe77cf9d759d801bc792ac56af8e911a3
 diff --git a/cmake/mimalloc-config-version.cmake b/cmake/mimalloc-config-version.cmake
-index 8063afe..842c733 100644
+index 8063afe..3b6e068 100644
 --- a/cmake/mimalloc-config-version.cmake
 +++ b/cmake/mimalloc-config-version.cmake
-@@ -1,6 +1,6 @@
+@@ -1,6 +1,20 @@
++# Original mimalloc code:
++# Copyright (c) 2018-2021 Microsoft Corporation, Daan Leijen.
++# Licensed under the MIT license; see LICENSE for the full license text.
++#
++# NVIDIA modifications:
++# Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++#
++# NVIDIA-authored modifications in this file are licensed under the Apache
++# License, Version 2.0. See LICENSE-NVIDIA or
++# http://www.apache.org/licenses/LICENSE-2.0 for the license terms.
++#
++# The original mimalloc code remains licensed under MIT; see LICENSE.
++# Both MIT and Apache 2.0 terms apply to their respective portions.
++
  set(mi_version_major 2)
 -set(mi_version_minor 0)
 -set(mi_version_patch 6)
@@ -190,10 +220,24 @@ index 8063afe..842c733 100644
  
  set(PACKAGE_VERSION ${mi_version})
 diff --git a/include/mimalloc-internal.h b/include/mimalloc-internal.h
-index d691eca..06e37b1 100644
+index d691eca..9e82497 100644
 --- a/include/mimalloc-internal.h
 +++ b/include/mimalloc-internal.h
-@@ -40,10 +40,10 @@ terms of the MIT license. A copy of the license can be found in the file
+@@ -1 +1,13 @@
++/*
++ * NVIDIA modifications:
++ * Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ *
++ * NVIDIA-authored modifications in this file are licensed under the Apache
++ * License, Version 2.0. See LICENSE-NVIDIA or
++ * http://www.apache.org/licenses/LICENSE-2.0 for the license terms.
++ *
++ * The original mimalloc code remains licensed under MIT; see LICENSE.
++ * Both MIT and Apache 2.0 terms apply to their respective portions.
++ */
++
+ /* ----------------------------------------------------------------------------
+@@ -40,10 +52,10 @@ terms of the MIT license. A copy of the license can be found in the file
  #if defined(__cplusplus)
  #define mi_decl_externc       extern "C"
  #else
@@ -206,16 +250,16 @@ index d691eca..06e37b1 100644
  #define  MI_USE_PTHREADS
  #include <pthread.h>
  #endif
-@@ -158,6 +158,8 @@ void        _mi_block_zero_init(const mi_page_t* page, void* p, size_t size);
+@@ -158,6 +170,8 @@ void        _mi_block_zero_init(const mi_page_t* page, void* p, size_t size);
  bool        _mi_page_is_valid(mi_page_t* page);
  #endif
  
 +// "memtrace.cpp"
-+mi_decl_externc void _mi_memtrace_print_backtrace(void);
++mi_decl_externc void _mi_memtrace_print_backtrace(size_t size);
  
  // ------------------------------------------------------
  // Branches
-@@ -329,14 +331,14 @@ mi_heap_t*  _mi_heap_main_get(void);    // statically allocated main backing hea
+@@ -329,14 +343,14 @@ mi_heap_t*  _mi_heap_main_get(void);    // statically allocated main backing hea
  
  #if defined(MI_MALLOC_OVERRIDE)
  #if defined(__APPLE__) // macOS
@@ -234,7 +278,7 @@ index d691eca..06e37b1 100644
  // #elif defined(__DragonFly__)
  // #warning "mimalloc is not working correctly on DragonFly yet."
  // #define MI_TLS_PTHREAD_SLOT_OFS   (4 + 1*sizeof(void*))  // offset `uniqueid` (also used by gdb?) <https://github.com/DragonFlyBSD/DragonFlyBSD/blob/master/lib/libthread_xu/thread/thr_private.h#L458>
-@@ -376,7 +378,7 @@ static inline mi_heap_t* mi_get_default_heap(void) {
+@@ -376,7 +390,7 @@ static inline mi_heap_t* mi_get_default_heap(void) {
      #ifdef __GNUC__
      __asm(""); // prevent conditional load of the address of _mi_heap_empty
      #endif
@@ -243,7 +287,7 @@ index d691eca..06e37b1 100644
    }
    return heap;
  #elif defined(MI_TLS_PTHREAD_SLOT_OFS)
-@@ -386,7 +388,7 @@ static inline mi_heap_t* mi_get_default_heap(void) {
+@@ -386,7 +400,7 @@ static inline mi_heap_t* mi_get_default_heap(void) {
    mi_heap_t* heap = (mi_unlikely(_mi_heap_default_key == (pthread_key_t)(-1)) ? _mi_heap_main_get() : (mi_heap_t*)pthread_getspecific(_mi_heap_default_key));
    return (mi_unlikely(heap == NULL) ? (mi_heap_t*)&_mi_heap_empty : heap);
  #else
@@ -252,7 +296,7 @@ index d691eca..06e37b1 100644
    if (mi_unlikely(!_mi_process_is_initialized)) return _mi_heap_main_get();
    #endif
    return _mi_heap_default;
-@@ -446,7 +448,7 @@ static inline mi_slice_t* mi_page_to_slice(mi_page_t* p) {
+@@ -446,7 +460,7 @@ static inline mi_slice_t* mi_page_to_slice(mi_page_t* p) {
  
  // Segment belonging to a page
  static inline mi_segment_t* _mi_page_segment(const mi_page_t* page) {
@@ -261,7 +305,7 @@ index d691eca..06e37b1 100644
    mi_assert_internal(segment == NULL || ((mi_slice_t*)page >= segment->slices && (mi_slice_t*)page < segment->slices + segment->slice_entries));
    return segment;
  }
-@@ -737,12 +739,12 @@ size_t _mi_commit_mask_next_run(const mi_commit_mask_t* cm, size_t* idx);
+@@ -737,12 +751,12 @@ size_t _mi_commit_mask_next_run(const mi_commit_mask_t* cm, size_t* idx);
  
  #define mi_commit_mask_foreach(cm,idx,count) \
    idx = 0; \
@@ -277,7 +321,7 @@ index d691eca..06e37b1 100644
  
  
  
-@@ -803,7 +805,7 @@ static inline mi_threadid_t _mi_thread_id(void) mi_attr_noexcept {
+@@ -803,7 +817,7 @@ static inline mi_threadid_t _mi_thread_id(void) mi_attr_noexcept {
    return (uintptr_t)NtCurrentTeb();
  }
  
@@ -286,7 +330,7 @@ index d691eca..06e37b1 100644
  // both the OS and libc implementation so we use specific tests for each main platform.
  // If you test on another platform and it works please send a PR :-)
  // see also https://akkadia.org/drepper/tls.pdf for more info on the TLS register.
-@@ -916,7 +918,7 @@ static inline size_t mi_ctz(uintptr_t x) {
+@@ -916,7 +930,7 @@ static inline size_t mi_ctz(uintptr_t x) {
  #endif
  }
  
@@ -295,7 +339,7 @@ index d691eca..06e37b1 100644
  
  #include <limits.h>       // LONG_MAX
  #define MI_HAVE_FAST_BITSCAN
-@@ -927,7 +929,7 @@ static inline size_t mi_clz(uintptr_t x) {
+@@ -927,7 +941,7 @@ static inline size_t mi_clz(uintptr_t x) {
    _BitScanReverse(&idx, x);
  #else
    _BitScanReverse64(&idx, x);
@@ -304,7 +348,7 @@ index d691eca..06e37b1 100644
    return ((MI_INTPTR_BITS - 1) - idx);
  }
  static inline size_t mi_ctz(uintptr_t x) {
-@@ -937,7 +939,7 @@ static inline size_t mi_ctz(uintptr_t x) {
+@@ -937,7 +951,7 @@ static inline size_t mi_ctz(uintptr_t x) {
    _BitScanForward(&idx, x);
  #else
    _BitScanForward64(&idx, x);
@@ -313,7 +357,7 @@ index d691eca..06e37b1 100644
    return idx;
  }
  
-@@ -967,7 +969,7 @@ static inline size_t mi_clz32(uint32_t x) {
+@@ -967,7 +981,7 @@ static inline size_t mi_clz32(uint32_t x) {
  }
  
  static inline size_t mi_clz(uintptr_t x) {
@@ -322,7 +366,7 @@ index d691eca..06e37b1 100644
  #if (MI_INTPTR_BITS <= 32)
    return mi_clz32((uint32_t)x);
  #else
-@@ -998,9 +1000,9 @@ static inline size_t mi_bsr(uintptr_t x) {
+@@ -998,9 +1012,9 @@ static inline size_t mi_bsr(uintptr_t x) {
  // ---------------------------------------------------------------------------------
  // Provide our own `_mi_memcpy` for potential performance optimizations.
  //
@@ -335,7 +379,7 @@ index d691eca..06e37b1 100644
  // ---------------------------------------------------------------------------------
  
  #if defined(_WIN32) && (defined(_M_IX86) || defined(_M_X64))
-@@ -1024,7 +1026,7 @@ static inline void _mi_memcpy(void* dst, const void* src, size_t n) {
+@@ -1024,7 +1038,7 @@ static inline void _mi_memcpy(void* dst, const void* src, size_t n) {
  
  
  // -------------------------------------------------------------------------------
@@ -346,16 +390,25 @@ index d691eca..06e37b1 100644
  
 diff --git a/include/mimalloc-memtrace.h b/include/mimalloc-memtrace.h
 new file mode 100644
-index 0000000..ccacfae
+index 0000000..155cf28
 --- /dev/null
 +++ b/include/mimalloc-memtrace.h
-@@ -0,0 +1,23 @@
-+/* ----------------------------------------------------------------------------
-+Copyright (c) 2022, NVIDIA, Tim Martin
-+This is free software; you can redistribute it and/or modify it under the
-+terms of the MIT license. A copy of the license can be found in the file
-+"LICENSE" at the root of this distribution.
-+-----------------------------------------------------------------------------*/
+@@ -0,0 +1,32 @@
++/*
++ * Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
 +#pragma once
 +#ifndef MIMALLOC_MEMTRACE_H
 +#define MIMALLC_MEMTRACE_H
@@ -374,10 +427,24 @@ index 0000000..ccacfae
 +
 +#endif // MIMALLOC_MEMTRACE_H
 diff --git a/src/alloc.c b/src/alloc.c
-index 1a36b5d..aeb90a1 100644
+index 1a36b5d..cff204a 100644
 --- a/src/alloc.c
 +++ b/src/alloc.c
-@@ -14,6 +14,15 @@ terms of the MIT license. A copy of the license can be found in the file
+@@ -1 +1,13 @@
++/*
++ * NVIDIA modifications:
++ * Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ *
++ * NVIDIA-authored modifications in this file are licensed under the Apache
++ * License, Version 2.0. See LICENSE-NVIDIA or
++ * http://www.apache.org/licenses/LICENSE-2.0 for the license terms.
++ *
++ * The original mimalloc code remains licensed under MIT; see LICENSE.
++ * Both MIT and Apache 2.0 terms apply to their respective portions.
++ */
++
+ /* ----------------------------------------------------------------------------
+@@ -14,6 +26,15 @@ terms of the MIT license. A copy of the license can be found in the file
  
  #include <string.h>  // memset, strlen
  #include <stdlib.h>  // malloc, exit
@@ -393,7 +460,7 @@ index 1a36b5d..aeb90a1 100644
  
  #define MI_IN_ALLOC_C
  #include "alloc-override.c"
-@@ -29,7 +38,7 @@ extern inline void* _mi_page_malloc(mi_heap_t* heap, mi_page_t* page, size_t siz
+@@ -29,7 +50,7 @@ extern inline void* _mi_page_malloc(mi_heap_t* heap, mi_page_t* page, size_t siz
    mi_assert_internal(page->xblock_size==0||mi_page_block_size(page) >= size);
    mi_block_t* const block = page->free;
    if (mi_unlikely(block == NULL)) {
@@ -402,7 +469,7 @@ index 1a36b5d..aeb90a1 100644
    }
    mi_assert_internal(block != NULL && _mi_ptr_page(block) == page);
    // pop from the free list
-@@ -115,7 +124,35 @@ extern inline mi_decl_restrict void* mi_heap_malloc(mi_heap_t* heap, size_t size
+@@ -115,7 +136,35 @@ extern inline mi_decl_restrict void* mi_heap_malloc(mi_heap_t* heap, size_t size
    }
  }
  
@@ -425,7 +492,7 @@ index 1a36b5d..aeb90a1 100644
 +  if ((mi_memtrace_config) && (mi_malloc_running == 0))
 +  {
 +    mi_malloc_running = 1;
-+    _mi_memtrace_print_backtrace();
++    _mi_memtrace_print_backtrace(size);
 +    if (mi_memtrace_config & MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE)
 +    {
 +      printf("Exiting.\n");
@@ -438,7 +505,7 @@ index 1a36b5d..aeb90a1 100644
    return mi_heap_malloc(mi_get_default_heap(), size);
  }
  
-@@ -297,7 +334,7 @@ static void mi_padding_shrink(const mi_page_t* page, const mi_block_t* block, co
+@@ -297,7 +346,7 @@ static void mi_padding_shrink(const mi_page_t* page, const mi_block_t* block, co
  // only maintain stats for smaller objects if requested
  #if (MI_STAT>0)
  static void mi_stat_free(const mi_page_t* page, const mi_block_t* block) {
@@ -447,7 +514,7 @@ index 1a36b5d..aeb90a1 100644
    MI_UNUSED(block);
    #endif
    mi_heap_t* const heap = mi_heap_get_default();
-@@ -305,7 +342,7 @@ static void mi_stat_free(const mi_page_t* page, const mi_block_t* block) {
+@@ -305,7 +354,7 @@ static void mi_stat_free(const mi_page_t* page, const mi_block_t* block) {
    #if (MI_STAT>1)
    const size_t usize = mi_page_usable_size_of(page, block);
    mi_heap_stat_decrease(heap, malloc, usize);
@@ -456,7 +523,7 @@ index 1a36b5d..aeb90a1 100644
    if (bsize <= MI_MEDIUM_OBJ_SIZE_MAX) {
      mi_heap_stat_decrease(heap, normal, bsize);
      #if (MI_STAT > 1)
-@@ -451,7 +488,7 @@ static void mi_decl_noinline mi_free_generic(const mi_segment_t* segment, bool l
+@@ -451,7 +500,7 @@ static void mi_decl_noinline mi_free_generic(const mi_segment_t* segment, bool l
  // Get the segment data belonging to a pointer
  // This is just a single `and` in assembly but does further checks in debug mode
  // (and secure mode) if this was a valid pointer.
@@ -465,7 +532,7 @@ index 1a36b5d..aeb90a1 100644
  {
    MI_UNUSED(msg);
  #if (MI_DEBUG>0)
-@@ -482,15 +519,15 @@ static inline mi_segment_t* mi_checked_ptr_segment(const void* p, const char* ms
+@@ -482,15 +531,15 @@ static inline mi_segment_t* mi_checked_ptr_segment(const void* p, const char* ms
    return segment;
  }
  
@@ -484,7 +551,7 @@ index 1a36b5d..aeb90a1 100644
    if (mi_likely(tid == mi_atomic_load_relaxed(&segment->thread_id) && page->flags.full_aligned == 0)) {  // the thread id matches and it is not a full page, nor has aligned blocks
      // local, and not full or aligned
      mi_block_t* block = (mi_block_t*)(p);
-@@ -502,7 +539,7 @@ void mi_free(void* p) mi_attr_noexcept
+@@ -502,7 +551,7 @@ void mi_free(void* p) mi_attr_noexcept
      #endif
      mi_block_set_next(page, block, page->local_free);
      page->local_free = block;
@@ -493,7 +560,7 @@ index 1a36b5d..aeb90a1 100644
        _mi_page_retire(page);
      }
    }
-@@ -547,7 +584,7 @@ mi_decl_noinline static size_t mi_page_usable_aligned_size_of(const mi_segment_t
+@@ -547,7 +596,7 @@ mi_decl_noinline static size_t mi_page_usable_aligned_size_of(const mi_segment_t
  static inline size_t _mi_usable_size(const void* p, const char* msg) mi_attr_noexcept {
    const mi_segment_t* const segment = mi_checked_ptr_segment(p, msg);
    if (segment==NULL) return 0;  // also returns 0 if `p == NULL`
@@ -502,7 +569,7 @@ index 1a36b5d..aeb90a1 100644
    if (mi_likely(!mi_page_has_aligned(page))) {
      const mi_block_t* block = (const mi_block_t*)p;
      return mi_page_usable_size_of(page, block);
-@@ -626,7 +663,7 @@ mi_decl_restrict void* mi_mallocn(size_t count, size_t size) mi_attr_noexcept {
+@@ -626,7 +675,7 @@ mi_decl_restrict void* mi_mallocn(size_t count, size_t size) mi_attr_noexcept {
  // Expand (or shrink) in place (or fail)
  void* mi_expand(void* p, size_t newsize) mi_attr_noexcept {
    #if MI_PADDING
@@ -511,7 +578,7 @@ index 1a36b5d..aeb90a1 100644
    MI_UNUSED(p); MI_UNUSED(newsize);
    return NULL;
    #else
-@@ -659,7 +696,7 @@ void* _mi_heap_realloc_zero(mi_heap_t* heap, void* p, size_t newsize, bool zero)
+@@ -659,7 +708,7 @@ void* _mi_heap_realloc_zero(mi_heap_t* heap, void* p, size_t newsize, bool zero)
  }
  
  void* mi_heap_realloc(mi_heap_t* heap, void* p, size_t newsize) mi_attr_noexcept {
@@ -520,7 +587,7 @@ index 1a36b5d..aeb90a1 100644
  }
  
  void* mi_heap_reallocn(mi_heap_t* heap, void* p, size_t count, size_t size) mi_attr_noexcept {
-@@ -819,9 +856,9 @@ static bool mi_try_new_handler(bool nothrow) {
+@@ -819,9 +868,9 @@ static bool mi_try_new_handler(bool nothrow) {
    #else
      std::new_handler h = std::set_new_handler();
      std::set_new_handler(h);
@@ -532,7 +599,7 @@ index 1a36b5d..aeb90a1 100644
      if (!nothrow) {
        throw std::bad_alloc();
      }
-@@ -852,7 +889,7 @@ static std_new_handler_t mi_get_new_handler() {
+@@ -852,7 +901,7 @@ static std_new_handler_t mi_get_new_handler() {
  static bool mi_try_new_handler(bool nothrow) {
    std_new_handler_t h = mi_get_new_handler();
    if (h==NULL) {
@@ -543,17 +610,27 @@ index 1a36b5d..aeb90a1 100644
      }
 diff --git a/src/memtrace.cpp b/src/memtrace.cpp
 new file mode 100644
-index 0000000..bcb1395
+index 0000000..06e92b9
 --- /dev/null
 +++ b/src/memtrace.cpp
-@@ -0,0 +1,30 @@
-+/* ----------------------------------------------------------------------------
-+Copyright (c) 2022, NVIDIA, Tim Martin
-+This is free software; you can redistribute it and/or modify it under the
-+terms of the MIT license. A copy of the license can be found in the file
-+"LICENSE" at the root of this distribution.
-+-----------------------------------------------------------------------------*/
+@@ -0,0 +1,42 @@
++/*
++ * Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
 +
++#include <cstdio>
 +#include <mutex>
 +
 +#include "mimalloc.h"
@@ -566,10 +643,12 @@ index 0000000..bcb1395
 +
 +std::mutex m;
 +
-+void _mi_memtrace_print_backtrace(void)
++void _mi_memtrace_print_backtrace(size_t size)
 +{
 +   // Display one thread's trace without interleaving
 +   const std::lock_guard<std::mutex> lock(m);
++   fprintf(stderr, "Memtrace allocation size: %zu bytes\n", size);
++   fflush(stderr);
 +
 +   backward::StackTrace st;
 +   backward::Printer p;
@@ -578,10 +657,26 @@ index 0000000..bcb1395
 +   p.print(st);
 +}
 diff --git a/test/CMakeLists.txt b/test/CMakeLists.txt
-index bb8dc97..734b4cd 100644
+index bb8dc97..4d3b479 100644
 --- a/test/CMakeLists.txt
 +++ b/test/CMakeLists.txt
-@@ -47,3 +47,7 @@ target_link_libraries(static-override PUBLIC mimalloc-static)
+@@ -1 +1,15 @@
++# Original mimalloc code:
++# Copyright (c) 2018-2021 Microsoft Corporation, Daan Leijen.
++# Licensed under the MIT license; see LICENSE for the full license text.
++#
++# NVIDIA modifications:
++# Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++#
++# NVIDIA-authored modifications in this file are licensed under the Apache
++# License, Version 2.0. See LICENSE-NVIDIA or
++# http://www.apache.org/licenses/LICENSE-2.0 for the license terms.
++#
++# The original mimalloc code remains licensed under MIT; see LICENSE.
++# Both MIT and Apache 2.0 terms apply to their respective portions.
++
+ cmake_minimum_required(VERSION 3.0)
+@@ -47,3 +61,7 @@ target_link_libraries(static-override PUBLIC mimalloc-static)
  
  add_executable(static-override-cxx  main-override.cpp)
  target_link_libraries(static-override-cxx PUBLIC mimalloc-static)
@@ -591,10 +686,26 @@ index bb8dc97..734b4cd 100644
 +endif()
 diff --git a/test/test-memtrace.cpp b/test/test-memtrace.cpp
 new file mode 100644
-index 0000000..38275cc
+index 0000000..186278c
 --- /dev/null
 +++ b/test/test-memtrace.cpp
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,69 @@
++/*
++ * Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
 +#include <iostream>
 +#include <stdio.h>
 +#include <vector>
@@ -648,3 +759,210 @@ index 0000000..38275cc
 +   test_vector(4);
 +}
 +
+diff --git a/LICENSE-NVIDIA b/LICENSE-NVIDIA
+new file mode 100644
+index 0000000..6f75635
+--- /dev/null
++++ b/LICENSE-NVIDIA
+@@ -0,0 +1,201 @@
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "{}"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright [yyyy] [name of copyright owner]
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.

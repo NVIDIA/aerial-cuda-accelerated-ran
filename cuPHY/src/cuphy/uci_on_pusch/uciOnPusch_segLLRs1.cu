@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -768,23 +768,21 @@ void uciOnPuschSegLLRs1::setup(cuphyUciOnPuschSegLLRs1Hndl_t        uciOnPuschSe
    uciOnPuschSegLLRs1KernelArgs_t& kernelArgs = m_kernelArgs;
    kernelArgs.pDynDescr = reinterpret_cast<uciOnPuschSegLLRs1DynDescr_t*>(pGpuDynDesc);
 
-   // Optional descriptor copy to GPU memory
-   if(enableCpuToGpuDescrAsyncCpy)
-   {
-      cudaMemcpyAsync(pGpuDynDesc, pCpuDynDesc, sizeof(uciOnPuschSegLLRs1DynDescr_t), cudaMemcpyHostToDevice, strm);
-   }
-
    // select kernel (includes launch geometry). Populate launchCfg.
    kernelSelect(nUciUes, pUciUserIdxs, pTbPrmsCpu, pNumPrbs, nPuschDataSym, pLaunchCfg);
    pLaunchCfg->kernelArgs[0] = &m_kernelArgs.pDynDescr;
    pLaunchCfg->kernelNodeParamsDriver.kernelParams   = &(pLaunchCfg->kernelArgs[0]);
 
-   for (int ueGrpIdx = 0; ueGrpIdx < nUeGrps; ++ueGrpIdx) {
-      auto& harqRvdStride = pCpuDynDesc->harqRvdStride[ueGrpIdx];
-      auto& harqUciStride = pCpuDynDesc->harqUciStride[ueGrpIdx];
-      auto& csi1RvdStride = pCpuDynDesc->csi1RvdStride[ueGrpIdx];
-      auto& harqAckStride = pCpuDynDesc->harqAckStride[ueGrpIdx];
-      auto& harqRvd_CsiLcms = pCpuDynDesc->harqRvd_CsiLcms[ueGrpIdx];
+   // Stride maps are read by blockIdx.y, the position in pUciUserIdxs. Build each
+   // map from that UE and from the PRB allocation of the UE's own group.
+   for (int uciIdx = 0; uciIdx < nUciUes; ++uciIdx) {
+      const uint16_t ueIdx    = pUciUserIdxs[uciIdx];
+      const uint16_t ueGrpIdx = static_cast<uint16_t>(pTbPrmsCpu[ueIdx].userGroupIndex);
+      auto& harqRvdStride = pCpuDynDesc->harqRvdStride[uciIdx];
+      auto& harqUciStride = pCpuDynDesc->harqUciStride[uciIdx];
+      auto& csi1RvdStride = pCpuDynDesc->csi1RvdStride[uciIdx];
+      auto& harqAckStride = pCpuDynDesc->harqAckStride[uciIdx];
+      auto& harqRvd_CsiLcms = pCpuDynDesc->harqRvd_CsiLcms[uciIdx];
       // Empty stride maps before building the dataset
       harqRvdStride = {};
       harqUciStride = {};
@@ -794,8 +792,14 @@ void uciOnPuschSegLLRs1::setup(cuphyUciOnPuschSegLLRs1Hndl_t        uciOnPuschSe
       harqRvd_CsiLcms = {};
       // Calculate strides and any intersections
       buildCodewordMap(
-         nUciUes, pUciUserIdxs, pTbPrmsCpu[ueGrpIdx], pNumPrbs[ueGrpIdx], pCpuDynDesc,
+         nUciUes, pUciUserIdxs, pTbPrmsCpu[ueIdx], pNumPrbs[ueGrpIdx], pCpuDynDesc,
          harqRvdStride, harqUciStride, csi1RvdStride, harqAckStride, harqRvd_CsiLcms);
+   }
+
+   // Copy after the stride maps are filled. An earlier copy omits them.
+   if(enableCpuToGpuDescrAsyncCpy)
+   {
+      cudaMemcpyAsync(pGpuDynDesc, pCpuDynDesc, sizeof(uciOnPuschSegLLRs1DynDescr_t), cudaMemcpyHostToDevice, strm);
    }
 }
 

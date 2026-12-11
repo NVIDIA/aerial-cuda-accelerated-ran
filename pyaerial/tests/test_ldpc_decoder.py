@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -69,7 +69,7 @@ def test_ldpc_decoder(pusch_config, cuda_stream, test_case_number, h2d):
     input_llrs = []
     for ue_idx in range(num_ues):
         num_code_blocks = tb_pars["nCb"][ue_idx]
-        input_llr = np.array(input_file[f"reference_rmOutLLRs{ue_idx}"])
+        input_llr = np.array(input_file[f"reference_rmOutLLRs{ue_idx}"], dtype=np.float32)
         input_llr = input_llr.reshape(num_code_blocks, -1).T
         input_llrs.append(input_llr)
 
@@ -108,15 +108,15 @@ def test_ldpc_decoder_tput(cuda_stream):
     mod_order = ldpc_decoder_tb_pars["qamModOrder"][0]
     code_rate = ldpc_decoder_tb_pars["targetCodeRate"][0] / 10240.
 
-    reference_tb_cbs_est = input_file["reference_TbCbs_est"]
+    reference_tb_cbs_est = input_file["reference_TbCbs_est0"]
     ldpc_decoder_ref_cbs = np.transpose(np.array(reference_tb_cbs_est))
 
     reference_eq_out_llr_s0 = input_file["reference_eqOutLLRs0"]
-    ldpc_derate_match_input = np.array(reference_eq_out_llr_s0)
+    ldpc_derate_match_input = np.array(reference_eq_out_llr_s0, dtype=np.float32)
     rate_match_len = np.prod(ldpc_derate_match_input[..., :mod_order].shape)
 
     reference_rm_out_llr_s0 = input_file["reference_rmOutLLRs0"]
-    ldpc_decoder_input_llr = np.transpose(np.array(reference_rm_out_llr_s0))
+    ldpc_decoder_input_llr = np.transpose(np.array(reference_rm_out_llr_s0, dtype=np.float32))
 
     ldpc_decoder = LdpcDecoder(
         throughput_mode=True,
@@ -157,9 +157,9 @@ def test_ldpc_decoder_soft_output(cuda_stream, test_case_number, h2d):
     code_rate = tb_pars["targetCodeRate"][0] / 10240.
     num_code_blocks = tb_pars["nCb"][0]
 
-    ldpc_derate_match_input = np.array(input_file["reference_eqOutLLRs0"])
+    ldpc_derate_match_input = np.array(input_file["reference_eqOutLLRs0"], dtype=np.float32)
     rate_match_len = np.prod(ldpc_derate_match_input[..., :mod_order].shape)
-    ldpc_decoder_input_llr = np.transpose(np.array(input_file["reference_rmOutLLRs0"]))
+    ldpc_decoder_input_llr = np.transpose(np.array(input_file["reference_rmOutLLRs0"], dtype=np.float32))
 
     ldpc_decoder = LdpcDecoder(cuda_stream=cuda_stream)
     ldpc_decoder.set_num_iterations(0)

@@ -39,7 +39,6 @@ struct F1TestHarness
 
     // Device buffers
     cuphyPucchF0F1UciOut_t* dF1Out{nullptr};
-    cuphyPucchCellPrm_t*    dCellPrms{nullptr};
 
     // Tensor for input data (device)
     cuphy::tensor_device tDataRx;
@@ -102,11 +101,6 @@ struct F1TestHarness
         dF1Out = static_cast<cuphyPucchF0F1UciOut_t*>(pLinearAlloc->alloc(nUcis * sizeof(cuphyPucchF0F1UciOut_t)));
     }
 
-    void allocDeviceCellPrms(int nCells)
-    {
-        dCellPrms = static_cast<cuphyPucchCellPrm_t*>(pLinearAlloc->alloc(nCells * sizeof(cuphyPucchCellPrm_t)));
-    }
-
     static cuphyPucchUciPrm_t makeUciPrm(uint16_t cellIdx,
                                          uint16_t outIdx,
                                          uint16_t bwpStart,
@@ -164,13 +158,20 @@ struct F1TestHarness
                        uint8_t                                 enableUlRxBfFlag    = 0,
                        bool                                    oversubscribeBlocks = false)
     {
+        const uint16_t nMaxGrps = 24u;
         cuphyPucchF1RxHndl_t f1Handle{};
-        cuphyStatus_t        status = cuphyCreatePucchF1Rx(&f1Handle, cuStrmMain.handle());
-        if(status != CUPHY_STATUS_SUCCESS) return false;
+        cuphyStatus_t        status = cuphyCreatePucchF1Rx(&f1Handle, nMaxGrps, cuStrmMain.handle());
+        if(status != CUPHY_STATUS_SUCCESS)
+        {
+            return false;
+        }
 
         size_t dynDescrSizeBytes = 0, dynDescrAlignBytes = 0;
-        status = cuphyPucchF1RxGetDescrInfo(&dynDescrSizeBytes, &dynDescrAlignBytes);
-        if(status != CUPHY_STATUS_SUCCESS) return false;
+        status = cuphyPucchF1RxGetDescrInfo(nMaxGrps, &dynDescrSizeBytes, &dynDescrAlignBytes);
+        if(status != CUPHY_STATUS_SUCCESS)
+        {
+            return false;
+        }
 
         cuphy::buffer<uint8_t, cuphy::pinned_alloc> dynDescrCpu(dynDescrSizeBytes);
         cuphy::buffer<uint8_t, cuphy::device_alloc> dynDescrGpu(dynDescrSizeBytes);
@@ -191,19 +192,12 @@ struct F1TestHarness
             dynDescrGpu.addr(),
             &launchCfg,
             cuStrmMain.handle());
-        if(status != CUPHY_STATUS_SUCCESS) return false;
+        if(status != CUPHY_STATUS_SUCCESS)
+        {
+            return false;
+        }
 
-        // Make descriptor point to device-resident cell parameters
-        allocDeviceCellPrms(1);
-        cudaError_t err = cudaMemcpyAsync(dCellPrms, cellPrmsCpu.data(), sizeof(cuphyPucchCellPrm_t), cudaMemcpyHostToDevice, cuStrmMain.handle());
-        EXPECT_EQ(err, cudaSuccess);
-        err = cudaStreamSynchronize(cuStrmMain.handle());
-        EXPECT_EQ(err, cudaSuccess);
-
-        auto* pDyn      = reinterpret_cast<pucchF1RxDynDescr_t*>(dynDescrCpu.addr());
-        pDyn->pCellPrms = dCellPrms;
-
-        err = cudaMemcpyAsync(dynDescrGpu.addr(), dynDescrCpu.addr(), dynDescrSizeBytes, cudaMemcpyHostToDevice, cuStrmMain.handle());
+        cudaError_t err = cudaMemcpyAsync(dynDescrGpu.addr(), dynDescrCpu.addr(), dynDescrSizeBytes, cudaMemcpyHostToDevice, cuStrmMain.handle());
         EXPECT_EQ(err, cudaSuccess);
         err = cudaStreamSynchronize(cuStrmMain.handle());
         EXPECT_EQ(err, cudaSuccess);
@@ -226,7 +220,10 @@ struct F1TestHarness
             k.kernelParams,
             k.extra);
         EXPECT_EQ(launchResult, CUDA_SUCCESS);
-        if(launchResult != CUDA_SUCCESS) return false;
+        if(launchResult != CUDA_SUCCESS)
+        {
+            return false;
+        }
         err = cudaStreamSynchronize(cuStrmMain.handle());
         EXPECT_EQ(err, cudaSuccess);
 
@@ -245,13 +242,20 @@ struct F1TestHarness
                                       cuphyPucchF0F1UciOut_t&                 out0,
                                       uint8_t                                 enableUlRxBfFlag = 0)
     {
+        const uint16_t nMaxGrps = 24u;
         cuphyPucchF1RxHndl_t f1Handle{};
-        cuphyStatus_t        status = cuphyCreatePucchF1Rx(&f1Handle, cuStrmMain.handle());
-        if(status != CUPHY_STATUS_SUCCESS) return false;
+        cuphyStatus_t        status = cuphyCreatePucchF1Rx(&f1Handle, nMaxGrps, cuStrmMain.handle());
+        if(status != CUPHY_STATUS_SUCCESS)
+        {
+            return false;
+        }
 
         size_t dynDescrSizeBytes = 0, dynDescrAlignBytes = 0;
-        status = cuphyPucchF1RxGetDescrInfo(&dynDescrSizeBytes, &dynDescrAlignBytes);
-        if(status != CUPHY_STATUS_SUCCESS) return false;
+        status = cuphyPucchF1RxGetDescrInfo(nMaxGrps, &dynDescrSizeBytes, &dynDescrAlignBytes);
+        if(status != CUPHY_STATUS_SUCCESS)
+        {
+            return false;
+        }
 
         cuphy::buffer<uint8_t, cuphy::pinned_alloc> dynDescrCpu(dynDescrSizeBytes);
         cuphy::buffer<uint8_t, cuphy::device_alloc> dynDescrGpu(dynDescrSizeBytes);
@@ -271,22 +275,17 @@ struct F1TestHarness
             dynDescrGpu.addr(),
             &launchCfg,
             cuStrmMain.handle());
-        if(status != CUPHY_STATUS_SUCCESS) return false;
+        if(status != CUPHY_STATUS_SUCCESS)
+        {
+            return false;
+        }
 
-        // Make descriptor point to device-resident cell parameters
-        allocDeviceCellPrms(1);
-        cudaError_t err = cudaMemcpyAsync(dCellPrms, cellPrmsCpu.data(), sizeof(cuphyPucchCellPrm_t), cudaMemcpyHostToDevice, cuStrmMain.handle());
-        EXPECT_EQ(err, cudaSuccess);
-        err = cudaStreamSynchronize(cuStrmMain.handle());
-        EXPECT_EQ(err, cudaSuccess);
-
-        auto* pDyn      = reinterpret_cast<pucchF1RxDynDescr_t*>(dynDescrCpu.addr());
-        pDyn->pCellPrms = dCellPrms;
+        auto* pDyn = reinterpret_cast<pucchF1RxDynDescr_t*>(dynDescrCpu.addr());
 
         // Apply caller-provided patch to the CPU descriptor before copying to device.
         patchFn(*pDyn);
 
-        err = cudaMemcpyAsync(dynDescrGpu.addr(), dynDescrCpu.addr(), dynDescrSizeBytes, cudaMemcpyHostToDevice, cuStrmMain.handle());
+        cudaError_t err = cudaMemcpyAsync(dynDescrGpu.addr(), dynDescrCpu.addr(), dynDescrSizeBytes, cudaMemcpyHostToDevice, cuStrmMain.handle());
         EXPECT_EQ(err, cudaSuccess);
         err = cudaStreamSynchronize(cuStrmMain.handle());
         EXPECT_EQ(err, cudaSuccess);
@@ -305,7 +304,10 @@ struct F1TestHarness
             k.kernelParams,
             k.extra);
         EXPECT_EQ(launchResult, CUDA_SUCCESS);
-        if(launchResult != CUDA_SUCCESS) return false;
+        if(launchResult != CUDA_SUCCESS)
+        {
+            return false;
+        }
         err = cudaStreamSynchronize(cuStrmMain.handle());
         EXPECT_EQ(err, cudaSuccess);
 
@@ -327,12 +329,19 @@ struct F1TestHarness
                    uint8_t                                      enableCpuToGpuDescrAsyncCpy = 0)
     {
         f1HandleOut          = nullptr;
-        cuphyStatus_t status = cuphyCreatePucchF1Rx(&f1HandleOut, cuStrmMain.handle());
-        if(status != CUPHY_STATUS_SUCCESS) return false;
+        const uint16_t nMaxGrps = 24u;
+        cuphyStatus_t status = cuphyCreatePucchF1Rx(&f1HandleOut, nMaxGrps, cuStrmMain.handle());
+        if(status != CUPHY_STATUS_SUCCESS)
+        {
+            return false;
+        }
 
         size_t dynDescrSizeBytes = 0, dynDescrAlignBytes = 0;
-        status = cuphyPucchF1RxGetDescrInfo(&dynDescrSizeBytes, &dynDescrAlignBytes);
-        if(status != CUPHY_STATUS_SUCCESS) return false;
+        status = cuphyPucchF1RxGetDescrInfo(nMaxGrps, &dynDescrSizeBytes, &dynDescrAlignBytes);
+        if(status != CUPHY_STATUS_SUCCESS)
+        {
+            return false;
+        }
 
         dynDescrCpu = cuphy::buffer<uint8_t, cuphy::pinned_alloc>(dynDescrSizeBytes);
         dynDescrGpu = cuphy::buffer<uint8_t, cuphy::device_alloc>(dynDescrSizeBytes);
@@ -708,7 +717,10 @@ TEST(PucchF1ReceiverTest, MaxGroupsOverflow_DropsAdditionalGroups)
     const int nSym     = 4;
     const int startSym = 0;
 
-    const int nWanted = static_cast<int>(CUPHY_PUCCH_F1_MAX_GRPS) + 1; // exceed by 1 to trigger `continue;` when adding a new group
+    // Explicit scenario capacity for this overflow test (no per-cell heuristic).
+    // Exceed it by 1 to trigger the `continue;` overflow guard in setup().
+    const uint16_t kMaxGrps = 24u;
+    const int nWanted = static_cast<int>(kMaxGrps) + 1;
 
     // Make the tensor large enough to cover the largest startPrb we use (even though this test only inspects setup).
     const int startPrbMax = nWanted - 1;
@@ -751,8 +763,8 @@ TEST(PucchF1ReceiverTest, MaxGroupsOverflow_DropsAdditionalGroups)
 
     auto* pDyn = reinterpret_cast<pucchF1RxDynDescr_t*>(dynCpu.addr());
 
-    // Setup must clamp groups to MAX_GRPS and drop the extra group via the `continue;` path.
-    ASSERT_EQ(pDyn->numUciGrps, CUPHY_PUCCH_F1_MAX_GRPS);
+    // Setup must clamp groups to the runtime capacity and drop the extra group via the `continue;` path.
+    ASSERT_EQ(pDyn->numUciGrps, kMaxGrps);
 
     const uint16_t droppedOutIdx = static_cast<uint16_t>(nWanted - 1);
     for(uint16_t g = 0; g < pDyn->numUciGrps; ++g)

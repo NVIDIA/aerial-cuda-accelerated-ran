@@ -17,7 +17,7 @@
 
 import argparse
 from aerial_postproc.logparse import parse_phylog_ti_gpu_l2, GH_4TR_DLU_WINDOW_OFFSET1, parse_phylog_tick_times
-from aerial_postproc.logplot import comparison_legend, ccdf_breakout, bar_plot, ccdf_comparison
+from aerial_postproc.logplot import comparison_legend, ccdf_breakout, bar_plot, ccdf_comparison, add_html_titles
 from aerial_postproc.logparse import TrafficType, getTCType, getReceptionWindow
 
 import argparse
@@ -100,6 +100,7 @@ def main(args):
         out_filename = args.out_filename
     else:
         out_filename = "result.html"
+    fig = add_html_titles(fig)
     output_file(filename=out_filename, title=os.path.split(__file__)[1])
     print("Writing output to %s"%out_filename)
     if(args.out_filename):
@@ -167,7 +168,7 @@ def get_figs(df_du_rx_timing_list,df_du_rx_srs_timing_list,df_ru_rx_timing_list,
         current_y_index = 0
 
         div = Div(text="Latency summary for %s"%label,
-                  style={'font-size':'150%'})
+                  styles={'font-size':'150%'})
         col_list.append(div)
 
         if ENABLE_DU_RX_CCDF:
@@ -183,11 +184,11 @@ def get_figs(df_du_rx_timing_list,df_du_rx_srs_timing_list,df_ru_rx_timing_list,
 
             #Add min start and max end to original dataframe, create a view that only contains symbol 0 points
             gb_slot = df_du_rx_timing.groupby(['t0_timestamp'])
-            df_du_rx_timing = df_du_rx_timing.assign(start_min_slot=gb_slot['start_offset'].transform(min),end_max_slot=gb_slot['end_offset'].transform(max))
+            df_du_rx_timing = df_du_rx_timing.assign(start_min_slot=gb_slot['start_offset'].transform("min"),end_max_slot=gb_slot['end_offset'].transform("max"))
             gb_symbol = df_du_rx_timing.groupby(['t0_timestamp','symbol'])
-            df_du_rx_timing = df_du_rx_timing.assign(start_min_symbol=gb_symbol['start_offset'].transform(min),end_max_symbol=gb_symbol['end_offset'].transform(max))
+            df_du_rx_timing = df_du_rx_timing.assign(start_min_symbol=gb_symbol['start_offset'].transform("min"),end_max_symbol=gb_symbol['end_offset'].transform("max"))
             gb_symbol = df_du_rx_timing.groupby(['t0_timestamp','symbol','cell'])
-            df_du_rx_timing = df_du_rx_timing.assign(start_min_symbol_cell=gb_symbol['start_offset'].transform(min),end_max_symbol_cell=gb_symbol['end_offset'].transform(max))
+            df_du_rx_timing = df_du_rx_timing.assign(start_min_symbol_cell=gb_symbol['start_offset'].transform("min"),end_max_symbol_cell=gb_symbol['end_offset'].transform("max"))
             df_du_rx_timing['duration_symbol'] = df_du_rx_timing['end_max_symbol'] - df_du_rx_timing['start_min_symbol']
             df_du_rx_timing['duration_symbol_cell'] = df_du_rx_timing['end_max_symbol_cell'] - df_du_rx_timing['start_min_symbol_cell']
             
@@ -262,11 +263,11 @@ def get_figs(df_du_rx_timing_list,df_du_rx_srs_timing_list,df_ru_rx_timing_list,
 
             #Add min start and max end to original dataframe, create a view that only contains symbol 0 points
             gb_slot = df_du_rx_srs_timing.groupby(['t0_timestamp'])
-            df_du_rx_srs_timing = df_du_rx_srs_timing.assign(start_min_slot=gb_slot['start_offset'].transform(min),end_max_slot=gb_slot['end_offset'].transform(max))
+            df_du_rx_srs_timing = df_du_rx_srs_timing.assign(start_min_slot=gb_slot['start_offset'].transform("min"),end_max_slot=gb_slot['end_offset'].transform("max"))
             gb_symbol = df_du_rx_srs_timing.groupby(['t0_timestamp','symbol'])
-            df_du_rx_srs_timing = df_du_rx_srs_timing.assign(start_min_symbol=gb_symbol['start_offset'].transform(min),end_max_symbol=gb_symbol['end_offset'].transform(max))
+            df_du_rx_srs_timing = df_du_rx_srs_timing.assign(start_min_symbol=gb_symbol['start_offset'].transform("min"),end_max_symbol=gb_symbol['end_offset'].transform("max"))
             gb_symbol = df_du_rx_srs_timing.groupby(['t0_timestamp','symbol','cell'])
-            df_du_rx_srs_timing = df_du_rx_srs_timing.assign(start_min_symbol_cell=gb_symbol['start_offset'].transform(min),end_max_symbol_cell=gb_symbol['end_offset'].transform(max))
+            df_du_rx_srs_timing = df_du_rx_srs_timing.assign(start_min_symbol_cell=gb_symbol['start_offset'].transform("min"),end_max_symbol_cell=gb_symbol['end_offset'].transform("max"))
             df_du_rx_srs_timing['duration_symbol'] = df_du_rx_srs_timing['end_max_symbol'] - df_du_rx_srs_timing['start_min_symbol']
             df_du_rx_srs_timing['duration_symbol_cell'] = df_du_rx_srs_timing['end_max_symbol_cell'] - df_du_rx_srs_timing['start_min_symbol_cell']
             
@@ -367,9 +368,9 @@ def get_figs(df_du_rx_timing_list,df_du_rx_srs_timing_list,df_ru_rx_timing_list,
                 gb_slot = current_data.groupby(['t0_timestamp'])
                 gb_symbol = current_data.groupby(['t0_timestamp','symbol'])
                 gb_symbol_cell = current_data.groupby(['t0_timestamp','symbol','cell'])
-                current_data = current_data.assign(start_min_slot=gb_slot['start_offset'].transform(min),end_max_slot=gb_slot['end_offset'].transform(max))
-                current_data = current_data.assign(start_min_symbol=gb_symbol['start_offset'].transform(min),end_max_symbol=gb_symbol['end_offset'].transform(max))
-                current_data = current_data.assign(start_min_symbol_cell=gb_symbol_cell['start_offset'].transform(min),end_max_symbol_cell=gb_symbol_cell['end_offset'].transform(max))
+                current_data = current_data.assign(start_min_slot=gb_slot['start_offset'].transform("min"),end_max_slot=gb_slot['end_offset'].transform("max"))
+                current_data = current_data.assign(start_min_symbol=gb_symbol['start_offset'].transform("min"),end_max_symbol=gb_symbol['end_offset'].transform("max"))
+                current_data = current_data.assign(start_min_symbol_cell=gb_symbol_cell['start_offset'].transform("min"),end_max_symbol_cell=gb_symbol_cell['end_offset'].transform("max"))
                 current_data['duration_symbol'] = current_data['end_max_symbol'] - current_data['start_min_symbol']
                 current_data['duration_symbol_cell'] = current_data['end_max_symbol_cell'] - current_data['start_min_symbol_cell']
                 
@@ -500,11 +501,11 @@ def get_figs(df_du_rx_timing_list,df_du_rx_srs_timing_list,df_ru_rx_timing_list,
             for data in channel_data_list:
                 # Group by t0_timestamp + symbol and take min enqueue margin within this channel
                 gb_symbol = data.groupby(['t0_timestamp','symbol'])
-                data['enqueue_margin_min_symbol'] = gb_symbol['enqueue_margin'].transform(min)
+                data['enqueue_margin_min_symbol'] = gb_symbol['enqueue_margin'].transform("min")
                 
                 # Group by t0_timestamp + symbol + cell for cell-level analysis within this channel
                 gb_symbol_cell = data.groupby(['t0_timestamp','symbol','cell'])
-                data['enqueue_margin_min_symbol_cell'] = gb_symbol_cell['enqueue_margin'].transform(min)
+                data['enqueue_margin_min_symbol_cell'] = gb_symbol_cell['enqueue_margin'].transform("min")
 
             # Create margin statistics using 1-percentile (worst-case margins)
             margin_percentile = 1.0 - percentile

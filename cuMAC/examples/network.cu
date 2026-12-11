@@ -85,6 +85,7 @@ namespace cumac {
 
     // randomness seed
     seed = std::chrono::system_clock::now().time_since_epoch().count();
+    printf("cuMAC network: topology random seed = %u\n", seed); // logged so a failing run can be traced
     randomEngine = std::default_random_engine(seed);
     uniformRealDist = std::uniform_real_distribution<float>(0.0,1.0);
     // PF scheduling
@@ -648,6 +649,7 @@ namespace cumac {
      // TODO - size works, but should be defined in type(bufferSize) i.e. uint32 rather than float
      if(m_en_traffic_gen){
         CUDA_CHECK_ERR(cudaMalloc((void **)&cellGrpUeStatusGpu->bufferSize, arActUeSize));
+        bufferSize = std::make_unique<uint32_t []>(nActiveUe);
      }
      CUDA_CHECK_ERR(cudaMalloc((void **)&schdSolGpu->allocSol, gpuAllocSolSize));
      CUDA_CHECK_ERR(cudaMalloc((void **)&schdSolGpu->mcsSelSol, mcsSelSolSize));
@@ -830,6 +832,10 @@ namespace cumac {
     }
 
     CUDA_CHECK_ERR(cudaMemcpyAsync(cellGrpPrmsGpu->currSlotIdxPerCell, currSlotIdxPerCell.get(), sizeof(uint32_t)*totNumCell, cudaMemcpyHostToDevice, strm));   
+
+    if (m_en_traffic_gen) {
+        CUDA_CHECK_RES(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(cellGrpUeStatusGpu->bufferSize), bufferSize.get(), sizeof(uint32_t)*nActiveUe, strm));
+    }
  }
 
  void network::updateCurrSlotIdxPerCell(uint32_t slotIdx)
@@ -848,6 +854,7 @@ namespace cumac {
      if (cellGrpUeStatusGpu->tbErrLast) CUDA_CHECK_ERR(cudaFree(cellGrpUeStatusGpu->tbErrLast));
      if (cellGrpUeStatusGpu->tbErrLastActUe) CUDA_CHECK_ERR(cudaFree(cellGrpUeStatusGpu->tbErrLastActUe));
      if (cellGrpUeStatusGpu->newDataActUe) CUDA_CHECK_ERR(cudaFree(cellGrpUeStatusGpu->newDataActUe));
+     if (cellGrpUeStatusGpu->bufferSize) CUDA_CHECK_RES(cuMemFree(reinterpret_cast<CUdeviceptr>(cellGrpUeStatusGpu->bufferSize)));
      if (cellGrpUeStatusGpu->allocSolLastTx) CUDA_CHECK_ERR(cudaFree(cellGrpUeStatusGpu->allocSolLastTx));
      if (cellGrpUeStatusGpu->mcsSelSolLastTx) CUDA_CHECK_ERR(cudaFree(cellGrpUeStatusGpu->mcsSelSolLastTx));
      if (cellGrpUeStatusGpu->layerSelSolLastTx) CUDA_CHECK_ERR(cudaFree(cellGrpUeStatusGpu->layerSelSolLastTx));
@@ -910,6 +917,7 @@ namespace cumac {
      if (cellGrpUeStatusCpu->avgRatesActUe) delete cellGrpUeStatusCpu->avgRatesActUe;
      if (cellGrpUeStatusCpu->tbErrLast) delete cellGrpUeStatusCpu->tbErrLast;
      if (cellGrpUeStatusCpu->tbErrLastActUe) delete cellGrpUeStatusCpu->tbErrLastActUe;
+     if (cellGrpUeStatusCpu->bufferSize) delete[] cellGrpUeStatusCpu->bufferSize;
      if (cellGrpUeStatusCpu->prioWeightActUe) delete cellGrpUeStatusCpu->prioWeightActUe;
      if (cellGrpPrmsCpu->prdMat) delete cellGrpPrmsCpu->prdMat;
      if (cellGrpPrmsCpu->prdMat_actUe) delete cellGrpPrmsCpu->prdMat_actUe;
@@ -995,6 +1003,7 @@ void network::copyCellAssocResGpu2Cpu(cudaStream_t strm)
     CUDA_CHECK_ERR(cudaMemcpyAsync(allocSol.get(), schdSolGpu->allocSol, gpuAllocSolSize, cudaMemcpyDeviceToHost, strm));
     CUDA_CHECK_ERR(cudaMemcpyAsync(layerSelSol.get(), schdSolGpu->layerSelSol, layerSize, cudaMemcpyDeviceToHost, strm));
     CUDA_CHECK_ERR(cudaMemcpyAsync(mcsSelSol.get(), schdSolGpu->mcsSelSol, mcsSelSolSize, cudaMemcpyDeviceToHost, strm));
+    CUDA_CHECK_RES(cuMemcpyDtoHAsync(setSchdUePerCellTTI.get(), reinterpret_cast<CUdeviceptr>(schdSolGpu->setSchdUePerCellTTI), setSchdUeSolSize, strm));
     if (~fixCellAssociation) {
         CUDA_CHECK_ERR(cudaMemcpyAsync(cellAssoc.get(), cellGrpPrmsGpu->cellAssoc, assocSize, cudaMemcpyDeviceToHost, strm));
     }
@@ -1217,12 +1226,8 @@ void network::copyCellAssocResGpu2Cpu(cudaStream_t strm)
                 tbErrRecordsGpu[ueIdx][slotIdx] = tbErr;
 
                 uint32_t TBS = determineTbsPdsch(nrAllocPrb, pdschNrOfDataSymb, layerSelSol[ueIdx], mcsTable_codeRate[mcsSel]/1024.0, mcsTable_qamOrder[mcsSel]);
-                float insRate = static_cast<float>(TBS)*(1-tbErr)/slotDuration;
-                // CPU and GPU buffer sizes hold the same values (data managed on CPU side)
-                if(0 != cellGrpUeStatusCpu->bufferSize){
-                    auto sched_bytes = std::min({TBS,cellGrpUeStatusCpu->bufferSize[ueIdx]});
-                    insRate = static_cast<float>(sched_bytes)*(1-tbErr)/slotDuration;
-                }
+                uint32_t schedBits = schedBitsFromBuffer(bufferSize.get(), TBS, setSchdUePerCellTTI[ueIdx]);
+                float insRate = static_cast<float>(schedBits)*(1-tbErr)/slotDuration;
                 avgRates[ueIdx] = (1.0-pfAvgRateUpd)*avgRates[ueIdx] + pfAvgRateUpd*insRate;
                 perUeThr[ueIdx] = insRate;
             }
@@ -1412,12 +1417,8 @@ void network::copyCellAssocResGpu2Cpu(cudaStream_t strm)
                 tbErrRecordsGpu[ueIdx][slotIdx] = tbErr;
 
                 uint32_t TBS = determineTbsPdsch(nrAllocPrb, pdschNrOfDataSymb, layerSelSol[ueIdx], mcsTable_codeRate[mcsSel]/1024.0, mcsTable_qamOrder[mcsSel]);
-                float insRate = static_cast<float>(TBS)*(1-tbErr)/slotDuration;
-                // CPU and GPU buffer sizes hold the same values (data managed on CPU side)
-                if(0 != cellGrpUeStatusCpu->bufferSize){
-                    auto sched_bytes = std::min({TBS,cellGrpUeStatusCpu->bufferSize[ueIdx]});
-                    insRate = static_cast<float>(sched_bytes)*(1-tbErr)/slotDuration;
-                }
+                uint32_t schedBits = schedBitsFromBuffer(bufferSize.get(), TBS, setSchdUePerCellTTI[ueIdx]);
+                float insRate = static_cast<float>(schedBits)*(1-tbErr)/slotDuration;
                 avgRates[ueIdx] = (1.0-pfAvgRateUpd)*avgRates[ueIdx] + pfAvgRateUpd*insRate;
                 perUeThr[ueIdx] = insRate;
                 
@@ -1455,15 +1456,16 @@ void network::copyCellAssocResGpu2Cpu(cudaStream_t strm)
     delete EInvMat;
  }
 
- uint32_t network::getAllocBytes(int ueIdx)
+ uint32_t network::schedBitsFromBuffer(uint32_t* bufferBytes, uint32_t tbsBits, uint16_t actUeIdx)
  {
-    // TODO only handles type 1 allocation
-    int nrAllocRbg = allocSol[2*ueIdx+1] - allocSol[2*ueIdx];
-    int nrAllocPrb = nrAllocRbg*nPrbPerGrp;
-    int mcsSel = mcsSelSol[ueIdx];
-    // Note: TBS seems to have a minimum of 48, so clip when no RBs allocated
-    uint32_t TBS = (nrAllocPrb>0)*determineTbsPdsch(nrAllocPrb, pdschNrOfDataSymb, layerSelSol[ueIdx], mcsTable_codeRate[mcsSel]/1024.0, mcsTable_qamOrder[mcsSel]);
-    return TBS*(1-tbErrLast[ueIdx])/8; // Return value in bytes
+    if (bufferBytes == nullptr || actUeIdx >= nActiveUe) {
+        return tbsBits;
+    }
+
+    uint32_t schedBytes = std::min(tbsBits/8, bufferBytes[actUeIdx]);
+    // HARQ is disabled (harqEnabledInd = 0), so the bytes of a failed TB are dropped rather than kept for retransmission
+    bufferBytes[actUeIdx] -= schedBytes;
+    return schedBytes*8;
  }
 
  void network::updateDataRatePdschCpu(int slotIdx)
@@ -1662,12 +1664,8 @@ void network::copyCellAssocResGpu2Cpu(cudaStream_t strm)
                 tbErrRecordsCpu[ueIdx][slotIdx] = tbErr;
 
                 uint32_t TBS = determineTbsPdsch(nrAllocPrb, pdschNrOfDataSymb, schdSolCpu->layerSelSol[ueIdx], mcsTable_codeRate[mcsSel]/1024.0, mcsTable_qamOrder[mcsSel]);
-                float insRate = static_cast<float>(TBS)*(1-tbErr)/slotDuration;
-                if(0 != cellGrpUeStatusCpu->bufferSize){
-                    auto sched_bytes = std::min({TBS,cellGrpUeStatusCpu->bufferSize[ueIdx]});
-                    cellGrpUeStatusCpu->bufferSize[ueIdx] -= sched_bytes;
-                    insRate = static_cast<float>(sched_bytes)*(1-tbErr)/slotDuration;
-                }
+                uint32_t schedBits = schedBitsFromBuffer(cellGrpUeStatusCpu->bufferSize, TBS, schdSolCpu->setSchdUePerCellTTI[ueIdx]);
+                float insRate = static_cast<float>(schedBits)*(1-tbErr)/slotDuration;
                 cellGrpUeStatusCpu->avgRates[ueIdx] = (1.0-pfAvgRateUpd)*cellGrpUeStatusCpu->avgRates[ueIdx] + pfAvgRateUpd*insRate;
                 perUeThr[ueIdx] = insRate;
             }
@@ -1858,12 +1856,8 @@ void network::copyCellAssocResGpu2Cpu(cudaStream_t strm)
                 tbErrRecordsCpu[ueIdx][slotIdx] = tbErr;
 
                 uint32_t TBS = determineTbsPdsch(nrAllocPrb, pdschNrOfDataSymb, schdSolCpu->layerSelSol[ueIdx], mcsTable_codeRate[mcsSel]/1024.0, mcsTable_qamOrder[mcsSel]);
-                float insRate = static_cast<float>(TBS)*(1-tbErr)/slotDuration;
-                if(0 != cellGrpUeStatusCpu->bufferSize){
-                    auto sched_bytes = std::min({TBS,cellGrpUeStatusCpu->bufferSize[ueIdx]});
-                    cellGrpUeStatusCpu->bufferSize[ueIdx] -= sched_bytes;
-                    insRate = static_cast<float>(sched_bytes)*(1-tbErr)/slotDuration;
-                }
+                uint32_t schedBits = schedBitsFromBuffer(cellGrpUeStatusCpu->bufferSize, TBS, schdSolCpu->setSchdUePerCellTTI[ueIdx]);
+                float insRate = static_cast<float>(schedBits)*(1-tbErr)/slotDuration;
                 cellGrpUeStatusCpu->avgRates[ueIdx] = (1.0-pfAvgRateUpd)*cellGrpUeStatusCpu->avgRates[ueIdx] + pfAvgRateUpd*insRate;
                 perUeThr[ueIdx] = insRate;
             }
@@ -2892,6 +2886,11 @@ void network::copyCellAssocResGpu2Cpu(cudaStream_t strm)
     return allocSol.get();
  }
 
+ uint32_t* network::getGpuBufferSize()
+ {
+    return bufferSize.get();
+ }
+
  bool network::compareCpuGpuAllocSol()
  {
     if (gpuAllocType != cpuAllocType) {
@@ -3429,7 +3428,7 @@ void network::genNetTopology()
 
 void network::genLSFading()
 {
-    std::lognormal_distribution<float> ln_distribution(0.0, netData->sfStd);
+    std::normal_distribution<float> sfDistribution(0.0, netData->sfStd);
 
     // for testing
     float** snrDBAssoc = new float*[netData->numCell];
@@ -3464,7 +3463,7 @@ void network::genLSFading()
             float antGain = netData->GEmax + antAtten;
             // pathloss + shadow fading
             float PL = 32.4+20.0*log10(netData->carrierFreq)+30.0*log10(distanceBsUe_3D);
-            float SF=10.0*log10(ln_distribution(randomEngine));
+            float SF = sfDistribution(randomEngine);
 
             netData->rxSigPowDB[cIdx*netData->numCell*netData->numActiveUesPerCell + uIdx] = netData->bsTxPower_perAntPrg + antGain - PL - SF;
             netData->rxSigPowDB_UL[cIdx*netData->numCell*netData->numActiveUesPerCell + uIdx] = netData->ueTxPower_perAntPrg + antGain - PL - SF;
@@ -3808,7 +3807,7 @@ void network::genFastFadingGpu(const int TTIidx)
     {
         // optional: reset initial phase
         // m_tdl_chan -> reset();
-        m_tdl_chan->run(TTIidx * slotDuration, !DL /*enableSwapTxRx*/);  // channel is always generated in DL, but processing tx signal depends on enableSwapTxRx
+        m_tdl_chan->run(static_cast<double>(TTIidx) * slotDuration, !DL /*enableSwapTxRx*/);  // channel is always generated in DL, but processing tx signal depends on enableSwapTxRx
         // optional: print sample GPU TDL freq channel on Prbg
         // m_tdl_chan->printFreqPrbgChan();
     }
@@ -3816,7 +3815,7 @@ void network::genFastFadingGpu(const int TTIidx)
     {
         // optional: reset initial phase and ray coupling
         // m_cdl_chan -> reset();
-        m_cdl_chan->run(TTIidx * slotDuration, !DL /*enableSwapTxRx*/);  // channel is always generated in DL, but processing tx signal depends on enableSwapTxRx
+        m_cdl_chan->run(static_cast<double>(TTIidx) * slotDuration, !DL /*enableSwapTxRx*/);  // channel is always generated in DL, but processing tx signal depends on enableSwapTxRx
         // optional: print sample GPU CDL freq channel on Prbg
         // m_cdl_chan->printFreqPrbgChan();
     }

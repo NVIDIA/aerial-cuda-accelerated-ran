@@ -14,7 +14,8 @@
 # limitations under the License.
 
 ---
-aerial_sdk_version: 26-2-cubb
+aerial_sdk_version: 26-3-cubb
+ulpi_profiles_filename: ulpi_profiles.yaml
 ru_emulator:
 
   ul_core_list: [2,3,4,5,6,7,8,9,10,11]
@@ -767,6 +768,11 @@ ru_emulator:
   aerial_fh_cpu_mbuf_pool_tx_size: 262144
   aerial_fh_split_rx_tx_mempool: 1
   aerial_fh_mtu: 1514
+  # Dedicate a separate TX queue bank to SRS (code default 1); 0 here. The per-peer budget is
+  # kMaxTxqUplanePerPeer (128): the legacy channels take 28 and ULPI-A 28, and split SRS queues
+  # take 14 without SRS eAxC pacing and more with it, so both ULPI-A banks fit either way. The
+  # phase4 test script sets this to 1 alongside enable_srs.
+  split_srs_txq: 0
   enable_srs_eaxcid_pacing: 0
   # SRS eAxC ID Pacing Configuration (only required if enable_srs_eaxcid_pacing: 1)
   srs_pacing_s3_srs_symbols: 2        # SRS symbols in slots *3 (3,13,23,...) - symbols at end of slot
@@ -785,6 +791,7 @@ ru_emulator:
     dl_u_plane_window_size: 51
     ul_u_plane_tx_offset: 231
     ul_u_plane_tx_offset_srs: 231
+    ul_u_plane_tx_offset_ulpia: 1190   # ULPI-A equalized U-plane TX offset (us)
   oran_beam_id_info: {static_beam_id_start: 1, static_beam_id_end: 16527, dynamic_beam_id_start: 16528, dynamic_beam_id_end: 32767}
   enable_precomputed_tx: 1
   ecpri_hdr_cfg_test: {enable: 0, ecpri_hdr_cfg_file: ecpri_hdr_cfg.yaml}

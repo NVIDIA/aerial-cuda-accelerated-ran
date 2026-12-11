@@ -24,7 +24,21 @@ from .FDD.properties import avg_subs, het_subs
 from .channel_only import configure_channel_only, validate_channel_only
 
 
-def arguments():
+def validateArgs(base: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.bfw_ml_config and not Path(args.bfw_ml_config).is_absolute():
+        base.error("--bfw_ml_config must be an absolute path")
+
+
+def normalize_setup_level(level: int | None, legacy_setup_once: bool = False) -> int:
+    """Normalize one source's explicit level/legacy alias; default to buffer restoration."""
+    if level is not None:
+        if isinstance(level, bool) or not isinstance(level, int) or level not in (0, 1, 2):
+            raise ValueError("setup_level must be 0, 1, or 2")
+        return int(level)
+    return 0 if legacy_setup_once else 1
+
+
+def arguments(*, detect_gpu: bool = True):
 
     base = argparse.ArgumentParser()
     try:
@@ -223,6 +237,32 @@ def arguments():
         help="Enable --export sqlite in nsys profile command",
     )
     base.add_argument(
+        "--nsys_bin",
+        type=str,
+        dest="nsys_bin",
+        default="nsys",
+        help=(
+            "nsys executable to profile with. The profile runs under `sudo -n -E` for "
+            "GPU-metrics privilege, and sudo's secure_path discards the caller's PATH, "
+            "so a bare name always resolves to the system install however PATH is set. "
+            "Give an absolute path to profile with a different build -- needed on parts "
+            "whose counters postdate the installed nsys (GB20B sources its DRAM rows "
+            "from ctc__* , which need 2026.7)"
+        ),
+    )
+    base.add_argument(
+        "--ncu_bin",
+        type=str,
+        dest="ncu_bin",
+        default="ncu",
+        help=(
+            "ncu executable for --debug_mode ncu, resolved on the PATH measure.py "
+            "runs with. Give an absolute path to profile with a different build, "
+            "or when measure.py itself runs under a plain sudo, whose secure_path "
+            "replaces the caller's PATH"
+        ),
+    )
+    base.add_argument(
         "--nsys_use_cuda_sw",
         action="store_true",
         dest="is_nsys_use_cuda_sw",
@@ -241,6 +281,49 @@ def arguments():
         choices=debug_modes,
         default="nsys",
         help="Specifies which debug mode to use",
+    )
+    base.add_argument(
+        "--ncu_metrics",
+        type=str,
+        dest="ncu_metrics",
+        default=None,
+        help=(
+            "Optional comma-separated NCU --metrics union to append to the "
+            "--debug_mode ncu capture (on top of the default section list). "
+            "Left unset for normal developer runs; the tools/gpu_perf_profile "
+            "tooling passes its metric union here so the heavier collection "
+            "lives in that tool rather than in measure's defaults."
+        ),
+    )
+    base.add_argument(
+        "--ncu_mps",
+        type=str,
+        dest="ncu_mps",
+        choices=["none", "control", "client", "primary-client"],
+        default=None,
+        help=(
+            "Opt-in: profile the --debug_mode ncu run under CUDA MPS. The "
+            "testbench creates SM-count exec-affinity contexts which require an "
+            "MPS daemon; ncu in turn needs --mps to profile MPS clients. When "
+            "set, measure passes '--mps <mode>' to ncu. Use 'control' for the "
+            "single-process testbench. Default unset keeps asdk00 auto-MPS for "
+            "ncu (unless --no_mps or green contexts). 'none' disables that auto "
+            "MPS attach. The tools/gpu_perf_profile tooling passes 'control'."
+        ),
+    )
+    base.add_argument(
+        "--ncu_kernel_regex",
+        type=str,
+        dest="ncu_kernel_regex",
+        default=None,
+        help=(
+            "Optional NCU kernel-name filter forwarded as 'ncu -k <regex>' / "
+            "--kernel-name for --debug_mode ncu. Use a negative-lookahead regex "
+            "to EXCLUDE housekeeping kernels at capture time (e.g. "
+            "'regex:^(?!convert_kernel|delay_kernel_us|delay_ns_wait_until|"
+            "graphs_empty_kernel)'). Left unset for normal developer runs; the "
+            "tools/gpu_perf_profile tooling passes its exclusion here."
+        ),
     )
     base.add_argument(
         "--rec_bf",
@@ -482,10 +565,19 @@ def arguments():
     )
 
     base.add_argument(
+        "--setup_level",
+        "--setup-level",
+        type=int,
+        choices=[0, 1, 2],
+        default=None,
+        help="Preparation policy: 0=reuse, 1=reset buffers (default), 2=full setup; overrides --setup_once",
+    )
+
+    base.add_argument(
         "--setup_once",
         action="store_true",
         dest="is_setup_once",
-        help="Skip per-pattern re-setup; reuse first pattern's TVs for all iterations (faster latency sweeps)",
+        help="Deprecated alias for setup level 0; use --setup-level 0",
     )
 
     base.add_argument(
@@ -508,6 +600,14 @@ def arguments():
     )
 
     base.add_argument(
+        "--bfw_ml_config",
+        type=str,
+        default="",
+        help="Absolute path to the MLBF deployment YAML (translated to the test bench's --F flag). "
+             "Overrides bfw_ml_config in the scenario YAML. Empty = disabled.",
+    )
+
+    base.add_argument(
         "--enable_gpu_metric",
         action="store_true",
         dest="is_enable_gpu_metric",
@@ -521,6 +621,35 @@ def arguments():
         dest="gpu_metric_set",
         default=None,
         help="GPU metrics config file path for nsys --gpu-metrics-set=file:<path> (implies --enable_gpu_metric)",
+    )
+    base.add_argument(
+        "--gpu_metrics_frequency",
+        type=int,
+        default=10000,
+        help="GPU metrics sampling frequency in Hz (nsys range: 10-200000)",
+    )
+
+    base.add_argument(
+        "--capture_via_nvtx",
+        action="store_true",
+        dest="is_capture_via_nvtx",
+        default=False,
+        help=(
+            "Scope nsys collection via NVTX range (--capture-range=nvtx "
+            "--nvtx-capture=CUPHY_PHY_CHANNELS) instead of cudaProfilerApi"
+        ),
+    )
+
+    base.add_argument(
+        "--capture_range_end",
+        type=str,
+        dest="capture_range_end",
+        choices=["stop", "stop-shutdown", "repeat"],
+        default=None,
+        help=(
+            "nsys --capture-range-end value. 'stop' (default nsys behavior) captures one "
+            "representative iteration for a small report; 'repeat' captures every iteration"
+        ),
     )
 
     base.add_argument(
@@ -583,6 +712,12 @@ def arguments():
             cfg.update(root["config"])  # config section wins
         else:
             cfg.update(root)
+
+        bfw_ml_config: object = cfg.get("bfw_ml_config", "")
+        if not isinstance(bfw_ml_config, str):
+            raise ValueError("YAML 'bfw_ml_config' must be a string path")
+        if bfw_ml_config and not Path(bfw_ml_config).is_absolute():
+            raise ValueError("YAML 'bfw_ml_config' must be an absolute path")
 
         # Friendly YAML aliases -> actual CLI option names (without leading '--').
         yaml_aliases: dict[str, str] = {
@@ -714,6 +849,8 @@ def arguments():
                         str(x) for x in (tvs if isinstance(tvs, list) else [tvs])
                     ]
 
+        cli_setup_options = {"--setup_level", "--setup-level", "--setup_once"}
+        cli_has_setup_policy = any(arg.split("=", 1)[0] in cli_setup_options for arg in remaining_argv)
         known_flags = set(base._option_string_actions.keys())
         # YAML-only keys that are intentionally consumed by downstream modules
         # (traffic generation, capacity checks, JSON derivation), not argparse.
@@ -737,6 +874,8 @@ def arguments():
 
             key = yaml_aliases.get(str(k), str(k))
             flag = f"--{key}"
+            if cli_has_setup_policy and flag in cli_setup_options:
+                continue
 
             if flag not in known_flags:
                 if str(k) not in non_cli_yaml_keys:
@@ -745,6 +884,12 @@ def arguments():
 
             if flag in remaining_argv:
                 continue  # CLI overrides YAML
+
+            if flag in {"--setup_level", "--setup-level"}:
+                # Let argparse validate numeric YAML policy values too: a false
+                # boolean must not silently become the default full-setup policy.
+                injected_argv.extend([flag, str(v)])
+                continue
 
             if isinstance(v, bool):
                 if v:
@@ -767,6 +912,9 @@ def arguments():
 
     # Parse YAML-expanded argv first, then append CLI argv (CLI wins on repeated flags).
     args = base.parse_args(injected_argv + remaining_argv)
+    validateArgs(base, args)
+    # Resolve public numeric and legacy controls once before command generation.
+    args.setup_level = normalize_setup_level(args.setup_level, args.is_setup_once)
     # Map --dl_bf_only / --srs_only to existing disable flags; no-op when unset.
     try:
         configure_channel_only(args)
@@ -800,6 +948,9 @@ def arguments():
 
     if args.gpu_metric_set:
         args.is_enable_gpu_metric = True
+
+    if not 10 <= args.gpu_metrics_frequency <= 200000:
+        base.error("--gpu_metrics_frequency must be between 10 and 200000 Hz")
 
     if args.is_no_mps:
         args.is_no_mps = False
@@ -982,6 +1133,11 @@ def arguments():
             base.error(
                 "back-to-back UL workloads can only be enabled for TDD DDDSUUDDDD links and for the peak+avg. traffic model"
             )
+
+    # CPU-only input preparation must not probe or initialize a GPU.
+    if not detect_gpu:
+        args.gpuName = "unqueried"
+        return (base, args)
 
     # check whether its GH200
     if not args.is_GH200: # auto detect

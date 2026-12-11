@@ -27,6 +27,7 @@ usage() {
     echo "  -t, --task <hex>      cuMAC TV task bitmask (default: 0xFFFF, CUMAC_TASK env overrides default)"
     echo "                        bit 0~3: 4T4R, bit 4: PFM SORT, bit 5: UE GROUP"
     echo "  --gpu_share <n>       GPU-share mode: 0=disabled (default), 1=enabled, 2=enabled with cuBB dumped H5 input"
+    echo "  --gpu_id <n>          CUDA device index written to the TV-generation YAMLs (default: \$GPU_ID or 0)"
     echo "  --gdb_script <path>   Wrapper script (e.g. gdb_bt.sh) prepended to each TV-generation binary launch."
     echo "                        Pass an empty string to disable wrapping. Default: empty (no wrapping)."
     echo ""
@@ -137,12 +138,40 @@ wait_for_any_screen_exit() {
     return 1
 }
 
+# A screen command records its result as the final line of screenlog_<title>.log.
+# Require an explicit successful result from every cooperating UE-group process;
+# a missing/truncated marker is a failure, not an implicit success.
+check_ue_grp_screen_exit_codes() {
+    local title log_file exit_line
+    local failed=0
+
+    for title in l1_main cumac_main l2_main; do
+        log_file="${LOG_PATH}/screenlog_${title}.log"
+        if [ ! -f "${log_file}" ]; then
+            LOG_INFO "UE GROUP TV generation failed: ${log_file} is missing"
+            failed=1
+            continue
+        fi
+
+        exit_line=$(tail -n 1 "${log_file}" | tr -d '\r')
+        if [ "${exit_line}" != "exit_code=0" ]; then
+            LOG_INFO "UE GROUP TV generation failed: ${log_file} ends with '${exit_line:-<empty>}' (expected exit_code=0)"
+            failed=1
+        else
+            LOG_INFO "${log_file}: exit_code=0"
+        fi
+    done
+
+    [ "${failed}" -eq 0 ]
+}
+
 # Initialize default values
 cell_num=8
 alloc_type=1
 force_renew=0
 task=""
 gpu_share=0   # 0=disabled  1=random SRS  2=CUBB H5 (path from config yaml)
+gpu_id="${GPU_ID:-0}"
 # Default GDB_SCRIPT is empty (no wrapping). The caller (e.g.
 # run_cumcp_sa.sh) is responsible for forwarding its own --gdb_script
 # value when wrapping the TV-gen binaries is desired.
@@ -215,6 +244,20 @@ while [[ $# -gt 0 ]]; do
             gpu_share="${1#*=}"
             shift
             ;;
+        --gpu_id)
+            if [[ -n "$2" && "$2" != -* ]]; then
+                gpu_id="$2"
+                shift 2
+            else
+                echo "Error: --gpu_id requires a value"
+                usage
+                exit 1
+            fi
+            ;;
+        --gpu_id=*)
+            gpu_id="${1#*=}"
+            shift
+            ;;
         --gdb_script=*)
             GDB_SCRIPT="${1#*=}"
             shift
@@ -254,9 +297,15 @@ if ! [[ "${cell_num}" =~ ^[0-9]+$ ]]; then
     echo "Error: cell_num must be a positive integer, got: $cell_num"
     exit 1
 fi
+tv_generation_timeout_sec=$((cell_num * 6 * 60))
 
 if [ "${alloc_type}" != "0" ] && [ "${alloc_type}" != "1" ]; then
     echo "Error: alloc_type must be 0 or 1, got: $alloc_type"
+    exit 1
+fi
+
+if ! [[ "${gpu_id}" =~ ^[0-9]+$ ]]; then
+    echo "Error: gpu_id must be a non-negative integer, got: $gpu_id"
     exit 1
 fi
 
@@ -289,7 +338,7 @@ if [ -n "${GDB_SCRIPT}" ] && [ ! -f "${GDB_SCRIPT}" ]; then
     GDB_SCRIPT=""
 fi
 
-LOG_INFO "[${script_name}] Parameters: cell_num=${cell_num} alloc_type=${alloc_type} force_renew=${force_renew} task_bitmask=${task_bitmask} gpu_share=${gpu_share} gdb_script='${GDB_SCRIPT}'"
+LOG_INFO "[${script_name}] Parameters: cell_num=${cell_num} alloc_type=${alloc_type} force_renew=${force_renew} task_bitmask=${task_bitmask} gpu_share=${gpu_share} gpu_id=${gpu_id} gdb_script='${GDB_SCRIPT}'"
 
 if [ `whoami` = "root" ];then
     USE_SUDO=""
@@ -414,7 +463,7 @@ gen_4t4r_tv() {
     # (see cuMAC/examples/parameters.cpp); editing the YAML needs no rebuild.
     PARAMS_YAML=${cuBB_SDK}/cuMAC/examples/parameters.yaml
     sed_set_value "numCellConst:" "${cell_num}" ${PARAMS_YAML}
-    sed_set_value "gpuDeviceIdx:" "0" ${PARAMS_YAML}
+    sed_set_value "gpuDeviceIdx:" "${gpu_id}" ${PARAMS_YAML}
     # sed_set_value "cpuGpuPerfGapSumRConst:" 0.03 ${PARAMS_YAML}
     # sed_set_value "cpuGpuPerfGapPerUeConst:" 0.01 ${PARAMS_YAML}
 
@@ -444,7 +493,7 @@ gen_4t4r_tv() {
     # `env` keeps the variable across sudo's environment filtering.
     LOCAL_CMD="cuMAC/examples/multiCellSchedulerUeSelection/multiCellSchedulerUeSelection -t 3 > ${LOG_PATH}/tv_gen_4t4r.log 2>&1"
     LOCAL_CMD="${GDB_SCRIPT} ${cuBB_SDK}/${BUILD}/${LOCAL_CMD}"
-    LOCAL_CMD="env CUMAC_PARAMS_YAML=${PARAMS_YAML} timeout -s 9 600 ${LOCAL_CMD}" # 10 minutes timeout
+    LOCAL_CMD="env CUMAC_PARAMS_YAML=${PARAMS_YAML} timeout -s 9 ${tv_generation_timeout_sec} ${LOCAL_CMD}"
     LOCAL_CMD="cd ${cuBB_SDK}/testVectors/${OUTPUT_DIR} && ${USE_SUDO} ${LOCAL_CMD}"
     LOG_INFO "${LOCAL_CMD}"
     tv_start=$(date +%s)
@@ -454,6 +503,7 @@ gen_4t4r_tv() {
     LOG_INFO "TV generation [multiCellSchedulerUeSelection -t 3] time cost: $((tv_end - tv_start))s"
     if [ ${return_code} -ne 0 ]; then
         LOG_INFO "4T4R TV generation failed"
+        return 1
     fi
     LOG_INFO "======================================"
 }
@@ -464,9 +514,10 @@ gen_4t4r_tv() {
 gen_pfm_sort_tv() {
     # Set cell_num for PFM sorting TV generation
     sed_set_value "NUM_CELL:" "${cell_num}" "${cuBB_SDK}/cuMAC/examples/pfmSort/config.yaml"
+    sed_set_value "GPU_DEVICE_IDX:" "${gpu_id}" "${cuBB_SDK}/cuMAC/examples/pfmSort/config.yaml"
     LOCAL_CMD="cuMAC/examples/pfmSort/pfmSortTest -t 2 > ${LOG_PATH}/tv_gen_pfm_sort.log 2>&1"
     LOCAL_CMD="${GDB_SCRIPT} ${cuBB_SDK}/${BUILD}/${LOCAL_CMD}"
-    LOCAL_CMD="timeout -s 9 600 ${LOCAL_CMD}" # 10 minutes timeout
+    LOCAL_CMD="timeout -s 9 ${tv_generation_timeout_sec} ${LOCAL_CMD}"
     LOCAL_CMD="cd ${cuBB_SDK}/testVectors/${OUTPUT_DIR} && ${USE_SUDO} ${LOCAL_CMD}"
     LOG_INFO "${LOCAL_CMD}"
     tv_start=$(date +%s)
@@ -476,6 +527,7 @@ gen_pfm_sort_tv() {
     LOG_INFO "TV generation [pfmSortTest -t 2] time cost: $((tv_end - tv_start))s"
     if [ ${return_code} -ne 0 ]; then
         LOG_INFO "PFM sorting TV generation failed"
+        return 1
     fi
     LOG_INFO "======================================"
 }
@@ -492,6 +544,7 @@ gen_ue_grp_tv() {
     # Update config to save all slots and set cell number
     sed_set_value "TV_SAVE_ALL_SLOTS:" "true" "${MU_UE_GRP_CONFIG}"
     sed_set_value "NUM_CELL:" "${cell_num}" "${MU_UE_GRP_CONFIG}"
+    sed_set_value "CUDA_DEVICE_ID:" "${gpu_id}" "${MU_UE_GRP_CONFIG}"
     # sed_set_value "NUM_TIME_SLOTS:" "20" "${MU_UE_GRP_CONFIG}"
     sed_set_value "ENABLE_TV_TEST_MODE:" "true" "${MU_UE_GRP_CONFIG}"
 
@@ -520,14 +573,12 @@ gen_ue_grp_tv() {
     LOG_INFO "Running MU-MIMO UE Grouping TV generation..."
     tv_start=$(date +%s)
 
-    # Per-cell TV generation cost scales roughly linearly with cell_num,
-    # so size the timeout proportionally (50s per cell) instead of a
-    # one-size-fits-all literal. Used both as the `timeout` SIGKILL
+    # Per-cell TV generation cost scales roughly linearly with cell_num.
+    # Use the shared six-minutes-per-cell limit both as the `timeout` SIGKILL
     # window and as the wait_for_screen_exit poll budget so the latter
     # cannot prematurely return success/timeout while the binary is
     # still running.
-    ue_grp_timeout_sec=$((cell_num * 50))
-    LOG_INFO "MU-MIMO UE Grouping per-process timeout: ${ue_grp_timeout_sec}s (cell_num=${cell_num} * 50)"
+    LOG_INFO "MU-MIMO UE Grouping per-process timeout: ${tv_generation_timeout_sec}s (cell_num=${cell_num} * 6 minutes)"
 
     # Run from cuBB_SDK directory so config files can be found
     # Output will be saved in testVectors/${OUTPUT_DIR}
@@ -537,26 +588,26 @@ gen_ue_grp_tv() {
     # ${GDB_SCRIPT} (empty by default) prepends gdb_bt.sh so we capture a
     # backtrace on crash; the binary takes no positional args, so the
     # `--args $*` forwarding in gdb_bt.sh is a no-op for these launches.
-    run_in_screen "l1_main" "cd ${cuBB_SDK} && ${USE_SUDO} timeout -s 9 ${ue_grp_timeout_sec} ${GDB_SCRIPT} ${MU_UE_GRP_DIR}/l1_muUeGrp_test" 1
+    run_in_screen "l1_main" "cd ${cuBB_SDK} && ${USE_SUDO} timeout -s 9 ${tv_generation_timeout_sec} ${GDB_SCRIPT} ${MU_UE_GRP_DIR}/l1_muUeGrp_test" 1
     sleep 2
 
     # Start cumac_muUeGrp_test (SECONDARY - attaches to L1's resources)
-    run_in_screen "cumac_main" "cd ${cuBB_SDK} && ${USE_SUDO} timeout -s 9 ${ue_grp_timeout_sec} ${GDB_SCRIPT} ${MU_UE_GRP_DIR}/cumac_muUeGrp_test" 1
+    run_in_screen "cumac_main" "cd ${cuBB_SDK} && ${USE_SUDO} timeout -s 9 ${tv_generation_timeout_sec} ${GDB_SCRIPT} ${MU_UE_GRP_DIR}/cumac_muUeGrp_test" 1
     sleep 2
 
     # Start l2_muUeGrp_test
-    run_in_screen "l2_main" "cd ${cuBB_SDK} && ${USE_SUDO} timeout -s 9 ${ue_grp_timeout_sec} ${GDB_SCRIPT} ${MU_UE_GRP_DIR}/l2_muUeGrp_test" 1
+    run_in_screen "l2_main" "cd ${cuBB_SDK} && ${USE_SUDO} timeout -s 9 ${tv_generation_timeout_sec} ${GDB_SCRIPT} ${MU_UE_GRP_DIR}/l2_muUeGrp_test" 1
 
     # Wait until ANY one of the three cooperating screens exits. The
     # three binaries are coupled through shared-memory IPC, so once one
     # finishes (success path) or crashes, the other two are typically
     # blocked on a dead peer and would otherwise sit until the
-    # per-process `timeout -s 9 ${ue_grp_timeout_sec}` SIGKILL fires --
-    # wasting up to ue_grp_timeout_sec of wall-clock per remaining
+    # per-process timeout SIGKILL fires --
+    # wasting up to tv_generation_timeout_sec of wall-clock per remaining
     # screen. Match the wait budget to the per-process timeout so the
     # helper only gives up if every screen is somehow still alive past
     # that deadline.
-    if wait_for_any_screen_exit "l1_main cumac_main l2_main" "${ue_grp_timeout_sec}"; then
+    if wait_for_any_screen_exit "l1_main cumac_main l2_main" "${tv_generation_timeout_sec}"; then
         LOG_INFO "Sleeping 1s before force-killing the remaining screens"
         sleep 1
         screen -ls
@@ -575,6 +626,8 @@ gen_ue_grp_tv() {
             screen -S "$title" -X quit 2>/dev/null || true
         fi
     done
+
+    check_ue_grp_screen_exit_codes || return 1
 
     tv_end=$(date +%s)
     LOG_INFO "MU-MIMO UE Grouping TV generation time cost: $((tv_end - tv_start))s"
@@ -599,11 +652,11 @@ if is_4t4r_enabled; then
     enabled_task_count=$((enabled_task_count + 1))
     if [ "${force_renew}" = "1" ]; then
         remove_4t4r_tv
-        gen_4t4r_tv
+        gen_4t4r_tv || exit 1
     elif check_4t4r_tv_validity "${OUTPUT_DIR}"; then
         LOG_INFO "Skip 4T4R TV generation: existing TV is valid"
     else
-        gen_4t4r_tv
+        gen_4t4r_tv || exit 1
     fi
 else
     LOG_INFO "Skip 4T4R TV generation: task_bitmask=${task_bitmask}"
@@ -613,11 +666,11 @@ if is_pfm_sort_enabled; then
     enabled_task_count=$((enabled_task_count + 1))
     if [ "${force_renew}" = "1" ]; then
         remove_pfm_sort_tv
-        gen_pfm_sort_tv
+        gen_pfm_sort_tv || exit 1
     elif check_pfm_sort_tv_validity "${OUTPUT_DIR}"; then
         LOG_INFO "Skip PFM SORT TV generation: existing TV found"
     else
-        gen_pfm_sort_tv
+        gen_pfm_sort_tv || exit 1
     fi
 else
     LOG_INFO "Skip PFM SORT TV generation: task_bitmask=${task_bitmask}"
@@ -627,11 +680,11 @@ if is_ue_grp_enabled; then
     enabled_task_count=$((enabled_task_count + 1))
     if [ "${force_renew}" = "1" ]; then
         remove_ue_grp_tv
-        gen_ue_grp_tv
+        gen_ue_grp_tv || exit 1
     elif check_ue_grp_tv_validity "${OUTPUT_DIR}"; then
         LOG_INFO "Skip UE GROUP TV generation: existing TV found"
     else
-        gen_ue_grp_tv
+        gen_ue_grp_tv || exit 1
     fi
 else
     LOG_INFO "Skip UE GROUP TV generation: task_bitmask=${task_bitmask}"

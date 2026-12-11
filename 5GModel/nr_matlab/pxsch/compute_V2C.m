@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -37,17 +37,9 @@ NeighborShift = TannerPar.NeighborShift{c}; % lists expansion cyclic shifts used
 %%
 %START
 
-V2C = ones(Zc,numNeighbors,2);
+current = APP(:,NeighborIdx) - alpha * reshape(C2V(:,c,1:numNeighbors),Zc,numNeighbors);
+v2c = current(TannerPar.ForwardLinearIndices{c});
 
-for i = 1 : numNeighbors
-    
-    vIdx = NeighborIdx(i);     
-    
-    v2c = circshift(APP(:,vIdx) - alpha*C2V(:,c,i),-NeighborShift(i));
-    
-    V2C(:,i,1) = abs(v2c);
-    V2C((v2c < 0),i,2) = -1; 
-    
-end
-
-
+V2C = ones(Zc,numNeighbors,2,'like',APP);
+V2C(:,:,1) = abs(v2c);
+V2C(:,:,2) = 1 - 2 * (v2c < 0);

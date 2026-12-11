@@ -18,10 +18,15 @@
 #ifndef FH_CLASS_H
 #define FH_CLASS_H
 
+#include <array>
 #include <atomic>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <span>
 #include "cuphydriver_api.hpp"
+#include "dbt_pdu_layout.hpp"
 #include "constant.hpp"
 #include "aerial-fh-driver/api.hpp"
 #include "nvlog.hpp"
@@ -81,7 +86,8 @@ typedef enum fh_send_cplane_error_type
     SEND_CPLANE_NO_ERROR=0,                                            ///< No error, C-plane sent successfully
     SEND_DL_CPLANE_TIMING_ERROR,                                       ///< Downlink C-plane timing constraint violated
     SEND_UL_CPLANE_TIMING_ERROR,                                       ///< Uplink C-plane timing constraint violated
-    SEND_CPLANE_FUNC_ERROR                                             ///< Functional error during C-plane send
+    SEND_CPLANE_FUNC_ERROR,                                            ///< Functional error during C-plane send
+    SEND_CPLANE_SKIPPED = 4                                            ///< Cell skipped; not a TX error
 }fh_send_cplane_error_type_t;
 
 /**
@@ -356,6 +362,19 @@ public:
     bool                     checkIfNicExists(std::string nic_name);
     
     std::vector<std::string> getNicList();                             ///< Get list of all registered NIC names
+
+    /**
+     * @brief Effective peer source MAC after create-time adjust_src_mac_addr.
+     *
+     * Returns the peer's stored SA when nonzero. When the peer was registered
+     * with a zero SA (NIC MAC binding), resolves the NIC's physical MAC.
+     *
+     * @param peer_id  Peer identifier from Cell::nic2peer_map.
+     * @param nic_name NIC bus address used when the peer SA is zero.
+     * @return Six-byte source MAC, or std::nullopt if the peer/NIC is missing.
+     */
+    [[nodiscard]] std::optional<std::array<uint8_t, 6>>
+    getPeerSrcMacAddr(peer_id_t peer_id, const std::string& nic_name);
     
     /**
      * @brief Register a fronthaul peer (RU/O-RU)
@@ -372,8 +391,11 @@ public:
      * @param nic_name              - NIC device name to use
      * @param doca_rxq_info         - DOCA RX queue information for uplink
      * @param doca_rxq_info_srs     - DOCA RX queue information for SRS
+     * @param doca_rxq_info_ulpia   - DOCA RX queue information for ULPI-A (must be non-null when eAxC_list_ulpia is non-empty)
      * @param eAxC_list_ul          - List of uplink eAxC IDs
      * @param eAxC_list_srs         - List of SRS eAxC IDs
+     * @param eAxC_list_ulpia       - List of ULPI-A eAxC IDs (empty when ULPI-A disabled)
+     * @param ulpia_cplane_rx       - Also steer the O-RU's C-plane (Section Types 9 and 10) on the ULPI-A eAxCs into the ULPI-A RX queue
      * @param eAxC_list_dl          - List of downlink eAxC IDs
      * @param max_num_prbs_per_symbol - Maximum PRBs per symbol (default: ORAN_MAX_PRB_X_SLOT)
      * @return 0 on success, negative error code on failure
@@ -391,8 +413,11 @@ public:
         std::string                    nic_name,
         struct doca_rx_items*          doca_rxq_info,
         struct doca_rx_items*          doca_rxq_info_srs,
+        struct doca_rx_items*          doca_rxq_info_ulpia,
         std::vector<uint16_t>&         eAxC_list_ul,
         std::vector<uint16_t>&         eAxC_list_srs,
+        const std::vector<uint16_t>&   eAxC_list_ulpia,
+        bool                           ulpia_cplane_rx,
         std::vector<uint16_t>&         eAxC_list_dl,
         uint16_t                       max_num_prbs_per_symbol = ORAN_MAX_PRB_X_SLOT);
     
@@ -462,11 +487,13 @@ public:
     /**
      * @brief Store DBT (Digital Beamforming Table) PDU
      *
-     * @param phy_cell_id - Physical cell identifier
-     * @param data_buf    - Buffer containing DBT PDU data
-     * @return 0 on success, negative error code on failure
+     * The whole PDU is validated first; on any error nothing is stored.
+     *
+     * @param[in] phy_cell_id Physical cell identifier
+     * @param[in] dbt_pdu     DBT PDU bytes, exactly as long as the buffer L2 sent
+     * @return void when every beam was stored, otherwise why the PDU was rejected
      */
-    [[nodiscard]] int                 storeDBTPdu(uint16_t phy_cell_id, void* data_buf);
+    [[nodiscard]] tl::expected<void, nv::DbtPduFault> storeDBTPdu(uint16_t phy_cell_id, std::span<const uint8_t> dbt_pdu);
     
     /**
      * @brief Get flag indicating if static beamforming weights have been sent
@@ -809,8 +836,8 @@ public:
      * @brief Count total PRBs for PUSCH and PUCCH in a slot
      *
      * @param slot_info                  - Slot configuration
-     * @param pusch_eAxC_id_count        - Number of PUSCH eAxC IDs
-     * @param pucch_eAxC_id_count        - Number of PUCCH eAxC IDs
+     * @param pusch_eAxC_id_count        - Number of PUSCH eAxC IDs; 0: the order kernel receives no PUSCH, so no PUSCH PRB is counted
+     * @param pucch_eAxC_id_count        - Number of PUCCH eAxC IDs; 0: the order kernel receives no PUCCH, so no PUCCH PRB is counted
      * @param pusch_prb_symbol_map       - PUSCH PRB-symbol mapping array
      * @param pucch_prb_symbol_map       - PUCCH PRB-symbol mapping array
      * @param num_order_cells_sym_mask_arr - Ordering cell symbol mask array
@@ -949,11 +976,12 @@ private:
     phydriver_handle        pdh{};                                     ///< Physical layer driver handle
     FronthaulHandle             fhi;                                   ///< Fronthaul library instance handle
     std::unordered_map<std::string, aerial_fh::NicHandle> nic_map;    ///< Map from NIC name to NIC handle
+    std::vector<std::string> nic_list_;                               //!< NIC names in registration order (stable index)
     std::unordered_map<peer_id_t, std::unique_ptr<struct fh_peer_t>> peer_map; ///< Map from peer ID to peer structure
     std::vector<peer_id_t> peer_id_vector;                             ///< Vector of registered peer IDs for iteration
     
     uint16_t static_beam_id_start;                                     ///< Static beam ID range start (inclusive)
-    uint16_t static_beam_id_end;                                       ///< Static beam ID range end (exclusive)
+    uint16_t static_beam_id_end;                                       ///< Static beam ID range end (inclusive)
     uint16_t dynamic_beam_id_start;                                    ///< Dynamic beam ID range start (inclusive)
     uint16_t dynamic_beam_id_end;                                      ///< Dynamic beam ID range end (exclusive)
     uint16_t dynamic_beam_id_offset;                                   ///< Current dynamic beam ID offset (rotates per slot)

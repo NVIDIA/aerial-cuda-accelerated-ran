@@ -168,19 +168,21 @@ for uciIdx = 1:numUcis
     elseif prbSize >=4
         prbBlockSize = 4;
         nPrbBlocks = ceil(prbSize/prbBlockSize);
+        chEstRaw = chEst;
         
         % loop over antennas
         for hh=1:nSymDmrs
             for ii=1:size(Y_dmrs,3)
                 for jj=1:nPrbBlocks
                     if jj*prbBlockSize < prbSize
-                        tmp = W4*chEst((jj-1)*prbBlockSize*prbConst+1:jj*prbBlockSize*prbConst,hh,ii);
+                        tmp = W4*chEstRaw((jj-1)*prbBlockSize*prbConst+1:jj*prbBlockSize*prbConst,hh,ii);
                         chEst((jj-1)*prbBlockSize*prbConst+1:jj*prbBlockSize*prbConst,hh,ii) = tmp;
                     else
                         % last block overlaps with previous one when prbSize/prbBlockSize
-                        % not integer
+                        % not integer. Always filter raw LS estimates so the
+                        % overlapping PRBs are not filtered twice.
                         numRowsSkip = (nPrbBlocks*prbBlockSize - prbSize) * prbConst;
-                        tmp = W4*chEst((jj-1)*prbBlockSize*prbConst+1-numRowsSkip:jj*prbBlockSize*prbConst-numRowsSkip,hh,ii);
+                        tmp = W4*chEstRaw((jj-1)*prbBlockSize*prbConst+1-numRowsSkip:jj*prbBlockSize*prbConst-numRowsSkip,hh,ii);
                         chEst((jj-1)*prbBlockSize*prbConst+1:prbSize*prbConst,hh,ii) = tmp(numRowsSkip+1:4*prbConst);
                     end
                 end

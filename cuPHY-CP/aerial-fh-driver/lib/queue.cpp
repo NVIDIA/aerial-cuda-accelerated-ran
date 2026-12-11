@@ -33,7 +33,11 @@
 
 namespace aerial_fh
 {
+#if HAVE_RTE_PMD_MLX5_EXTERNAL_RX_QUEUE_ID_MIN
+static std::atomic<uint32_t> g_next_dpdk_rx_queue_idx{RTE_PMD_MLX5_EXTERNAL_RX_QUEUE_ID_MIN};
+#else
 static std::atomic<uint32_t> g_next_dpdk_rx_queue_idx{MLX5_EXTERNAL_RX_QUEUE_ID_MIN};
+#endif
 Queue::Queue(Nic* nic, uint16_t id, uint16_t size) :
     nic_{nic},
     id_{id},
@@ -49,6 +53,28 @@ Queue::~Queue()
 
 uint16_t Queue::get_id() const
 {
+    return id_;
+}
+
+uint16_t Queue::get_doca_flow_queue_id() const
+{
+    // doca_rx_h.eth_rxq_cpu is set only when the GPU/GPUNetIO branch in
+    // Rxq::setup() ran (see queue.cpp: doca_create_rx_queue() path). For
+    // CPU-managed queues we set up the queue via rte_eth_rx_queue_setup()
+    // with id_ as the DPDK queue id, so id_ is what both rte_flow and DOCA
+    // Flow expect.
+    //
+    // For GPU queues the externally-allocated dpdk_queue_idx (0xFC00 + N)
+    // lives in the mlx5 PMD's external-RX-queue map and is NOT what DOCA
+    // Flow HWS consults. We register the GPU rxq with DOCA Flow via
+    // doca_eth_rxq_apply_queue_id() (see doca_obj.cpp::doca_create_rx_queue,
+    // guarded by AERIAL_FH_USE_DOCA_FLOW) using a self-allocated logical
+    // queue id stored in doca_rx_h.flow_queue_id. Return that here so the
+    // value referenced in DOCA Flow fwd actions matches what HWS knows.
+    if(doca_rx_h.eth_rxq_cpu != nullptr && doca_rx_h.flow_queue_id != 0)
+    {
+        return doca_rx_h.flow_queue_id;
+    }
     return id_;
 }
 

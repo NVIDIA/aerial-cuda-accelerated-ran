@@ -22,6 +22,7 @@
 #include "nv_utils.h"
 
 #include "nv_phy_utils.hpp"
+#include "cuda_driver_utils/cuda_driver_utils.hpp"
 #include "cumac_app.hpp"
 #include "cumac_msg.h"
 #include "msg_recv.hpp"
@@ -59,6 +60,10 @@ static void *cumac_worker_thread_func(void *arg)
     nvlog_fmtlog_thread_init();
     work_thread_arg_t *thread_arg = reinterpret_cast<work_thread_arg_t *>(arg);
     nv::lock_free_ring_pool<cumac_task> *task_ring = thread_arg->task_ring;
+
+    // CUDA context selection is per host thread. Without this, worker threads
+    // may use device 0 even when their task resources were created on another GPU.
+    PrimaryCtxGuard cuda_context(thread_arg->gpu_id);
 
     if (assign_thread_name(thread_arg->thread_name) != 0)
     {
@@ -110,13 +115,11 @@ cumac_receiver::cumac_receiver(yaml::node &yaml_node, cumac_cp_configs &_configs
     configs(_configs),
     _handler(_configs, transp_wrapper)
 {
-    // Initialize CUDA device before creating the ring pool
+    // The constructing thread has already made the configured device current.
     if (configs.gpu_id < 0)
     {
         NVLOGE_FMT(TAG, AERIAL_CONFIG_EVENT, "Invalid GPU ID: gpu_id={}", configs.gpu_id);
     }
-
-    CHECK_CUDA_ERR(cudaSetDevice(configs.gpu_id));
 
     task_ring = new lock_free_ring_pool<cumac_task>("cumac_task", configs.task_ring_len, sizeof(cumac_task));
 
@@ -147,6 +150,7 @@ cumac_receiver::cumac_receiver(yaml::node &yaml_node, cumac_cp_configs &_configs
             thread_arg.task_sem = &_task_sem;
             thread_arg.task_ring = task_ring;
             thread_arg.cpu_core = configs.worker_cores[core_id];
+            thread_arg.gpu_id = configs.gpu_id;
             char name_buf[32];
             snprintf(name_buf, 32, "worker_%02d_%d", thread_arg.cpu_core, thread_id);
             nvlog_safe_strncpy(thread_arg.thread_name, name_buf, 16);
@@ -168,6 +172,9 @@ cumac_receiver::~cumac_receiver()
 
 void cumac_receiver::start_epoll_loop()
 {
+    // reset_cumac_task() performs CUDA operations from this receiver thread.
+    PrimaryCtxGuard cuda_context(configs.gpu_id);
+
     struct nv::thread_config &thread_cfg = configs.get_recv_thread_config();
     if (config_thread_property(thread_cfg) < 0)
     {

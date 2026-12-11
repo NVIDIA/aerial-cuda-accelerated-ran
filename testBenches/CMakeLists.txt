@@ -52,6 +52,7 @@ message(STATUS "testBenches is using CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHI
 project(testBenches LANGUAGES C CXX CUDA ASM) 
 
 include(../cmake/cubb-utils.cmake)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/SystemLink.cmake")
 read_aerial_sdk_version_file("${CMAKE_CURRENT_SOURCE_DIR}/..") # the location of aerial-sdk-version file is in ".."
 if (NOT AERIAL_SDK_VERSION)
     message(FATAL_ERROR "AERIAL_SDK_VERSION is NULL or Undefined, halting")
@@ -64,6 +65,7 @@ else ()
     OPTION(ENABLE_20C "Enable 20C" OFF)
 endif()
 option(ENABLE_NVTX  "Enable use of NVTX" OFF)
+option(ENABLE_CUPHY_PHY_SCOPE "Enable tight NVTX + CUDA-event scope around the cuPHY physical-layer channels (CUPHY_PHY_CHANNELS) for high-rate metric capture; adds per-iteration cudaEventSynchronize, so keep OFF for latency/other profiling" OFF)
 option(BUILD_SHARED_LIBS "Build libraries as shared" ON)
 
 if(ENABLE_20C)
@@ -83,6 +85,10 @@ find_package(CUDAToolkit REQUIRED)
 if (ENABLE_NVTX)
     add_definitions(-DUSE_NVTX=1)
 endif (ENABLE_NVTX)
+
+if (ENABLE_CUPHY_PHY_SCOPE)
+    add_definitions(-DUSE_CUPHY_PHY_SCOPE=1)
+endif (ENABLE_CUPHY_PHY_SCOPE)
 
 # ----------------------------------------------------------------------
 # choose cmake toolchain
@@ -133,6 +139,12 @@ endif()
 if (${CMAKE_CURRENT_SOURCE_DIR} STREQUAL ${CMAKE_SOURCE_DIR})
     add_subdirectory(../cuPHY/src cuPHY/src)
 
+    # The dual-process timeline also uses nvIPC when cuMAC is disabled.
+    # SDK-root builds add this dependency in cuPHY-CP/gt_common_libs.
+    if(NOT TARGET nvipc)
+        add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../cuPHY-CP/gt_common_libs/nvIPC" nvipc)
+    endif()
+
     if(ENABLE_CUMAC)
         add_subdirectory(../cuMAC/src cuMAC/src cuMAC/lib/cumac_msg)
     endif()
@@ -142,15 +154,8 @@ endif()
 add_custom_target(testbenches_examples
     DEPENDS
         cubb_gpu_test_bench
-        cdl_chan_ex
-        fading_chan_ex
-        gau_noise_adder_ex
-        ofdm_mod_demod
-        sls_chan_ex
-        tdl_chan_ex
     COMMENT "Builds all specified testbench examples"
 )
 
 # test benches 
 add_subdirectory(cubb_gpu_test_bench)  # phase-3 test bench (supports conditional cuMAC)
-add_subdirectory(gpu3GPPChan)

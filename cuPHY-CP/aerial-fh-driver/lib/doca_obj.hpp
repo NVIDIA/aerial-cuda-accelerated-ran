@@ -73,6 +73,13 @@ typedef struct doca_tx_items
 doca_error_t doca_init_logger(void);
 doca_error_t doca_create_rx_queue(struct doca_rx_items *item, struct doca_gpu *gpu, struct doca_dev *ddev, int ndescr, enum doca_gpu_mem_type mtype, int max_pkt_size, int num_pkts, uint8_t enable_gpu_comm_via_cpu);
 doca_error_t doca_destroy_rx_queue(struct doca_gpu *gpu, struct doca_rx_items *item);
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+// Reset the GPUNetIO→DOCA Flow logical queue-id allocator. Called from
+// doca_flow_obj_destroy() so NIC hot-plug / unit-test reinit does not exhaust
+// the uint16_t ID space. GPU RXQs must already be destroyed (or will be
+// recreated) before the next doca_eth_rxq_apply_queue_id() allocation.
+void doca_flow_reset_logical_queue_id_allocator(void);
+#endif
 doca_error_t doca_create_semaphore(struct doca_rx_items *item, struct doca_gpu *gpu, int nitems, enum doca_gpu_mem_type sem_mtype, enum doca_gpu_mem_type custom_mtype, int custom_nbytes);
 doca_error_t doca_destroy_semaphore(struct doca_gpu_semaphore *sem_cpu);
 doca_error_t doca_create_tx_queue(struct doca_tx_items *item, struct doca_gpu *gpu_dev, struct doca_dev *ddev, int ndescr, int txq_id, enum doca_gpu_mem_type mtype);

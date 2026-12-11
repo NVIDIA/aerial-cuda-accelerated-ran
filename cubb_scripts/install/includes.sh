@@ -308,6 +308,30 @@ INSTALL_DEPS_APT=(
     ethtool
     tcpdump
     lshw
+    ipmitool
+)
+
+# Download and verify yq before replacing the installed executable.
+# The subshell keeps temporary-file cleanup local to this operation.
+install_yq() (
+    local expected_sha256
+    case "$ARCH" in
+        amd64) expected_sha256="${YQ_SHA256_AMD64:-}" ;;
+        arm64) expected_sha256="${YQ_SHA256_ARM64:-}" ;;
+        *) echo "[ERROR] Unsupported yq architecture: $ARCH" >&2; return 1 ;;
+    esac
+    if [[ ! "$expected_sha256" =~ ^[[:xdigit:]]{64}$ ]]; then
+        echo "[ERROR] A valid pinned yq SHA-256 is required for ${YQ_VERSION} (${ARCH})" >&2
+        return 1
+    fi
+
+    local download_dir
+    download_dir=$(mktemp -d) || return 1
+    trap 'rm -rf "$download_dir"' EXIT
+    wget -nv "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${ARCH}" \
+        -O "$download_dir/yq" || return 1
+    printf '%s  %s\n' "$expected_sha256" "$download_dir/yq" | sha256sum --check - || return 1
+    sudo install -m 0755 "$download_dir/yq" /usr/bin/yq
 )
 
 # Check which dependencies are already installed and which need installing.
@@ -365,8 +389,7 @@ check_and_install_dependencies() {
 
     if [[ $YQ_NEEDED -eq 1 ]]; then
         echo_and_log "[INFO] Installing yq ${YQ_VERSION} (${ARCH})..."
-        execute sudo "wget -nv https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${ARCH} -O /usr/bin/yq"
-        execute sudo chmod +x /usr/bin/yq
+        execute_or_die install_yq
         if [[ $DRYRUN -eq 0 ]] && command -v yq &>/dev/null; then
             local actual_version
             actual_version=$(yq --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)

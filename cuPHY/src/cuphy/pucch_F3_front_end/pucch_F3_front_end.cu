@@ -16,8 +16,10 @@
  */
 
  #include "pucch_F3_front_end.hpp"
+#include "static_coefficients.hpp"
  #include "nvlog.hpp"
  #include <cooperative_groups.h>
+ #include <cuda_pipeline.h>
  #include <cooperative_groups/reduce.h>
  #include <functional>
  #include "cuComplex.h"
@@ -30,9 +32,6 @@
  #include <math.h>
  #include <iostream>
  namespace cg = cooperative_groups;
-
- bool pucchF3Rx::isConstMemInited = false;
-std::mutex pucchF3Rx::m_mutexConstMemInit;
 
 #define UCI_NUM_DEBUG 0
 // #define ENABLE_DEBUG_F3
@@ -120,8 +119,25 @@ static uint8_t SetSymDmrs_13[]     = {2, 9};
 static uint8_t SetSymDmrs_14_add[] = {1, 5, 8, 12};
 static uint8_t SetSymDmrs_14[]     = {3, 10};
 
-static __device__ __constant__ __half2 d_W1[12][12];
-static __half2                         W1[12][12] = {{{0.436279, 0.000000}, {0.313721, 0.063110}, {0.197632, 0.082886}, {0.101379, 0.068665}, {0.032898, 0.033478}, {-0.005539, -0.008484}, {-0.017654, -0.044220}, {-0.011742, -0.064026}, {0.001077, -0.063049}, {0.009109, -0.041626}, {0.002293, -0.005219}, {-0.025955, 0.036926}},
+
+template <size_t NSC>
+constexpr cuphy::StaticArray<uint32_t, NSC * NSC> pucchF3PackFilter(
+    const cuda::std::complex<float> (&src)[NSC][NSC])
+{
+    static_assert(NSC % 4 == 0, "Filter layout requires groups of four columns");
+    cuphy::StaticArray<uint32_t, NSC * NSC> dst{};
+    for(size_t row = 0; row < NSC; ++row)
+    {
+        for(size_t sc = 0; sc < NSC; ++sc)
+        {
+            const size_t dstIdx = 4 * ((sc / 4) * NSC + row) + (sc % 4);
+            dst.data[dstIdx] = cuphy::complexToHalf2Bits(src[row][sc]);
+        }
+    }
+    return dst;
+}
+
+static constexpr cuda::std::complex<float> W1[12][12] = {{{0.436279, 0.000000}, {0.313721, 0.063110}, {0.197632, 0.082886}, {0.101379, 0.068665}, {0.032898, 0.033478}, {-0.005539, -0.008484}, {-0.017654, -0.044220}, {-0.011742, -0.064026}, {0.001077, -0.063049}, {0.009109, -0.041626}, {0.002293, -0.005219}, {-0.025955, 0.036926}},
                              {{0.313721, -0.063110}, {0.258057, 0.000000}, {0.193970, 0.039032}, {0.130493, 0.054688}, {0.075134, 0.050873}, {0.033295, 0.033844}, {0.007153, 0.010956}, {-0.004246, -0.010635}, {-0.004608, -0.025131}, {0.000496, -0.029037}, {0.004749, -0.021683}, {0.002293, -0.005219}},
                              {{0.197632, -0.082886}, {0.193970, -0.039032}, {0.176758, 0.000000}, {0.148804, 0.029922}, {0.114563, 0.048035}, {0.078857, 0.053406}, {0.046326, 0.047119}, {0.020737, 0.031769}, {0.004463, 0.011185}, {-0.001910, -0.010414}, {0.000496, -0.029037}, {0.009109, -0.041626}},
                              {{0.101379, -0.068665}, {0.130493, -0.054688}, {0.148804, -0.029922}, {0.153320, 0.000000}, {0.143433, 0.028854}, {0.121155, 0.050781}, {0.090393, 0.061218}, {0.056763, 0.057739}, {0.026291, 0.040253}, {0.004463, 0.011185}, {-0.004608, -0.025131}, {0.001077, -0.063049}},
@@ -134,8 +150,7 @@ static __half2                         W1[12][12] = {{{0.436279, 0.000000}, {0.3
                              {{0.002293, 0.005219}, {0.004749, 0.021683}, {0.000496, 0.029037}, {-0.004608, 0.025131}, {-0.004246, 0.010635}, {0.007153, -0.010956}, {0.033295, -0.033844}, {0.075134, -0.050873}, {0.130493, -0.054688}, {0.193970, -0.039032}, {0.258057, 0.000000}, {0.313721, 0.063110}},
                              {{-0.025955, -0.036926}, {0.002293, 0.005219}, {0.009109, 0.041626}, {0.001077, 0.063049}, {-0.011742, 0.064026}, {-0.017654, 0.044220}, {-0.005539, 0.008484}, {0.032898, -0.033478}, {0.101379, -0.068665}, {0.197632, -0.082886}, {0.313721, -0.063110}, {0.436279, 0.000000}}};
 
-static __device__ __constant__ __half2 d_W2[24][24];
-static __half2                         W2[24][24] = {{{0.394531, 0.000000}, {0.295898, 0.059509}, {0.200439, 0.084045}, {0.118408, 0.080200}, {0.056122, 0.057098}, {0.015945, 0.024414}, {-0.003527, -0.008835}, {-0.006546, -0.035706}, {0.000889, -0.052002}, {0.012383, -0.056519}, {0.022308, -0.050781}, {0.026779, -0.038116}, {0.024078, -0.022888}, {0.014725, -0.009262}, {0.001026, -0.000390}, {-0.013634, 0.002260}, {-0.025711, -0.000879}, {-0.032379, -0.007671}, {-0.032227, -0.014816}, {-0.025589, -0.018646}, {-0.014664, -0.015976}, {-0.002945, -0.004868}, {0.005337, 0.014816}, {0.006119, 0.041260}},
+static constexpr cuda::std::complex<float> W2[24][24] = {{{0.394531, 0.000000}, {0.295898, 0.059509}, {0.200439, 0.084045}, {0.118408, 0.080200}, {0.056122, 0.057098}, {0.015945, 0.024414}, {-0.003527, -0.008835}, {-0.006546, -0.035706}, {0.000889, -0.052002}, {0.012383, -0.056519}, {0.022308, -0.050781}, {0.026779, -0.038116}, {0.024078, -0.022888}, {0.014725, -0.009262}, {0.001026, -0.000390}, {-0.013634, 0.002260}, {-0.025711, -0.000879}, {-0.032379, -0.007671}, {-0.032227, -0.014816}, {-0.025589, -0.018646}, {-0.014664, -0.015976}, {-0.002945, -0.004868}, {0.005337, 0.014816}, {0.006119, 0.041260}},
                              {{0.295898, -0.059509}, {0.247070, 0.000000}, {0.190674, 0.038361}, {0.134277, 0.056305}, {0.084106, 0.057007}, {0.044403, 0.045166}, {0.017197, 0.026337}, {0.002331, 0.005840}, {-0.002192, -0.011948}, {0.000412, -0.024109}, {0.006451, -0.029449}, {0.012489, -0.028412}, {0.015945, -0.022690}, {0.015472, -0.014702}, {0.011032, -0.006935}, {0.003738, -0.001419}, {-0.004520, 0.000750}, {-0.011635, -0.000398}, {-0.015823, -0.003748}, {-0.016052, -0.007381}, {-0.012398, -0.009033}, {-0.006081, -0.006622}, {0.000744, 0.001230}, {0.005337, 0.014816}},
                              {{0.200439, -0.084045}, {0.190674, -0.038361}, {0.169434, 0.000000}, {0.140259, 0.028198}, {0.107300, 0.044983}, {0.074768, 0.050659}, {0.046143, 0.046936}, {0.023849, 0.036530}, {0.009003, 0.022552}, {0.001492, 0.008133}, {0.000071, -0.004177}, {0.002777, -0.012680}, {0.007343, -0.016708}, {0.011658, -0.016586}, {0.014137, -0.013435}, {0.013954, -0.008774}, {0.011108, -0.004215}, {0.006332, -0.001050}, {0.000837, 0.000029}, {-0.004017, -0.000952}, {-0.007088, -0.003260}, {-0.007744, -0.005642}, {-0.006081, -0.006622}, {-0.002945, -0.004868}},
                              {{0.118408, -0.080200}, {0.134277, -0.056305}, {0.140259, -0.028198}, {0.135742, 0.000000}, {0.121887, 0.024521}, {0.101196, 0.042450}, {0.076904, 0.052124}, {0.052399, 0.053284}, {0.030701, 0.047028}, {0.014122, 0.035370}, {0.003853, 0.021011}, {-0.000114, 0.006664}, {0.001164, -0.005318}, {0.005867, -0.013351}, {0.011810, -0.016815}, {0.016907, -0.016052}, {0.019516, -0.012268}, {0.018768, -0.007126}, {0.014687, -0.002434}, {0.008041, 0.000275}, {0.000235, 0.000056}, {-0.007088, -0.003260}, {-0.012398, -0.009033}, {-0.014664, -0.015976}},
@@ -160,8 +175,7 @@ static __half2                         W2[24][24] = {{{0.394531, 0.000000}, {0.2
                              {{0.005337, -0.014816}, {0.000744, -0.001230}, {-0.006081, 0.006622}, {-0.012398, 0.009033}, {-0.016052, 0.007381}, {-0.015823, 0.003748}, {-0.011635, 0.000398}, {-0.004520, -0.000750}, {0.003738, 0.001419}, {0.011032, 0.006935}, {0.015472, 0.014702}, {0.015945, 0.022690}, {0.012489, 0.028412}, {0.006451, 0.029449}, {0.000412, 0.024109}, {-0.002192, 0.011948}, {0.002331, -0.005840}, {0.017197, -0.026337}, {0.044403, -0.045166}, {0.084106, -0.057007}, {0.134277, -0.056305}, {0.190674, -0.038361}, {0.247070, 0.000000}, {0.295898, 0.059509}},
                              {{0.006119, -0.041260}, {0.005337, -0.014816}, {-0.002945, 0.004868}, {-0.014664, 0.015976}, {-0.025589, 0.018646}, {-0.032227, 0.014816}, {-0.032379, 0.007671}, {-0.025711, 0.000879}, {-0.013634, -0.002260}, {0.001026, 0.000390}, {0.014725, 0.009262}, {0.024078, 0.022888}, {0.026779, 0.038116}, {0.022308, 0.050781}, {0.012383, 0.056519}, {0.000889, 0.052002}, {-0.006546, 0.035706}, {-0.003527, 0.008835}, {0.015945, -0.024414}, {0.056122, -0.057098}, {0.118408, -0.080200}, {0.200439, -0.084045}, {0.295898, -0.059509}, {0.394531, 0.000000}}};
 
-static __device__ __constant__ __half2 d_W3[36][36];
-static __half2                         W3[36][36] = {{{0.379883, 0.000000}, {0.288330, 0.057983}, {0.199097, 0.083496}, {0.121704, 0.082458}, {0.061768, 0.062805}, {0.021774, 0.033356}, {0.000805, 0.002016}, {-0.004543, -0.024765}, {0.000734, -0.042938}, {0.011147, -0.050903}, {0.021713, -0.049408}, {0.028687, -0.040833}, {0.030029, -0.028519}, {0.025421, -0.015991}, {0.016098, -0.006111}, {0.004238, -0.000702}, {-0.007580, -0.000259}, {-0.017014, -0.004032}, {-0.022491, -0.010345}, {-0.023422, -0.017059}, {-0.020309, -0.022125}, {-0.014534, -0.024017}, {-0.007950, -0.022064}, {-0.002455, -0.016556}, {0.000444, -0.008659}, {0.000014, -0.000053}, {-0.003569, 0.007423}, {-0.009247, 0.012253}, {-0.015343, 0.013611}, {-0.019913, 0.011589}, {-0.021240, 0.007244}, {-0.018250, 0.002388}, {-0.010803, -0.000740}, {0.000149, 0.000041}, {0.012688, 0.006371}, {0.024216, 0.018951}},
+static constexpr cuda::std::complex<float> W3[36][36] = {{{0.379883, 0.000000}, {0.288330, 0.057983}, {0.199097, 0.083496}, {0.121704, 0.082458}, {0.061768, 0.062805}, {0.021774, 0.033356}, {0.000805, 0.002016}, {-0.004543, -0.024765}, {0.000734, -0.042938}, {0.011147, -0.050903}, {0.021713, -0.049408}, {0.028687, -0.040833}, {0.030029, -0.028519}, {0.025421, -0.015991}, {0.016098, -0.006111}, {0.004238, -0.000702}, {-0.007580, -0.000259}, {-0.017014, -0.004032}, {-0.022491, -0.010345}, {-0.023422, -0.017059}, {-0.020309, -0.022125}, {-0.014534, -0.024017}, {-0.007950, -0.022064}, {-0.002455, -0.016556}, {0.000444, -0.008659}, {0.000014, -0.000053}, {-0.003569, 0.007423}, {-0.009247, 0.012253}, {-0.015343, 0.013611}, {-0.019913, 0.011589}, {-0.021240, 0.007244}, {-0.018250, 0.002388}, {-0.010803, -0.000740}, {0.000149, 0.000041}, {0.012688, 0.006371}, {0.024216, 0.018951}},
                              {{0.288330, -0.057983}, {0.241943, 0.000000}, {0.188599, 0.037933}, {0.134888, 0.056549}, {0.086670, 0.058716}, {0.047882, 0.048706}, {0.020599, 0.031555}, {0.004810, 0.012047}, {-0.001053, -0.005741}, {0.000324, -0.018982}, {0.005764, -0.026321}, {0.012192, -0.027740}, {0.017151, -0.024414}, {0.019104, -0.018143}, {0.017532, -0.011024}, {0.012894, -0.004894}, {0.006313, -0.001047}, {-0.000727, -0.000025}, {-0.006790, -0.001609}, {-0.010796, -0.004967}, {-0.012215, -0.008896}, {-0.011169, -0.012169}, {-0.008339, -0.013771}, {-0.004753, -0.013191}, {-0.001552, -0.010460}, {0.000316, -0.006161}, {0.000317, -0.001245}, {-0.001534, 0.003191}, {-0.004673, 0.006191}, {-0.008102, 0.007187}, {-0.010620, 0.006184}, {-0.011116, 0.003790}, {-0.008827, 0.001155}, {-0.003607, -0.000247}, {0.003983, 0.001089}, {0.012688, 0.006371}},
                              {{0.199097, -0.083496}, {0.188599, -0.037933}, {0.167114, 0.000000}, {0.138428, 0.027832}, {0.106323, 0.044586}, {0.074829, 0.050690}, {0.046997, 0.047821}, {0.025101, 0.038452}, {0.010178, 0.025497}, {0.002157, 0.011765}, {0.000007, -0.000388}, {0.002047, -0.009346}, {0.006313, -0.014359}, {0.010918, -0.015533}, {0.014359, -0.013641}, {0.015717, -0.009880}, {0.014717, -0.005585}, {0.011665, -0.001934}, {0.007320, 0.000250}, {0.002638, 0.000625}, {-0.001448, -0.000666}, {-0.004234, -0.003084}, {-0.005379, -0.005859}, {-0.004963, -0.008202}, {-0.003408, -0.009460}, {-0.001381, -0.009315}, {0.000400, -0.007790}, {0.001344, -0.005268}, {0.001134, -0.002357}, {-0.000187, 0.000248}, {-0.002220, 0.001968}, {-0.004295, 0.002501}, {-0.005634, 0.001922}, {-0.005543, 0.000725}, {-0.003607, -0.000247}, {0.000149, 0.000041}},
                              {{0.121704, -0.082458}, {0.134888, -0.056549}, {0.138428, -0.027832}, {0.132324, 0.000000}, {0.117920, 0.023712}, {0.097656, 0.040924}, {0.074402, 0.050415}, {0.051178, 0.052063}, {0.030670, 0.046967}, {0.014755, 0.036957}, {0.004463, 0.024338}, {-0.000196, 0.011436}, {-0.000054, 0.000247}, {0.003447, -0.007843}, {0.008568, -0.012192}, {0.013618, -0.012939}, {0.017242, -0.010834}, {0.018585, -0.007053}, {0.017456, -0.002893}, {0.014183, 0.000485}, {0.009567, 0.002266}, {0.004597, 0.002115}, {0.000263, 0.000191}, {-0.002691, -0.002932}, {-0.003893, -0.006432}, {-0.003399, -0.009438}, {-0.001665, -0.011230}, {0.000586, -0.011414}, {0.002542, -0.009964}, {0.003498, -0.007275}, {0.003019, -0.003998}, {0.001051, -0.000933}, {-0.002058, 0.001198}, {-0.005634, 0.001922}, {-0.008827, 0.001155}, {-0.010803, -0.000740}},
@@ -198,8 +212,7 @@ static __half2                         W3[36][36] = {{{0.379883, 0.000000}, {0.2
                              {{0.012688, -0.006371}, {0.003983, -0.001089}, {-0.003607, 0.000247}, {-0.008827, -0.001155}, {-0.011116, -0.003790}, {-0.010620, -0.006184}, {-0.008102, -0.007187}, {-0.004673, -0.006191}, {-0.001534, -0.003191}, {0.000317, 0.001245}, {0.000316, 0.006161}, {-0.001552, 0.010460}, {-0.004753, 0.013191}, {-0.008339, 0.013771}, {-0.011169, 0.012169}, {-0.012215, 0.008896}, {-0.010796, 0.004967}, {-0.006790, 0.001609}, {-0.000727, 0.000025}, {0.006313, 0.001047}, {0.012894, 0.004894}, {0.017532, 0.011024}, {0.019104, 0.018143}, {0.017151, 0.024414}, {0.012192, 0.027740}, {0.005764, 0.026321}, {0.000324, 0.018982}, {-0.001053, 0.005741}, {0.004810, -0.012047}, {0.020599, -0.031555}, {0.047882, -0.048706}, {0.086670, -0.058716}, {0.134888, -0.056549}, {0.188599, -0.037933}, {0.241943, 0.000000}, {0.288330, 0.057983}},
                              {{0.024216, -0.018951}, {0.012688, -0.006371}, {0.000149, -0.000041}, {-0.010803, 0.000740}, {-0.018250, -0.002388}, {-0.021240, -0.007244}, {-0.019913, -0.011589}, {-0.015343, -0.013611}, {-0.009247, -0.012253}, {-0.003569, -0.007423}, {0.000014, 0.000053}, {0.000444, 0.008659}, {-0.002455, 0.016556}, {-0.007950, 0.022064}, {-0.014534, 0.024017}, {-0.020309, 0.022125}, {-0.023422, 0.017059}, {-0.022491, 0.010345}, {-0.017014, 0.004032}, {-0.007580, 0.000259}, {0.004238, 0.000702}, {0.016098, 0.006111}, {0.025421, 0.015991}, {0.030029, 0.028519}, {0.028687, 0.040833}, {0.021713, 0.049408}, {0.011147, 0.050903}, {0.000734, 0.042938}, {-0.004543, 0.024765}, {0.000805, -0.002016}, {0.021774, -0.033356}, {0.061768, -0.062805}, {0.121704, -0.082458}, {0.199097, -0.083496}, {0.288330, -0.057983}, {0.379883, 0.000000}}};
 
-static __device__ __constant__ __half2 d_W4[48][48];
-static __half2                         W4[48][48] = {{{0.372559, 0.000000}, {0.284424, 0.057190}, {0.198242, 0.083130}, {0.122986, 0.083313}, {0.064209, 0.065308}, {0.024353, 0.037323}, {0.002768, 0.006931}, {-0.003611, -0.019684}, {0.000658, -0.038483}, {0.010468, -0.047791}, {0.021072, -0.047943}, {0.028824, -0.041016}, {0.031555, -0.029984}, {0.028702, -0.018051}, {0.021072, -0.007996}, {0.010490, -0.001740}, {-0.000782, -0.000027}, {-0.010559, -0.002502}, {-0.017197, -0.007912}, {-0.019897, -0.014488}, {-0.018723, -0.020386}, {-0.014572, -0.024078}, {-0.008881, -0.024658}, {-0.003260, -0.021988}, {0.000854, -0.016647}, {0.002499, -0.009796}, {0.001356, -0.002819}, {-0.002220, 0.002941}, {-0.007320, 0.006493}, {-0.012718, 0.007401}, {-0.017136, 0.005844}, {-0.019592, 0.002563}, {-0.019531, -0.001337}, {-0.016998, -0.004646}, {-0.012611, -0.006332}, {-0.007389, -0.005779}, {-0.002510, -0.002930}, {0.000949, 0.001697}, {0.002291, 0.007111}, {0.001372, 0.012085}, {-0.001323, 0.015442}, {-0.004761, 0.016312}, {-0.007561, 0.014435}, {-0.008278, 0.010216}, {-0.005737, 0.004749}, {0.000665, -0.000357}, {0.010765, -0.003263}, {0.023560, -0.002268}},
+static constexpr cuda::std::complex<float> W4[48][48] = {{{0.372559, 0.000000}, {0.284424, 0.057190}, {0.198242, 0.083130}, {0.122986, 0.083313}, {0.064209, 0.065308}, {0.024353, 0.037323}, {0.002768, 0.006931}, {-0.003611, -0.019684}, {0.000658, -0.038483}, {0.010468, -0.047791}, {0.021072, -0.047943}, {0.028824, -0.041016}, {0.031555, -0.029984}, {0.028702, -0.018051}, {0.021072, -0.007996}, {0.010490, -0.001740}, {-0.000782, -0.000027}, {-0.010559, -0.002502}, {-0.017197, -0.007912}, {-0.019897, -0.014488}, {-0.018723, -0.020386}, {-0.014572, -0.024078}, {-0.008881, -0.024658}, {-0.003260, -0.021988}, {0.000854, -0.016647}, {0.002499, -0.009796}, {0.001356, -0.002819}, {-0.002220, 0.002941}, {-0.007320, 0.006493}, {-0.012718, 0.007401}, {-0.017136, 0.005844}, {-0.019592, 0.002563}, {-0.019531, -0.001337}, {-0.016998, -0.004646}, {-0.012611, -0.006332}, {-0.007389, -0.005779}, {-0.002510, -0.002930}, {0.000949, 0.001697}, {0.002291, 0.007111}, {0.001372, 0.012085}, {-0.001323, 0.015442}, {-0.004761, 0.016312}, {-0.007561, 0.014435}, {-0.008278, 0.010216}, {-0.005737, 0.004749}, {0.000665, -0.000357}, {0.010765, -0.003263}, {0.023560, -0.002268}},
                              {{0.284424, -0.057190}, {0.239380, 0.000000}, {0.187378, 0.037689}, {0.135010, 0.056580}, {0.087708, 0.059418}, {0.049438, 0.050262}, {0.022141, 0.033905}, {0.005962, 0.014931}, {-0.000504, -0.002745}, {0.000279, -0.016342}, {0.005344, -0.024399}, {0.011780, -0.026794}, {0.017166, -0.024429}, {0.019943, -0.018951}, {0.019424, -0.012215}, {0.015854, -0.006020}, {0.010117, -0.001678}, {0.003489, 0.000119}, {-0.002705, -0.000641}, {-0.007370, -0.003389}, {-0.009842, -0.007172}, {-0.010010, -0.010902}, {-0.008232, -0.013611}, {-0.005268, -0.014626}, {-0.002037, -0.013733}, {0.000572, -0.011147}, {0.001897, -0.007439}, {0.001634, -0.003399}, {-0.000123, 0.000163}, {-0.002926, 0.002596}, {-0.006096, 0.003548}, {-0.008881, 0.003029}, {-0.010643, 0.001393}, {-0.010994, -0.000753}, {-0.009880, -0.002701}, {-0.007591, -0.003813}, {-0.004688, -0.003668}, {-0.001863, -0.002174}, {0.000228, 0.000407}, {0.001132, 0.003515}, {0.000728, 0.006413}, {-0.000716, 0.008362}, {-0.002571, 0.008812}, {-0.003960, 0.007561}, {-0.003933, 0.004852}, {-0.001686, 0.001396}, {0.003229, -0.001735}, {0.010765, -0.003263}},
                              {{0.198242, -0.083130}, {0.187378, -0.037689}, {0.165894, 0.000000}, {0.137451, 0.027649}, {0.105896, 0.044373}, {0.074829, 0.050720}, {0.047424, 0.048248}, {0.025711, 0.039398}, {0.010750, 0.026932}, {0.002481, 0.013527}, {-0.000025, 0.001478}, {0.001676, -0.007652}, {0.005745, -0.013077}, {0.010391, -0.014793}, {0.014160, -0.013451}, {0.016083, -0.010109}, {0.015778, -0.005989}, {0.013435, -0.002228}, {0.009651, 0.000330}, {0.005245, 0.001243}, {0.001088, 0.000501}, {-0.002104, -0.001533}, {-0.003899, -0.004246}, {-0.004196, -0.006935}, {-0.003231, -0.008972}, {-0.001471, -0.009911}, {0.000493, -0.009605}, {0.002085, -0.008171}, {0.002872, -0.005974}, {0.002649, -0.003508}, {0.001462, -0.001297}, {-0.000412, 0.000240}, {-0.002546, 0.000868}, {-0.004467, 0.000585}, {-0.005768, -0.000395}, {-0.006195, -0.001693}, {-0.005714, -0.002869}, {-0.004505, -0.003525}, {-0.002918, -0.003407}, {-0.001380, -0.002466}, {-0.000284, -0.000882}, {0.000112, 0.000982}, {-0.000228, 0.002665}, {-0.001085, 0.003719}, {-0.002012, 0.003843}, {-0.002417, 0.002983}, {-0.001686, 0.001396}, {0.000665, -0.000357}},
                              {{0.122986, -0.083313}, {0.135010, -0.056580}, {0.137451, -0.027649}, {0.130737, 0.000000}, {0.116211, 0.023361}, {0.096130, 0.040314}, {0.073364, 0.049713}, {0.050720, 0.051605}, {0.030685, 0.047028}, {0.015038, 0.037659}, {0.004719, 0.025726}, {-0.000228, 0.013344}, {-0.000531, 0.002424}, {0.002510, -0.005714}, {0.007317, -0.010414}, {0.012314, -0.011703}, {0.016220, -0.010193}, {0.018158, -0.006893}, {0.017838, -0.002958}, {0.015457, 0.000528}, {0.011612, 0.002750}, {0.007137, 0.003284}, {0.002914, 0.002123}, {-0.000330, -0.000360}, {-0.002142, -0.003540}, {-0.002411, -0.006691}, {-0.001357, -0.009148}, {0.000536, -0.010445}, {0.002649, -0.010384}, {0.004368, -0.009087}, {0.005219, -0.006912}, {0.004951, -0.004391}, {0.003592, -0.002090}, {0.001414, -0.000482}, {-0.001127, 0.000147}, {-0.003510, -0.000240}, {-0.005264, -0.001438}, {-0.006073, -0.003048}, {-0.005852, -0.004578}, {-0.004753, -0.005550}, {-0.003149, -0.005627}, {-0.001510, -0.004688}, {-0.000325, -0.002861}, {0.000042, -0.000490}, {-0.000560, 0.001921}, {-0.002012, 0.003843}, {-0.003933, 0.004852}, {-0.005737, 0.004749}},
@@ -248,13 +261,26 @@ static __half2                         W4[48][48] = {{{0.372559, 0.000000}, {0.2
                              {{0.010765, 0.003263}, {0.003229, 0.001735}, {-0.001686, -0.001396}, {-0.003933, -0.004852}, {-0.003960, -0.007561}, {-0.002571, -0.008812}, {-0.000716, -0.008362}, {0.000728, -0.006413}, {0.001132, -0.003515}, {0.000228, -0.000407}, {-0.001863, 0.002174}, {-0.004688, 0.003668}, {-0.007591, 0.003813}, {-0.009880, 0.002701}, {-0.010994, 0.000753}, {-0.010643, -0.001393}, {-0.008881, -0.003029}, {-0.006096, -0.003548}, {-0.002926, -0.002596}, {-0.000123, -0.000163}, {0.001634, 0.003399}, {0.001897, 0.007439}, {0.000572, 0.011147}, {-0.002037, 0.013733}, {-0.005268, 0.014626}, {-0.008232, 0.013611}, {-0.010010, 0.010902}, {-0.009842, 0.007172}, {-0.007370, 0.003389}, {-0.002705, 0.000641}, {0.003489, -0.000119}, {0.010117, 0.001678}, {0.015854, 0.006020}, {0.019424, 0.012215}, {0.019943, 0.018951}, {0.017166, 0.024429}, {0.011780, 0.026794}, {0.005344, 0.024399}, {0.000279, 0.016342}, {-0.000504, 0.002745}, {0.005962, -0.014931}, {0.022141, -0.033905}, {0.049438, -0.050262}, {0.087708, -0.059418}, {0.135010, -0.056580}, {0.187378, -0.037689}, {0.239380, 0.000000}, {0.284424, 0.057190}},
                              {{0.023560, 0.002268}, {0.010765, 0.003263}, {0.000665, 0.000357}, {-0.005737, -0.004749}, {-0.008278, -0.010216}, {-0.007561, -0.014435}, {-0.004761, -0.016312}, {-0.001323, -0.015442}, {0.001372, -0.012085}, {0.002291, -0.007111}, {0.000949, -0.001697}, {-0.002510, 0.002930}, {-0.007389, 0.005779}, {-0.012611, 0.006332}, {-0.016998, 0.004646}, {-0.019531, 0.001337}, {-0.019592, -0.002563}, {-0.017136, -0.005844}, {-0.012718, -0.007401}, {-0.007320, -0.006493}, {-0.002220, -0.002941}, {0.001356, 0.002819}, {0.002499, 0.009796}, {0.000854, 0.016647}, {-0.003260, 0.021988}, {-0.008881, 0.024658}, {-0.014572, 0.024078}, {-0.018723, 0.020386}, {-0.019897, 0.014488}, {-0.017197, 0.007912}, {-0.010559, 0.002502}, {-0.000782, 0.000027}, {0.010490, 0.001740}, {0.021072, 0.007996}, {0.028702, 0.018051}, {0.031555, 0.029984}, {0.028824, 0.041016}, {0.021072, 0.047943}, {0.010468, 0.047791}, {0.000658, 0.038483}, {-0.003611, 0.019684}, {0.002768, -0.006931}, {0.024353, -0.037323}, {0.064209, -0.065308}, {0.122986, -0.083313}, {0.198242, -0.083130}, {0.284424, -0.057190}, {0.372559, 0.000000}}};
 
-static __device__ __constant__ int8_t d_phi_6[30][6];
-static __device__ __constant__ int8_t d_phi_12[30][12];
-static __device__ __constant__ int8_t d_phi_18[30][18];
-static __device__ __constant__ int8_t d_phi_24[30][24];
+// The smoothing filters use regular device memory because their accesses are not broadcast. The
+// constexpr packing preserves the vector-friendly layout without requiring a runtime upload.
+static __device__ __align__(16) const auto d_W1I = pucchF3PackFilter(W1);
+static __device__ __align__(16) const auto d_W2I = pucchF3PackFilter(W2);
+static __device__ __align__(16) const auto d_W3I = pucchF3PackFilter(W3);
+static __device__ __align__(16) const auto d_W4I = pucchF3PackFilter(W4);
 
-static __device__ __constant__ int d_primeNums[168];
-static int                         primeNums[168] = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307, 311, 313, 317, 331, 337, 347, 349, 353, 359, 367, 373, 379, 383, 389, 397, 401, 409, 419, 421, 431, 433, 439, 443, 449, 457, 461, 463, 467, 479, 487, 491, 499, 503, 509, 521, 523, 541, 547, 557, 563, 569, 571, 577, 587, 593, 599, 601, 607, 613, 617, 619, 631, 641, 643, 647, 653, 659, 661, 673, 677, 683, 691, 701, 709, 719, 727, 733, 739, 743, 751, 757, 761, 769, 773, 787, 797, 809, 811, 821, 823, 827, 829, 839, 853, 857, 859, 863, 877, 881, 883, 887, 907, 911, 919, 929, 937, 941, 947, 953, 967, 971, 977, 983, 991, 997};
+static __device__ __constant__ const auto d_phi_6  = cuphy::makeStaticMatrix(nr_constants::phi_6);
+static __device__ __constant__ const auto d_phi_12 = cuphy::makeStaticMatrix(nr_constants::phi_12);
+static __device__ __constant__ const auto d_phi_18 = cuphy::makeStaticMatrix(nr_constants::phi_18);
+static __device__ __constant__ const auto d_phi_24 = cuphy::makeStaticMatrix(nr_constants::phi_24);
+
+// F3 DMRS spans 12 subcarriers per PRB, giving a base-sequence length of 12 * nPRB.
+// For lengths >= 36, TS 38.211 Sec. 5.2.2.1 defines the Zadoff-Chu length as the
+// largest prime strictly below that length. F3_MAX_PRBS is 16, so no primes >= 192
+// are needed; store one prime per supported PRB count, indexed by nPRB - 1.
+// F3 uses whole PRBs; the 1- and 2-PRB cases use the short-sequence tables instead.
+static constexpr int primeByPrb[] = {11, 23, 31, 47, 59, 71, 83, 89, 107, 113, 131, 139, 151, 167, 179, 191};
+static_assert(sizeof(primeByPrb) / sizeof(primeByPrb[0]) == F3_MAX_PRBS);
+static __device__ __constant__ const auto d_primeByPrb = cuphy::makeStaticArray(primeByPrb);
 
 static constexpr uint32_t N_TONES_PER_PRB = 12;
 static constexpr uint32_t LOWER_BYTE_BMSK = 255;
@@ -276,10 +302,10 @@ static inline __device__ __half2 compute_rbase_element(int m_zc, int u, int v, i
         float phi_val;
         switch(m_zc)
         {
-        case 6:  phi_val = (float)d_phi_6[u][idx];  break;
-        case 12: phi_val = (float)d_phi_12[u][idx]; break;
-        case 18: phi_val = (float)d_phi_18[u][idx]; break;
-        case 24: phi_val = (float)d_phi_24[u][idx]; break;
+        case 6:  phi_val = (float)d_phi_6.data[u][idx];  break;
+        case 12: phi_val = (float)d_phi_12.data[u][idx]; break;
+        case 18: phi_val = (float)d_phi_18.data[u][idx]; break;
+        case 24: phi_val = (float)d_phi_24.data[u][idx]; break;
         case 30: {
             float theta = (float)(M_PI * (u + 1) * (idx + 1) * (idx + 2) / 31.0);
             float s, c;
@@ -295,22 +321,19 @@ static inline __device__ __half2 compute_rbase_element(int m_zc, int u, int v, i
     }
     else
     {
-        int pidx = 0;
-        while(m_zc > d_primeNums[pidx])
-            pidx++;
-        pidx--;
+        const int prime = d_primeByPrb.data[m_zc / N_TONES_PER_PRB - 1];
 
-        float qbar = d_primeNums[pidx] * (u + 1) / 31.0f;
+        float qbar = prime * (u + 1) / 31.0f;
         float q    = (int)(qbar + 0.5f) + (v * (((int)(2 * qbar) & 1) * -2 + 1));
-        int   m    = idx % d_primeNums[pidx];
-        float angle = (float)M_PI * q * m * (m + 1) / d_primeNums[pidx];
+        int   m    = idx % prime;
+        float angle = (float)M_PI * q * m * (m + 1) / prime;
         float s, c;
         __sincosf(angle, &s, &c);
         return {__float2half(c), __float2half(-s)};
     }
 }
 
-__launch_bounds__(F3_CG_SIZE,12)
+__launch_bounds__(F3_CG_SIZE, F3_MIN_BLOCKS_PER_SM)
 static __global__ void
 pucchF3RxKernel(pucchF3RxDynDescr_t* pDynDescr)
 {
@@ -322,10 +345,10 @@ pucchF3RxKernel(pucchF3RxDynDescr_t* pDynDescr)
     uint32_t uci_num = blockIdx.x;
 
     // UCI data for this group
-    auto uci_data = &pDynDescr->uciPrms[uci_num];
+    auto uci_data = &pDynDescr->uciEntries[uci_num].params;
 
-    // cell idx
-    int16_t cellIdx  = uci_data->cellIdx;
+    // Cell common parameters
+    const cuphyPucchCellPrm_t* __restrict__ cellPrm = &uci_data->cellPrm;
     int16_t numRxAnt;
     if(pDynDescr->enableUlRxBf)
     {
@@ -333,10 +356,8 @@ pucchF3RxKernel(pucchF3RxDynDescr_t* pDynDescr)
     }
     else
     {
-        numRxAnt = pDynDescr->pCellPrms[cellIdx].nRxAnt;
+        numRxAnt = cellPrm->nRxAnt;
     }
-
-    tensor_ref<const __half2> tDataRx(pDynDescr->pCellPrms[cellIdx].tDataRx.pAddr, pDynDescr->pCellPrms[cellIdx].tDataRx.strides);
 
     const uint32_t prb_size = uci_data->prbSize;
     const uint32_t tot_scs  = prb_size * N_TONES_PER_PRB;
@@ -360,18 +381,12 @@ pucchF3RxKernel(pucchF3RxDynDescr_t* pDynDescr)
     const int   ud_dataScramblingId = uci_data->dataScramblingId;
     const int   ud_pucchHoppingId   = uci_data->pucchHoppingId;
     const int   ud_slotNum          = uci_data->slotNum;
-    // Cache small arrays into registers
-    uint8_t ud_SetSymDmrs[MAX_DMRS_SYMS_F3];
-    uint8_t ud_SetSymData[MAX_DATA_SYMS_F3];
-    for(int i = 0; i < ud_nSym_dmrs && i < MAX_DMRS_SYMS_F3; i++)
-    {
-        ud_SetSymDmrs[i] = uci_data->SetSymDmrs[i];
-    }
-    for(int i = 0; i < ud_nSym_data && i < MAX_DATA_SYMS_F3; i++)
-    {
-        ud_SetSymData[i] = uci_data->SetSymData[i];
-    }
+    // Symbol maps indexed dynamically, so local array copy could use local memory instead of registers
+    const uint8_t* __restrict__ ud_SetSymDmrs = &uci_data->SetSymDmrs[0];
+    const uint8_t* __restrict__ ud_SetSymData = &uci_data->SetSymData[0];
     // ---- End descriptor caching ----
+
+    tensor_ref<const __half2> tDataRx(cellPrm->tDataRx.pAddr, cellPrm->tDataRx.strides);
 
     constexpr int prbBlockSize = 4;
     constexpr int scsBlockSize = prbBlockSize * N_TONES_PER_PRB;
@@ -379,154 +394,52 @@ pucchF3RxKernel(pucchF3RxDynDescr_t* pDynDescr)
     //===========================================================================
     // dynamic shared memory allocations
     // NOTE: This layout MUST match the dynamic shared memory size computation in kernelSelect().
-    extern __shared__ __half2 sh_buff[];
+    //
+    // bufA holds received DMRS and then filtered channel estimates. bufB holds raw channel
+    // estimates and is reused for equalized data after filtering and metric calculation.
+    extern __shared__ __align__(16) __half2 sh_buff[];
 
-    const int data_s_stride = ud_nSym_data * numRxAnt + 1;                 // +1 pad to avoid shmem bank conflicts
-    int y_data_elems = max(data_s_stride * F3_DATA_FETCH_SCS,              // for uci_data_s (padded)
-                           ud_nSym_dmrs * tot_scs * numRxAnt);             // for uci_dmrs_s
-    y_data_elems = max(y_data_elems, ud_nSym_data * tot_scs);             // for uci_z (IDFT output)
+    const int chan_elems = numRxAnt * ud_nSym_dmrs * tot_scs;   // channel estimate / received DMRS tensor
+    const int data_elems = ud_nSym_data * tot_scs;              // equalized data / IDFT output tensor
+    const int big_elems  = max(chan_elems, data_elems);
+    const int w_scs      = min((int)tot_scs, scsBlockSize);
+    const int w_elems    = w_scs * w_scs;
 
-    const int z_data_elems = max(ud_nSym_data * tot_scs,                   // for IDFT output
-                                tot_scs * numRxAnt * ud_nSym_dmrs);        // for GEMV temp buffer
-
-    __half2* y_data   = reinterpret_cast<__half2*>(sh_buff);                      // [y_data_elems]
-    __half2* y_ch_est = &y_data[y_data_elems];                                    // [nAnt * nSym_dmrs * tot_scs]
-    __half2* x_dmrs   = &y_ch_est[numRxAnt * ud_nSym_dmrs * tot_scs];             // [nSym_dmrs * tot_scs]
-    __half2* z_data   = &x_dmrs[ud_nSym_dmrs * tot_scs];                          // [z_data_elems]
-    __half*  eq_first_hop  = reinterpret_cast<__half*>(&z_data[z_data_elems]);    // [tot_scs]
-    __half*  eq_second_hop = &eq_first_hop[tot_scs];                              // [tot_scs]
+    __half2* uci_W             = &sh_buff[0];                                     // [w_elems]
+    __half2* bufA              = &sh_buff[w_elems];                               // [big_elems]
+    __half2* bufB              = &bufA[big_elems];                                // [big_elems]
+    __half2* uci_x_dmrs        = &bufB[big_elems];                                // [nSym_dmrs * tot_scs]
 
     //---------------------------------------------------------------------------
     // static shared memory allocations
     constexpr int NUM_WARPS = F3_CG_SIZE / 32;
-    __shared__ uint8_t cs[F3_MAX_SYMS];
-    __shared__ float   rx_energy_reduc[NUM_WARPS];
+    // Every thread needs the block-wide rx_energy and r_tilde (they set the noise variance that the
+    // equalizer and the demodulator scale by), so those two partials are packed into one float2 and
+    // folded with a single 64-bit shared load per warp instead of two 32-bit ones. The RSSI and the
+    // subcarrier correlation only ever reach the single-threaded report, so they stay separate and
+    // are folded by that thread alone rather than by all 256.
+    __shared__ float2  rx_rt_reduc[NUM_WARPS];
     __shared__ float   rssi_linear_reduc[NUM_WARPS];
-    __shared__ float   r_tilde_reduc[NUM_WARPS];
     __shared__ __half2 sc_corr_reduc[NUM_WARPS];
     __shared__ uint32_t randomSeqScrm[144];  // CTA-cooperative cache of Gold words
     __shared__ uint16_t csCommon[F3_MAX_SYMS];
     __shared__ uint8_t  u_s[2];
     __shared__ uint8_t  v_s[2];
-    //---------------------------------------------------------------------------
-    // Per-group shared memory carveouts with aliasing for memory efficiency.
-    // Aliased buffers are used in distinct phases (separated by __syncthreads).
-    //
-    // y_data aliases (used sequentially):
-    //   - uci_dmrs_s   : DMRS symbol loading from global memory
-    //   - uci_data_s   : Data symbol loading (block-wise)
-    //   - uci_z        : IDFT output storage
-    //
-    // z_data aliases (used sequentially):
-    //   - uci_gemv_temp: W filter GEMV temporary buffer
-    //   - uci_z_data   : Equalized data (after IDFT input)
-    //   - uci_scrmLLR  : Descrambled LLR output
-    //---------------------------------------------------------------------------
-    __half2* uci_data_s        = &y_data[0];  // Aliased with y_data
-    __half2* uci_dmrs_s        = &y_data[0];  // Aliased with y_data
-    __half2* uci_z             = &y_data[0];  // Aliased with y_data
-    __half2* uci_x_dmrs        = &x_dmrs[0];
-    __half2* uci_ch_est        = &y_ch_est[0];
-    __half2* uci_gemv_temp     = &z_data[0];  // Aliased with z_data
-    __half2* uci_z_data        = &z_data[0];  // Aliased with z_data
-    __half2* uci_scrmLLR       = &z_data[0];  // Aliased with z_data
-    uint8_t* uci_cs            = &cs[0];
-    __half*  uci_eq_first_hop  = &eq_first_hop[0];
-    __half*  uci_eq_second_hop = &eq_second_hop[0];
     //===========================================================================
 
-    // Cooperatively populate randomSeqScrm
-    const int cInit = ud_rnti * 32768 + ud_dataScramblingId;
-    const int round = (ud_E_tot + 31) >> 5;   // ceil(E_tot/32)
-    for (int idx = tid; idx < round; idx += F3_CG_SIZE) {
-        randomSeqScrm[idx] = descrambling::gold32n(cInit, idx * 32);
-    }
+    // Issue DMRS loads before Gold-sequence work to overlap the global-memory latency.
+    const int dmrsFirstHopStartSc  = (ud_startPrb + ud_bwpStart) * N_TONES_PER_PRB;
+    const int dmrsSecondHopStartSc = (ud_secondHopPrb + ud_bwpStart) * N_TONES_PER_PRB;
+    const int dmrs_half_nSym       = ud_nSym / 2;
+    const int dmrs_sym_scs         = ud_nSym_dmrs * tot_scs;
 
-    // Cooperatively populate csCommon - parallelize Gold sequence computation across threads
-    if(tid < ud_nSym)
+    // Copy received DMRS directly from global to shared memory.
+    for(int w = tid; w < chan_elems; w += F3_CG_SIZE)
     {
-        const int pucchHoppingId = ud_pucchHoppingId;
-        const int slotNum        = ud_slotNum;
-        const int startSym       = ud_startSym;
-
-        // Each thread handles symbols where tid matches (gold_word_idx % F3_CG_SIZE)
-        // Gold word covers 4 symbols, so we compute one Gold word per 4 symbols
-        const int      gold_idx = tid / 4; // Which Gold word
-        const int      byte_idx = tid % 4; // Which byte within Gold word
-
-        const uint32_t g = descrambling::gold32n(pucchHoppingId, 112 * slotNum + 8 * (startSym + gold_idx * 4));
-        csCommon[tid]    = (uint16_t)((g >> (byte_idx * 8)) & LOWER_BYTE_BMSK);
-    }
-
-    //__syncthreads();  // Not needed here; a barrier is already executed before randomSeqScrm and csCommon are used.
-
-    // u_s and v_s computation - parallelize across 2 threads
-    // Thread 0: compute u (group hopping)
-    // Thread 1: compute v (sequence hopping)
-    if(tid == 0)
-    {
-        const int pucchHoppingId = ud_pucchHoppingId;
-        const int slotNum        = ud_slotNum;
-        const int f_ss           = pucchHoppingId % 30;
-
-        if(ud_groupHopFlag)
-        {
-            const uint32_t g_uv  = descrambling::gold32n(pucchHoppingId / 30, 16 * slotNum);
-            int            f_gh0 = (int)(g_uv & LOWER_BYTE_BMSK) % 30;
-            u_s[0]               = (uint8_t)((f_ss + f_gh0) % 30);
-
-            if(ud_freqHopFlag)
-            {
-                int f_gh1 = (int)((g_uv >> 8) & LOWER_BYTE_BMSK) % 30;
-                u_s[1]    = (uint8_t)((f_ss + f_gh1) % 30);
-            }
-            else { u_s[1] = u_s[0]; }
-        }
-        else { u_s[0] = u_s[1] = (uint8_t)f_ss; }
-    }
-    else if(tid == 1)
-    {
-        const int pucchHoppingId = ud_pucchHoppingId;
-        const int slotNum        = ud_slotNum;
-
-        if(ud_seqHopFlag)
-        {
-            const int      q   = pucchHoppingId / 30;
-            const int      r   = pucchHoppingId % 30;
-            const uint32_t g_v = descrambling::gold32n(32 * q + r, 2 * slotNum);
-            v_s[0]             = (uint8_t)(g_v & LOWER_BIT_BMSK);
-            v_s[1]             = ud_freqHopFlag ? (uint8_t)((g_v >> 1) & LOWER_BIT_BMSK) : v_s[0];
-        }
-        else { v_s[0] = v_s[1] = 0; }
-    }
-
-    __syncthreads();
-
-    // load shared results into locals
-    uint8_t u[2] = {u_s[0], u_s[1]};
-    uint8_t v[2] = {v_s[0], v_s[1]};
-
-    // init cs[] from csCommon (unchanged use-site)
-    if(tid < ud_nSym) { uci_cs[tid] = (csCommon[tid] + 0) % 12; }
-
-    // Load DMRS symbols. The DMRS symbols are loaded first since there are possibly fewer of them total than data
-    // symbols, and we need to load the data symbols in blocks to conserve memory. F3 is different than F1 in
-    // that the DMRS symbols aren't every other symbol, and instead can be anywhere.
-    const int dmrs_load_work      = tot_scs * ud_nSym_dmrs * numRxAnt;
-    const int dmrsFirstHopStartSc = (ud_startPrb + ud_bwpStart) * N_TONES_PER_PRB;
-    const int dmrsSecondHopStartSc= (ud_secondHopPrb + ud_bwpStart) * N_TONES_PER_PRB;
-    const int dmrs_half_nSym      = ud_nSym / 2;
-    const int nSym_dmrs_local     = ud_nSym_dmrs;
-
-    float rssi_linear_temp = 0;
-
-    // Coalesced layout: subcarrier varies fastest across adjacent threads
-    for(int w = tid; w < dmrs_load_work; w += F3_CG_SIZE)
-    {
-        const int a        = w / (nSym_dmrs_local * tot_scs);
-        const int rem      = w % (nSym_dmrs_local * tot_scs);
+        const int a        = w / dmrs_sym_scs;
+        const int rem      = w - a * dmrs_sym_scs;
         const int dmrs_sym = rem / tot_scs;
-        const int sc       = rem % tot_scs;
+        const int sc       = rem - dmrs_sym * tot_scs;
 
         // SetSymDmrs[dmrs_sym] gives relative OFDM symbol index for this DMRS symbol
         const int rel_ofdm_sym = ud_SetSymDmrs[dmrs_sym];
@@ -536,269 +449,515 @@ pucchF3RxKernel(pucchF3RxDynDescr_t* pDynDescr)
         const int baseSc = (ud_freqHopFlag && rel_ofdm_sym >= dmrs_half_nSym)
                                ? dmrsSecondHopStartSc : dmrsFirstHopStartSc;
 
-        auto tmp  = tDataRx(baseSc + sc, ofdm_sym, a);
-        auto tmpf = __half22float2(tmp);
-        rssi_linear_temp += tmpf.x * tmpf.x + tmpf.y * tmpf.y;
-
-        uci_dmrs_s[a * nSym_dmrs_local * tot_scs + dmrs_sym * tot_scs + sc] = tmp;
+        __pipeline_memcpy_async(&bufA[w],
+                                &tDataRx(baseSc + sc, ofdm_sym, a),
+                                sizeof(__half2));
     }
 
-    __syncthreads();
-
-    rssi_linear_temp = cg::reduce(tile, rssi_linear_temp, cg::plus<float>());
-
-    // Phase 1: Generate x_dmrs for each DMRS symbol.
-    // r_base is computed per-element in registers and fused with cyclic shift rotation,
-    // eliminating the r_base shmem buffer and one __syncthreads per symbol.
-    for(int sym = 0; sym < ud_nSym_dmrs; sym++)
+    // Stage the smoothing filter while Gold sequences are generated.
     {
-        // Determine hopping parameters for this symbol
-        int u_idx, v_idx;
-        bool firstHop = (sym == 0 && !ud_AddDmrsFlag) || (sym <= 1 && ud_AddDmrsFlag);
-        if(firstHop)
+        const uint32_t* __restrict__ Wsrc = (prb_size == 1) ? d_W1I.data.data()
+                                          : (prb_size == 2) ? d_W2I.data.data()
+                                          : (prb_size == 3) ? d_W3I.data.data()
+                                                            : d_W4I.data.data();
+        const int nChunk = w_elems / 4;
+        for(int e = tid; e < nChunk; e += F3_CG_SIZE)
         {
-            u_idx = u[0]; v_idx = v[0];
+            __pipeline_memcpy_async(&uci_W[e * 4], &Wsrc[e * 4], sizeof(int4));
         }
-        // Descriptor setup rejects groupHopFlag && sequenceHopFlag.
-        else if(ud_groupHopFlag)
+    }
+    __pipeline_commit();
+
+    // Generate scrambling, cyclic-shift and hopping Gold words through one call site.
+    const int cInit  = ud_rnti * 32768 + ud_dataScramblingId;
+    const int round  = (ud_E_tot + 31) >> 5;      // ceil(E_tot/32) scrambling words
+    const int csBase = round;
+    const int nCsWords = (ud_nSym + 3) >> 2;      // one Gold word covers 4 symbols
+    const int uJob   = csBase + nCsWords;         // group-hopping word, present only when it hops
+    const int vJob   = uJob + (ud_groupHopFlag ? 1 : 0);
+    const int nJobs  = vJob + (ud_seqHopFlag ? 1 : 0);
+    const int f_ss   = ud_pucchHoppingId % 30;
+
+    for(int job = tid; job < nJobs; job += F3_CG_SIZE)
+    {
+        uint32_t seed;
+        uint32_t nOff;
+        if(job < csBase)
         {
-            u_idx = u[1]; v_idx = v[0];
+            seed = (uint32_t)cInit;
+            nOff = (uint32_t)(job * 32);
         }
-        else if(ud_seqHopFlag)
+        else if(job < uJob)
         {
-            u_idx = u[0]; v_idx = v[1];
+            seed = (uint32_t)ud_pucchHoppingId;
+            nOff = (uint32_t)(112 * ud_slotNum + 8 * (ud_startSym + (job - csBase) * 4));
+        }
+        else if(job == uJob && ud_groupHopFlag)
+        {
+            seed = (uint32_t)(ud_pucchHoppingId / 30);
+            nOff = (uint32_t)(16 * ud_slotNum);
         }
         else
         {
-            u_idx = u[0]; v_idx = v[0];
+            seed = (uint32_t)(32 * (ud_pucchHoppingId / 30) + f_ss);
+            nOff = (uint32_t)(2 * ud_slotNum);
         }
 
-        const int cs_val = uci_cs[ud_SetSymDmrs[sym]];
+        const uint32_t g = descrambling::gold32n(seed, nOff);
 
-        // Fused: compute r_base in register, apply cyclic shift, store x_dmrs
-        for(int i = tid; i < tot_scs; i += F3_CG_SIZE)
+        if(job < csBase)
         {
-            __half2 my_rbase = compute_rbase_element(tot_scs, u_idx, v_idx, i);
-
-            float s, c;
-            __sincosf(i * (2.0f * (float)(M_PI / 12.0)) * cs_val, &s, &c);
-            __half2 rot = {__float2half(c), __float2half(s)};
-
-            uci_x_dmrs[sym * tot_scs + i] = complex_mul(my_rbase, rot);
+            randomSeqScrm[job] = g;
         }
-        __syncthreads();    // ensure x_dmrs written before next sym or downstream reads
+        else if(job < uJob)
+        {
+            // Fold directly into the cyclic-shift table.
+            const int symBase = (job - csBase) * 4;
+            #pragma unroll
+            for(int b = 0; b < 4; b++)
+            {
+                const int sym = symBase + b;
+                if(sym < ud_nSym)
+                {
+                    csCommon[sym] = (uint16_t)(((g >> (b * 8)) & LOWER_BYTE_BMSK) % 12);
+                }
+            }
+        }
+        else if(job == uJob && ud_groupHopFlag)
+        {
+            const int f_gh0 = (int)(g & LOWER_BYTE_BMSK) % 30;
+            u_s[0]          = (uint8_t)((f_ss + f_gh0) % 30);
+            if(ud_freqHopFlag)
+            {
+                const int f_gh1 = (int)((g >> 8) & LOWER_BYTE_BMSK) % 30;
+                u_s[1]          = (uint8_t)((f_ss + f_gh1) % 30);
+            }
+            else { u_s[1] = u_s[0]; }
+        }
+        else
+        {
+            v_s[0] = (uint8_t)(g & LOWER_BIT_BMSK);
+            v_s[1] = ud_freqHopFlag ? (uint8_t)((g >> 1) & LOWER_BIT_BMSK) : v_s[0];
+        }
     }
 
-    // Phase 2: Compute channel estimates (flattened across sym, subcarrier; antenna serial)
-    // Each thread reads a unique x_dmrs element to avoid bank conflicts, then loops over antennas.
+    // The non-hopping cases need no Gold word at all.
+    if(tid == 0 && !ud_groupHopFlag) { u_s[0] = u_s[1] = (uint8_t)f_ss; }
+    if(tid == 1 && !ud_seqHopFlag)   { v_s[0] = v_s[1] = 0; }
+
+    // Single barrier covers the staged input/filter and generated sequences.
+    __pipeline_wait_prior(0);
+    __syncthreads();
+
+    // load shared results into locals
+    uint8_t u[2] = {u_s[0], u_s[1]};
+    uint8_t v[2] = {v_s[0], v_s[1]};
+
+    // Generate the DMRS reference and correlate it with the received DMRS in one pass.
+    for(int w = tid; w < dmrs_sym_scs; w += F3_CG_SIZE)
     {
-        const int ch_est_items = ud_nSym_dmrs * tot_scs;
-        for(int w = tid; w < ch_est_items; w += F3_CG_SIZE)
+        const int sym = w / tot_scs;
+        const int i   = w - sym * tot_scs;
+
+        // Determine hopping parameters for this symbol
+        int  u_idx = u[0];
+        int  v_idx = v[0];
+        const bool firstHop = (sym == 0 && !ud_AddDmrsFlag) || (sym <= 1 && ud_AddDmrsFlag);
+        if(!firstHop)
         {
-            const int sym = w / tot_scs;
-            const int i   = w % tot_scs;
-
-            const __half2 x = uci_x_dmrs[sym * tot_scs + i];  // One read per thread, no conflicts
-
-            for(int a = 0; a < numRxAnt; a++)
+            // Descriptor setup rejects groupHopFlag && sequenceHopFlag.
+            if(ud_groupHopFlag)
             {
-                uci_ch_est[a * ud_nSym_dmrs * tot_scs + sym * tot_scs + i] =
-                    complex_conjmul(uci_dmrs_s[a * ud_nSym_dmrs * tot_scs + sym * tot_scs + i], x);
+                u_idx = u[1];
             }
+            else if(ud_seqHopFlag)
+            {
+                v_idx = v[1];
+            }
+        }
+
+        const int cs_val = csCommon[ud_SetSymDmrs[sym]];
+
+        __half2 my_rbase = compute_rbase_element(tot_scs, u_idx, v_idx, i);
+
+        float s, c;
+        __sincosf(i * (2.0f * (float)(M_PI / 12.0)) * cs_val, &s, &c);
+        __half2 rot = {__float2half(c), __float2half(s)};
+
+        const __half2 x = complex_mul(my_rbase, rot);
+        uci_x_dmrs[w]   = x;
+
+        for(int a = 0; a < numRxAnt; a++)
+        {
+            bufB[a * dmrs_sym_scs + w] = complex_conjmul(bufA[a * dmrs_sym_scs + w], x);
         }
     }
 
     __syncthreads();
 
     // Filter channel estimates in the frequency domain using W* filters. This is done by a GEMV operation
-    // where each thread is calculating one inner product from a row in W.
-    // gemv_temp aliases z_data (sized to hold both IDFT output and GEMV temp).
+    // where each thread is calculating one inner product from a row in W. The raw estimates in bufB
+    // are filtered back into bufA after its corresponding received DMRS sample is consumed by the
+    // signal-quality metrics.
+    float rx_energy        = 0.0;
+    float r_tilde          = 0.0;
+    float rssi_linear_temp = 0.0;
     if(prb_size < 4)
     {
-        __half2* Ws[3] = {&d_W1[0][0], &d_W2[0][0], &d_W3[0][0]};
-        __half2* W     = Ws[prb_size - 1];
-
-        const int gemv_work = tot_scs * numRxAnt * ud_nSym_dmrs;
-
-        // Phase 1: Compute all GEMV rows in parallel, write to gemv_temp
-        for(int w = tid; w < gemv_work; w += F3_CG_SIZE)
+        for(int w = tid; w < chan_elems; w += F3_CG_SIZE)
         {
-            const int row = w % tot_scs;
-            const int rem = w / tot_scs;
-            const int sym = rem % ud_nSym_dmrs;
-            const int ant = rem / ud_nSym_dmrs;
+            const int row  = w % tot_scs;
+            const int base = w - row;
 
+            const int nq = (int)tot_scs >> 2;
             __half2 accum = {0.0, 0.0};
-            for(int sc = 0; sc < tot_scs; sc++)
+            for(int q = 0; q < nq; q++)
             {
-                accum = complex_addmul(W[row * tot_scs + sc], uci_ch_est[ant * ud_nSym_dmrs * tot_scs + sym * tot_scs + sc], accum);
+                const int4 wraw = *reinterpret_cast<const int4*>(&uci_W[(q * (int)tot_scs + row) << 2]);
+                const int4 zraw = *reinterpret_cast<const int4*>(&bufB[base + (q << 2)]);
+                const __half2* wv = reinterpret_cast<const __half2*>(&wraw);
+                const __half2* zv = reinterpret_cast<const __half2*>(&zraw);
+                #pragma unroll
+                for(int b = 0; b < 4; b++)
+                {
+                    accum = complex_addmul(wv[b], zv[b], accum);
+                }
             }
-            uci_gemv_temp[w] = accum;
-        }
-        __syncthreads();
 
-        // Phase 2: Copy from gemv_temp to uci_ch_est
-        for(int w = tid; w < gemv_work; w += F3_CG_SIZE)
-        {
-            const int row = w % tot_scs;
-            const int rem = w / tot_scs;
-            const int sym = rem % ud_nSym_dmrs;
-            const int ant = rem / ud_nSym_dmrs;
-            uci_ch_est[ant * ud_nSym_dmrs * tot_scs + sym * tot_scs + row] = uci_gemv_temp[w];
+            const __half2 rxs  = bufA[w];
+            const float2  rxsf = __half22float2(rxs);
+            rx_energy += __half2float(accum.x * accum.x + accum.y * accum.y);
+            rssi_linear_temp += rxsf.x * rxsf.x + rxsf.y * rxsf.y;
+
+            const int rem = w % dmrs_sym_scs;
+            const auto tmp = rxs - complex_mul(uci_x_dmrs[rem], accum);
+            r_tilde += static_cast<float>(tmp.x * tmp.x + tmp.y * tmp.y);
+
+            bufA[w] = accum;
         }
-        __syncthreads();
     }
     else
     {
-        int first_pass = tot_scs / scsBlockSize;
-        int block;
+        const int residualScs = tot_scs % scsBlockSize;
+        const int fullScs     = tot_scs - residualScs;
+        constexpr int nQuads  = scsBlockSize >> 2;
 
-        // Do first set of multiplies on all full blocks
-        for(int a = 0; a < numRxAnt; a++)
+        for(int w = tid; w < chan_elems; w += F3_CG_SIZE)
         {
-            for(int sym = 0; sym < ud_nSym_dmrs; sym++)
+            const int row  = w % tot_scs;
+            const int base = w - row;
+
+            if(row >= fullScs)
             {
+                continue;
+            }
+
+            const int blockStart = (row / scsBlockSize) * scsBlockSize;
+            const int blockRow = row - blockStart;
+
+            __half2 accum = {0.0, 0.0};
+            #pragma unroll
+            for(int q = 0; q < nQuads; q++)
+            {
+                const int4 wraw = *reinterpret_cast<const int4*>(&uci_W[(q * scsBlockSize + blockRow) << 2]);
+                const int4 zraw = *reinterpret_cast<const int4*>(&bufB[base + blockStart + (q << 2)]);
+                const __half2* wv = reinterpret_cast<const __half2*>(&wraw);
+                const __half2* zv = reinterpret_cast<const __half2*>(&zraw);
+                #pragma unroll
+                for(int b = 0; b < 4; b++)
+                {
+                    accum = complex_addmul(wv[b], zv[b], accum);
+                }
+            }
+
+            const __half2 rxs  = bufA[w];
+            const float2  rxsf = __half22float2(rxs);
+            rx_energy += __half2float(accum.x * accum.x + accum.y * accum.y);
+            rssi_linear_temp += rxsf.x * rxsf.x + rxsf.y * rxsf.y;
+
+            const int rem = w % dmrs_sym_scs;
+            const auto tmp = rxs - complex_mul(uci_x_dmrs[rem], accum);
+            r_tilde += static_cast<float>(tmp.x * tmp.x + tmp.y * tmp.y);
+
+            bufA[w] = accum;
+        }
+
+        if(residualScs != 0)
+        {
+            // Filter the final full-width window from raw estimates, but retain every output from
+            // the preceding complete blocks and emit only the previously uncovered rows.
+            const int tailStart   = tot_scs - scsBlockSize;
+            const int rowsToSkip  = scsBlockSize - residualScs;
+            const int nChEstGrps  = numRxAnt * ud_nSym_dmrs;
+            const int tailWork    = nChEstGrps * residualScs;
+            for(int w = tid; w < tailWork; w += F3_CG_SIZE)
+            {
+                const int grp      = w / residualScs;
+                const int tailRow  = w - grp * residualScs;
+                const int base     = grp * tot_scs;
+                const int row      = fullScs + tailRow;
+                const int blockRow = rowsToSkip + tailRow;
+
                 __half2 accum = {0.0, 0.0};
-
-                // Iterate over all the blocks of 4
-                for(block = 0; block < first_pass; block++)
+                #pragma unroll
+                for(int q = 0; q < nQuads; q++)
                 {
-                    if(tid < scsBlockSize)
+                    const int  blockSc = q << 2;
+                    const int4 wraw = *reinterpret_cast<const int4*>(&uci_W[(q * scsBlockSize + blockRow) << 2]);
+                    const int4 zraw = *reinterpret_cast<const int4*>(&bufB[base + tailStart + blockSc]);
+                    const __half2* wv = reinterpret_cast<const __half2*>(&wraw);
+                    const __half2* zv = reinterpret_cast<const __half2*>(&zraw);
+                    #pragma unroll
+                    for(int b = 0; b < 4; b++)
                     {
-                        for(int sc = 0; sc < scsBlockSize; sc++)
-                        {
-                            accum = complex_addmul(d_W4[tid][sc], uci_ch_est[a * ud_nSym_dmrs * tot_scs + sym * tot_scs + (block * scsBlockSize) + sc], accum);
-                        }
-                    }
-
-                    __syncthreads();
-
-                    if(tid < scsBlockSize)
-                    {
-                        uci_ch_est[a * ud_nSym_dmrs * tot_scs + sym * tot_scs + (block * scsBlockSize) + tid] = accum;
+                        accum = complex_addmul(wv[b], zv[b], accum);
                     }
                 }
 
-                __syncthreads();
+                const int     out = base + row;
+                const __half2 rxs = bufA[out];
+                const float2  rxsf = __half22float2(rxs);
+                rx_energy += __half2float(accum.x * accum.x + accum.y * accum.y);
+                rssi_linear_temp += rxsf.x * rxsf.x + rxsf.y * rxsf.y;
 
-                // Now if we have a partial block, do that one here.
-                if((block * scsBlockSize < tot_scs) && tid < scsBlockSize)
-                {
-                    accum = {0.0, 0.0};
+                const int  rem = out % dmrs_sym_scs;
+                const auto tmp = rxs - complex_mul(uci_x_dmrs[rem], accum);
+                r_tilde += static_cast<float>(tmp.x * tmp.x + tmp.y * tmp.y);
 
-                    int start = block * scsBlockSize - (scsBlockSize - (tot_scs - block * scsBlockSize));
-                    for(int sc = 0; sc < scsBlockSize; sc++)
-                    {
-                        accum = complex_addmul(d_W4[tid][sc], uci_ch_est[a * ud_nSym_dmrs * tot_scs + sym * tot_scs + start + sc], accum);
-                    }
-
-                    __syncthreads();
-
-                    uci_ch_est[a * ud_nSym_dmrs * tot_scs + sym * tot_scs + start + tid] = accum;
-
-                    __syncthreads();
-                }
+                bufA[out] = accum;
             }
         }
     }
 
     __syncthreads();
 
-    // Calculate RE energy to compare against DTX threshold. A full CTA reduction is performed to compute
-    // the total power
-    float rx_energy = 0.0;
-    float r_tilde   = 0.0;
-    int   num_samps = tot_scs * ud_nSym_dmrs * numRxAnt;
+    __half2* uci_ch_est  = bufA;
+    __half2* uci_scratch = bufB;
+
+    // Correlate and sum adjacent filtered subcarriers for Timing Advance. The other signal-quality
+    // metrics were accumulated while each received DMRS sample was replaced by its filtered estimate.
+    __half2 sum_sc_corr = {0.0, 0.0};
+    const int num_samps = chan_elems;
+
     for(int i = tid; i < num_samps; i += F3_CG_SIZE)
     {
-        rx_energy += __half2float(uci_ch_est[i].x * uci_ch_est[i].x + uci_ch_est[i].y * uci_ch_est[i].y);
-    }
-
-    // Flatten r_tilde computation across (antenna, symbol, subcarrier) for better parallelism
-    {
-        const int rtilde_work = numRxAnt * ud_nSym_dmrs * tot_scs;
-        for(int w = tid; w < rtilde_work; w += F3_CG_SIZE)
+        const __half2 h = uci_ch_est[i];
+        if(((i + 1) % tot_scs) != 0)
         {
-            const int a   = w / (ud_nSym_dmrs * tot_scs);
-            const int rem = w % (ud_nSym_dmrs * tot_scs);
-            const int sym = rem / tot_scs;
-            const int prb = rem % tot_scs;
-
-            auto tmp = uci_dmrs_s[a * ud_nSym_dmrs * tot_scs + sym * tot_scs + prb] -
-                       complex_mul(uci_x_dmrs[sym * tot_scs + prb], uci_ch_est[a * ud_nSym_dmrs * tot_scs + sym * tot_scs + prb]);
-            r_tilde += static_cast<float>(tmp.x * tmp.x + tmp.y * tmp.y);
-        }
-    }
-
-    // Correlate and sum adjacent subcarriers for Timing Advance
-    __half2 sum_sc_corr = {0.0,0.0};
-    for(int i = tid; i< num_samps; i+=F3_CG_SIZE)
-    {
-        if(((i+1)%tot_scs)!=0)
-        {
-            sum_sc_corr += complex_conjmul(uci_ch_est[i+1],uci_ch_est[i]);
+            sum_sc_corr += complex_conjmul(uci_ch_est[i + 1], h);
         }
     }
 
     sum_sc_corr = cg::reduce(tile, sum_sc_corr, cg::plus<__half2>());
-    rx_energy = cg::reduce(tile, rx_energy, cg::plus<float>()) / (float)num_samps;
-    r_tilde   = cg::reduce(tile, r_tilde, cg::plus<float>()) / (float)(numRxAnt * ud_nSym_dmrs * tot_scs);
+    // Every thread in the block evaluates these two quotients, so they use the approximate divide
+    // for the same reason as the equalizer coefficient above.
+    rx_energy = __fdividef(cg::reduce(tile, rx_energy, cg::plus<float>()), (float)num_samps);
+    r_tilde   = __fdividef(cg::reduce(tile, r_tilde, cg::plus<float>()),
+                           (float)(numRxAnt * ud_nSym_dmrs * tot_scs));
+    rssi_linear_temp = cg::reduce(tile, rssi_linear_temp, cg::plus<float>());
 
     if(tile.thread_rank() == 0)
     {
-        rx_energy_reduc[tile.meta_group_rank()]     = rx_energy;
-        r_tilde_reduc[tile.meta_group_rank()]       = r_tilde;
+        rx_rt_reduc[tile.meta_group_rank()]         = make_float2(rx_energy, r_tilde);
         sc_corr_reduc[tile.meta_group_rank()]       = sum_sc_corr;
         rssi_linear_reduc[tile.meta_group_rank()]   = rssi_linear_temp;
     }
 
     __syncthreads();
 
-    rx_energy           = 0.0;
-    r_tilde             = 0.0;
-    rssi_linear_temp    = 0.0;
-    sum_sc_corr         = {0.0,0.0};
-    if(tid == 0)
+    // Fold the per-warp partials in registers without another barrier.
+    rx_energy        = 0.0;
+    r_tilde          = 0.0;
+    for(int i = 0; i < NUM_WARPS; i++)
     {
+        const float2 p = rx_rt_reduc[i];
+        rx_energy += p.x;
+        r_tilde   += p.y;
+    }
+
+    const bool rxEnergyValid = (rx_energy > MIN_DB_LIN);
+    if(rxEnergyValid)
+    {
+        r_tilde *= FILT_BIAS_LIN;
+    }
+    const float noiseVar_est = r_tilde;
+
+    // Read data REs directly into registers and derive the equalizer coefficient in the same pass.
+    // This removes the shared-memory staging and standalone coefficient phases and their barriers.
+    __half2*  uci_z_data        = uci_scratch;
+    const int firstHopStartSc   = dmrsFirstHopStartSc;
+    const int secondHopStartSc  = dmrsSecondHopStartSc;
+    const int half_nSym         = dmrs_half_nSym;
+    const int half_nSym_data    = ud_nSym_data / 2;
+    const int ch_sym_second_hop = ud_nSym_dmrs >> 1;  // DMRS symbol index for second hop
+    // Time-domain interpolation averages the hop's two DMRS symbols; this is the nSym_dmrs == 4
+    // shape that the standalone phase special-cased.
+    const bool tdiPair          = (ud_nSym_dmrs == 4);
+
+    for(int w = tid; w < data_elems; w += F3_CG_SIZE)
+    {
+        const int sym = w / tot_scs;
+        const int sc  = w - sym * tot_scs;   // sc varies fastest -> coalesced global reads
+
+        const int rel_sym  = ud_SetSymData[sym];
+        const int ofdm_sym = ud_startSym + rel_sym;
+        const int baseSc   = (ud_freqHopFlag && rel_sym >= half_nSym)
+                                 ? secondHopStartSc : firstHopStartSc;
+
+        // Determine which channel estimate symbol this data symbol equalizes against
+        int ch_sym_idx;
+        if(sym < half_nSym_data || ud_nSym_dmrs == 1)
+        {
+            // First hop, or second hop with only one DMRS - use the first DMRS
+            ch_sym_idx = 0;
+        }
+        else
+        {
+            // Second hop with multiple DMRS - use the hop's own DMRS
+            ch_sym_idx = ch_sym_second_hop;
+        }
+
+        const int ch_off = ch_sym_idx * tot_scs + sc;
+
+        float   ch    = 0.f;
+        __half2 accum = {0.0, 0.0};
+        for(int a = 0; a < numRxAnt; a++)
+        {
+            const __half2* hbase = &uci_ch_est[a * dmrs_sym_scs + ch_off];
+            __half2        h;
+            if(tdiPair)
+            {
+                const __half2 s01 = hbase[0] + hbase[tot_scs];
+                ch += __half2float(s01.x * s01.x + s01.y * s01.y) * 0.25f; // (|h0+h1|^2)/4
+                h   = complex_mul(s01, {0.5, 0.0});
+            }
+            else
+            {
+                h   = hbase[0];
+                ch += __half2float(h.x * h.x + h.y * h.y);
+            }
+
+            accum += complex_conjmul(tDataRx(baseSc + sc, ofdm_sym, a), h);
+        }
+
+        // Fast-path divide. The IEEE sequence the compiler emits for '/' carries a range check and
+        // a call to an out-of-line correction routine, and this quotient is now evaluated once per
+        // data RE rather than once per tone, which put that whole sequence inside the block's
+        // busiest loop. The result is immediately rounded to half precision, whose 11-bit
+        // significand is far coarser than the 2-ulp bound of the approximate divide.
+        const __half eq_coeff = __float2half(__fdividef(1.f + noiseVar_est, ch + noiseVar_est));
+
+        uci_z_data[sym * tot_scs + sc] = complex_scalar_multiply(accum, eq_coeff);
+    }
+
+    __syncthreads();
+
+    // Do an IDFT on each symbol's subcarrier data.
+    const float tot_scs_f  = (float)tot_scs;
+    const float idft_scale = rsqrtf(tot_scs_f);
+    const float ang_base   = __fdividef(6.28318530717958647692f, tot_scs_f);
+    __half2*   uci_z       = uci_ch_est;  // channel estimates are dead after equalization
+
+    for(int i = tid; i < data_elems; i += F3_CG_SIZE)
+    {
+        const int symnum = i / tot_scs;
+        const int fftidx = i - symnum * tot_scs;
+
+        float s, c;
+        __sincosf(ang_base * fftidx, &s, &c);
+
+        const float2 Wk = {c, s};
+        float2       w  = {1.0f, 0.0f};
+        float2       accum = {0.0f, 0.0f};
+
+        const __half2* zrow = &uci_z_data[symnum * tot_scs];
+        for(int sc = 0; sc < tot_scs; sc++)
+        {
+            accum = complex_addmul(__half22float2(zrow[sc]), w, accum);
+            w     = complex_mul(w, Wk);
+        }
+
+        uci_z[i] = __floats2half2_rn(accum.x * idft_scale, accum.y * idft_scale);
+    }
+
+    __syncthreads();
+
+    // Demodulate into the equalized-data buffer, which is dead after the IDFT.
+    const float demod_scale = __fdividef(2.0f, noiseVar_est);
+    const float pi2_scale   = __fdividef(1.41421356237f, noiseVar_est);  // sqrt(2) / noiseVar
+    __half2*    uci_scrmLLR = uci_z_data;
+    if(ud_pi2Bpsk)
+    {
+        __half* out = reinterpret_cast<__half*>(uci_scrmLLR);
+        for(int i = tid; i < data_elems; i += F3_CG_SIZE)
+        {
+            const __half2 tmp = complex_mul({1, -1}, uci_z[i]);
+            const __half  ri  = (i & 1) ? tmp.y : tmp.x;
+            out[i]            = __float2half(pi2_scale * __half2float(ri));
+        }
+    }
+    else
+    {
+        for(int i = tid; i < data_elems; i += F3_CG_SIZE)
+        {
+            const __half2 zval = uci_z[i];
+            uci_scrmLLR[i].x = __float2half(demod_scale * __half2float(zval.x));
+            uci_scrmLLR[i].y = __float2half(demod_scale * __half2float(zval.y));
+        }
+    }
+
+    __syncthreads();
+
+    // Descramble and write output values to global memory.
+    for(int i = tid; i < ud_E_tot; i += F3_CG_SIZE)
+    {
+        const int      idx  = i >> 5;
+        const int      off  = i & 31;
+        const uint32_t g    = randomSeqScrm[idx];
+        const __half*  scrm = reinterpret_cast<const __half*>(uci_scrmLLR) + i;
+        const __half   sign = (__half)(1 - 2 * ((g & (1U << off)) > 0));
+        pDynDescr->uciEntries[uci_num].pDescramLLRaddr[i] = __hmul(sign, *scrm);
+    }
+
+    // Move report generation off thread 0's output critical path. The last thread can overlap it
+    // with the remaining output writes, and no barrier follows.
+    if(tid == F3_CG_SIZE - 1)
+    {
+        rssi_linear_temp = 0.0;
+        sum_sc_corr      = {0.0, 0.0};
         for(int i = 0; i < NUM_WARPS; i++)
         {
-            rx_energy        += rx_energy_reduc[i];
-            r_tilde          += r_tilde_reduc[i];
             sum_sc_corr      += sc_corr_reduc[i];
             rssi_linear_temp += rssi_linear_reduc[i];
         }
 
-        r_tilde_reduc[0] = MIN_DB;
-        float rsrp_dB    = MIN_DB;
-        float rssi_dB    = MIN_DB;
-        float sinr_dB    = MIN_DB;
+        float interf_dB     = MIN_DB;
+        float rsrp_dB       = MIN_DB;
+        float rssi_dB       = MIN_DB;
+        float sinr_dB       = MIN_DB;
         float taEstMicroSec = 0.0;
 
-        if(rx_energy > MIN_DB_LIN)
+        if(rxEnergyValid)
         {
-        r_tilde *= FILT_BIAS_LIN;
-            if (r_tilde > MIN_DB_LIN)
+            if(r_tilde > MIN_DB_LIN)
             {
-                r_tilde_reduc[0]   = 10 * log10(r_tilde);
-    }
+                interf_dB = 10 * log10(r_tilde);
+            }
 
             // TA report
-            float  angle = atan2f(__half2float(sum_sc_corr.y),__half2float(sum_sc_corr.x));
-            uint32_t scs = MU_0_HZ<<pDynDescr->pCellPrms[cellIdx].mu;
-            taEstMicroSec = -RAD_TO_USEC*angle/scs;
+            float    angle = atan2f(__half2float(sum_sc_corr.y), __half2float(sum_sc_corr.x));
+            uint32_t scs   = MU_0_HZ << cellPrm->mu;
+            taEstMicroSec  = -RAD_TO_USEC * angle / scs;
 
             rsrp_dB = 10 * log10(rx_energy); // value in dBm
-            rssi_dB =  10 * log10(rssi_linear_temp/static_cast<float>(ud_nSym_dmrs));
-            sinr_dB = rsrp_dB - r_tilde_reduc[0];        
+            rssi_dB = 10 * log10(rssi_linear_temp / static_cast<float>(ud_nSym_dmrs));
+            sinr_dB = rsrp_dB - interf_dB;
         }
 
-        pDynDescr->pNoiseVar[uci_num]  = r_tilde;
-
-        rx_energy_reduc[0] = rx_energy;
-        r_tilde_reduc[1]   = r_tilde; // Store linear version for other threads later
+        pDynDescr->pNoiseVar[uci_num] = r_tilde;
 
         // SINR report
-        pDynDescr->pSinr[uci_num]   = std::min({MAX_DB, sinr_dB});
+        pDynDescr->pSinr[uci_num]   = std::max({MIN_DB, std::min({MAX_DB, sinr_dB})});
 
         // RSRP report
         pDynDescr->pRsrp[uci_num]   = std::min({MAX_DB, rsrp_dB});
@@ -806,261 +965,13 @@ pucchF3RxKernel(pucchF3RxDynDescr_t* pDynDescr)
         // RSSI report
         pDynDescr->pRssi[uci_num]   = std::min({MAX_DB, rssi_dB});
 
-        // Interference level report 
-        pDynDescr->pInterf[uci_num] = std::min({MAX_DB, r_tilde_reduc[0]}); // value in dB
+        // Interference level report
+        pDynDescr->pInterf[uci_num] = std::min({MAX_DB, interf_dB}); // value in dB
 
         // TA report
         pDynDescr->pTaEst[uci_num]  = taEstMicroSec;
-    }
 
-    __syncthreads();
-
-    if(tid == 0)
-    {
-        if(rx_energy_reduc[0] < ud_DTXthreshold)
-        {
-            pDynDescr->pDTXflags[uci_num] = 1;
-        }
-    }
-
-    float noiseVar_est = r_tilde_reduc[1];
-    // Derive equalizer coefficients.
-    {
-        const float noiseVar_est = r_tilde_reduc[1];
-        const bool  TdiModePf3   = true; // keep current behavior
-
-        for(int sc = tid; sc < tot_scs; sc += F3_CG_SIZE)
-        {
-            float ch0 = 0.f, ch1 = 0.f;
-
-            if(TdiModePf3 && (ud_nSym_dmrs == 4))
-            {
-                // ---- First hop: average dmrs0 + dmrs1 ----
-                for(int a = 0; a < numRxAnt; ++a)
-                {
-                    auto dmrs0 = uci_ch_est[a * ud_nSym_dmrs * tot_scs + 0 * tot_scs + sc];
-                    auto dmrs1 = uci_ch_est[a * ud_nSym_dmrs * tot_scs + 1 * tot_scs + sc];
-                    auto s01   = dmrs0 + dmrs1;                                 // sum
-                    ch0 += __half2float(s01.x * s01.x + s01.y * s01.y) * 0.25f; // (|dmrs0+dmrs1|^2)/4
-                    // store average back to dmrs0 slot (matches original)
-                    uci_ch_est[a * ud_nSym_dmrs * tot_scs + 0 * tot_scs + sc] = complex_mul(s01, {0.5, 0.0});
-                }
-                // ---- Second hop: average dmrs2 + dmrs3 ----
-                for(int a = 0; a < numRxAnt; ++a)
-                {
-                    auto dmrs2 = uci_ch_est[a * ud_nSym_dmrs * tot_scs + 2 * tot_scs + sc];
-                    auto dmrs3 = uci_ch_est[a * ud_nSym_dmrs * tot_scs + 3 * tot_scs + sc];
-                    auto s23   = dmrs2 + dmrs3;                                 // sum
-                    ch1 += __half2float(s23.x * s23.x + s23.y * s23.y) * 0.25f; // (|dmrs2+dmrs3|^2)/4
-                    // store average back to dmrs2 slot (matches original)
-                    uci_ch_est[a * ud_nSym_dmrs * tot_scs + 2 * tot_scs + sc] = complex_mul(s23, {0.5, 0.0});
-                }
-            }
-            else
-            {
-                // ---- First hop: single DMRS0 ----
-                for(int a = 0; a < numRxAnt; ++a)
-                {
-                    auto h0 = uci_ch_est[a * ud_nSym_dmrs * tot_scs + 0 * tot_scs + sc];
-                    ch0 += __half2float(h0.x * h0.x + h0.y * h0.y);
-                }
-                // ---- Second hop (if present): use mid DMRS ----
-                if(ud_nSym_dmrs >= 2)
-                {
-                    int symNum = ud_nSym_dmrs >> 1; // 1 when nSym_dmrs==2
-                    for(int a = 0; a < numRxAnt; ++a)
-                    {
-                        auto h2 = uci_ch_est[a * ud_nSym_dmrs * tot_scs + symNum * tot_scs + sc];
-                        ch1 += __half2float(h2.x * h2.x + h2.y * h2.y);
-                    }
-                }
-            }
-
-            // write EQ coeffs
-            uci_eq_first_hop[sc] = __float2half((1.f + noiseVar_est) / (ch0 + noiseVar_est));
-
-            if(ud_nSym_dmrs >= 2)
-            {
-                uci_eq_second_hop[sc] = __float2half((1.f + noiseVar_est) / (ch1 + noiseVar_est));
-            }
-        }
-    }
-
-
-    // Now read in all the data symbols and do processing on those. Since there are a large number of data symbols we must do them in blocks
-    // to conserve shared memory.
-    const int data_blocks       = (tot_scs + (F3_DATA_FETCH_SCS - 1)) / F3_DATA_FETCH_SCS;
-    const int firstHopStartSc   = (ud_startPrb + ud_bwpStart) * N_TONES_PER_PRB;
-    const int secondHopStartSc  = (ud_secondHopPrb + ud_bwpStart) * N_TONES_PER_PRB;
-    const int nSym_data         = ud_nSym_data;
-    const int half_nSym         = ud_nSym / 2;
-    const int half_nSym_data    = nSym_data / 2;
-    const int ch_sym_second_hop = ud_nSym_dmrs >> 1;  // DMRS symbol index for second hop
-
-    for(int dblock = 0; dblock < data_blocks; dblock++)
-    {
-        const int sc_base = dblock * F3_DATA_FETCH_SCS;
-        const int span    = min((int)F3_DATA_FETCH_SCS, (int)tot_scs - sc_base);
-
-        // LOAD: Flatten (data_sym, sc_off) across threads, antenna serial inner loop.
-        // Reduces 4 runtime div/mod to 2, hoists symbol-dependent values out of antenna loop.
-        // sc_off varies fastest to preserve global load coalescing.
-        const int load_work_2d = span * nSym_data;
-        for(int w = tid; w < load_work_2d; w += F3_CG_SIZE)
-        {
-            const int data_sym = w / span;
-            const int sc_off   = w % span;
-
-            const int rel_sym  = ud_SetSymData[data_sym];
-            const int ofdm_sym = ud_startSym + rel_sym;
-            const int scs_abs  = sc_base + sc_off;
-            const int baseSc = (ud_freqHopFlag && rel_sym >= half_nSym)
-                                   ? secondHopStartSc : firstHopStartSc;
-
-            for(int a = 0; a < numRxAnt; a++)
-            {
-                uci_data_s[sc_off * data_s_stride + data_sym * numRxAnt + a] =
-                    tDataRx(baseSc + scs_abs, ofdm_sym, a);
-            }
-        }
-
-        __syncthreads();
-
-        // EQUALIZE: Flatten (sc_off, sym) across all threads
-        const int eq_work = span * nSym_data;
-        for(int w = tid; w < eq_work; w += F3_CG_SIZE)
-        {
-            const int sc_off  = w / nSym_data;
-            const int sym     = w % nSym_data;
-            const int scs_abs = sc_base + sc_off;
-
-            __half2 accum = {0.0, 0.0};
-
-            // Determine channel estimate symbol and equalizer coefficient
-            int    ch_sym_idx;
-            __half eq_coeff;
-            if(sym < half_nSym_data)
-            {
-                // First hop - use first DMRS
-                ch_sym_idx = 0;
-                eq_coeff   = uci_eq_first_hop[scs_abs];
-            }
-            else if(ud_nSym_dmrs == 1)
-            {
-                // Second hop but only 1 DMRS - use first DMRS
-                ch_sym_idx = 0;
-                eq_coeff   = uci_eq_first_hop[scs_abs];
-            }
-            else
-            {
-                // Second hop with multiple DMRS - use second DMRS
-                ch_sym_idx = ch_sym_second_hop;
-                eq_coeff   = uci_eq_second_hop[scs_abs];
-            }
-
-            for(int a = 0; a < numRxAnt; a++)
-            {
-                accum += complex_conjmul(
-                    uci_data_s[sc_off * data_s_stride + sym * numRxAnt + a],
-                    uci_ch_est[a * ud_nSym_dmrs * tot_scs + ch_sym_idx * tot_scs + scs_abs]);
-            }
-
-            uci_z_data[sym * tot_scs + scs_abs] = complex_scalar_multiply(accum, eq_coeff);
-        }
-
-        __syncthreads();
-    }
-
-    // Do an IDFT on each symbol's subcarrier data.
-    // Precompute loop-invariant values
-    const float tot_scs_f     = (float)tot_scs;
-    const float idft_scale    = rsqrtf(tot_scs_f);  // 1/sqrt(tot_scs) = sqrt(tot_scs)/tot_scs
-    const float ang_base      = 2.0f * M_PI / tot_scs_f;
-
-    for (int i = tid; i < tot_scs * ud_nSym_data; i += F3_CG_SIZE)
-    {
-        const int symnum = i / tot_scs;
-        const int fftidx = i % tot_scs;
-
-        float2 accum = {0.0f, 0.0f};
-
-        // IDFT optimization: Use recurrence w *= Wk instead of recomputing sin/cos.
-        // Reduces O(N²) transcendentals to O(N) at cost of accumulated rounding error.
-        //--------------------------------------------------------------------------------
-        // Error remains acceptable (< 10^-6) for tot_scs ≤ 192.
-        // One sincos per output bin k = fftidx
-        float s, c;
-        __sincosf(ang_base * fftidx, &s, &c);
-
-        // w = (Wk)^n via recurrence
-        float2 Wk = {c, s};
-        float2 w  = {1.0f, 0.0f};
-        //--------------------------------------------------------------------------------
-
-        for (int sc = 0; sc < tot_scs; sc++)
-        {
-            // accum += z[n] * w
-            float2 z = __half22float2(uci_z_data[symnum * tot_scs + sc]);
-            accum    = complex_addmul(z, w, accum);
-
-            // w *= Wk
-            w = complex_mul(w, Wk);
-        }
-
-        uci_z[symnum * tot_scs + fftidx] = __floats2half2_rn(accum.x * idft_scale, accum.y * idft_scale);
-    }
-
-    __syncthreads();
-
-    // Demodulate - precompute scaling factors
-    const float demod_scale = 2.0f / noiseVar_est;
-    const float pi2_scale   = 1.41421356237f / noiseVar_est;  // sqrt(2) / noiseVar = 2/sqrt(2)/noiseVar
-
-    if(ud_pi2Bpsk)
-    {
-        __half* out = reinterpret_cast<__half*>(&uci_scrmLLR[0]);
-        for(int i = tid; i < tot_scs * ud_nSym_data; i += F3_CG_SIZE)
-        {
-            __half2 tmp = complex_mul({1, -1}, uci_z[i]);
-            __half* ri  = (__half*)(&tmp) + (i % 2);
-            out[i]      = __float2half(pi2_scale * __half2float(*ri));
-        }
-    }
-    else
-    {
-        for(int i = tid; i < tot_scs * ud_nSym_data; i += F3_CG_SIZE)
-        {
-            uci_scrmLLR[i].x = __float2half(demod_scale * __half2float(uci_z[i].x));
-            uci_scrmLLR[i].y = __float2half(demod_scale * __half2float(uci_z[i].y));
-        }
-    }
-
-    __syncthreads();
-    
-#ifdef ENABLE_DEBUG_F3
-        if (uci_num==0)
-        {
-            for(int ii = 0; ii<tot_scs * ud_nSym_data; ii += F3_CG_SIZE)
-            {
-                printf("uci_scrmLLR = %f, ", __half2float(uci_scrmLLR[ii].x));
-            }
-        }
-#endif
-    // Write output values to global for next kernel
-    for(int i = tid; i < ud_E_tot; i += F3_CG_SIZE)
-    {
-        const int      idx = i >> 5; // which 32-bit word
-        const int      off = i & 31; // which bit
-        const uint32_t g   = randomSeqScrm[idx];
-        const __half* scrm = reinterpret_cast<const __half*>(&uci_scrmLLR[0]) + i;
-        const __half  sign = (__half)(1 - 2 * ((g & (1U << off)) > 0));
-        //
-        pDynDescr->pDescramLLRaddrs[uci_num][i] = __hmul(sign, *scrm);
-    }
-
-    if(tid == 0)
-    {
-        pDynDescr->pDTXflags[uci_num] = 0;
+        pDynDescr->pDTXflags[uci_num] = static_cast<uint8_t>(sinr_dB < ud_DTXthreshold);
     }
 }
 
@@ -1068,32 +979,8 @@ pucchF3RxKernel(pucchF3RxDynDescr_t* pDynDescr)
 
 using namespace pucch_F3;
 
-/**
- * Loads the constant tables into constant memory
- */
-void pucchF3Rx::InitConstantMem(cudaStream_t strm)
+pucchF3Rx::pucchF3Rx(uint16_t nMaxUcis, cudaStream_t strm) : m_nMaxUcis(nMaxUcis)
 {
-    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_W1, W1, sizeof(W1), 0, cudaMemcpyHostToDevice, strm));
-    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_W2, W2, sizeof(W2), 0, cudaMemcpyHostToDevice, strm));
-    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_W3, W3, sizeof(W3), 0, cudaMemcpyHostToDevice, strm));
-    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_W4, W4, sizeof(W4), 0, cudaMemcpyHostToDevice, strm));
-    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_phi_6, nr_constants::phi_6, sizeof(d_phi_6), 0, cudaMemcpyHostToDevice, strm));
-    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_phi_12, nr_constants::phi_12, sizeof(d_phi_12), 0, cudaMemcpyHostToDevice, strm));
-    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_phi_18, nr_constants::phi_18, sizeof(d_phi_18), 0, cudaMemcpyHostToDevice, strm));
-    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_phi_24, nr_constants::phi_24, sizeof(d_phi_24), 0, cudaMemcpyHostToDevice, strm));
-    CUDA_CHECK(cudaMemcpyToSymbolAsync(d_primeNums, primeNums, sizeof(d_primeNums), 0, cudaMemcpyHostToDevice, strm));
-}
-
-pucchF3Rx::pucchF3Rx(cudaStream_t strm)
-{
-   {
-      std::lock_guard<std::mutex> lockGaurdConstMemInit(m_mutexConstMemInit);
-      if(~isConstMemInited)
-      {
-         isConstMemInited = true;
-         InitConstantMem(strm);
-      }
-   }
 }
 
 void pucchF3Rx::kernelSelect(uint16_t nUcis,
@@ -1126,19 +1013,15 @@ void pucchF3Rx::kernelSelect(uint16_t nUcis,
     // Uses maxUshape (max across all UCIs) to ensure sufficient memory for any UCI
     int dyn_shared_sz = 0;
 
-    const int tot_scs = maxUshape.nPrb * N_TONES_PER_PRB;
-    const int data_s_stride = maxUshape.nSymData * maxUshape.nAnt + 1;                // +1 pad (matches kernel)
-    int y_data_elems = max(data_s_stride * F3_DATA_FETCH_SCS,                          // for uci_data_s (padded)
-                           maxUshape.nSymDmrs * tot_scs * maxUshape.nAnt);          // for uci_dmrs_s
-    y_data_elems = max(y_data_elems, maxUshape.nSymData * tot_scs);               // for uci_z (IDFT output)
+    const int tot_scs    = maxUshape.nPrb * N_TONES_PER_PRB;
+    const int chan_elems = maxUshape.nAnt * maxUshape.nSymDmrs * tot_scs;  // received DMRS / channel estimates
+    const int z_elems    = maxUshape.nSymData * tot_scs;                   // equalized data
+    const int big_elems  = max(chan_elems, z_elems);
 
-    dyn_shared_sz += y_data_elems * sizeof(__half2);                                  // y_data
-    dyn_shared_sz += maxUshape.nAnt * maxUshape.nSymDmrs * tot_scs * sizeof(__half2); // y_ch_est
-    dyn_shared_sz += maxUshape.nSymDmrs * tot_scs * sizeof(__half2);                  // x_dmrs (r_base eliminated)
-    // z_data: max of IDFT output size and GEMV temp buffer size
-    const int z_data_elems = max(maxUshape.nSymData * tot_scs, tot_scs * maxUshape.nAnt * maxUshape.nSymDmrs);
-    dyn_shared_sz += z_data_elems * sizeof(__half2);                                  // z_data
-    dyn_shared_sz += 2 * tot_scs * sizeof(__half);                                    // uci_eq_first_hop and uci_eq_second_hop
+    const int w_scs = min(maxUshape.nPrb, 4) * N_TONES_PER_PRB;
+    dyn_shared_sz += w_scs * w_scs * sizeof(__half2);                  // uci_W (packed)
+    dyn_shared_sz += 2 * big_elems * sizeof(__half2);                  // received/filtered channel and raw/scratch buffers
+    dyn_shared_sz += maxUshape.nSymDmrs * tot_scs * sizeof(__half2);   // x_dmrs
     kernelNodeParamsDriver.sharedMemBytes = dyn_shared_sz;
 }
 
@@ -1162,11 +1045,10 @@ void pucchF3Rx::setup(cuphyTensorPrm_t*          pDataRx, // input slot buffer
                       cuphyPucchF3RxLaunchCfg_t* pLaunchCfg,  // pointer to launch configuration
                       cudaStream_t               strm)                      // stream to perform copy
 {
-    pCpuDynDesc->pCellPrms = pCmnCellPrms;
-    if(CUPHY_PUCCH_F3_MAX_UCI < nF3Ucis)
+    if(m_nMaxUcis < nF3Ucis)
     {
-        NVLOGE_FMT(NVLOG_PUCCH, AERIAL_CUPHY_EVENT, "Number of PF3 UCIs {} is more than max allocation ({}).  Dropping additional UCIs.",nF3Ucis,CUPHY_PUCCH_F3_MAX_UCI);
-        nF3Ucis = CUPHY_PUCCH_F3_MAX_UCI;
+        NVLOGE_FMT(NVLOG_PUCCH, AERIAL_CUPHY_EVENT, "Number of PF3 UCIs {} is more than max allocation ({}).  Dropping additional UCIs.",nF3Ucis,m_nMaxUcis);
+        nF3Ucis = m_nMaxUcis;
     }
     pCpuDynDesc->numUcis      = nF3Ucis;
     pCpuDynDesc->enableUlRxBf = enableUlRxBf;
@@ -1194,109 +1076,109 @@ void pucchF3Rx::setup(cuphyTensorPrm_t*          pDataRx, // input slot buffer
             if(freqHopFlag)
             {
                 nSym_data = 2;
-                std::copy(std::begin(SetSymData_4_f), std::end(SetSymData_4_f), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-                std::copy(std::begin(SetSymDmrs_4_f), std::end(SetSymDmrs_4_f), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+                std::copy(std::begin(SetSymData_4_f), std::end(SetSymData_4_f), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+                std::copy(std::begin(SetSymDmrs_4_f), std::end(SetSymDmrs_4_f), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             }
             else
             {
                 nSym_data = 3;
-                std::copy(std::begin(SetSymData_4), std::end(SetSymData_4), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-                std::copy(std::begin(SetSymDmrs_4), std::end(SetSymDmrs_4), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+                std::copy(std::begin(SetSymData_4), std::end(SetSymData_4), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+                std::copy(std::begin(SetSymDmrs_4), std::end(SetSymDmrs_4), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             }
             break;
         case 5:
             nSym_data = nSym - 2;
-            std::copy(std::begin(SetSymData_5), std::end(SetSymData_5), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-            std::copy(std::begin(SetSymDmrs_5), std::end(SetSymDmrs_5), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+            std::copy(std::begin(SetSymData_5), std::end(SetSymData_5), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+            std::copy(std::begin(SetSymDmrs_5), std::end(SetSymDmrs_5), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             break;
         case 6:
             nSym_data = nSym - 2;
-            std::copy(std::begin(SetSymData_6), std::end(SetSymData_6), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-            std::copy(std::begin(SetSymDmrs_6), std::end(SetSymDmrs_6), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+            std::copy(std::begin(SetSymData_6), std::end(SetSymData_6), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+            std::copy(std::begin(SetSymDmrs_6), std::end(SetSymDmrs_6), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             break;
         case 7:
             nSym_data = nSym - 2;
-            std::copy(std::begin(SetSymData_7), std::end(SetSymData_7), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-            std::copy(std::begin(SetSymDmrs_7), std::end(SetSymDmrs_7), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+            std::copy(std::begin(SetSymData_7), std::end(SetSymData_7), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+            std::copy(std::begin(SetSymDmrs_7), std::end(SetSymDmrs_7), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             break;
         case 8:
             nSym_data = nSym - 2;
-            std::copy(std::begin(SetSymData_8), std::end(SetSymData_8), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-            std::copy(std::begin(SetSymDmrs_8), std::end(SetSymDmrs_8), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+            std::copy(std::begin(SetSymData_8), std::end(SetSymData_8), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+            std::copy(std::begin(SetSymDmrs_8), std::end(SetSymDmrs_8), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             break;
         case 9:
             nSym_data = nSym - 2;
-            std::copy(std::begin(SetSymData_9), std::end(SetSymData_9), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-            std::copy(std::begin(SetSymDmrs_9), std::end(SetSymDmrs_9), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+            std::copy(std::begin(SetSymData_9), std::end(SetSymData_9), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+            std::copy(std::begin(SetSymDmrs_9), std::end(SetSymDmrs_9), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             break;
         case 10:
             if(AddDmrsFlag)
             {
                 nSym_data = nSym - 4;
-                std::copy(std::begin(SetSymData_10_add), std::end(SetSymData_10_add), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-                std::copy(std::begin(SetSymDmrs_10_add), std::end(SetSymDmrs_10_add), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+                std::copy(std::begin(SetSymData_10_add), std::end(SetSymData_10_add), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+                std::copy(std::begin(SetSymDmrs_10_add), std::end(SetSymDmrs_10_add), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             }
             else
             {
                 nSym_data = nSym - 2;
-                std::copy(std::begin(SetSymData_10), std::end(SetSymData_10), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-                std::copy(std::begin(SetSymDmrs_10), std::end(SetSymDmrs_10), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+                std::copy(std::begin(SetSymData_10), std::end(SetSymData_10), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+                std::copy(std::begin(SetSymDmrs_10), std::end(SetSymDmrs_10), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             }
             break;
         case 11:
             if(AddDmrsFlag)
             {
                 nSym_data = nSym - 4;
-                std::copy(std::begin(SetSymData_11_add), std::end(SetSymData_11_add), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-                std::copy(std::begin(SetSymDmrs_11_add), std::end(SetSymDmrs_11_add), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+                std::copy(std::begin(SetSymData_11_add), std::end(SetSymData_11_add), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+                std::copy(std::begin(SetSymDmrs_11_add), std::end(SetSymDmrs_11_add), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             }
             else
             {
                 nSym_data = nSym - 2;
-                std::copy(std::begin(SetSymData_11), std::end(SetSymData_11), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-                std::copy(std::begin(SetSymDmrs_11), std::end(SetSymDmrs_11), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+                std::copy(std::begin(SetSymData_11), std::end(SetSymData_11), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+                std::copy(std::begin(SetSymDmrs_11), std::end(SetSymDmrs_11), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             }
             break;
         case 12:
             if(AddDmrsFlag)
             {
                 nSym_data = nSym - 4;
-                std::copy(std::begin(SetSymData_12_add), std::end(SetSymData_12_add), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-                std::copy(std::begin(SetSymDmrs_12_add), std::end(SetSymDmrs_12_add), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+                std::copy(std::begin(SetSymData_12_add), std::end(SetSymData_12_add), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+                std::copy(std::begin(SetSymDmrs_12_add), std::end(SetSymDmrs_12_add), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             }
             else
             {
                 nSym_data = nSym - 2;
-                std::copy(std::begin(SetSymData_12), std::end(SetSymData_12), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-                std::copy(std::begin(SetSymDmrs_12), std::end(SetSymDmrs_12), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+                std::copy(std::begin(SetSymData_12), std::end(SetSymData_12), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+                std::copy(std::begin(SetSymDmrs_12), std::end(SetSymDmrs_12), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             }
             break;
         case 13:
             if(AddDmrsFlag)
             {
                 nSym_data = nSym - 4;
-                std::copy(std::begin(SetSymData_13_add), std::end(SetSymData_13_add), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-                std::copy(std::begin(SetSymDmrs_13_add), std::end(SetSymDmrs_13_add), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+                std::copy(std::begin(SetSymData_13_add), std::end(SetSymData_13_add), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+                std::copy(std::begin(SetSymDmrs_13_add), std::end(SetSymDmrs_13_add), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             }
             else
             {
                 nSym_data = nSym - 2;
-                std::copy(std::begin(SetSymData_13), std::end(SetSymData_13), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-                std::copy(std::begin(SetSymDmrs_13), std::end(SetSymDmrs_13), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+                std::copy(std::begin(SetSymData_13), std::end(SetSymData_13), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+                std::copy(std::begin(SetSymDmrs_13), std::end(SetSymDmrs_13), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             }
             break;
         case 14:
             if(AddDmrsFlag)
             {
                 nSym_data = nSym - 4;
-                std::copy(std::begin(SetSymData_14_add), std::end(SetSymData_14_add), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-                std::copy(std::begin(SetSymDmrs_14_add), std::end(SetSymDmrs_14_add), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+                std::copy(std::begin(SetSymData_14_add), std::end(SetSymData_14_add), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+                std::copy(std::begin(SetSymDmrs_14_add), std::end(SetSymDmrs_14_add), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             }
             else
             {
                 nSym_data = nSym - 2;
-                std::copy(std::begin(SetSymData_14), std::end(SetSymData_14), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymData));
-                std::copy(std::begin(SetSymDmrs_14), std::end(SetSymDmrs_14), std::begin(pCpuDynDesc->uciPrms[uciIdx].SetSymDmrs));
+                std::copy(std::begin(SetSymData_14), std::end(SetSymData_14), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymData));
+                std::copy(std::begin(SetSymDmrs_14), std::end(SetSymDmrs_14), std::begin(pCpuDynDesc->uciEntries[uciIdx].params.SetSymDmrs));
             }
             break;
         default:
@@ -1304,48 +1186,45 @@ void pucchF3Rx::setup(cuphyTensorPrm_t*          pDataRx, // input slot buffer
         }
         nSym_dmrs                                     = nSym - nSym_data;
 
-        pCpuDynDesc->uciPrms[uciIdx].freqHopFlag      = freqHopFlag;
-        pCpuDynDesc->uciPrms[uciIdx].bwpStart         = pF3UciPrms[uciIdx].bwpStart;
-        pCpuDynDesc->uciPrms[uciIdx].startSym         = startSym;
-        pCpuDynDesc->uciPrms[uciIdx].startPrb         = pF3UciPrms[uciIdx].startPrb;
-        pCpuDynDesc->uciPrms[uciIdx].nSym             = nSym;
-        pCpuDynDesc->uciPrms[uciIdx].groupHopFlag     = groupHopFlag;
-        pCpuDynDesc->uciPrms[uciIdx].sequenceHopFlag  = sequenceHopFlag;
-        pCpuDynDesc->uciPrms[uciIdx].secondHopPrb     = pF3UciPrms[uciIdx].secondHopPrb;
-        pCpuDynDesc->uciPrms[uciIdx].pi2Bpsk          = pi2Bpsk;
-        pCpuDynDesc->uciPrms[uciIdx].prbSize          = prbSize;
-        pCpuDynDesc->uciPrms[uciIdx].AddDmrsFlag      = AddDmrsFlag;
-        pCpuDynDesc->uciPrms[uciIdx].noiseVar         = 0.0001;
-        pCpuDynDesc->uciPrms[uciIdx].nSym_data        = nSym_data;
-        pCpuDynDesc->uciPrms[uciIdx].nSym_dmrs        = nSym_dmrs;
-        pCpuDynDesc->uciPrms[uciIdx].uciOutputIdx     = pF3UciPrms[uciIdx].uciOutputIdx;
-        pCpuDynDesc->uciPrms[uciIdx].dataScramblingId = pF3UciPrms[uciIdx].dataScramblingId;
-        pCpuDynDesc->uciPrms[uciIdx].rnti             = pF3UciPrms[uciIdx].rnti;
-        pCpuDynDesc->uciPrms[uciIdx].slotNum          = pCmnCellPrms[cellIdx].slotNum;
-        pCpuDynDesc->uciPrms[uciIdx].pucchHoppingId   = pCmnCellPrms[cellIdx].pucchHoppingId;
+        pCpuDynDesc->uciEntries[uciIdx].params.freqHopFlag      = freqHopFlag;
+        pCpuDynDesc->uciEntries[uciIdx].params.bwpStart         = pF3UciPrms[uciIdx].bwpStart;
+        pCpuDynDesc->uciEntries[uciIdx].params.startSym         = startSym;
+        pCpuDynDesc->uciEntries[uciIdx].params.startPrb         = pF3UciPrms[uciIdx].startPrb;
+        pCpuDynDesc->uciEntries[uciIdx].params.nSym             = nSym;
+        pCpuDynDesc->uciEntries[uciIdx].params.groupHopFlag     = groupHopFlag;
+        pCpuDynDesc->uciEntries[uciIdx].params.sequenceHopFlag  = sequenceHopFlag;
+        pCpuDynDesc->uciEntries[uciIdx].params.secondHopPrb     = pF3UciPrms[uciIdx].secondHopPrb;
+        pCpuDynDesc->uciEntries[uciIdx].params.pi2Bpsk          = pi2Bpsk;
+        pCpuDynDesc->uciEntries[uciIdx].params.prbSize          = prbSize;
+        pCpuDynDesc->uciEntries[uciIdx].params.AddDmrsFlag      = AddDmrsFlag;
+        pCpuDynDesc->uciEntries[uciIdx].params.noiseVar         = 0.0001;
+        pCpuDynDesc->uciEntries[uciIdx].params.nSym_data        = nSym_data;
+        pCpuDynDesc->uciEntries[uciIdx].params.nSym_dmrs        = nSym_dmrs;
+        pCpuDynDesc->uciEntries[uciIdx].params.uciOutputIdx     = pF3UciPrms[uciIdx].uciOutputIdx;
+        pCpuDynDesc->uciEntries[uciIdx].params.dataScramblingId = pF3UciPrms[uciIdx].dataScramblingId;
+        pCpuDynDesc->uciEntries[uciIdx].params.rnti             = pF3UciPrms[uciIdx].rnti;
+        pCpuDynDesc->uciEntries[uciIdx].params.slotNum          = pCmnCellPrms[cellIdx].slotNum;
+        pCpuDynDesc->uciEntries[uciIdx].params.pucchHoppingId   = pCmnCellPrms[cellIdx].pucchHoppingId;
 
         uint16_t E_tot  = 0;
         uint8_t  nBitsPerRe = pi2Bpsk == 1? 1 : 2;
 
         E_tot = nBitsPerRe * 12 * nSym_data * prbSize;
 
-        pCpuDynDesc->uciPrms[uciIdx].E_tot = E_tot;
+        pCpuDynDesc->uciEntries[uciIdx].params.E_tot = E_tot;
 
         float extDTXthreshold = pF3UciPrms[uciIdx].DTXthreshold;
 
         if(extDTXthreshold == CUPHY_DEFAULT_EXT_DTX_THRESHOLD)
         {
-            pCpuDynDesc->uciPrms[uciIdx].DTXthreshold = defF3DTXthreshold;
+            pCpuDynDesc->uciEntries[uciIdx].params.DTXthreshold = defF3DTXthreshold;
         }
         else
         {
-            pCpuDynDesc->uciPrms[uciIdx].DTXthreshold = extDTXthreshold;
+            pCpuDynDesc->uciEntries[uciIdx].params.DTXthreshold = extDTXthreshold;
         }
 
-        // cell index
-        pCpuDynDesc->uciPrms[uciIdx].cellIdx = cellIdx;
-        
-        pCpuDynDesc->uciPrms[uciIdx].nUplinkStreams   = pF3UciPrms[uciIdx].nUplinkStreams;
+        pCpuDynDesc->uciEntries[uciIdx].params.nUplinkStreams   = pF3UciPrms[uciIdx].nUplinkStreams;
 
         //find the largest UCI shape params
         maxUshape.nPrb     = max(maxUshape.nPrb, prbSize);
@@ -1363,12 +1242,17 @@ void pucchF3Rx::setup(cuphyTensorPrm_t*          pDataRx, // input slot buffer
 
     for (uint16_t i = 0; i < nCells; i++)
     {
-        copyTensorPrm2Info(pDataRx[i], pCpuDynDesc->pCellPrms[i].tDataRx);
+        copyTensorPrm2Info(pDataRx[i], pCmnCellPrms[i].tDataRx);
     }
 
     for(int uciIdx = 0; uciIdx < nF3Ucis; ++uciIdx)
     {
-        pCpuDynDesc->pDescramLLRaddrs[uciIdx] = pDescramLLRaddrs[uciIdx];
+        pCpuDynDesc->uciEntries[uciIdx].pDescramLLRaddr = pDescramLLRaddrs[uciIdx];
+
+        // Resolve this UCI's cell entry here so the kernel does not have to chase a cell index
+        // through a second dependent global load before it can issue anything.
+        const uint16_t ci = pF3UciPrms[uciIdx].cellPrmDynIdx;
+        pCpuDynDesc->uciEntries[uciIdx].params.cellPrm = pCmnCellPrms[ci];
     }
     pCpuDynDesc->pDTXflags = pDTXflags;
     pCpuDynDesc->pSinr     = pSinr;
@@ -1381,10 +1265,14 @@ void pucchF3Rx::setup(cuphyTensorPrm_t*          pDataRx, // input slot buffer
     pucchF3KernelArgs_t& kernelArgs = m_kernelArgs;
     kernelArgs.pDynDescr            = reinterpret_cast<pucchF3RxDynDescr_t*>(pGpuDynDesc);
 
-    // Optional descriptor copy to GPU memory
+    // Optional descriptor copy to GPU memory. The FAM descriptor is copied as
+    // header + numUcis entries (not sizeof(pucchF3RxDynDescr_t), which only
+    // covers the header).
     if(enableCpuToGpuDescrAsyncCpy)
     {
-        cudaMemcpyAsync(pGpuDynDesc, pCpuDynDesc, sizeof(pucchF3RxDynDescr_t), cudaMemcpyHostToDevice, strm);
+        const size_t descrBytes = offsetof(pucchF3RxDynDescr_t, uciEntries) +
+                                static_cast<size_t>(nF3Ucis) * sizeof(pucchF3UciEntry_t);
+        cudaMemcpyAsync(pGpuDynDesc, pCpuDynDesc, descrBytes, cudaMemcpyHostToDevice, strm);
     }
 
     // select kernel (includes launch geometry). Populate launchCfg.
@@ -1393,8 +1281,10 @@ void pucchF3Rx::setup(cuphyTensorPrm_t*          pDataRx, // input slot buffer
     pLaunchCfg->kernelNodeParamsDriver.kernelParams = &(pLaunchCfg->kernelArgs[0]);
 }
 
-void pucchF3Rx::getDescrInfo(size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)
+
+void pucchF3Rx::getDescrInfo(uint16_t nMaxUcis, size_t& dynDescrSizeBytes, size_t& dynDescrAlignBytes)
 {
-   dynDescrSizeBytes  = sizeof(pucchF3RxDynDescr_t);
+   dynDescrSizeBytes  = offsetof(pucchF3RxDynDescr_t, uciEntries) +
+                       static_cast<size_t>(nMaxUcis) * sizeof(pucchF3UciEntry_t);
    dynDescrAlignBytes = alignof(pucchF3RxDynDescr_t);
 }

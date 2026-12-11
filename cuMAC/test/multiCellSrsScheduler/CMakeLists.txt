@@ -34,3 +34,4 @@ target_compile_options(test_multiCellSrsScheduler PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
 )
 add_test(NAME test_multiCellSrsScheduler COMMAND test_multiCellSrsScheduler)
+set_tests_properties(test_multiCellSrsScheduler PROPERTIES LABELS requires-gpu)

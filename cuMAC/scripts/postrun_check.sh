@@ -29,6 +29,7 @@
 #     ./cdl/.cdl_FAIL or ./cdl/.cdl_PASS
 #     ./64tr/.64tr_FAIL or ./64tr/.64tr_PASS
 #     ./pfmsort/.pfmsort_FAIL or ./pfmsort/.pfmsort_PASS
+#     ./muuegrp/.muuegrp_FAIL or ./muuegrp/.muuegrp_PASS
 
 
 # Exit codes: 0=PASS, 1=FAIL (sentinel created), 2=SKIP (dir missing)
@@ -38,7 +39,7 @@ LOG_BASE="${1:-}"
 TEST_TYPE="${2:-}"
 
 if [[ -z "$LOG_BASE" || -z "$TEST_TYPE" ]]; then
-  echo "Usage: $0 <LOG_BASE> <srs|drl|4t4r|tdl|cdl|64tr|pfmsort>" >&2
+  echo "Usage: $0 <LOG_BASE> <srs|drl|4t4r|tdl|cdl|64tr|pfmsort|muuegrp>" >&2
   exit 2
 fi
 
@@ -52,28 +53,24 @@ fi
 # ----------------------------
 # NOTE: Matching is substring match against *.FAIL filenames.
 
-# TDL whitelist, allow 20c 500 UE fail in f2 test. 
-# the first two (10TTI) are caused by OOM, the last two (500TTI) reason unknown, logs do not show useful info, maybe need longer timeout
-# also whitelist all gpuAllocType1_cpuAllocType1 tests, as there likely be a CUDA kernel issue for type-1 PRG allocation, which caused some other random channel mismatch failures e.g., 4T4R_DL_10C_100UEPerCell_500TTI_gpuAllocType1_cpuAllocType1_CDL_f3_test.FAIL
+# TDL whitelist, allow 20c 500 UE fail in f2 test.
+# all four fail with CUDA out of memory in the GPU channel model on GPUs with < ~100 GB (e.g. GH200 96 GB)
 TDL_WHITELIST=(
   "main"
   "cuMAC_4T4R_DL_20C_500UEPerCell_10TTI_gpuAllocType0_cpuAllocType0_TDL_f2_test"
   "cuMAC_4T4R_DL_20C_500UEPerCell_10TTI_gpuAllocType1_cpuAllocType1_TDL_f2_test"
   "cuMAC_4T4R_DL_20C_500UEPerCell_500TTI_gpuAllocType0_cpuAllocType0_TDL_f2_test"
   "cuMAC_4T4R_DL_20C_500UEPerCell_500TTI_gpuAllocType1_cpuAllocType1_TDL_f2_test"
-  "gpuAllocType1_cpuAllocType1"
 )
 
-# CDL whitelist, allow 20c 500 UE fail in f4 test. 
-# the first two (10TTI) are caused by OOM, the last two (500TTI) reason unknown, logs do not show useful info, maybe need longer timeout
-# also whitelist all gpuAllocType1_cpuAllocType1 tests, as there likely be a CUDA kernel issue for type-1 PRG allocation, which caused some other random channel mismatch failures e.g., 4T4R_DL_10C_100UEPerCell_500TTI_gpuAllocType1_cpuAllocType1_CDL_f3_test.FAIL
+# CDL whitelist, allow 20c 500 UE fail in f4 test.
+# all four fail with CUDA out of memory in the GPU channel model on GPUs with < ~100 GB (e.g. GH200 96 GB)
 CDL_WHITELIST=(
   "main"
   "cuMAC_4T4R_DL_20C_500UEPerCell_10TTI_gpuAllocType0_cpuAllocType0_CDL_f4_test"
   "cuMAC_4T4R_DL_20C_500UEPerCell_10TTI_gpuAllocType1_cpuAllocType1_CDL_f4_test"
   "cuMAC_4T4R_DL_20C_500UEPerCell_500TTI_gpuAllocType0_cpuAllocType0_CDL_f4_test"
   "cuMAC_4T4R_DL_20C_500UEPerCell_500TTI_gpuAllocType1_cpuAllocType1_CDL_f4_test"
-  "gpuAllocType1_cpuAllocType1"
 )
 
 #  clear old sentinel
@@ -211,6 +208,35 @@ PY
   return 0
 }
 
+check_muuegrp() {
+  local test="muuegrp"
+  local summary="$LOG_BASE/$test/muuegrp_results.csv"
+  local header="" counts="" extra="" total passed failed
+
+  if [[ -f "$summary" ]]; then
+    {
+      IFS= read -r header
+      IFS= read -r counts
+      if IFS= read -r extra || [[ -n "$extra" ]]; then
+        header=""
+      fi
+    } < "$summary"
+  fi
+
+  if [[ "$header" != "total,passed,failed" ||
+        ! "$counts" =~ ^[1-9][0-9]*,(0|[1-9][0-9]*),(0|[1-9][0-9]*)$ ]]; then
+    write_fail "$test" "Missing or invalid completion summary: $summary"
+    return 1
+  fi
+  IFS=, read -r total passed failed <<< "$counts"
+  if [[ "$failed" != "0" || "$passed" != "$total" ]]; then
+    write_fail "$test" "Completed $passed of $total cases successfully; $failed failed"
+    return 1
+  fi
+  write_pass "$test"
+  return 0
+}
+
 clear_sentinel "$TEST_TYPE"
 
 case "$TEST_TYPE" in
@@ -222,8 +248,12 @@ case "$TEST_TYPE" in
     check_64tr
     exit $?
     ;;
+  muuegrp)
+    check_muuegrp
+    exit $?
+    ;;
   *)
-    echo "Unknown TEST_TYPE: $TEST_TYPE (expected: srs|drl|4t4r|tdl|cdl|64tr|pfmsort)" >&2
+    echo "Unknown TEST_TYPE: $TEST_TYPE (expected: srs|drl|4t4r|tdl|cdl|64tr|pfmsort|muuegrp)" >&2
     exit 2
     ;;
 esac

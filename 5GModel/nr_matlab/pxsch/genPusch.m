@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -117,7 +117,7 @@ idxPdu = pdu.puschPduIdx-1;
 
 if SimCtrl.genTV.enableUE && SimCtrl.genTV.cuPHY && ...
         ismember(idxSlot, SimCtrl.genTV.slotIdx)
-    TVname = [SimCtrl.genTV.TVname, '_UE_CUPHY_s', num2str(idxSlot),...
+    TVname = [SimCtrl.genTV.TVname, '_PUSCH_UE_CUPHY_s', num2str(idxSlot),...
         'p', num2str(idxPdu)];
     saveTV_pusch(SimCtrl.genTV.tvDirName, TVname, pusch_payload_list, PuschParamsList, Xtf1);
     SimCtrl.genTV.idx = SimCtrl.genTV.idx + 1;
@@ -306,7 +306,7 @@ nPdu = length(PuschParamsList);
 
 for idxPdu = 1:nPdu
 
-    pusch_payload = pdsch_payload_list(idxPdu);
+    pusch_payload = pusch_payload_list(idxPdu);
     pusch_payload = pusch_payload{1};
     PuschParams = PuschParamsList(idxPdu);
     PuschParams = PuschParams{1};
@@ -361,7 +361,7 @@ for idxPdu = 1:nPdu
     PuschParams.numDmrsCdmGrpsNoData = uint8(PuschParams.numDmrsCdmGrpsNoData);
     PuschParams.enableTfPrcd = uint32(PuschParams.enableTfPrcd);
     PuschParams.puschIdentity = uint32(PuschParams.puschIdentity);
-    PuschParams.N_slot_frame = uint32(PuschParams.N_slot_frame_mu);
+    PuschParams.N_slot_frame = uint32(PuschParams.N_slot_frame);
     PuschParams.N_symb_slot = uint32(PuschParams.N_symb_slot);
     PuschParams.groupOrSequenceHopping = uint32(PuschParams.groupOrSequenceHopping);
 

@@ -23,6 +23,7 @@
 #include "cuphy.h"
 #include "cuphy_hdf5.hpp"
 #include "nvlog.hpp"
+#include <optional>
 
 // structs holding max parameter values for memory allocation
 // NOTE: default value for these parameters is zero, in which case
@@ -49,6 +50,34 @@ typedef struct : maxSCHPrms
 //-------------------------------------------------------------------------------
 // DynApiDataset
 // Contains dynamic api parameters and data for a single PuschRxPipeline
+// Optional benchmark-owned input storage. Metadata datasets can be reconstructed
+// without reallocating IQ tensors. Each execution slot owns a separate instance.
+struct PuschReplaySamples final {
+    std::vector<cuphy::tensor_pinned> rx, x, ree;
+    PuschReplaySamples(
+            const std::vector<std::string> &files,
+            cudaStream_t stream,
+            uint32_t fp16Mode,
+            uint8_t splitMode);
+};
+struct PuschReplayInputs final {
+    std::vector<cuphy::tensor_device> rx, x, ree;
+    PuschReplayInputs(std::shared_ptr<const PuschReplaySamples> samples, cudaStream_t stream);
+    [[nodiscard]] static std::shared_ptr<PuschReplayInputs> prepare(
+            std::shared_ptr<PuschReplayInputs> inputs,
+            std::shared_ptr<const PuschReplaySamples> samples,
+            cudaStream_t stream,
+            bool force_restore);
+    [[nodiscard]] bool uses_samples(const std::shared_ptr<const PuschReplaySamples> &samples) const {
+        return source == samples;
+    }
+    void restore(cudaStream_t stream);
+
+private:
+    [[nodiscard]] bool compatible(const PuschReplaySamples &samples) const;
+    std::shared_ptr<const PuschReplaySamples> source;
+};
+
 struct DynApiDataset
 {
 public:
@@ -87,12 +116,25 @@ public:
     std::vector<cuphyTensorPrm_t> tPrmReeInvVec;
 
     DynApiDataset();
-    DynApiDataset(const std::vector<std::string>& inputFileNameVec, cudaStream_t cuStrm, uint64_t procModeBmsk = 0, bool cpuCopyOn = false, uint32_t fp16Mode = 1, int apiTVflag = 0, int drmDebug = false, uint8_t openRanFunctionalSplitMode = PUSCH_7_2_A); // construct dataset from h5 file
+    DynApiDataset(
+            const std::vector<std::string> &inputFileNameVec,
+            cudaStream_t cuStrm,
+            uint64_t procModeBmsk = 0,
+            bool cpuCopyOn = false,
+            uint32_t fp16Mode = 1,
+            int apiTVflag = 0,
+            int drmDebug = false,
+            uint8_t openRanFunctionalSplitMode = PUSCH_7_2_A,
+            std::shared_ptr<PuschReplayInputs> replayInputs = {}); // construct dataset from h5 file
     DynApiDataset(const DynApiDataset& dynApiDataset);
     ~DynApiDataset();
     DynApiDataset&        operator=(DynApiDataset&& dynApiDataset);
     void                  ResetPointers();
     void                  EasyAllocHarqBuffers(cudaStream_t strm);
+    void resetForReplay(cudaStream_t strm);
+    [[nodiscard]] std::shared_ptr<PuschReplayInputs> replayInputStorage() const {
+        return replayInputs;
+    }
     std::vector<uint32_t> bStartOffsetsTbPayloadDatasetsVec;
 
     const float getOutputTaEst(uint32_t taEstIdx) const { return outTaEsts.addr()[taEstIdx]; }
@@ -105,8 +147,20 @@ public:
     const float* getOutputCfoHzPtr() const { return outCfoHz.addr(); }
     const float* getOutputToMicroSecPtr() const { return outTaEsts.addr(); }
 
+    // A host buffer that run() writes results into (TB payloads, CRCs, UCI,
+    // detection status, measurements). Setup-time layout data is not included.
+    struct OutputRegion
+    {
+        const char* name;
+        void*       addr;
+        size_t      bytes;
+    };
+    // The run-output host buffers of this dataset; empty buffers are omitted.
+    [[nodiscard]] std::vector<OutputRegion> runOutputRegions();
+
     // buffers containing dynamic data
 private:
+    std::shared_ptr<PuschReplayInputs> replayInputs;
     std::vector<cuphy::tensor_device>                               tDataRxVec, tXVec, tReeInvVec;
     cuphy::buffer<uint32_t, cuphy::pinned_alloc>                    bCbCrcs;
     cuphy::buffer<uint32_t, cuphy::pinned_alloc>                    bTbCrcs;
@@ -274,6 +328,7 @@ struct EvalDataset
     cuphy::tensor_pinned                                  tReference_derateCbsIndices;
     cuphy::tensor_pinned                                  tReference_derateCbsIndicesSizes;
     bool                                                  m_drmDebug = false;
+    std::vector<bool>                                     m_qatSpecMlChestTv; //!< Per input TV: true when it has ml_chest_backend qat_spec; with chEstAlgo 1 that TV's RSRP SNR check only warns.
 
     // Functions:
     EvalDataset(const std::vector<std::string>& inputFileNameVec, cudaStream_t cuStrm, int apiTVflag = 0, bool drmDebug = false); // construct dataset from h5 file
@@ -335,6 +390,8 @@ public:
     void enableFrontEndLlrOutput(const char* h5path, cudaStream_t cuStrm);
 
     // buffers containing dynamic data
+    void resetForReplay(cudaStream_t stream);
+
 private:
     std::vector<cuphy::tensor_device>                              tDataRxVec;
     std::vector<cuphy::tensor_pinned>                              tPostPolarCbEstVec;
@@ -445,7 +502,7 @@ struct EvalPucchDataset
 
     float taWrapSpanUs{}; //!< Unambiguous PF1 TA span in microseconds (1e6/scs), used for wrap-aware TA comparison; set from cell numerology (mu) at construction.
     
-    std::vector<bool> pucchF1multiplexed; //!< Per-PF1-UCI flag for PRB/symbol sharing (cyclic shift + tOCC); TA checks use relaxed tolerance under multiplexing interference.
+    std::vector<bool> pucch_f1_multiplexed; //!< Per-PF1-UCI flag for PRB/symbol sharing (cyclic shift + tOCC); multiplexed TA is not compared because the correlation can cancel.
 
     // Buffers holding format 2,3,4 data
     std::vector<cuphy::typed_tensor<CUPHY_R_8U, cuphy::pinned_alloc>>  tRefHarqDetStat;
@@ -546,6 +603,8 @@ public:
     srsDynApiDataset(const std::vector<std::string>& inputFileNameVec, cudaStream_t cuStrm, uint64_t procModeBmsk = 0); // construct dataset from h5 file
 
     std::vector<cuphy::tensor_device> tSrsChEstVec;
+    void resetForReplay(cudaStream_t stream);
+
 private:
     std::vector<cuphy::tensor_device>                        tDataRxVec;
     std::vector<cuphyTensorPrm_t>                            tPrmDataRxVec;
@@ -607,6 +666,7 @@ struct srsEvalDataset
     std::vector<uint16_t>                                              srsNValidPrgRef;
     std::vector<cuphy::typed_tensor<CUPHY_C_32F, cuphy::pinned_alloc>> srsChEstBuffsRef;
     std::vector<cuphy::typed_tensor<CUPHY_C_32I, cuphy::pinned_alloc>> srsChEstToL2BuffsRef;
+    cuphySrsChEstAlgoType_t                                            chEstAlgo{SRS_CH_EST_ALGO_TYPE_MMSE};
 
     // functions:
     srsEvalDataset(const std::vector<std::string>& inputFileNameVec, cudaStream_t cuStrm); // construct dataset from h5 file
@@ -630,6 +690,7 @@ public:
     // api C parameters:
     std::vector<cuphyBfwUeGrpPrm_t>       bfwUeGrpPrmVec;
     std::vector<cuphyBfwLayerPrm_t>       bfwLayerPrmVec;
+    std::vector<std::vector<float>>       m_bfwUeSnrDbVec;
     cuphyBfwDynPrms_t                     bfwDynPrms;
     cuphyBfwDynPrm_t                      bfwDynPrm;
     cuphyBfwDataIn_t                      dataIn;
@@ -682,7 +743,10 @@ struct bfwEvalDataset
     bfwEvalDataset(const std::vector<std::string>& inputFileNameVec, cudaStream_t cuStrm); // construct dataset from h5 file
 
     // functions:
-    void bfwEvalCoefs(bfwStaticApiDataset& statApiDataset, bfwDynApiDataset& dynApiDataset, cudaStream_t cuStrm, float refCheckSnrThd, bool verbose = false);
+    /** Compare rZF coefficients, optionally skipping one global ML-processed group index. */
+    void bfwEvalCoefs(bfwStaticApiDataset& statApiDataset, bfwDynApiDataset& dynApiDataset,
+                     cudaStream_t cuStrm, float refCheckSnrThd, bool verbose = false,
+                     std::optional<uint16_t> skippedGroupIndex = std::nullopt);
     [[nodiscard]] bool bfwDecompressCompare(uint16_t ueGrpIdx, float beta, int bundleSize, uint8_t* input, int16_t beamIdOffset);
 
 private:
@@ -710,6 +774,12 @@ struct postFecLdpcOutputHelper_t
     uint32_t tbSize;
 };
 
+struct PdschReplayOutput final {
+    uint32_t cells;
+    cuphy::unique_device_ptr<__half2> buffer;
+    explicit PdschReplayOutput(uint32_t maxCells);
+};
+
 struct pdschDynApiDataset
 {
 public:
@@ -733,7 +803,19 @@ public:
     std::vector<cuphyTensorPrm_t>    output_tensorPrm;
 
     pdschDynApiDataset();
-    pdschDynApiDataset(const std::string& inputFileName, uint32_t max_cells, cudaStream_t cuStrm, cuphyPdschProcMode_t pdsch_proc_mode, cuphyPdschStatPrms_t& stat_params, bool cfg_pdsch_TB_input_on_GPU=false, int cfg_forced_TB_byte_alignment=1, int cell_grp_Emax=PDSCH_MAX_ER_PER_CB_BITS /* computed in PDSCH static dataset, only relevant in POST_FEC_RM_SCRAMBLING_PROCESSING mode*/);
+    pdschDynApiDataset(
+            const std::string &inputFileName,
+            uint32_t max_cells,
+            cudaStream_t cuStrm,
+            cuphyPdschProcMode_t pdsch_proc_mode,
+            cuphyPdschStatPrms_t &stat_params,
+            bool cfg_pdsch_TB_input_on_GPU = false,
+            int cfg_forced_TB_byte_alignment = 1,
+            int cell_grp_Emax =
+                    PDSCH_MAX_ER_PER_CB_BITS /* computed in PDSCH static dataset, only relevant in
+                                                POST_FEC_RM_SCRAMBLING_PROCESSING mode*/
+            ,
+            std::shared_ptr<PdschReplayOutput> replayOutput = {});
     pdschDynApiDataset(const pdschDynApiDataset&) = delete; // deep copy for GPU memory buffers not implemented
     pdschDynApiDataset& operator=(const pdschDynApiDataset&) = delete;
     pdschDynApiDataset(pdschDynApiDataset&& other) noexcept;
@@ -748,6 +830,10 @@ private:
     uint32_t                                 max_cells;
     uint32_t                                 max_UEs_per_cell_group;
     uint32_t                                 max_CBs_per_TB; // across all TBs in cell group
+    std::shared_ptr<PdschReplayOutput> replayOutput;
+    [[nodiscard]] __half2 *outputBuffer() const {
+        return replayOutput ? replayOutput->buffer.get() : large_buffer.get();
+    }
     cuphy::unique_device_ptr<__half2>        large_buffer; // Allocated during constructor and covers max_cells max. configured PDSCH output tensors
     std::vector<cuphy::tensor_device>        data_tx_tensor;
     std::unique_ptr<uint8_t*[]>              crc_input_data_ptr;
@@ -844,6 +930,8 @@ public:
     int  refCheck(bool verbose=false);
     void revDciOrder();
     void printPayload();
+
+    void resetForReplay(cudaStream_t stream);
 
 private:
     uint32_t max_cells;
@@ -955,6 +1043,8 @@ public:
     void cumulativeUpdate(const std::string& inputFileName, cudaStream_t cuStrm);
     int  refCheck(bool verbose=false);
 
+    void resetForReplay(cudaStream_t stream);
+
 private:
 
     uint32_t max_cells;
@@ -998,6 +1088,8 @@ public:
     void cumulativeUpdate(const std::string& inputFileName, cudaStream_t cuStrm);
 
     int  refCheck(bool verbose=false);
+
+    void resetForReplay(cudaStream_t stream);
 
 private:
     uint32_t max_cells;

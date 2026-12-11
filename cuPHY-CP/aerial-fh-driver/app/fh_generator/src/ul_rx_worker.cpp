@@ -161,6 +161,10 @@ void fronthaul_generator_ul_rx_worker(Worker* worker)
                     oentity->release();
                     active_order_entity_id = (active_order_entity_id + 1) % kOrderEntityNum;
                 }
+                else
+                {
+                    oentity->logRxTraceIfStuck(now_ns());
+                }
             }
             usleep(1);
         }

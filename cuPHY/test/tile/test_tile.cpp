@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -253,46 +253,6 @@ void run_size_mismatch_test(const TileTestParams& test, const std::array<int, 2>
         << ", Got: " << dst_dims[0] << "x" << dst_dims[1];
 }
 
-// Helper function for internal error test
-void run_internal_error_test() {
-    // Create source tensor with dimensions 4x4
-    const std::array<int, 2> SRC_DIMS = {{4, 4}};
-    
-    // Create source tensor with CUPHY_R_32F type
-    cuphy::typed_tensor<CUPHY_R_32F, cuphy::pinned_alloc> tSrc(
-        cuphy::tensor_layout(SRC_DIMS.size(), SRC_DIMS.data(), nullptr));
-
-    // Initialize source tensor with random values
-    cuphy::rng rng;
-    rng.uniform(tSrc, 1, 10);
-
-    // Create destination tensor with valid dimensions
-    const std::array<int, 2> DST_DIMS = {{8, 8}};
-    cuphy::typed_tensor<CUPHY_R_32F, cuphy::pinned_alloc> tDst(
-        cuphy::tensor_layout(DST_DIMS.size(), DST_DIMS.data(), nullptr));
-
-    // Try to tile with 2x2 tile extents
-    const int tileExtents[2] = {2, 2};
-
-    // Create an invalid CUDA stream
-    cudaStream_t invalid_stream;
-    ASSERT_EQ(cudaStreamCreate(&invalid_stream), cudaSuccess);
-    ASSERT_EQ(cudaStreamDestroy(invalid_stream), cudaSuccess);
-    // Now invalid_stream is a dangling handle
-
-    // This should return CUPHY_STATUS_INTERNAL_ERROR due to invalid stream
-    cuphyStatus_t status = cuphyTileTensor(tDst.desc().handle(),
-                                          tDst.addr(),
-                                          tSrc.desc().handle(),
-                                          tSrc.addr(),
-                                          2,  // tileRank
-                                          tileExtents,
-                                          invalid_stream); // Invalid stream
-
-    EXPECT_EQ(status, CUPHY_STATUS_INTERNAL_ERROR)
-        << "Expected CUPHY_STATUS_INTERNAL_ERROR for invalid CUDA stream";
-}
-
 } // namespace
 
 
@@ -363,10 +323,9 @@ TEST(Tile, SizeMismatch) {
 }
 
 ////////////////////////////////////////////////////////////////////////
-// Tile.InternalError
-TEST(Tile, InternalError) {
-    run_internal_error_test();
-}
+// A destroyed cudaStream_t is a dangling driver handle. The runtime
+// segfaults on the next use, including cudaStreamQuery, so that case
+// cannot be reported as CUPHY_STATUS_INTERNAL_ERROR.
 
 ////////////////////////////////////////////////////////////////////////
 // Tile.UnsupportedElementSize

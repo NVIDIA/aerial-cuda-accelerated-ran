@@ -44,7 +44,7 @@ if [[ "$(arch)" == "aarch64" ]]; then
     elif [[ "$CPU_MODEL" =~ Cortex-A78([^0-9]|$) ]]; then
         CUPHY_HOST_TYPE="_BF3"
     else
-        if nvidia-smi | grep -q "NVIDIA RTX PRO 4500"; then
+        if nvidia-smi | grep -qE "NVIDIA RTX PRO 4500|NVIDIA RTX PRO 6000"; then
             CUPHY_HOST_TYPE="_MGX1"
         elif nvidia-smi | grep -q "NVIDIA L4"; then
             CUPHY_HOST_TYPE="_GL4" 
@@ -87,6 +87,9 @@ DU_GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1 2>/de
 # Multi-L2 enable status default
 MULTI_L2=false
 
+# Empty unless --gpu=N is passed. Otherwise select_du_gpu chooses the index.
+GPU_INDEX_REQUEST=""
+
 show_usage() {
     echo "Usage: $0 [options]"
     echo "Setup script for DU to enable running cuBB test"
@@ -116,6 +119,10 @@ show_usage() {
     echo "  --config_dir <path>      Specify the path to the directory containing config files. (default: "\$cuBB_SDK")"
     echo "                           the testBenches scripts will modify configuration files and write output files to this location"
     echo "  --ml2                    Enable Multi-L2 mode for running two testMAC instances"
+    echo "  --gpu=N                  CUDA device index for cuphycontroller and its submodule YAMLs"
+    echo "                           Default: GPU that shares a PCIe switch with the fronthaul NIC,"
+    echo "                           else the GPU on that NIC's NUMA node, else 0 when the host has one GPU."
+    echo "                           MGX ARC Pro PVT is typically 1 (GPU 0 is the AI device). EVT is 0."
     echo
     echo
     echo "Example:"
@@ -266,6 +273,19 @@ while [[ $# -gt 0 ]]; do
             MULTI_L2=true
             shift
             ;;
+        --gpu=*)
+            GPU_INDEX_REQUEST="${1#*=}"
+            shift
+            ;;
+        --gpu)
+            if [[ -z "$2" || "$2" == -* ]]; then
+                echo "Error: Missing value for $1 option"
+                show_usage
+                exit 1
+            fi
+            GPU_INDEX_REQUEST="$2"
+            shift 2
+            ;;
         *)
             echo "Unknown option: $1"
             exit 1
@@ -331,6 +351,9 @@ if [[ "$valid" == false ]]; then
     exit 1
 fi
 
+source "$SCRIPT_DIR/select_du_gpu.sh"
+select_du_gpu ${GPU_INDEX_REQUEST:+"$GPU_INDEX_REQUEST"} || exit 1
+
 #For nrSim cases, we set MUMIMO flag based on the auto-generated cuphycontroller yaml file
 if [[ "$CONTROLLER_MODE" == nrSim_SCF_* ]]; then
     # CONTROLLER_MODE always looks like nrSim_SCF_$HOST_$NRSIM_TC - strip to last _ to get NRSIM_TC
@@ -370,6 +393,11 @@ TESTMAC_YAML=${CONFIG_DIR}/cuPHY-CP/testMAC/testMAC/test_mac_config.yaml
 l2adapter_filename=$(sed -n 's/^l2adapter_filename: *//p' "$CUPHY_YAML")
 L2A_YAML=${CONFIG_DIR}/cuPHY-CP/cuphycontroller/config/$l2adapter_filename
 NVLOG_YAML=${CONFIG_DIR}/cuPHY/nvlog/config/nvlog_config.yaml
+
+# One cuphycontroller instance, one GPU. Write that index into the controller
+# YAML and the L2 adapter / testMAC / nvIPC YAMLs that allocate on the same device.
+NVIPC_MULTI_YAML=${CONFIG_DIR}/cuPHY-CP/cuphycontroller/config/nvipc_multi_instances.yaml
+apply_du_gpu_yaml "$DU_GPU_INDEX" "$CUPHY_YAML" "$L2A_YAML" "$TESTMAC_YAML" "$NVIPC_MULTI_YAML" || exit 1
 
 #--------------------------------------------------------------
 # Mapping logical CPU cores for DU
@@ -437,7 +465,7 @@ DU_PORT_VARS=""
 for ((i=0; i<DU_NUM_PORTS; i++)); do
     DU_PORT_VARS="$DU_PORT_VARS DU_PCIE_${i} DU_ETH_INTERFACE_${i} DU_MAC_ADDRESS_${i}"
 done
-VARS="VARS CUPHY_HOST_TYPE RU_HOST_TYPE CONTROLLER_MODE${DU_PORT_VARS} DU_NUM_PORTS DU_GPU_NAME DU_HYPER_THREADED MUMIMO CUPHY_YAML TESTMAC_YAML L2A_YAML NVLOG_YAML NRSIM_TC DU_SETUP_COMPLETE MULTI_L2 NUM_DL_WORKERS"
+VARS="VARS CUPHY_HOST_TYPE RU_HOST_TYPE CONTROLLER_MODE${DU_PORT_VARS} DU_NUM_PORTS DU_GPU_INDEX CUDA_DEVICE_ORDER DU_GPU_NAME DU_HYPER_THREADED MUMIMO CUPHY_YAML TESTMAC_YAML L2A_YAML NVLOG_YAML NRSIM_TC DU_SETUP_COMPLETE MULTI_L2 NUM_DL_WORKERS"
 > "$TEST_CONFIG_FILE"  # Clear the file before writing
 for var in ${VARS}; do
     echo "$var=\"${!var}\"" >> "$TEST_CONFIG_FILE"

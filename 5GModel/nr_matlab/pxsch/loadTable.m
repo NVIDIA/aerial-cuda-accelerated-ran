@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,6 +14,12 @@
 % limitations under the License.
 
 function table = loadTable
+
+persistent cachedTable
+if ~isempty(cachedTable)
+    table = cachedTable;
+    return
+end
 
 load('type1_dmrs_table.mat');
 table.fOCC_table = fOCC_table;
@@ -47,8 +53,9 @@ load('McsTable.mat');
 table.McsTable1 = McsTable1;
 table.McsTable2 = McsTable2;
 table.McsTable3 = McsTable3;
-table.McsTable4 = McsTable4;
+table.McsTable4 = McsTable4; % TS 38.214 Table 5.1.3.1-4 (PDSCH 1024QAM), FAPI mcsTable=3
 table.McsTable5 = McsTable5;
+table.McsTable6 = McsTable6;
 load('crcTable.mat');
 table.crcTable_24A = crcTable_24A;
 table.crcTable_24B = crcTable_24B;
@@ -61,6 +68,7 @@ table.QPSK_mapping = QPSK_mapping;
 table.QAM16_mapping = QAM16_mapping;
 table.QAM64_mapping = QAM64_mapping;
 table.QAM256_mapping = QAM256_mapping;
+table.QAM1024_mapping = qam1024_mapping();
 table.kBar_table = load('table_kBar.txt');
 load table_prachCfg_FR1TDD;
 load table_prachCfg_FR1FDD;
@@ -125,3 +133,27 @@ table.QAM64_LLR = load('table_QAM64_LLR.txt');
 table.QAM256_LLR = load('table_QAM256_LLR.txt');
 load('table_sinr2cqi.mat')
 table.sinr2cqi = cqi_table_44PRBs_MMSE_IRC_noShr_fusedRx;
+
+cachedTable = table;
+
+end
+
+function mapping = qam1024_mapping()
+% TS 38.211, Table 5.1-1: 1024QAM bit-to-symbol mapping.  The mapper
+% indexes its lookup tables with the first serialized bit as the LSB.
+indices = uint16(0:1023).';
+bits = bitget(repmat(indices, 1, 10), repmat(1:10, 1024, 1));
+realAxis = pam32(bits(:, [1 3 5 7 9]));
+imagAxis = pam32(bits(:, [2 4 6 8 10]));
+mapping = (realAxis + 1j*imagAxis) / sqrt(682);
+
+end
+
+function axis = pam32(bits)
+signBit = 1 - 2*double(bits(:, 1));
+axis = signBit .* (16 - (1 - 2*double(bits(:, 2))) .* ...
+    (8 - (1 - 2*double(bits(:, 3))) .* ...
+    (4 - (1 - 2*double(bits(:, 4))) .* ...
+    (2 - (1 - 2*double(bits(:, 5)))))));
+
+end

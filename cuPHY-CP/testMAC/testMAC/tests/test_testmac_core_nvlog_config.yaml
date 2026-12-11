@@ -16,7 +16,7 @@
 ---
 # Quiet nvlog config for test_testmac_core. Keep errors visible while avoiding
 # launch-pattern/prebuild CON logs on stdout during TV-heavy unit tests.
-aerial_sdk_version: 26-2-cubb
+aerial_sdk_version: 26-3-cubb
 nvlog:
   shm_log_level: 2
   max_file_size_bytes: 500000000

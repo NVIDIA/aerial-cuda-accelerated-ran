@@ -18,6 +18,7 @@
 #if !defined(CRC_CUH_INCLUDED_)
 #define CRC_CUH_INCLUDED_
 
+#include <cstddef>
 #include <cstdint>
 #include "crc.hpp"
 #include "cuphy.h"
@@ -28,6 +29,26 @@
 
 namespace crc
 {
+// A group is one contiguous 16-byte chunk: one uint4 load/store per thread.
+constexpr std::size_t BYTES_PER_GRP = sizeof(uint4);
+static_assert(BYTES_PER_GRP == alignof(uint4), "CRC group size must match uint4 alignment");
+
+// Eligibility for the direct-input TB kernel's aligned partition.
+__host__ __device__ __forceinline__ bool isPdschTbPartitionEligible(
+    uint32_t numCbWords,
+    uint32_t numTermGrpsPerCb,
+    uint32_t numEdgeGrps,
+    uint32_t numInteriorGrps,
+    uint32_t interiorCapacity,
+    const void* output)
+{
+    return ((numCbWords % 2) == 0) &&
+           (numTermGrpsPerCb > 0) &&
+           (numEdgeGrps == 2) &&
+           (numInteriorGrps <= interiorCapacity) &&
+           ((reinterpret_cast<uintptr_t>(output) & (BYTES_PER_GRP - 1)) == 0);
+}
+
 /// swap endianess
 template <int bitsize>
 static __device__ inline uint32_t swap(uint32_t val)
@@ -105,20 +126,119 @@ __device__ T mulModPoly(T a, T b, T poly)
 }
 
 #if CUPHY_CLMAD_AVAILABLE
+
+// Deferred-reduction design (downlink CRC)
+//
+// xDegreeAtPosition comes from a table built at host build time
+// (gen_crc_LUTs.cpp, etc.), indexed one entry per 32-bit word position in
+// the block: position = 0..39942 for CRC24A, 0..263 for CRC24B, 0..119 for
+// CRC16. Each entry is x^k mod G, already reduced below 2^T, where T is
+// 16 or 24.
+//
+// This function is shared by all three downlink CRC variants (CRC16,
+// CRC24A, CRC24B); different callers pass different-width table values --
+// up to 16 bits for CRC16, up to 24 for CRC24A/24B. We compute one word's
+// raw contribution as a carry-less (GF(2)) product: input word a (up to 32
+// bits) times xDegreeAtPosition. A carry-less product's width is the sum of
+// its operands' widths. In the 24-bit case, the carry-less product needs to
+// hold 32+24 bits, which is within uint64.
+//
+// The product is deliberately left unreduced. Polynomial reduction mod G is
+// linear over XOR, and XOR never grows bit width, so we can XOR-accumulate
+// every word's raw product across the block. The running sum stays within
+// 64 bits no matter how many words and reduce only once in the end.
+
+[[nodiscard]] CUDA_INLINE uint64_t rawWordProduct(
+    uint32_t a,
+    uint32_t xDegreeAtPosition)
+{
+    const uint32_t a_rev = __byte_perm(a, 0, 0x0123);
+    return cuphy_clmad::clmul_lo(static_cast<uint64_t>(a_rev),
+                                 static_cast<uint64_t>(xDegreeAtPosition));
+}
+
+// Q (Barrett-reduction "quotient" magic constant)
+// GSTAR (G*: generator polynomial for Barrett-reduction)
+// Reduce one carry-less product mod G: keep its low T bits, reduce the rest, XOR them back
+// together. W is the width opt_reduction sees in the high part: 32 when the product came from a
+// 32-bit input word, T when it came from an already-reduced T-bit CRC.
+template <uint32_t W, uint32_t T, uint64_t QPLUS, uint32_t GSTAR>
+[[nodiscard]] CUDA_INLINE uint32_t reduceCrcProduct(uint64_t rawProduct)
+{
+    constexpr uint32_t lsbMask = (1u << T) - 1u;
+    cuphy_clmad::u64_u32x2 product;
+    product.u64 = rawProduct;
+
+    const uint32_t low  = product.u32[0] & lsbMask;
+    const uint32_t high = __funnelshift_rc(product.u32[0], product.u32[1], T);
+
+    return cuphy_clmad::opt_reduction<W, T, QPLUS, GSTAR>(high) ^ low;
+}
+
+[[nodiscard]] CUDA_INLINE uint32_t reduceCRC24AProduct(uint64_t rawProduct)
+{
+    return reduceCrcProduct<32,
+        LARGE_L_BITS, cuphy_clmad::qplusCRC_24_A, cuphy_clmad::gcrc24aastrX>(rawProduct);
+}
+
+[[nodiscard]] CUDA_INLINE uint32_t reduceCRC24BProduct(uint64_t rawProduct)
+{
+    return reduceCrcProduct<32,
+        LARGE_L_BITS, cuphy_clmad::qplusCRC_24_B, cuphy_clmad::gcrc24bastrX>(rawProduct);
+}
+
+[[nodiscard]] CUDA_INLINE uint32_t reduceCRC16Product(uint64_t rawProduct)
+{
+    return reduceCrcProduct<32,
+        SMALL_L_BITS, cuphy_clmad::qplusCRC_16, cuphy_clmad::gcrc16astrX>(rawProduct);
+}
+
+// Block-wide XOR-reduction of every thread's raw 64-bit product.
+// 2 steps via __reduce_xor_sync (warp-wide XOR, broadcast to every lane in the warp):
+//   - Each warp reduces its own 32-bit high and low halves independently,
+//     then lane 0 writes that warp's (low, high) pair to shared memory.
+//   - After a barrier, one warp reduces the per-warp partials from shared
+//     memory, then does a final redux-xor of the 32-bit low and high. Only
+//     thread 0 returns the result; every other thread returns 0.
+// (The caller will use the result for one polynomial reduction.)
+[[nodiscard]] CUDA_INLINE uint64_t xorReductionRawProducts(
+    uint64_t  input,
+    uint32_t* shared)
+{
+    cuphy_clmad::u64_u32x2 product;
+    product.u64 = input;
+
+    const uint32_t low  = __reduce_xor_sync(FULL_MASK, product.u32[0]);
+    const uint32_t high = __reduce_xor_sync(FULL_MASK, product.u32[1]);
+    const uint32_t lane = threadIdx.x % WARP_SIZE;
+    const uint32_t warpId  = threadIdx.x / WARP_SIZE;
+
+    if(lane == 0) {
+        shared[2 * warpId + 0] = low;
+        shared[2 * warpId + 1] = high;
+    }
+    __syncthreads();
+
+    cuphy_clmad::u64_u32x2 blockProduct;
+    blockProduct.u64 = 0;
+    if(warpId == 0) {
+        const uint32_t numWarps = blockDim.x / WARP_SIZE;
+        const uint32_t warpLow  = (lane < numWarps) ? shared[2 * lane + 0] : 0;
+        const uint32_t warpHigh = (lane < numWarps) ? shared[2 * lane + 1] : 0;
+        blockProduct.u32[0] = __reduce_xor_sync(FULL_MASK, warpLow);
+        blockProduct.u32[1] = __reduce_xor_sync(FULL_MASK, warpHigh);
+    }
+    return (threadIdx.x == 0) ? blockProduct.u64 : 0;
+}
+
 template <uint32_t T, uint64_t QPLUSCRC, uint32_t QPLUSX, uint32_t GSTAR>
 __device__ __forceinline__ uint32_t mulModCRCPoly_CRC_CLMAD(uint32_t a, uint32_t b)
 {
-    constexpr uint32_t lsbMask = (1u << T) - 1u;
-    const uint32_t     aR      = __byte_perm(a, 0, 0x0123);
-    const uint32_t     crc     = cuphy_clmad::opt_reduction<32, T, QPLUSCRC, GSTAR>(aR);
+    const uint32_t aR  = __byte_perm(a, 0, 0x0123);
+    const uint32_t crc = cuphy_clmad::opt_reduction<32, T, QPLUSCRC, GSTAR>(aR);
+    const uint64_t abX = cuphy_clmad::clmul_lo(static_cast<uint64_t>(crc), static_cast<uint64_t>(b));
 
-    cuphy_clmad::u64_u32x2 abX;
-    abX.u64 = cuphy_clmad::clmul_lo(static_cast<uint64_t>(crc), static_cast<uint64_t>(b));
-
-    const uint32_t pX = abX.u32[0] & lsbMask;
-    const uint32_t cX = __funnelshift_rc(abX.u32[0], abX.u32[1], T);
-
-    return cuphy_clmad::opt_reduction<T, T, QPLUSX, GSTAR>(cX) ^ pX;
+    return reduceCrcProduct<T, T, QPLUSX, GSTAR>(abX);
 }
 
 __device__ __forceinline__ uint32_t mulModCRCPoly_CRC16_CLMAD(uint32_t a, uint32_t b)

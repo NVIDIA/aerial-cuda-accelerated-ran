@@ -18,6 +18,8 @@
 #ifndef NV_CPLANE_BATCH_TASKS_HPP
 #define NV_CPLANE_BATCH_TASKS_HPP
 
+#include <slot_command/cplane_types.hpp>
+
 #include <cstdint>
 #include <span>
 
@@ -34,11 +36,15 @@ class PHY_module;
 
 /// Signature for the shared slot task-completion callback (on_slot_channel_task_complete).
 /// Used by both DL and UL dispatch tables and CplaneBatchTaskArg::on_complete.
-using task_complete_fn_t = void(*)(PHY_module*, uint32_t ring_idx, uint32_t slot_u32);
+using task_complete_fn_t = void(*)(PHY_module*, RingIdx ring_idx, PackedSlot packed_slot);
 
 /// Upper bound for CplaneBatchTaskArg::cell_ids[].
 /// Must be >= MAX_CELLS_PER_SLOT (40).  Verified by static_assert in nv_phy_module.hpp.
 inline constexpr uint8_t CPLANE_BATCH_CELL_LIMIT = 64;
+
+/// Cell skipped by a pending replace. Must match fh.hpp SEND_CPLANE_SKIPPED.
+/// The batch must not put this in err_cell_ids.
+inline constexpr int CPLANE_SEND_SKIPPED = 4;
 
 /// Per-cell work function type: build cplane for one cell.
 /// Receives ring_idx so the implementation can index ring-local storage.
@@ -49,14 +55,14 @@ inline constexpr uint8_t CPLANE_BATCH_CELL_LIMIT = 64;
 /// The dispatcher accumulates failing cell_ids for batch-end fan-out via on_batch_error.
 /// DL: PHY_module::s_process_dlc_cell.  UL: PHY_module::su_process_ulc_cell.
 using cplane_process_cell_fn_t =
-    int(*)(PHY_module*, uint32_t ring_idx, uint32_t cell_id, std::size_t transaction_id);
+    int(*)(PHY_module*, RingIdx ring_idx, uint32_t cell_id, std::size_t transaction_id);
 
 /// Direction-specific batch-end error handler.
 /// Invoked by task_work_fn_cplane_batch when one or more cells in the batch
 /// reported a non-zero return from process_cell. Mirrors legacy cleanup:
 /// L2 error notification via *_tx_error_fn + slot_map->abortTasks().
-/// @param slot_map      ctx->slot_map (SlotMapUl* for UL, SlotMapDl* for DL)
-/// @param err_cell_ids  failing cell IDs from the dispatcher's stack-local array
+/// @param[in] slot_map      ctx->slot_map (SlotMapUl* for UL, SlotMapDl* for DL)
+/// @param[in] err_cell_ids  failing cell IDs from the dispatcher's stack-local array
 /// DL: l1_handle_dl_cplane_batch_error.  UL: l1_handle_ul_cplane_batch_error.
 using cplane_on_batch_error_fn_t =
     void(*)(void* slot_map, std::span<const uint32_t> err_cell_ids);
@@ -69,11 +75,11 @@ enum class CplaneBatchDirection : uint8_t
 
 /// Post-batch signaling callback — invoked once after all cells in a batch
 /// have been processed.
-/// @param slot_map         SlotMapDl* (DL) or SlotMapUl* (UL), may be nullptr.
-/// @param batch_id         0-based batch index for this direction+slot.
-/// @param total_batches    Total planned batches for this direction+slot.
-/// @param n_cells_in_batch Number of cells processed by this batch.
-/// @param direction        Direction marker (DOWNLINK or UPLINK).
+/// @param[in] slot_map         SlotMapDl* (DL) or SlotMapUl* (UL), may be nullptr.
+/// @param[in] batch_id         0-based batch index for this direction+slot.
+/// @param[in] total_batches    Total planned batches for this direction+slot.
+/// @param[in] n_cells_in_batch Number of cells processed by this batch.
+/// @param[in] direction        Direction marker (DOWNLINK or UPLINK).
 using post_batch_fn_t = void(*)(void* slot_map,
                                 uint8_t batch_id,
                                 uint8_t total_batches,
@@ -83,23 +89,24 @@ using post_batch_fn_t = void(*)(void* slot_map,
 /**
  * @brief Shared arg for one batched DLC or ULC task.
  *
- * One instance covers up to cplane_batch_size cells.  Stored in
+ * One instance covers up to CPLANE_BATCH_CELL_LIMIT cells. Stored in
  * SlotTaskPool::dlc_batch_task_args[] or ulc_batch_task_args[].
- * Index: ring_idx * MAX_CELLS_PER_SLOT + batch_count.
+ * Index: ring_idx * MAX_CELLS_PER_SLOT + local_batch_idx (the EOM loop
+ * index, not accum.batch_count; a failed push leaves batch_count lagging).
  *
- * cell_ids[] is filled during accumulation (accumulate_dlc/ulc_for_cell).
- * All other fields are filled by fire_cplane_batch<> at fire time.
+ * cell_ids[] is filled at EOM from CplaneBatchAccum::cell_ids in arrival
+ * order. All other fields are filled by fire_cplane_batch<> at fire time.
  * Read-only after the task is pushed to the worker queue.
  */
 struct CplaneBatchTaskArg final
 {
     PHY_module*               phy_module;    ///< Back-pointer to PHY_module
-    uint32_t                  ring_idx;      ///< slot_index % SLOT_STORAGE_DEPTH
-    uint32_t                  slot_u32;      ///< Packed SFN/slot
+    RingIdx                   ring_idx{0U};       ///< slot_index % SLOT_STORAGE_DEPTH
+    PackedSlot                packed_slot{0U};    ///< Packed SFN/slot
     uint8_t                   n_cells;       ///< Number of cells in this batch
     uint8_t                   cell_ids[CPLANE_BATCH_CELL_LIMIT]; ///< Cells in batch
     cplane_process_cell_fn_t  process_cell;  ///< Per-cell: build cplane + clear guard (now returns int)
-    task_complete_fn_t        on_complete;   ///< → PHY_module::on_slot_channel_task_complete
+    task_complete_fn_t        on_complete;   ///< PHY_module::on_slot_channel_task_complete
     void*                     slot_map{};    ///< SlotMapDl* (DL) or SlotMapUl* (UL)
     post_batch_fn_t           post_batch{};  ///< Deferred signaling after all cells complete
     cplane_on_batch_error_fn_t on_batch_error{}; ///< Direction-specific batch-end error fan-out (may be null)
@@ -112,15 +119,26 @@ struct CplaneBatchTaskArg final
 /**
  * @brief Per-ring-slot accumulation state for batched DLC or ULC task enqueue.
  *
- * Tracks how many cells have been accumulated into the current in-progress
- * batch and how many batch tasks have already been submitted for this ring slot.
- * Reset by reset_for_slot() at each new slot.
+ * Tracks how many cells have been accumulated this slot, their cell IDs in
+ * arrival order, and how many batch tasks have already been submitted.
+ * Reset by reset_for_slot() at each new slot. cell_ids prefix is defined by
+ * n_pending; reset() does not zero the array. After EOM, n_pending is
+ * zeroed while batch_count still holds the number of successful pushes.
  */
 struct CplaneBatchAccum final
 {
-    uint8_t n_pending{0};      ///< cells accumulated, not yet fired as a task
-    uint8_t batch_count{0};    ///< batch tasks submitted so far for this ring slot
-    void reset() noexcept { n_pending = 0; batch_count = 0; }
+    uint8_t n_pending{0};      ///< Cells appended this slot; zeroed after EOM fire
+    uint8_t batch_count{0};    ///< Successful batch pushes so far for this ring slot
+    uint8_t cell_ids[CPLANE_BATCH_CELL_LIMIT]{}; ///< Arrival-order pending cell IDs
+
+    /**
+     * @brief Clear n_pending and batch_count. Does not zero cell_ids[].
+     */
+    void reset() noexcept
+    {
+        n_pending   = 0;
+        batch_count = 0;
+    }
 };
 
 } // namespace nv
@@ -132,8 +150,19 @@ struct CplaneBatchAccum final
 // not enforced when invoked through l1_task_work_fn_t.
 // ---------------------------------------------------------------------------
 
-/// Batched DLC or ULC task — processes CplaneBatchTaskArg::n_cells cells in one worker invocation.
-/// process_cell function pointer in arg encodes DL vs UL direction.
+/**
+ * @brief Batched DLC or ULC task — processes CplaneBatchTaskArg::n_cells cells in one worker invocation.
+ *
+ * process_cell function pointer in arg encodes DL vs UL direction.
+ *
+ * @param[in] worker     Worker thread context; may be null.
+ * @param[in] arg        Pointer to a @ref CplaneBatchTaskArg.
+ * @param[in] first_cell Unused; Task::init first-cell argument.
+ * @param[in] num_cells  Unused; Task::init num-cells argument.
+ * @param[in] num_tasks  Unused; Task::init num-tasks argument.
+ * @return 0. Per-cell C-plane errors are reported via @c on_batch_error, not this return.
+ * @thread_safety Runs on a DL or UL worker thread after the batch is pushed.
+ */
 [[nodiscard]] int task_work_fn_cplane_batch(Worker* worker, void* arg, int first_cell, int num_cells, int num_tasks);
 
 #endif // NV_CPLANE_BATCH_TASKS_HPP

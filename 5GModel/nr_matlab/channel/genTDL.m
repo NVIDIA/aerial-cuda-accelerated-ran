@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -90,14 +90,15 @@ switch chanType
         f_doppler = 100;
         MIMOcorrlation = 'Low'; 
     case 'TDL'
-        if strcmp(Chan.DelayProfile,'TDL-A')
+        if any(strcmp(Chan.DelayProfile, {'TDL-A', 'TDLA30'}))
             pdp = pdp_A;
-        elseif strcmp(Chan.DelayProfile,'TDL-B')
+        elseif any(strcmp(Chan.DelayProfile, {'TDL-B', 'TDLB100'}))
             pdp = pdp_B;
-        elseif strcmp(Chan.DelayProfile,'TDL-C')
+        elseif any(strcmp(Chan.DelayProfile, {'TDL-C', 'TDLC300'}))
             pdp = pdp_C;
         else
-            error('Undefined PDP!')
+            error('genTDL:UnsupportedDelayProfile', ...
+                'Unsupported TDL delay profile: %s.', Chan.DelayProfile)
         end
         f_doppler = Chan.MaximumDopplerShift;
         MIMOcorrlation = Chan.MIMOCorrelation;

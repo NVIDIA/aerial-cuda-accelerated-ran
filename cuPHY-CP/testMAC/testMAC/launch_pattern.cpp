@@ -16,26 +16,106 @@
  */
 
 #include <unistd.h>
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <limits>
+#include <stdexcept>
 
 #include "hdf5hpp.hpp"
 #include "cuphy_hdf5.hpp"
 #include "nvlog.hpp"
+#include "cuda_driver_utils/cuda_driver_utils.hpp"
 
 #include "launch_pattern.hpp"
 #include "common_defines.hpp"
 #include "common_utils.hpp"
 #include "dyn_param_calc.hpp"
+#include "bfw_tv_metadata.hpp"
 
 #include <chrono>
 #include <type_traits>
+#include <unordered_set>
 
 #define TAG (NVLOG_TAG_BASE_TEST_MAC + 1) // "MAC.LP"
 
 // Only used for calculate phyCellId from testMac_config_params_XXX.h5
 #define CONFIG_PHY_CELL_ID_BASE 40 // phyCellId = CONFIG_PHY_CELL_ID_BASE + cell_number
 static constexpr size_t MAX_DYNAMIC_PDUS_PER_CELL = std::numeric_limits<uint8_t>::max();
+
+// CUDA ordinal from testMAC YAML (transport.shm_config.cuda_device_id).
+// Set in the launch_pattern constructor before any TV parse pins host memory.
+static int testmac_cuda_device = 0;
+
+// Pin only when TestMAC GPU_DATA TB path is enabled (fapi_tb_loc == 3).
+// Parsing runs on worker pthreads; PrimaryCtxGuard only set the ctx on mac_main.
+static void ensure_cuda_primary_ctx()
+{
+    thread_local bool set = false;
+    if (set)
+    {
+        return;
+    }
+    CUdevice  dev{};
+    CUcontext ctx{};
+    CUDA_DRIVER_CHECK(cuDeviceGet(&dev, testmac_cuda_device));
+    CUDA_DRIVER_CHECK(cuDevicePrimaryCtxRetain(&ctx, dev));
+    CUDA_DRIVER_CHECK(cuCtxSetCurrent(ctx));
+    set = true;
+}
+
+static void pin_pdsch_host_buf(pdsch_tv_t& tv, const bool gpu_tb_enabled)
+{
+    if (!gpu_tb_enabled || tv.data_buf.empty() || tv.host_registered)
+    {
+        return;
+    }
+    ensure_cuda_primary_ctx();
+    // Driver API only (matches TestMAC GPU path elsewhere); flag 0 == HostRegisterDefault.
+    CUresult cu_err = cuMemHostRegister(tv.data_buf.data(), tv.data_buf.size(), 0);
+    if (cu_err == CUDA_SUCCESS)
+    {
+        tv.host_registered = true;
+        return;
+    }
+    // Do not treat AlreadyRegistered as success: it may be a stale registration on a
+    // recycled heap address from a prior TV that was deleted without unregister.
+    const char* err_str = nullptr;
+    cuGetErrorString(cu_err, &err_str);
+    NVLOGE_FMT(TAG, AERIAL_CUDA_API_EVENT, "cuMemHostRegister PDSCH TV failed: {}",
+               err_str ? err_str : "unknown");
+}
+
+static void unpin_pdsch_host_buf(pdsch_tv_t& tv)
+{
+    if (!tv.host_registered || tv.data_buf.empty())
+    {
+        return;
+    }
+    ensure_cuda_primary_ctx();
+    CUresult cu_err = cuMemHostUnregister(tv.data_buf.data());
+    if (cu_err != CUDA_SUCCESS)
+    {
+        const char* err_str = nullptr;
+        cuGetErrorString(cu_err, &err_str);
+        NVLOGF_FMT(TAG, AERIAL_CUDA_API_EVENT, "cuMemHostUnregister PDSCH TV failed: {}",
+                   err_str ? err_str : "unknown");
+    }
+    else
+    {
+        tv.host_registered = false;
+    }
+}
+
+static void destroy_tv_data(test_vector_t* tv)
+{
+    if (tv == nullptr)
+    {
+        return;
+    }
+    unpin_pdsch_host_buf(tv->pdsch_tv);
+    delete tv;
+}
 
 #define H5_N_PDU "nPdu"
 #define H5_PDU "PDU"
@@ -274,6 +354,10 @@ std::vector<int> get_pdu_index_list(hdf5hpp::hdf5_file& file, channel_type_t cha
 
 launch_pattern::launch_pattern(test_mac_configs* configs)
 {
+    if (configs != nullptr)
+    {
+        testmac_cuda_device = configs->get_cuda_device_id();
+    }
     yaml_configs               = configs;
     fapi_type                  = 0;
     channel_mask               = 0;
@@ -336,51 +420,66 @@ launch_pattern::~launch_pattern()
     // deliberately do NOT walk every req to free it: that is a no-op at exit yet made
     // teardown heavy enough to race testMAC's fmtlog shutdown flush (dropped the final
     // cell_stop lines, breaking CICD get_segments()). See MR !5469 discussion.
+    //
+    // Still unpin every PDSCH host registration before any delete / process exit so a
+    // recycled heap address cannot inherit a stale cuMemHostRegister.
+    // Destructor-only (not the per-TTI send path). PDSCH stores the same
+    // fapi_req_t* in DL_TTI_REQ and TX_DATA_REQ; skip TX_DATA_REQ so unpin/free
+    // each pointer once. Slot scheduling still reads both groups unchanged.
+    auto for_each_owned_req = [](slot_pattern_t& pattern, auto&& fn) {
+        for(auto& slot : pattern)
+        {
+            for(auto& cell : slot)
+            {
+                for(std::size_t group_id = 0; auto& group : cell)
+                {
+                    if(group_id != static_cast<std::size_t>(TX_DATA_REQ))
+                    {
+                        for(auto* req : group)
+                        {
+                            fn(req);
+                        }
+                    }
+                    ++group_id;
+                }
+            }
+        }
+    };
+
+    auto unpin_req = [](fapi_req_t* req) {
+        if (req != nullptr && req->tv_data != nullptr)
+        {
+            unpin_pdsch_host_buf(req->tv_data->pdsch_tv);
+        }
+    };
+    for_each_owned_req(init_slots_pattern, unpin_req);
+    for_each_owned_req(sched_slots_pattern, unpin_req);
+
     if (yaml_configs->tv_data_map_enable != 0)
     {
         for(auto& per_channel_map: tv_data_maps)
         {
             for(auto& map_entry: per_channel_map)
             {
-                delete map_entry.second;
+                destroy_tv_data(map_entry.second);
             }
         }
     }
 
-    for(auto slot : init_slots_pattern)
-    {
-        for(auto cell : slot)
+    for_each_owned_req(init_slots_pattern, [&](fapi_req_t* req) {
+        if (req->tv_data != nullptr && yaml_configs->tv_data_map_enable == 0)
         {
-            for(auto group : cell)
-            {
-                for(auto req : group)
-                {
-                    if (req->tv_data != nullptr && yaml_configs->tv_data_map_enable == 0)
-                    {
-                        delete req->tv_data;
-                    }
-                    delete req;
-                }
-            }
+            destroy_tv_data(req->tv_data);
         }
-    }
-    for(auto slot : sched_slots_pattern)
-    {
-        for(auto cell : slot)
+        delete req;
+    });
+    for_each_owned_req(sched_slots_pattern, [&](fapi_req_t* req) {
+        if (req->tv_data != nullptr && yaml_configs->tv_data_map_enable == 0)
         {
-            for(auto group : cell)
-            {
-                for(auto req : group)
-                {
-                    if (req->tv_data != nullptr && yaml_configs->tv_data_map_enable == 0)
-                    {
-                        delete req->tv_data;
-                        delete req;
-                    }
-                }
-            }
+            destroy_tv_data(req->tv_data);
         }
-    }
+        delete req;
+    });
     for(auto cell_config : cell_configs_v)
     {
         delete cell_config;
@@ -620,6 +719,9 @@ int launch_pattern::parse_tv_pdsch(hdf5hpp::hdf5_file& file, fapi_req_t* req)
     } else {
         NVLOGI_FMT(TAG, "{}: PDSCH data_size={} nPDU={}", __FUNCTION__, pdsch_tv.data_size, pdsch_tv.data.size());
     }
+    // Do not pin here: cached masters in tv_data_maps stay unpinned; fapi_tb_loc==3
+    // pins only the per-request private clone (or the uncached req buffer) in
+    // parse_tv_channels / clone_tv_data_private.
 
 #if 0
     for (auto& tv_data : pdsch_tv.data)
@@ -703,11 +805,13 @@ int launch_pattern::parse_tv_pucch(hdf5hpp::hdf5_file& file, fapi_req_t* req)
         pucch.RSRP                     = hdf5dset[0]["RSRP"].as<float>();
         pucch.snrdB                    = hdf5dset[0]["snrdB"].as<float>();
 
-        // Mirroring cuPHY testbench, SNR estimates are less accurate above 20dB RSRP
+        // Mirroring cuPHY testbench, SNR estimates are less accurate above 20dB RSRP.
+        // SNR is validated as ul_sinr_metric (FAPI 10.04) or UL_CQI (FAPI 10.02).
         if (pucch.FormatType == 1 && pucch.RSRP > 20)
         {
             vald_tolerance_t& tolerance = get_cell_configs(req->cell_idx).tolerance;
             tolerance.ul_meas[UCI_PDU_TYPE_PF01].SNR = VALD_TOLERANCE_SINR_PF1_20DB;
+            tolerance.ul_meas[UCI_PDU_TYPE_PF01].UL_CQI = VALD_TOLERANCE_UL_CQI_PF1_20DB;
         }
 
         switch(pucch.FormatType)
@@ -1582,12 +1686,26 @@ int launch_pattern::parse_tv_bfw(hdf5hpp::hdf5_file& file, fapi_req_t* req) {
             auto gnbAnt_start_elem = hdf5dset[0]["gnbAntIdxStart"].as<std::vector<uint32_t>>();
             auto gnbAnt_end_elem = hdf5dset[0]["gnbAntIdxEnd"].as<std::vector<uint32_t>>();
 
+            // SNR is optional for legacy TVs and is consumed only for DL BFW.
+            // The values follow the PDU's RNTI order, not its SRS buffer indexes.
+            const auto direction{type == channel_type_t::BFW_DL
+                ? testmac::bfw_tv::Direction::downlink : testmac::bfw_tv::Direction::uplink};
+            const auto snrDb{testmac::bfw_tv::load_target_snr(hdf5dset, dset, bfw_pdu.nUes, direction)};
+            if (type == channel_type_t::BFW_DL)
+            {
+                testmac::bfw_tv::validate_dl_buffer_indexes(srs_chest_buff_idx_val, bfw_pdu.nUes);
+            }
+
             for (uint8_t idx = 0; idx < bfw_pdu.nUes; idx++) {
                 bfw_pdu.ue_grp_data.emplace_back();
                 auto& grp_data = bfw_pdu.ue_grp_data.back();
                 grp_data.RNTI = rnti_val[idx];
                 grp_data.srsChestBufferIndex = srs_chest_buff_idx_val[idx];
                 grp_data.pduIndex = pduidx_val[idx];
+                if (!snrDb.empty())
+                {
+                    grp_data.snrDb = snrDb[idx];
+                }
                 grp_data.numOfUeAnt = numUeAnts[idx];
                 grp_data.gNbAntIdxStart = gnbAnt_start_elem[idx];
                 // grp_data.gNbAntIdxStart = gnbAntIdxStart[0];
@@ -2364,17 +2482,50 @@ int launch_pattern::launch_pattern_parsing(const char* lp_file_name, uint32_t ch
             }
         }
 
-        // Workaround for same phyCellId in Cell_Config TV of different cells
-        if (cell_configs_list.length() > 1) {
-            uint32_t phyCellId_0 = h5file_try_parse<uint32_t>(cell_configs_list[0UL].as<std::string>().c_str(), "Cell_Config", "phyCellId", 0);
-            uint32_t phyCellId_1 = h5file_try_parse<uint32_t>(cell_configs_list[1UL].as<std::string>().c_str(), "Cell_Config", "phyCellId", 0);
-            if (phyCellId_0 == phyCellId_1) {
-                for(int cell_id = 0; cell_id < cell_num; cell_id++)
-                {
-                    cell_configs_v[cell_id]->phyCellId += lp_cell_id_vec[cell_id];
-                    NVLOGC_FMT(TAG, "{}: Updated phyCellId: cell_id={} phyCellId={}", __func__, cell_id, cell_configs_v[cell_id]->phyCellId);
-                }
+        // DLMIX Cell_Config TVs reuse a 24-cell PCI set (41..64). Comparing
+        // only TV[0] vs TV[1] skips uniquify when those two already differ, so
+        // cell 24+ collides with cell 0+. Keep an HDF5 PCI when it is unique
+        // and synthesize one only for a cell whose source PCI is already used.
+        constexpr uint32_t kMaxPhyCellId = 1007; // 3GPP TS 38.211 physCellId
+        std::unordered_set<uint32_t> used_pci;
+        used_pci.reserve(static_cast<size_t>(cell_num));
+        for(int cell_id = 0; cell_id < cell_num; cell_id++)
+        {
+            const uint32_t source_pci = cell_configs_v[cell_id]->phyCellId;
+            if(used_pci.insert(source_pci).second)
+            {
+                continue;
             }
+
+            uint32_t candidate = CONFIG_PHY_CELL_ID_BASE + 1U + static_cast<uint32_t>(cell_id);
+            if(candidate > kMaxPhyCellId)
+            {
+                candidate = 0;
+            }
+            const uint32_t start = candidate;
+            bool found = false;
+            do
+            {
+                if(used_pci.find(candidate) == used_pci.end())
+                {
+                    found = true;
+                    break;
+                }
+                candidate = (candidate == kMaxPhyCellId) ? 0U : candidate + 1U;
+            } while(candidate != start);
+
+            if(!found)
+            {
+                NVLOGE_FMT(TAG, AERIAL_INVALID_PARAM_EVENT,
+                    "{}: no free phyCellId for cell_id={} (source phyCellId={})",
+                    __func__, cell_id, source_pci);
+                return -1;
+            }
+
+            used_pci.insert(candidate);
+            cell_configs_v[cell_id]->phyCellId = candidate;
+            NVLOGC_FMT(TAG, "{}: Updated phyCellId: cell_id={} phyCellId={} (source was {})",
+                __func__, cell_id, candidate, source_pci);
         }
     }
     else
@@ -2930,6 +3081,12 @@ int launch_pattern::update_expected_values(int cell_id, fapi_req_t *req)
         }
     }
 
+    // ULPI-A: no UL BFW C-plane is sent, so BFW_UL is not expected.
+    if(req->channel == channel_type_t::BFW_UL && !yaml_configs->expects_ul_bfw_cplane())
+    {
+        return 0;
+    }
+
     // Add expected slots for this channel
     expected[cell_id].lp_slots[req->channel]++;
 
@@ -3014,11 +3171,12 @@ static void clone_tv_pdu_list(const TV& src, TV& dst)
  * @return Newly allocated private copy; lives for the process lifetime and is
  *         reclaimed by the OS at exit (see the destructor NOTE)
  */
-[[nodiscard]] static test_vector_t* clone_tv_data_private(const test_vector_t* src)
+[[nodiscard]] static test_vector_t* clone_tv_data_private(const test_vector_t* src, const bool gpu_tb_enabled)
 {
     test_vector_t* dst = new test_vector_t(*src);
     clone_tv_pdu_list(src->pdsch_tv, dst->pdsch_tv);
     clone_tv_pdu_list(src->pusch_tv, dst->pusch_tv);
+    pin_pdsch_host_buf(dst->pdsch_tv, gpu_tb_enabled);
     return dst;
 }
 
@@ -3102,30 +3260,40 @@ int launch_pattern::parse_tv_channels(slot_pattern_t& slots_data, int cell_id, i
         const std::string cache_key = cell_dependent ? (tv_file + "#c" + std::to_string(cell_id)) : tv_file;
 
         auto cache_it = cache_enabled ? tv_data_maps[ch].find(cache_key) : tv_data_maps[ch].end();
+        // Host pin only for TestMAC GPU_DATA (fapi_tb_loc=3); no-op otherwise.
+        const bool gpu_tb_enabled = (yaml_configs->get_fapi_tb_loc() == test_mac_configs::FAPI_TB_LOC_GPU_DATA);
         if(!cache_enabled || cache_it == tv_data_maps[ch].end())
         {
             req->tv_data = new test_vector_t;
             if(parse_tv_file(req) != 0)
             {
-                delete req->tv_data;
+                destroy_tv_data(req->tv_data);
                 delete req;
                 continue;
             }
 
             // Save to TV data map if enabled (owns the pointer; freed once in the destructor).
+            // PDSCH GPU_TB: pin only the private clone (or uncached req), never the
+            // parse-once cache master — clone has its own data_buf deep copy.
             if (cache_enabled)
             {
                 test_vector_t* master = req->tv_data;
                 tv_data_maps[ch][cache_key] = master;
                 if (private_copy)
                 {
-                    req->tv_data = clone_tv_data_private(master);
+                    req->tv_data = clone_tv_data_private(master, gpu_tb_enabled);
                 }
+            }
+            else if (ch == channel_type_t::PDSCH)
+            {
+                pin_pdsch_host_buf(req->tv_data->pdsch_tv, gpu_tb_enabled);
             }
         }
         else
         {
-            req->tv_data = private_copy ? clone_tv_data_private(cache_it->second) : cache_it->second;
+            req->tv_data = private_copy
+                ? clone_tv_data_private(cache_it->second, gpu_tb_enabled)
+                : cache_it->second;
         }
 
         update_expected_values(cell_id, req);

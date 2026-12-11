@@ -204,6 +204,45 @@ void for_each_tti_msg(
     }
 }
 
+/**
+ * Count BFW group PDUs that fully fit in @p available_bytes.
+ *
+ * Uses the same truncation rules as the DL/UL apply loops and never exceeds
+ * @p npdus, so a refuse-busy path can emit one error indication per present
+ * PDU instead of trusting the unvalidated request count.
+ *
+ * @param[in] data Pointer to the first BFW group PDU byte.
+ * @param[in] available_bytes Number of bytes available from @p data.
+ * @param[in] npdus Declared number of PDUs to inspect.
+ * @return Number of fully present PDUs in the validated byte range.
+ *         Return value must be checked.
+ */
+[[nodiscard]] inline uint32_t count_present_bfw_group_pdus(
+    const uint8_t* data,
+    std::size_t available_bytes,
+    uint8_t npdus) noexcept
+{
+    if (data == nullptr) {
+        return 0u;
+    }
+    std::size_t offset = 0;
+    uint32_t n = 0;
+    for (uint8_t p = 0; p < npdus; ++p) {
+        if (offset > available_bytes ||
+            available_bytes - offset < sizeof(scf_fapi_dl_bfw_group_config_t)) {
+            break;
+        }
+        const auto& pdu =
+            *aerial::casts::assume_cast<const scf_fapi_dl_bfw_group_config_t>(data + offset);
+        if (pdu.pdu_size == 0 || pdu.pdu_size > available_bytes - offset) {
+            break;
+        }
+        ++n;
+        offset += pdu.pdu_size;
+    }
+    return n;
+}
+
 } // namespace nv
 
 #endif // NV_FAPI_PDU_UTILS_HPP_

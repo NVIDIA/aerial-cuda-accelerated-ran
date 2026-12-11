@@ -245,11 +245,11 @@ _DROP_TOKENS = {"BG1", "BG2", "split", "index", "bp", "reg", "box", "plus",
                 # (bp/msc/bigreg) compiled for the high-p region. The p-axis already
                 # shows that region, so we fold it into the base label to keep the
                 # variant count within the colour/fill budget.
-                "highp",
-                # "no"/"accessories" come from the "_no_accessories" lean twin
-                # (early-termination compiled out). That is ET scaffolding, not a
-                # decode variant, so fold the lean twin onto its base variant label.
-                "no", "accessories"}
+                "highp"}
+
+# Kernels built without the early-termination accessories carry a trailing "_core"
+# suffix. That is ET scaffolding, not a decode variant, so short_label() drops it
+# and folds the core kernel onto its base variant label.
 
 
 def short_label(row: dict[str, str]) -> str:
@@ -258,7 +258,10 @@ def short_label(row: dict[str, str]) -> str:
     if not (name.startswith("BG1_") or name.startswith("BG2_")):
         return name  # legacy / already-short CSV: pass through unchanged
     algo = row.get("algo", "?")
-    toks = [t for t in name.split("_") if t not in _DROP_TOKENS]
+    parts = name.split("_")
+    if parts[-1] == "core":
+        parts = parts[:-1]
+    toks = [t for t in parts if t not in _DROP_TOKENS]
     return f"{algo}-" + "-".join(toks) if toks else str(algo)
 
 

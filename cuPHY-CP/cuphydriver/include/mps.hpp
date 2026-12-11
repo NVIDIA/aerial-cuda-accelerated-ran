@@ -141,6 +141,12 @@ public:
      */
     unsigned long long getCtxId() const;
 #endif
+    /**
+     * @brief Get CUDA context handle
+     *
+     * @return Return the underlying CUcontext for this MPS/green context.
+     */
+    [[nodiscard]] CUcontext getCuCtx() const { return cuCtx; }
 
 private:
     phydriver_handle          pdh;                             ///< cuphydriver handle

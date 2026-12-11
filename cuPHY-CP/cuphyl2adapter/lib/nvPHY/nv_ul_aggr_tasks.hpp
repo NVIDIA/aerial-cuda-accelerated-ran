@@ -22,6 +22,8 @@
 #include "nv_cplane_batch_tasks.hpp"
 #include "nv_fapi_message_storage.hpp" // FapiSlotMessageStorage, phy_mac_msg_desc
 #include "nv_bfw_dispatch.hpp"         // dispatch_bfw_messages
+#include <NamedType/named_type.hpp>
+#include <wise_enum/wise_enum.h>
 #include <cstdint>
 #include <type_traits>
 #include <span>
@@ -41,7 +43,7 @@ struct UlAggrTaskArg;
  * Bit positions match UL_TTI_NPDUS_IDX_* values from scf_5g_fapi.h:
  *   PRACH = 0, PUSCH = 1, PUCCH = 2, SRS = 4.
  * Index [3] (PUCCH 2/3/4) is merged into PUCCH (bit 2), and
- * index [5] (MsgA-PUSCH) is always zero by contract; neither is tested
+ * index [5] (MsgA-PUSCH) is always zero by contract; neither is considered
  * when building this mask.
  */
 enum class UlChMask : std::uint8_t
@@ -52,6 +54,88 @@ enum class UlChMask : std::uint8_t
     PUCCH = 1U << 2, ///< UL_TTI_NPDUS_IDX_PUCCH_F01 = 2 (F234 merged here)
     SRS   = 1U << 4, ///< UL_TTI_NPDUS_IDX_SRS      = 4
 };
+
+/** UL ordering scratch lanes; the order also defines deterministic merge priority. */
+WISE_ENUM_CLASS((UlOrderScratchChannel, std::uint32_t),
+    Prach,
+    Pusch,
+    Pucch,
+    Srs);
+
+/** Strong Boolean for the L1 SRS feature gate. */
+using SrsEnabled = fluent::NamedType<bool, struct SrsEnabledTag>;
+
+/** Strong Boolean indicating single-section RU operation. */
+using SingleSection = fluent::NamedType<bool, struct SingleSectionTag>;
+
+/** @brief Return whether a UL ordering-scratch lane should be appended to the cell command. */
+[[nodiscard]] constexpr bool should_merge_ul_order_scratch(
+    UlOrderScratchChannel channel,
+    bool shared_pusch_pucch_merged,
+    SingleSection single_section) noexcept
+{
+    const bool is_shared_pusch_pucch =
+        channel == UlOrderScratchChannel::Pusch
+        || channel == UlOrderScratchChannel::Pucch;
+    return !is_shared_pusch_pucch || !shared_pusch_pucch_merged || !single_section.get();
+}
+
+/** @brief Whether SCF_FAPI_10_04_SRS permits SRS for the RU mode. */
+[[nodiscard]] constexpr bool is_srs_supported_for_ru_mode(SingleSection single_section) noexcept
+{
+#ifdef SCF_FAPI_10_04_SRS
+    static_cast<void>(single_section);
+    return true;
+#else
+    return !single_section.get();
+#endif
+}
+
+/** @brief Build the EOM UL channel mask from one store-time sidecar.
+ * @param[in] counts Per-message UL_TTI sidecar counts.
+ * @param[in] srs_enabled L1 enable_srs; when false, SRS does not set @c UlChMask::SRS.
+ * @param[in] single_section Whether the message uses single-section RU operation.
+ * @return Bitwise OR of @c UlChMask values in the uint32_t representation used by
+ *         @c UlAggrTaskArg::active_ul_ch_mask.
+ */
+[[nodiscard]] constexpr uint32_t ul_ch_mask_from_counts(
+    const NvUlTtiPduCounts& counts, SrsEnabled srs_enabled,
+    SingleSection single_section) noexcept
+{
+    uint32_t mask{};
+    if (counts.pusch() > 0) { mask |= static_cast<uint32_t>(UlChMask::PUSCH); }
+    if (counts.prach() > 0) { mask |= static_cast<uint32_t>(UlChMask::PRACH); }
+    if (counts.pucch() > 0) { mask |= static_cast<uint32_t>(UlChMask::PUCCH); }
+    if (counts.srs() > 0 && srs_enabled.get() && is_srs_supported_for_ru_mode(single_section))
+    {
+        mask |= static_cast<uint32_t>(UlChMask::SRS);
+    }
+    return mask;
+}
+
+/** Result of scanning UL_TTI sidecar counts for active channels. */
+struct UlChMaskScan final
+{
+    uint32_t mask{};                   ///< OR of per-message UL channel bits.
+    bool     disabled_srs_present{};   ///< SRS was present while the capability was disabled.
+};
+
+/** @brief Accumulate one message's channel counts and RU policy into a slot scan. */
+constexpr void accumulate_ul_ch_mask(UlChMaskScan& out,
+                                     const NvUlTtiPduCounts& counts,
+                                     SrsEnabled srs_enabled,
+                                     SingleSection single_section) noexcept
+{
+    out.mask |= ul_ch_mask_from_counts(counts, srs_enabled, single_section);
+    if (counts.srs() == 0u)
+    {
+        return;
+    }
+    if (!srs_enabled.get())
+    {
+        out.disabled_srs_present = true;
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Function pointer aliases for the UL dispatch table.
@@ -112,14 +196,15 @@ struct UlAggrTaskArg final
     TaskArgBase              base{TaskArgType::UL_AGGR};              ///< Type sentinel — verified by checked_cast_ul_aggr
     PHY_module*              phy_module        = nullptr;           ///< Back-pointer to access phy_refs_, slot_command_array
     const UlChannelDispatch* dispatch          = nullptr;           ///< Points to PHY_module::UL_DISPATCH_TABLE; set at EOM
-    uint32_t                 slot_u32          = 0;                 ///< Packed SFN/slot for slot_message_storage() lookup
-    uint32_t                 ring_idx          = 0;                 ///< slot_index % SLOT_STORAGE_DEPTH
-    uint32_t                 active_ul_ch_mask = 0;                 ///< Bitmask of active UL channel types (UlChMask bits)
-    uint32_t                 slot_cmd_idx      = 0;                 ///< slot_command_array index captured at EOM before
+    PackedSlot               packed_slot{0U};                      ///< Packed SFN/slot for slot_message_storage() lookup
+    RingIdx                  ring_idx{0U};                         ///< slot_index % SLOT_STORAGE_DEPTH
+    uint32_t                 active_ul_ch_mask = 0;                ///< Bitmask of active UL channel types (UlChMask bits)
+    SlotCommandIdx           slot_cmd_idx{0U};                     ///< slot_command_array index captured at EOM before
                                                                     ///< update_slot_cmds_indexes() is called.
                                                                     ///< IMPORTANT: access slot_command_array[slot_cmd_idx] directly —
                                                                     ///< do NOT use group_command() / cell_sub_command() (already advanced).
     SlotTypeMask             slot_type_mask    = SlotTypeMask::NONE; ///< OR of SlotTypeMask::{DL,UL,CSIRS} bits, snapshotted at EOM
+    bool                     fapi_to_cplane_direct = false;          ///< Cached is_fapi_to_cplane_direct_enabled() — avoids repeated driver lookups from worker threads
 };
 
 /// Type-safe cast from void* to UlAggrTaskArg*.
@@ -161,7 +246,7 @@ void dispatch_ul_bfw_messages(const FapiSlotMessageStorage& slot_store,
         num_phy_instances, std::forward<Fn>(per_cell),
         slot_u32, ring_idx, "dispatch_ul_bfw");
 }
- 
+
 } // namespace nv
 
 // ---------------------------------------------------------------------------

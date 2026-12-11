@@ -19,6 +19,7 @@
 #define NV_PHY_MAC_TRANSPORT_HPP_INCLUDED_
 
 // #include "nv_phy_module.hpp"
+#include "nv_cell_id_types.hpp"
 #include "nv_ipc.hpp"
 #include "yaml.hpp"
 #include "nvlog.hpp"
@@ -93,6 +94,22 @@ public:
      * @param[in] map_enable       When true, enables mapped / pinned buffer paths as configured.
      */
     phy_mac_transport(yaml::node node_config, nv_ipc_module_t module_type, uint32_t cell_num_in, int32_t transport_id_in = 0, bool map_enable = false);
+    // NOTE: This move ctor is intentionally incomplete — it does not move
+    // cell_num, error_flag, started_cells_mask, mac_cell_map_, phy_cell_map_,
+    // reset_callback, or _phy_module. This is pre-existing behavior preserved
+    // by this MR. The moved-to object gets NSDMI defaults for all omitted members.
+    //
+    // This works because the only call site (PHY_group ctor in nv_phy_group.hpp)
+    // moves freshly-constructed transports before any runtime state is set — see
+    // the analogous comment on PHY_module's move ctor (nv_phy_module.hpp ~line 320):
+    // "PHY_module must only be move-constructed before any tasks are in-flight."
+    //
+    // The correct fix is to hold phy_mac_transport behind a unique_ptr in
+    // PHY_module/UEPHY_Module so the object is never moved at all. That refactor
+    // is out of scope for this MR (cell-id strong typing) and is tracked for the
+    // team. Partially moving some members (e.g. only the maps) would create an
+    // inconsistent state — maps populated but cell_num=0, error_flag=false —
+    // which is worse than the current consistently-empty default state.
     phy_mac_transport(phy_mac_transport&& t) :
         ipc_(std::move(t.ipc_)),
         config_(std::move(t.config_)),
@@ -193,17 +210,59 @@ public:
         transport_id = tid;
     }
 
-    int32_t get_phy_cell_id(int32_t mac_cell_id) {
-        return mapped ? phy_cell_map[mac_cell_id] : mac_cell_id;
-    }
-
-    int32_t get_mac_cell_id(int32_t phy_cell_id) {
-        return mapped ? mac_cell_map[phy_cell_id] : phy_cell_id;
-    }
-
-    std::unordered_map<int32_t, int32_t>& get_phy_cell_map()
+    /**
+     * @brief Resolve a MAC cell id to its L1-global PHY cell id.
+     *
+     * In single-L2 deployments (mapped == false), MAC and PHY ids are
+     * numerically identical by deployment definition, so the id is passed
+     * through. In multi-L2 deployments (mapped == true), the id is resolved
+     * through phy_cell_map_ and unwrapped with .value_or(PhyCellId{0}) so call
+     * sites retain the legacy 0-on-miss behavior (explicit, not implicit).
+     *
+     * @param[in] mac_cell_id  The MAC cell id to resolve.
+     *
+     * @return The PHY cell id, or PhyCellId{0} if the key is not mapped.
+     */
+    [[nodiscard]] PhyCellId get_phy_cell_id(const MacCellId mac_cell_id) const
     {
-        return phy_cell_map;
+        if (!mapped)
+        {
+            return PhyCellId{mac_cell_id.get()};
+        }
+        return lookup_phy_cell_id(phy_cell_map_, mac_cell_id).value_or(PhyCellId{0});
+    }
+
+    /**
+     * @brief Resolve a PHY cell id to its MAC cell id.
+     *
+     * Mirror of get_phy_cell_id(): in single-L2 deployments the id is passed
+     * through; in multi-L2 deployments it is resolved through mac_cell_map_
+     * and unwrapped with .value_or(MacCellId{0}).
+     *
+     * @param[in] phy_cell_id  The PHY cell id to resolve.
+     *
+     * @return The MAC cell id, or MacCellId{0} if the key is not mapped.
+     */
+    [[nodiscard]] MacCellId get_mac_cell_id(const PhyCellId phy_cell_id) const
+    {
+        if (!mapped)
+        {
+            return MacCellId{phy_cell_id.get()};
+        }
+        return lookup_mac_cell_id(mac_cell_map_, phy_cell_id).value_or(MacCellId{0});
+    }
+
+    /**
+     * Direct access to the MAC→PHY cell-id map for this transport.
+     *
+     * Used by the wrapper to iterate all transports and build the global
+     * phy_cell_id → transport_id lookup table during initialization.
+     *
+     * @return Reference to the internal MAC→PHY cell-id map.
+     */
+    [[nodiscard]] mac_to_phy_cell_map& get_phy_cell_map()
+    {
+        return phy_cell_map_;
     }
 
     bool get_error_flag()
@@ -214,6 +273,28 @@ public:
     void set_error_flag(bool val)
     {
         error_flag = val;
+    }
+
+    /**
+     * Get the nvIPC reset generation of this transport.
+     *
+     * An nvIPC reset (L2 reconnect) returns every pool buffer to the free list. A message handle
+     * taken before a reset must not be released or sent after it. A holder records the generation
+     * when it allocates, and drops the handle if the generation has changed.
+     *
+     * @return Number of nvIPC resets of this transport
+     */
+    [[nodiscard]] uint32_t get_reset_generation() const noexcept
+    {
+        return reset_generation.load(std::memory_order_acquire);
+    }
+
+    /**
+     * Mark an nvIPC reset of this transport. Call before the pools are reset.
+     */
+    void increment_reset_generation() noexcept
+    {
+        reset_generation.fetch_add(1, std::memory_order_acq_rel);
     }
 
     /**
@@ -273,9 +354,10 @@ private:
 
     std::atomic<bool> error_flag = false;
     std::atomic<uint64_t> started_cells_mask = 0;
+    std::atomic<uint32_t> reset_generation = 0; //!< Number of nvIPC resets, see get_reset_generation()
 
-    std::unordered_map<int32_t, int32_t> mac_cell_map; // map<phy_cell_id, mac_cell_id>
-    std::unordered_map<int32_t, int32_t> phy_cell_map; // map<mac_cell_id, phy_cell_id>
+    phy_to_mac_cell_map mac_cell_map_; // map<phy_cell_id, mac_cell_id>
+    mac_to_phy_cell_map phy_cell_map_; // map<mac_cell_id, phy_cell_id>
 };
 
 class phy_mac_transport_wrapper {

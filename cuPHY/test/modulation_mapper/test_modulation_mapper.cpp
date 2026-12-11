@@ -40,6 +40,7 @@ struct ModKernelParams
     int   num_symbols;
     float beta_qam;
     bool  tensorized; // when true, exercise params->num_Rbs != 0 branch
+    bool  null_params = false; // contiguous output with d_params == nullptr
 };
 
 // CPU reference mapper for BPSK and QAM-4/16/64/256 (log2(M) = 1/2/4/6/8)
@@ -101,6 +102,25 @@ static inline void cpu_symbol_from_bits(int      log2_qam,
         out_x    = xr * s * beta;
         out_y    = yi * s * beta;
     }
+    else if(log2_qam == CUPHY_QAM_1024)
+    {
+        // 1/sqrt(682). Matches rev_qam_1024 in modulation_mapper.cu.
+        float s  = 1.0f / std::sqrt(682.0f);
+        int   b0 = (bits >> 0) & 1;
+        int   b1 = (bits >> 1) & 1;
+        int   b2 = (bits >> 2) & 1;
+        int   b3 = (bits >> 3) & 1;
+        int   b4 = (bits >> 4) & 1;
+        int   b5 = (bits >> 5) & 1;
+        int   b6 = (bits >> 6) & 1;
+        int   b7 = (bits >> 7) & 1;
+        int   b8 = (bits >> 8) & 1;
+        int   b9 = (bits >> 9) & 1;
+        float xr = static_cast<float>((1 - 2 * b0) * (16 - (1 - 2 * b2) * (8 - (1 - 2 * b4) * (4 - (1 - 2 * b6) * (1 + 2 * b8)))));
+        float yi = static_cast<float>((1 - 2 * b1) * (16 - (1 - 2 * b3) * (8 - (1 - 2 * b5) * (4 - (1 - 2 * b7) * (1 + 2 * b9)))));
+        out_x    = xr * s * beta;
+        out_y    = yi * s * beta;
+    }
     else if(log2_qam == 1)
     {
         // Utility kernel maps BPSK to (a, a)
@@ -138,6 +158,10 @@ static inline uint32_t extract_symbol_bits_flat(const std::vector<uint32_t>& wor
             value |= ((words[word_idx + 1] & 0x0FU) << 2);
         }
     }
+    else if((log2_qam == CUPHY_QAM_1024) && (word_offset > 22))
+    {
+        value |= words[word_idx + 1] << (32 - word_offset);
+    }
     return value & ((1u << log2_qam) - 1u);
 }
 
@@ -165,7 +189,8 @@ static void run_and_validate_kernel(const ModKernelParams& prm, int launch_max_s
     const int   num_layers  = 1;
     const int   num_bits    = num_symbols * log2_qam;
 
-    const int                          input_elements = (num_bits + 31) / 32 + ((log2_qam == CUPHY_QAM_64) ? 1 : 0);
+    const bool                         spans_words    = (log2_qam == CUPHY_QAM_64) || (log2_qam == CUPHY_QAM_1024);
+    const int                          input_elements = (num_bits + 31) / 32 + (spans_words ? 1 : 0);
     cuphy::unique_device_ptr<uint32_t> d_input        = cuphy::make_unique_device<uint32_t>(input_elements);
     std::vector<uint32_t>              h_input(input_elements);
 
@@ -228,8 +253,9 @@ static void run_and_validate_kernel(const ModKernelParams& prm, int launch_max_s
     cuphy::unique_device_ptr<uint8_t> d_desc = cuphy::make_unique_device<uint8_t>(desc_size);
 
     int max_bits_per_layer = num_bits; // single layer
-    // Always pass non-null params (beta_qam is read even in flat mode)
-    PdschDmrsParams* pParamsDev        = d_params.get();
+    // Non-null params carry beta_qam even in flat mode. null_params exercises
+    // the documented contiguous-output mode, which uses beta_qam = 1.
+    PdschDmrsParams* pParamsDev        = prm.null_params ? nullptr : d_params.get();
     const int        max_symbols_param = (launch_max_symbols_override > 0) ? launch_max_symbols_override : num_symbols;
     st                                 = cuphySetupModulation(hLaunch.get(),
                               pParamsDev,
@@ -399,6 +425,24 @@ TEST(ModulationMapperKernel, Flat_QAM_4_16_64_256)
     run_and_validate_kernel({CUPHY_QAM_16, 512, 1.0f, false});
     run_and_validate_kernel({CUPHY_QAM_64, 256, 1.0f, false});
     run_and_validate_kernel({CUPHY_QAM_256, 256, 1.0f, false});
+}
+
+TEST(ModulationMapperKernel, Flat_QAM_1024_NonNullParams)
+{
+    // 64 and 48 symbols cross 32-bit words (10-bit symbols). Non-1 beta checks scaling.
+    run_and_validate_kernel({CUPHY_QAM_1024, 64, 1.0f, false});
+    run_and_validate_kernel({CUPHY_QAM_1024, 48, 0.8f, false});
+}
+
+TEST(ModulationMapperKernel, Tensorized_QAM_1024)
+{
+    run_and_validate_kernel({CUPHY_QAM_1024, 12, 0.7f, true});
+}
+
+TEST(ModulationMapperKernel, Flat_QAM_1024_NullParams)
+{
+    // d_params == nullptr writes the normalized contiguous constellation (beta = 1).
+    run_and_validate_kernel({CUPHY_QAM_1024, 64, 1.0f, false, true});
 }
 
 TEST(ModulationMapperKernel, Tensorized_Minimal_QAM_Orders)

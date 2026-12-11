@@ -29,6 +29,7 @@
 #include <memory>
 #include <cstddef>
 #include <cstring>
+#include <gsl-lite/gsl-lite.hpp>
 #include "locks.hpp"
 #include <gdrapi.h>
 #include "nvlog.hpp"
@@ -122,12 +123,34 @@ typedef struct OKInstrumentation {
 
 [[nodiscard]] bool resolve_warmup_kernel_handle(CUfunction* out);
 [[nodiscard]] bool resolve_kernel_write_handle(CUfunction* out);
+/**
+ * Resolve the CUfunction handle for kernel kernel_multiple_writes in the current CUDA context.
+ *
+ * @param[out] out The resolved CUfunction handle for kernel_multiple_writes.
+ * @return true on success or false otherwise (if the handle could not be resolved)
+ */
+[[nodiscard]] bool resolve_kernel_multiple_writes_handle(CUfunction* out);
 [[nodiscard]] bool resolve_kernel_wait_eq_handle(CUfunction* out);
 [[nodiscard]] bool resolve_memset_kernel_handle(CUfunction* out);
 [[nodiscard]] bool resolve_compression_kernel_handles(CompressionKernelFunctions& out);
 
-void launch_memset_kernel(CUfunction func, void* d_buffers_addr, int num_cells, size_t max_buffer_size, cudaStream_t strm);
-
+/**
+ * Launch memset kernel or graph to memset relevant DL buffers to zero.
+ *
+ * Launch memset kernel (if USE_MEMSET_KERNEL_GRAPH is 0) or update and launch CUDA graph
+ * that includes memset kernel (if USE_MEMSET_KERNEL_GRAPH is 1).
+ *
+ * @param[in] func          Function for memset kernel
+ * @param[in] d_buffers_addr Buffers to be memset (kernel args)
+ * @param[in] num_cells     Number of cells
+ * @param[in] max_buffer_size Maximum buffer size
+ * @param[in] strm          CUDA stream to launch the kernel or graph on
+ * @param[in] graph_exec    Optional executable graph; nullptr if USE_MEMSET_KERNEL_GRAPH is 0
+ * @param[in] graph_node    Optional memset kernel graph node; nullptr if USE_MEMSET_KERNEL_GRAPH is 0
+ * @return 0 on success or -1 on CUDA API failure. Caller must check; function is [[nodiscard]].
+ */
+[[nodiscard]] int launch_memset_kernel_or_graph(CUfunction func, void* d_buffers_addr, int num_cells, size_t max_buffer_size, cudaStream_t strm,
+                          CUgraphExec graph_exec = nullptr, CUgraphNode graph_node = nullptr);
 
 void launch_kernel_order(
     CUfunction            func,
@@ -491,7 +514,12 @@ int launch_order_kernel_doca_single_subSlot(
     uint8_t pcap_capture_enable,
     uint64_t pcap_capture_cell_bitmask,
     uint16_t max_pkt_size,
-    uint8_t srs_enable
+    uint8_t srs_enable,
+    /// @param[in] graph_exec  If non-null, updates graph_node and launches via cuGraphLaunch
+    ///                        instead of cuLaunchKernel. Supported for all ul_order_kernel_mode values.
+    CUgraphExec graph_exec = nullptr,
+    /// @param[in] graph_node  Kernel graph node to update when graph_exec is non-null.
+    CUgraphNode graph_node = nullptr
     );
 
 int launch_order_kernel_cpu_init_comms_single_subSlot(
@@ -573,7 +601,12 @@ int*                   prach_prb_x_symbol,
 int*                   prach_prb_x_symbol_x_antenna,
 uint32_t*              prach_prb_stride,
 uint32_t**             prach_ordered_prbs,
-uint8_t num_order_cells
+uint8_t num_order_cells,
+/// @param[in] graph_exec  If non-null, updates graph_node and launches via cuGraphLaunch
+///                        instead of cuLaunchKernel.
+CUgraphExec graph_exec = nullptr,
+/// @param[in] graph_node  Kernel graph node to update when graph_exec is non-null.
+CUgraphNode graph_node = nullptr
 );
 
 int launch_order_kernel_doca_single_srs(
@@ -631,8 +664,13 @@ int launch_order_kernel_doca_single_srs(
 	int*                   srs_prb_x_slot,
 	uint32_t*              srs_prb_stride,
 	uint32_t**             srs_ordered_prbs,
-	uint8_t*                srs_start_sym, 
-	uint8_t num_order_cells
+	uint8_t*                srs_start_sym,
+	uint8_t num_order_cells,
+    /// @param[in] graph_exec  If non-null, updates graph_node and launches via cuGraphLaunch
+    ///                        instead of cuLaunchKernel.
+    CUgraphExec graph_exec = nullptr,
+    /// @param[in] graph_node  Kernel graph node to update when graph_exec is non-null.
+    CUgraphNode graph_node = nullptr
     );
 
 int launch_receive_kernel_for_test_bench(
@@ -676,14 +714,80 @@ int launch_receive_kernel_for_test_bench(
 	uint16_t	prach_section_id_2,
 	uint16_t	prach_section_id_3,
     int*                   srs_prb_x_slot,
-	uint8_t num_order_cells
-    );    
+	uint8_t num_order_cells,
+    /// @param[in] graph_exec  If non-null, updates graph_node and launches via cuGraphLaunch
+    ///                        instead of cuLaunchKernel.
+    CUgraphExec graph_exec = nullptr,
+    /// @param[in] graph_node  Kernel graph node to update when graph_exec is non-null.
+    CUgraphNode graph_node = nullptr
+    );
 
 void launch_kernel_wait_update(CUfunction func, cudaStream_t stream, uint32_t* addr, uint32_t expected, uint32_t updated);
 void launch_kernel_wait_eq(CUfunction func, cudaStream_t stream, uint32_t* addr, uint32_t value);
 void launch_kernel_wait_geq(CUfunction func, cudaStream_t stream, uint32_t* addr, uint32_t value);
 void launch_kernel_wait_neq(CUfunction func, cudaStream_t stream, uint32_t* addr, uint32_t value);
 void launch_kernel_write(CUfunction func, cudaStream_t stream, uint32_t* addr, uint32_t value);
+
+/**
+ * Launch a kernel to write a value to multiple device addresses.
+ *
+ * Launch kernel_multiple_writes kernel to write a value to multiple device addresses.
+ * Kernel launch is skipped and an error is logged, if num_addrs is 0 or addrs is nullptr or
+ * num_addrs > MAX_NUM_OF_NIC_PORT_SUPPORTED, or if no entry in addrs is non-null.
+ * Null entries are logged and skipped.
+ *
+ * @param[in] func       CUfunction handle for kernel_multiple_writes kernel
+ * @param[in] stream     CUDA stream to launch the kernel on
+ * @param[in] addrs      Array of device addresses to write to; only the first num_addrs entries are read
+ * @param[in] num_addrs  Number of entries in addrs
+ * @param[in] value      Value to write to each non-null address
+ */
+void launch_kernel_multiple_writes(CUfunction func, cudaStream_t stream, uint32_t* const* addrs, uint32_t num_addrs, uint32_t value);
+
+/**
+ * Add the ready flags node to a compression graph being built, after its stop event node.
+ *
+ * The node is built with kernel_multiple_writes and no ready flag (it writes nothing if launched as is);
+ * set_compression_graph_ready_flags updates its arguments before every launch.
+ *
+ * @param[in,out] graph_helper Compression graph helper for graph with event nodes (has_event_nodes), not yet instantiated; the stop event node must be set
+ * @param[in]     func  kernel_multiple_writes handle, stored in graph_helper->ready_flags_func
+ * @return CUDA_SUCCESS, or the error of cuGraphAddNode.
+ */
+[[nodiscard]] CUresult add_compression_graph_ready_flags_node(CompressionKernelGraphHelper* graph_helper, CUfunction func);
+
+/**
+ * Update the ready flags node of a compression graph before the graph is launched.
+ *
+ * The node is updated and enabled to write 1 to each given ready flag (same address checks as
+ * launch_kernel_multiple_writes: null entries are logged and skipped). It is disabled if there is no
+ * valid ready flag, in which case nothing is logged for num_flags == 0.
+ *
+ * @param[in,out] graph_helper Compression graph helper for graph with event nodes (has_event_nodes)
+ * @param[in]     ready_flags Ready flag device addresses
+ * @param[in]     num_flags  Number of entries in ready_flags
+ * @return 0 on success, -1 if a CUDA graph call failed.
+ */
+[[nodiscard]] int set_compression_graph_ready_flags(CompressionKernelGraphHelper* graph_helper, uint32_t* const* ready_flags, uint32_t num_flags);
+
+/**
+ * Launch a kernel to fill multiple device regions with 32-bit values.
+ *
+ * Launch kernel_fill_regions kernel to fill all regions in one launch, in stream order. Use it in
+ * place of cuMemsetD32Async on the slot path: libcuda can allocate host memory inside that call.
+ * Kernel launch is skipped and an error is logged, if regions has more than MAX_FILL_REGIONS
+ * entries. Entries with a null address are logged and skipped; empty entries are skipped. If no
+ * entry is left to fill (regions is empty, or every entry is null or empty), the kernel is not
+ * launched; this is not an error. The regions are copied into the kernel parameters, so regions
+ * is not read after the call returns.
+ *
+ * regions is a gsl_lite::span, not a std::span: the definition is in a C++17 CUDA file.
+ *
+ * @param[in] func     CUfunction handle for kernel_fill_regions kernel
+ * @param[in] stream   CUDA stream to launch the kernel on
+ * @param[in] regions  Regions to fill
+ */
+void launch_kernel_fill_regions(CUfunction func, cudaStream_t stream, gsl_lite::span<const FillRegion> regions);
 void launch_kernel_warmup(CUfunction func, cudaStream_t stream);
 /**
  * @brief Launches the init-time order-kernel printf warmup kernel.
@@ -798,10 +902,27 @@ void launch_receive_process_kernel_for_test_bench(
 );
 
 
-void launch_kernel_compression(
+/**
+ * Launch the DL compression work of a slot (CUDA graph or kernels) for all cells
+ *
+ * With a graph, the compression kernel nodes (BFP_OR_NO_COMPRESSION, MOD_COMPRESSION) of the methods that have cells
+ * are updated, and their enabled state is changed if it differs from the previous launch of the executable graph, before
+ * the graph is launched.
+ * The event record nodes and the ready flags kernel node (present in the common case) are updated by the caller before this call.
+ *
+ * Without the graph, only the compression kernel(s) are launched on the stream.
+ *
+ * @param[in] comp Compression kernel function handles.
+ * @param[in] stream CUDA stream the CUDA graph or kernels are launched on.
+ * @param[in] cparams_array Compression parameters, one entry per compression method.
+ * @param[in,out] graph_helper Helper for compression graph to update and launch; nullptr to launch the kernels on the stream.
+ * @return 0 on success or -1 on error.
+ */
+[[nodiscard]] int launch_compression_kernels_or_graph(
     const CompressionKernelFunctions& comp,
     cudaStream_t stream,
-    const std::array<compression_params, NUM_USER_DATA_COMPRESSION_METHODS>& cparams_array);
+    const std::array<compression_params, NUM_USER_DATA_COMPRESSION_METHODS>& cparams_array,
+    CompressionKernelGraphHelper* graph_helper = nullptr);
 
 #ifdef __cplusplus
 }
@@ -1019,6 +1140,53 @@ public:
     size_t size()
     {
         return size_input;
+    }
+
+    /**
+     * @brief Copy bytes from the buffer's host mapping in one bulk read
+     *
+     * On a GDR mapping this uses gdr_copy_from_mapping(), which reads with wide loads, so a
+     * block of counters costs a few PCIe reads instead of one per 4-byte load.
+     *
+     * Acquire semantics: the copy is ordered after every earlier load of the calling thread, so
+     * a caller that has observed a GPU completion flag reads the values written before that flag.
+     * Needed because loads from a GDR (device/write-combined) mapping are weakly ordered: on
+     * aarch64 any load may pass an earlier one, and the wide loads are non-temporal on x86.
+     *
+     * A failed GDR copy is logged and leaves dst unchanged.
+     *
+     * @pre offset + nbytes does not exceed size()
+     * @param[out] dst    Host destination, at least nbytes long
+     * @param[in]  offset Byte offset into the buffer
+     * @param[in]  nbytes Bytes to copy
+     */
+    void copyFromMapping(void* dst, const size_t offset, const size_t nbytes) const
+    {
+        gsl_Expects(offset <= size_input && nbytes <= size_input - offset);
+        // ACQUIRE: pairs with the GPU-side completion flag the caller polled before this call
+        // (e.g. OrderEntity::checkOrderCPU(), set by a kernel stream-ordered after the writer).
+        // Load-only barriers: earlier loads are already complete once the flag was seen, and pending
+        // stores are not waited for, so the cost is a few ns rather than a store-buffer drain.
+#if defined(__aarch64__)
+        asm volatile("dsb ld" ::: "memory");
+#elif defined(__x86_64__)
+        asm volatile("lfence" ::: "memory");
+#else
+        std::atomic_thread_fence(std::memory_order_acquire);
+#endif
+        const void* src = reinterpret_cast<const void*>(addr_h + offset);
+        if(is_rdma_supported)
+        {
+            if(const int ret = gdr_copy_from_mapping(mh, dst, src, nbytes); ret != 0)
+            {
+                NVLOGE_FMT(TAG, AERIAL_CUPHYDRV_API_EVENT, "gdr_copy_from_mapping failed with {} ({} bytes at offset {})",
+                           ret, nbytes, offset);
+            }
+        }
+        else
+        {
+            memcpy(dst, src, nbytes);
+        }
     }
 
     // Used to measure memory footprint

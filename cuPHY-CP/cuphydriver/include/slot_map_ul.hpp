@@ -18,8 +18,14 @@
 #ifndef SLOT_MAP_UL_H
 #define SLOT_MAP_UL_H
 
-#include <iostream>
+#include <array>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <optional>
+#include <span>
+#include <utility>
 #include "constant.hpp"
 #include "cuphydriver_api.hpp"
 #include "task.hpp"
@@ -89,6 +95,21 @@ struct ul_slot_timings {
     t_ns start_t_ul_pucch_run[UL_MAX_CELLS_PER_SLOT];         ///< Start of PUCCH run per cell
     t_ns start_t_ul_prach_run[UL_MAX_CELLS_PER_SLOT];         ///< Start of PRACH run per cell
     t_ns start_t_ul_srs_run[UL_MAX_CELLS_PER_SLOT];           ///< Start of SRS run per cell
+};
+
+/// PUSCH and PUCCH PRB counts taken from the uplink C-plane that was sent
+/// for one cell. `sfn == UINT16_MAX` means no count has been published.
+/// PRACH and SRS stay on the FAPI counters.
+struct UlOrderPrbSummary final {
+    std::array<uint32_t, ORAN_PUSCH_SYMBOLS_X_SLOT> pusch_prbs_per_sym{};
+    std::array<uint32_t, ORAN_PUSCH_SYMBOLS_X_SLOT> pucch_prbs_per_sym{};
+    uint16_t sfn{UINT16_MAX};
+    uint16_t slot{UINT16_MAX};
+
+    [[nodiscard]] bool is_for(const uint16_t want_sfn, const uint16_t want_slot) const noexcept
+    {
+        return sfn == want_sfn && slot == want_slot;
+    }
 };
 
 /**
@@ -196,28 +217,7 @@ public:
      * @return true if tasks aborted, false otherwise
      */
     bool                tasksAborted(void);
-    
-    /**
-     * @brief Marks early UCI processing as complete.
-     *
-     * @return 0 on success
-     */
-    int                 setEarlyUciEndTask();
-    
-    /**
-     * @brief Non-blocking check if early UCI processing is complete.
-     *
-     * @return true if complete, false if still processing
-     */
-    bool                waitEarlyUciEndTaskNonBlocking();
-    
-    /**
-     * @brief Waits for early UCI processing to complete.
-     *
-     * @return 0 on success, -1 on timeout (GENERIC_WAIT_THRESHOLD_NS)
-     */
-    int                 waitEarlyUciEndTask();
-    
+
     /**
      * @brief Marks UL beamforming processing as complete.
      *
@@ -231,6 +231,20 @@ public:
      * @return 0 on success, -1 on timeout (GENERIC_WAIT_THRESHOLD_NS)
      */
     int                 waitUlBfwEndTask();
+
+    /**
+     * Marks UL1-ULPI channel-end (success or abort). Same store as addChannelEndTask.
+     */
+    void                setUlpiaUl1ChannelEnd();
+
+    /**
+     * Non-blocking check if UL1-ULPI has signaled channel-end.
+     *
+     * AGGR 3 polls this before ULPI-A pusch_waiter so PUCCH is not blocked.
+     *
+     * @return true if set, false otherwise
+     */
+    [[nodiscard]] bool  ulpiaUl1ChannelEnd() const noexcept;
     
     /**
      * @brief Increments channel end task counter (thread-safe).
@@ -246,11 +260,44 @@ public:
      * @return 0 on success, -1 on timeout (GENERIC_WAIT_THRESHOLD_NS * 2)
      */
     int                 waitChannelEndTask(int num_channels);
+
+    /**
+     * Waits for all channel end tasks to complete.
+     *
+     * Same counter, timeout, and log as waitChannelEndTask(int). Calls on_spin once
+     * per pass while the counter has not reached num_channels.
+     *
+     * @param[in] num_channels Expected number of channel-end signals
+     * @param[in] on_spin Called once per wait pass. Not called once the counter matches or the wait times out.
+     * @return 0 on success, -1 on timeout (GENERIC_WAIT_THRESHOLD_NS * 2)
+     */
+    template <typename Spin>
+    int waitChannelEndTask(int num_channels, Spin&& on_spin)
+    {
+        t_ns start_wait = Time::nowNs();
+        while(!ulChannelEndReached(num_channels))
+        {
+            if(channelEndWaitExpired(start_wait))
+            {
+                return -1;
+            }
+            on_spin();
+        }
+        return 0;
+    }
+
+    /**
+     * @brief Non-blocking check of the channel-end counter.
+     *
+     * @param num_channels Expected number of channel-end signals
+     * @return true when the counter equals @p num_channels
+     */
+    [[nodiscard]] bool  ulChannelEndReached(int num_channels) const noexcept;
     
     /**
      * @brief Increments UL C-plane tasks complete counter (thread-safe).
      *
-     * @return Always returns 0
+     * @return Counter value after this increment
      */
     int                 addULCTasksComplete();
     
@@ -279,7 +326,7 @@ public:
     /**
      * @brief Increments slot end task counter (thread-safe).
      *
-     * @return Always returns 0
+     * @return Slot-end count after this increment
      */
     int                 addSlotEndTask();
     
@@ -292,20 +339,22 @@ public:
     int                 waitSlotEndTask(int num_tasks);
     
     /**
-     * @brief Adds a cell and its input buffers to the aggregated slot.
+     * Adds a cell and its input buffers to the aggregated slot.
      *
-     * @param c Cell configuration pointer
-     * @param _phy_slot_params Slot-level PHY parameters (PRB/symbol info)
-     * @param ulbuf_st1 UL input buffer type 1 (PUSCH/PUCCH)
-     * @param ulbuf_st2 UL input buffer type 2 (SRS)
-     * @param ul_bufst3_v Array of UL input buffer type 3 (PRACH occasions)
-     * @param rach_occasion RACH occasion index
-     * @param ulbuf_pcap UL PCAP capture buffer
-     * @param ulbuf_pcap_ts UL PCAP timestamp buffer
+     * @param[in] c Cell configuration pointer
+     * @param[in] _phy_slot_params Slot-level PHY parameters (PRB/symbol info)
+     * @param[in] ulbuf_st1 UL input buffer type 1 (PUSCH/PUCCH)
+     * @param[in] ulbuf_st2 UL input buffer type 2 (SRS)
+     * @param[in] ul_bufst3_v Array of UL input buffer type 3 (PRACH occasions)
+     * @param[in] rach_occasion RACH occasion index
+     * @param[in] ulbuf_pcap UL PCAP capture buffer
+     * @param[in] ulbuf_pcap_ts UL PCAP timestamp buffer
+     * @param[in] ulbuf_tx_ulpia ULPI-A PUSCH equalized IQ buffer (nullptr if cell is legacy 7.2a)
+     * @param[in] ulbuf_reeinv ULPI-A PUSCH ReeInv buffer (nullptr if cell is legacy 7.2a)
      * @return 0 on success, EINVAL if null pointers, ENOMEM if exceeds UL_MAX_CELLS_PER_SLOT
      */
     int                 aggrSetCells(Cell* c, slot_command_api::phy_slot_params * _phy_slot_params, ULInputBuffer * ulbuf_st1,
-                                     ULInputBuffer * ulbuf_st2,std::array<ULInputBuffer*, PRACH_MAX_OCCASIONS> ul_bufst3_v, const uint32_t rach_occasion, ULInputBuffer * ulbuf_pcap, ULInputBuffer * ulbuf_pcap_ts);
+                                     ULInputBuffer * ulbuf_st2,std::array<ULInputBuffer*, PRACH_MAX_OCCASIONS> ul_bufst3_v, const uint32_t rach_occasion, ULInputBuffer * ulbuf_pcap, ULInputBuffer * ulbuf_pcap_ts, ULInputBuffer * ulbuf_tx_ulpia, ULInputBuffer * ulbuf_reeinv);
     
     /**
      * @brief Assigns the symbol ordering entity to this slot map.
@@ -321,6 +370,14 @@ public:
      * @return OrderEntity pointer (may be nullptr)
      */
     OrderEntity*        aggrGetOrderEntity();
+
+    /**
+     * Slot-map index to the OrderEntity ordinal reserved for that cell.
+     *
+     * @param[in] src Index in aggr_cell_list and the aggr_ulbuf_* vectors
+     * @return Dense OrderEntity ordinal, or -1 when this cell is not ordered
+     */
+    int                 getOrderOrdinal(int src) const;
 
     /**
      * @brief Assigns channel aggregators to this slot map.
@@ -377,8 +434,9 @@ public:
      *
      * @param isNonSrsUl Enable printing of non-SRS UL timings
      * @param isSrs Enable printing of SRS timings
+     * @param rx_counts Packet counts read once from the order entity; covers every slot map cell
      */
-    void                                                                          printTimes(bool isNonSrsUl, bool isSrs);
+    void                                                                          printTimes(bool isNonSrsUl, bool isSrs, bool isUlpia, const OrderEntity::RxCounts& rx_counts);
 
     /**
      * @brief Sets the 3GPP slot indication for this slot map.
@@ -474,9 +532,14 @@ public:
     std::vector<ULInputBuffer *> aggr_ulbuf_st1;                ///< UL input buffers type 1 (PUSCH/PUCCH)
     std::vector<ULInputBuffer *> aggr_ulbuf_st2;                ///< UL input buffers type 2 (SRS)
     std::vector<ULInputBuffer *> aggr_ulbuf_st3;                ///< UL input buffers type 3 (PRACH occasions)
+    std::vector<ULInputBuffer *> aggr_ulbuf_tx_ulpia;             ///< ULPI-A PUSCH equalized IQ buffers (nullptr if cell is legacy 7.2a)
+    std::vector<ULInputBuffer *> aggr_ulbuf_reeinv;             ///< ULPI-A PUSCH ReeInv buffers (nullptr if cell is legacy 7.2a)
     std::vector<ULInputBuffer *> aggr_ulbuf_pcap_capture;       ///< PCAP capture buffers per cell
     std::vector<ULInputBuffer *> aggr_ulbuf_pcap_capture_ts;    ///< PCAP timestamp buffers per cell
     std::vector<int> num_prach_occa;                            ///< Number of PRACH occasions per cell
+    std::array<uint8_t, UL_MAX_CELLS_PER_SLOT> aggr_order_src_idx{}; ///< OrderEntity ordinal to slot-map index
+    std::array<int8_t, UL_MAX_CELLS_PER_SLOT> aggr_src_to_ord{};    ///< Slot-map index to OrderEntity ordinal, or -1
+    uint8_t aggr_order_cell_count{0};                           ///< Number of valid entries in aggr_order_src_idx
     OrderEntity * aggr_order_entity;                            ///< Symbol ordering entity pointer
     slot_command_api::slot_info_t* aggr_slot_info[UL_MAX_CELLS_PER_SLOT]; ///< Slot info (PRB/symbol allocations) per cell
     std::atomic<int>   atom_ul_cplane_info_for_uplane_rdy_count; ///< Atomic counter for C-plane to U-plane readiness synchronization
@@ -493,7 +556,7 @@ public:
      * slot — i.e., the running batch_count.  Updated by @c fire_cplane_batch as
      * each batch is scheduled; final value is established by EOM.
      *
-     * Read by UL task bodies (Order Kernel, PUCCH+PUSCH, Early UCI Ind, UL3) in
+     * Read by UL task bodies (Order Kernel, PUCCH+PUSCH, and UL3) in
      * place of the legacy @c get_num_ulc_tasks(pdctx->getNumULWorkers()) call so
      * that bodies are path-aware without per-call branching.
      *
@@ -510,6 +573,91 @@ public:
      * @param v New count.  See @c getNumUlcTasks() for semantics.
      */
     void setNumUlcTasks(int v) noexcept { numUlcTasks_ = v; }
+
+    /**
+     * Hand back an early C-plane slot map after a failed enqueue. Releases it once every
+     * C-plane batch fired against it has signalled: a batch still in flight would
+     * otherwise signal a released map and leave stale counts for its next user.
+     * A map that already owns PHY aggregators is released at once, as before.
+     */
+    void releaseAfterCplaneBatches();
+
+    /**
+     * Whether this map owns PHY aggregators.
+     *
+     * @return true once aggrSetPhy() attached this slot's aggregators: the map then owns
+     *         them, and release() returns them to their pools. false if none are attached.
+     */
+    [[nodiscard]] bool ownsPhyAggr() const noexcept
+    {
+        return aggr_pusch != nullptr || aggr_pucch != nullptr || aggr_prach != nullptr || aggr_srs != nullptr || aggr_ulbfw != nullptr;
+    }
+
+    /**
+     * Call last in the C-plane batch-done handler with the count addSlotEndTask() returned.
+     * Normal flow: one compare, no memory access. After releaseAfterCplaneBatches() the
+     * count carries kCplaneAbandonBias and the last batch releases the map.
+     * @param[in] count_after Slot-end count right after this batch signalled.
+     */
+    void onCplaneBatchDone(const int count_after)
+    {
+        if(count_after >= kCplaneAbandonBias) [[unlikely]]
+        {
+            releaseAbandonedAfterLastBatch(count_after);
+        }
+    }
+
+    /**
+     * Record how many C-plane batches were fired against this map (set by fire_cplane_batch only).
+     * @param[in] n Batches fired so far for this slot.
+     */
+    void setCplaneBatchesFired(int n) noexcept { cplane_batches_fired_ = n; }
+
+    /**
+     * Publish one cell's PUSCH/PUCCH counts from the UL C-plane it sent.
+     *
+     * Called by the C-plane batch before it signals batch-done. The Order Kernel task
+     * reads them with findUlOrderPrbSummary() after waitULCTasksComplete(), which orders
+     * this write before that read. reserve() and release() clear every cell.
+     *
+     * @param[in] cell_pos Cell position in this map; an out-of-range position is ignored.
+     * @param[in] summary  Counts stamped with the SFN/slot of the UL_TTI they came from.
+     */
+    void publishUlOrderPrbSummary(const int cell_pos, const UlOrderPrbSummary& summary) noexcept
+    {
+        if(cell_pos < 0 || std::cmp_greater_equal(cell_pos, ul_order_prb_summary_.size()))
+        {
+            return;
+        }
+        std::span{ul_order_prb_summary_}[static_cast<std::size_t>(cell_pos)] = summary;
+    }
+
+    /**
+     * C-plane PUSCH/PUCCH counts for one cell and slot.
+     *
+     * Call only after waitULCTasksComplete() has succeeded for this slot.
+     *
+     * @param[in] cell_pos Cell position in this map.
+     * @param[in] sfn      SFN the counts must be stamped with.
+     * @param[in] slot     Slot the counts must be stamped with.
+     * @return The counts, or std::nullopt if @p cell_pos is out of range or nothing was
+     *         published for this SFN/slot; the caller then uses the FAPI count.
+     */
+    [[nodiscard]] std::optional<UlOrderPrbSummary> findUlOrderPrbSummary(const int cell_pos,
+                                                                         const uint16_t sfn,
+                                                                         const uint16_t slot) const noexcept
+    {
+        if(cell_pos < 0 || std::cmp_greater_equal(cell_pos, ul_order_prb_summary_.size()))
+        {
+            return std::nullopt;
+        }
+        const auto& summary = std::span{ul_order_prb_summary_}[static_cast<std::size_t>(cell_pos)];
+        if(!summary.is_for(sfn, slot))
+        {
+            return std::nullopt;
+        }
+        return summary;
+    }
 
     /**
      * UL slot reference timestamp (L2A slot tick + 1 slot).
@@ -549,6 +697,14 @@ public:
     [[nodiscard]] int getNumTasks() const noexcept { return tasks_num; }
 
 private:
+    /**
+     * Logs and reports whether the channel-end wait has exceeded its timeout.
+     *
+     * @param[in,out] start_wait Start of the wait.
+     * @return true when the wait has exceeded GENERIC_WAIT_THRESHOLD_NS * 2
+     */
+    [[nodiscard]] bool channelEndWaitExpired(t_ns& start_wait);
+
     ////////////////////////////////////////////
     //// Private Members
     ////////////////////////////////////////////
@@ -560,10 +716,24 @@ private:
     std::atomic<int>                                         atom_ul_end_threads;         ///< Atomic counter: threads finished slot processing
     std::atomic<int>                                         atom_ulc_tasks_complete;     ///< Atomic counter: UL C-plane tasks completed
     int                                                      numUlcTasks_                = 0; ///< Path-aware UL C-plane contributor count: legacy = num_ulc_tasks (workers), framework = batch_count. See getNumUlcTasks().
+    int                                                      cplane_batches_fired_ = 0;    ///< C-plane batches fired against this map (fire_cplane_batch only)
+    std::atomic<t_ns::rep>                                   atom_tainted_at_ns{0};        ///< When an error path last touched this map (0: untainted). Cleared only in reserve()
+    void                                                     releaseAbandonedAfterLastBatch(int count_after); ///< Release if this batch completed a handed-back map
+    /**
+     * Mark this map as touched by an error path (timeout, abort, failed enqueue): a late
+     * signal may land after release(), so reserve() quarantines the map, then clears its
+     * counters for the next user.
+     */
+    void markTainted() noexcept { atom_tainted_at_ns.store(Time::nowNs().count(), std::memory_order_relaxed); }
+    /// A tainted map is not reused for this long: longer than any slot-map wait and the 160 ms L1_RECOVERY limit.
+    static constexpr t_ns::rep kTaintQuarantineNs = 200'000'000;
+    /// Added to the slot-end count when a failed enqueue hands the map back; far above any real count.
+    static constexpr int kCplaneAbandonBias = 1048576; // 2^20
     t_ns                                                     slotRefTs_{};                ///< UL slot reference time (L2A tick + 1 slot). See getSlotRefTs().
+    std::array<UlOrderPrbSummary, UL_MAX_CELLS_PER_SLOT>     ul_order_prb_summary_{};     ///< Sent UL C-plane PUSCH/PUCCH counts per cell. See publishUlOrderPrbSummary().
     std::atomic<bool>                                        run_order_done;              ///< Atomic flag: symbol ordering completed
-    std::atomic<bool>                                        early_uci_task_done;         ///< Atomic flag: early UCI processing completed
     std::atomic<bool>                                        ulbfw_task_done;             ///< Atomic flag: UL beamforming processing completed
+    std::atomic<bool>                                        ulpia_ul1_channel_end;       ///< UL1-ULPI addChannelEndTask has run (success or abort)
     int                                                      tasks_num;                   ///< Total number of tasks
     std::array<t_ns, TASK_MAX_PER_SLOT + 1>                  tasks_ts_exec;               ///< Task execution timestamps
     t_ns                                                     tasks_ts_enq;                ///< Task enqueue timestamp

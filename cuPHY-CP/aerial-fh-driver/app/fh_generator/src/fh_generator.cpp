@@ -430,6 +430,13 @@ void FhGenerator::setup_fh_driver()
     if(fh_gen_type_ == FhGenType::DU)
     {
         fh_info->cuda_device_ids.assign(unique_cuda_device_ids.begin(), unique_cuda_device_ids.end());
+        if(!fh_info->cuda_device_ids.empty())
+        {
+            // ctx_guard_ retained device 0's primary context and set it current in the
+            // constructor before setup_fh_driver() runs; reuse it as the DL CUDA context
+            // that GpuComm's send-trigger graph needs (see GpuComm::build_send_trigger_graph).
+            CUDA_DRIVER_CHECK_NON_FATAL(cuCtxGetCurrent(&fh_info->dl_cuda_ctx));
+        }
     }
     else
     {
@@ -577,7 +584,8 @@ void FhGenerator::add_peers()
             }
         }
 
-        if(aerial_fh::add_peer(nics_[nic_name], &peer_info.info, &peer, eAxC_list_ul, eAxC_list_srs, eAxC_list_dl))
+        // fh_generator has no ULPI-A, so the ULPI-A eAxC list is empty.
+        if(aerial_fh::add_peer(nics_[nic_name], &peer_info.info, &peer, eAxC_list_ul, eAxC_list_srs, {}, eAxC_list_dl))
         {
             THROW(StringBuilder() << "Failed to add Cell " << id << " to NIC " << nic_name);
         }
@@ -765,11 +773,21 @@ void FhGenerator::create_du_workers()
             {
                 auto peer_id          = peer_info.info.id;
                 auto peer             = peers_[peer_id];
-                struct doca_rx_items & d_rxq_info = worker_context.ul_rx_worker_context.d_rxq_info[index];
-                aerial_fh::get_doca_rxq_items(peer,&d_rxq_info);
+                doca_rx_items_t& d_rxq_info = worker_context.ul_rx_worker_context.d_rxq_info[index];
+                aerial_fh::get_doca_rxq_items(peer, &d_rxq_info);
                 worker_context.ul_rx_worker_context.order_entities[i]->order_kernel_config_params->rxq_info_gpu[index] = d_rxq_info.eth_rxq_gpu;
-                worker_context.ul_rx_worker_context.order_entities[i]->order_kernel_config_params->sem_gpu[index]=d_rxq_info.sem_gpu;
-                worker_context.ul_rx_worker_context.order_entities[i]->order_kernel_config_params->sem_order_num[index]=d_rxq_info.nitems;
+                worker_context.ul_rx_worker_context.order_entities[i]->order_kernel_config_params->sem_gpu[index] = d_rxq_info.sem_gpu;
+                worker_context.ul_rx_worker_context.order_entities[i]->order_kernel_config_params->sem_order_num[index] = d_rxq_info.nitems;
+                if(i == 0)
+                {
+                    NVLOGC_FMT(TAG,
+                        "UL RX cell {} handles: eth_rxq_gpu={} sem_gpu={} nitems={} flow_qid={}",
+                        index,
+                        static_cast<void*>(d_rxq_info.eth_rxq_gpu),
+                        static_cast<void*>(d_rxq_info.sem_gpu),
+                        d_rxq_info.nitems,
+                        d_rxq_info.flow_queue_id);
+                }
                 ++index;
             }
         }

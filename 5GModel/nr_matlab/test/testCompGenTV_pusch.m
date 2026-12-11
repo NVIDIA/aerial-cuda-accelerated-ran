@@ -47,7 +47,7 @@ switch compTvMode
 end
 
 selected_TC = [7201:7999];
-disabled_TC = [7226, 7339, 7349, 7356, 7374, 7440, 7433:7443, 7599:7600, 7623:7624, 7903, 7904];
+disabled_TC = [7226, 7339, 7349, 7356, 7440, 7433:7443, 7599:7600, 7623:7624, 7903, 7904];
 [~,TcIdx] = ismember(disabled_TC, selected_TC);
 selected_TC(TcIdx) = [];
 
@@ -96,7 +96,7 @@ CFG = {...
     7222,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      2,     0,      0,      2,   0,   4,     0; %dmrs0 = 2, maxLen = 2
     7223,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,     13,      2,   0,   4,     0; %dmrsScId > 0
     7224,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      1,   0,   4,     0; % nCdm = 1
-    7225,  1,        1,   4,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   2,   8,     0; %port0 = 2, nAnt = 8
+    7225,  1,        1,   4,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      2,     0,      0,      2,   2,   8,     0; %port0 = 2, nAnt = 8
     7226,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   1,     0; %nAnt = 1
     7227,  1,        1,   2,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   2,     0; %nAnt = 2
     7228,  1,        1,   4,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,  16,     0; %nAnt = 16
@@ -137,13 +137,13 @@ CFG = {...
     7261,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0; % single UE group, flexible DMRS ports, large PRB allocation
     7262,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      2,     0,      0,      2,   0,   8,     0; % single UE group, flexible DMRS ports, large PRB allocation
     7263,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      2,     0,      0,      2,   0,   8,     0; % single UE group, flexible DMRS ports, large PRB allocation
-    7264,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0; % multiple UE groups, flexible DMRS ports, large PRB allocation
+    7264,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      2,     0,      0,      2,   0,   4,     0; % multiple UE groups, flexible DMRS ports, large PRB allocation
     7265,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      2,     0,      0,      2,   0,   8,     0; % multiple UE groups, flexible DMRS ports, large PRB allocation
     7266,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      2,     0,      0,      2,   0,   8,     0; % multiple UE groups, flexible DMRS ports, large PRB allocation
-    7267,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0; % single UE group, flexible DMRS ports, small PRB allocation
+    7267,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      2,     0,      0,      2,   0,   4,     0; % single UE group, flexible DMRS ports, small PRB allocation
     7268,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      2,     0,      0,      2,   0,   8,     0; % single UE group, flexible DMRS ports, small PRB allocation
     7269,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      2,     0,      0,      2,   0,   8,     0; % single UE group, flexible DMRS ports, small PRB allocation
-    7270,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0; % multiple UE groups, flexible DMRS ports, small PRB allocation
+    7270,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      2,     0,      0,      2,   0,   4,     0; % multiple UE groups, flexible DMRS ports, small PRB allocation
     7271,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      2,     0,      0,      2,   0,   8,     0; % multiple UE groups, flexible DMRS ports, small PRB allocation
     7272,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      2,     0,      0,      2,   0,   8,     0; % multiple UE groups, flexible DMRS ports, small PRB allocation
 
@@ -180,8 +180,8 @@ CFG = {...
     7294,  1,        1,   1,  0,    30,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0; % 2UE (CP + DFTs)
 
     %pi/2-BPSK
-    7295,  3,        1,   1,  0,   270,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     1,      0,      2,   0,   4,     0; % Table 3
-    7296,  4,        3,   1,  0,   270,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     1,      0,      2,   0,   4,     0; % Table 4
+    7295,  4,        1,   1,  0,   270,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     1,      0,      2,   0,   4,     0; % Table 5
+    7296,  5,        3,   1,  0,   270,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     1,      0,      2,   0,   4,     0; % Table 6
 
     % 4-BWP
     7297,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0; % base case
@@ -217,7 +217,7 @@ CFG = {...
     7317,  1,        1,   2,  0,   273,  0,     14,     0,    0,    273,   35,    0,     21,     2,      1,     0,     13,      2,   0,   4,     0; %nl = 2, port0/nAnt
     7318,  1,        1,   2,  0,   273,  0,     14,     0,    0,    273,   35,    0,     21,     2,      1,     0,     13,      2,   1,   8,     0; %nl = 2, port0/nAnt
     7319,  1,        1,   4,  0,   273,  0,     14,     0,    0,    273,   35,    0,     21,     2,      1,     0,     13,      2,   0,  16,     0; %nl = 4, port0/nAnt
-    7320,  1,        1,   4,  0,   273,  0,     14,     0,    0,    273,   35,    0,     21,     2,      1,     0,     13,      2,   4,  16,     0; %nl = 4, port0/nAnt
+    7320,  1,        1,   4,  0,   273,  0,     14,     0,    0,    273,   35,    0,     21,     2,      2,     0,     13,      2,   4,  16,     0; %nl = 4, port0/nAnt
     % test LBRM
     7321,  1,       20,   4,  0,   273,  0,     14,     0,    0,    273,   35,    0,     21,     2,      1,     0,     13,      2,   0,   4,     0; % N > Nref, rvIdx = 1
     7322,  1,       20,   4,  0,   273,  0,     14,     0,    0,    273,   35,    3,     21,     2,      1,     0,     13,      2,   0,   4,     0; % N > Nref, rvIdx = 3
@@ -313,7 +313,7 @@ CFG = {...
     7416,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0; % very big signal
     7417,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   4,     0; % forceRxZero
     7418,  0,       19,   2,  0,     8,  0,     14,     0,    0,    273, 20000,    0,    41,     2,      1,     1,     41,      2,   0,   4,     0; % TDI nl=2, mcs=19
-    7419,  0,       27,   1,  0,     8,  0,     14,     0,    0,    273, 20000,    0,    41,     2,      1,     1,     41,      2,   0,   4,     0; % TDI nl=1, mcs=27
+    7419,  0,       25,   1,  0,     8,  0,     14,     0,    0,    273, 20000,    0,    41,     2,      1,     1,     41,      2,   0,   4,     0; % TDI nl=1, mcs=25
 
     7420,  1,        1,   1,  0,   273,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     0,      0,      2,   0,   2,     0; % test MMSE-IRC=0
     7421,  1,        1,   2,  0,    13,  0,     14,     0,    0,    273,    0,    0,      0,     2,      1,     1,      0,      2,   0,   2,     0; % test MMSE-IRC=0
@@ -345,7 +345,7 @@ CFG = {...
     7443,  1,       10,   1,  0,   273,  0,     14,     0,    0,    273, 20000,    0,    41,     2,      2,     1,     41,      2,   0,   8,     0; % test CFO=200Hz
 
     % TC with >3dB difference between two DMRS symbols' postEq SINR
-    7444,  1,       10,   1,  0,     4,  0,     14,     0,    0,    273, 20000,    0,    41,     2,      1,     1,     41,      2,   0,   2,     0; % test addPos=1
+    7444,  1,       5,   1,  0,     4,  0,     14,     0,    0,    273, 20000,    0,    41,     2,      1,     1,     41,      2,   0,   2,     0; % test addPos=1
 
     % test PUSCH ChEst with delay est
     % TC#   mcsTable  mcs  nl  rb0  Nrb  sym0   Nsym  SCID  BWP0   nBWP   RNTI  rvIdx dataScId  dmrs0  maxLen addPos dmrsScId nCdm port0 nAnt slotIdx
@@ -523,7 +523,7 @@ CFG = {...
     7893,  1,        27,   2,   0,  106, 0,     14,    0,    0,    106,    0,    0,     41,     2,      2,     0,     41,      2,   0,   16,     0; % 40 MHz nl=(4+4)
     7894,  1,        27,   2,   0,   53, 0,     14,    0,    0,    106,    0,    0,     41,     2,      2,     0,     41,      2,   0,   16,     0; % 40 MHz nl=(4+4)
     7895,  1,         1,   2,   0,    8, 0,      4,    0,    0,    273,20001,    0,     41,     2,      1,     0,     41,      2,   0,   16,     0; % HARQ 4tx
-    7896,  1,        27,   2,   0,  273, 0,     14,    0,    0,    273,    0,    0,     41,     2,      2,     0,     41,      2,   0,   16,     0; % non-sequential order of DMRS ports
+    7896,  1,        25,   2,   0,  273, 0,     14,    0,    0,    273,    0,    0,     41,     2,      2,     0,     41,      2,   0,   16,     0; % non-sequential order of DMRS ports
     7897,  1,         1,   2,   0,  273, 0,     14,    0,    0,    273,    0,    0,     41,     2,      1,     3,     41,      2,   0,   16,     0; % nl=(2+2) weighted average CFO
     7898,  1,         1,   2,   0,    8, 0,      4,    0,    0,    273,20001,    0,     41,     2,      1,     0,     41,      2,   0,   16,     0; % UL TTI Bundling 7tx  
     7899,  1,         1,   2,   0,    8, 0,      4,    0,    0,    273,20001,    0,     41,     2,      1,     0,     41,      2,   0,   16,     0; % mixed test case - one UL TTI Bundling UE 4 slots + 3 normal UEs 1 slots   
@@ -986,9 +986,9 @@ INVALID_CFG_FIELD_NAMES = {'pduBitmap', 'RNTI', 'pduIndex', 'BWPSize', 'BWPStart
 INVALID_CFG_PART1 = { ...
     % TC#  pduBitmap  RNTI    pduIdx   nBWP  BWP0  scSpace  cpType  codeR  qamM  mcsIdx  mcsTab txPrcd scrambId  nLayers  dmrsPos  dmrsType  dmrsScraId  puschId  SCID  nDmrsNoData  dmrsPorts  RA   rb0  nRb  vrb2Prb
     7702,   4,           -1,      -1,   -1,   -1, -1,      -1,     -1,    -1,    -1,    -1,    -1,        -1,   -1,      -1,      -1,           -1,        -1,   -1,   -1,          -1,        -1,    -1,  -1, -1; % base case 7201 with wrong pduBitmap
-    7703,  -1,           -1,      -1,   -1,   -1, -1,      -1,     -1,    -1,    32,     5,    -1,        -1,   -1,      -1,      -1,           -1,        -1,   -1,   -1,          -1,        -1,    -1,  -1, -1; % base case 7201 with wrong mcsIdx and mcsTable
+    7703,  -1,           -1,      -1,   -1,   -1, -1,      -1,     -1,    -1,    32,     6,    -1,        -1,   -1,      -1,      -1,           -1,        -1,   -1,   -1,          -1,        -1,    -1,  -1, -1; % base case 7201 with wrong mcsIdx and mcsTable
     7704,   0,            0,       0,    0,    0,  0,       0,      0,     0,     0,     0,     0,         0,    0,       0,       0,            0,         0,    0,    0,           0,         0,     0,   0,  0; % base case 7201 with all zeros
-    7705,   4,        65535,  2^32-1,  276,  275,  5,       2,      2,     9,    32,     5,     2,     65535,    5,      -1,      -1,           -1,      1008,    2,    4,           2,         2,   275, 276,  1; % base case 7201 with positive invalid param
+    7705,   4,        65535,  2^32-1,  276,  275,  5,       2,      2,     9,    32,     6,     2,     65535,    5,      -1,      -1,           -1,      1008,    2,    4,           2,         2,   275, 276,  1; % base case 7201 with positive invalid param
     7706,  -1,           -1,      -1,   -1,   -1, -1,      -1,     -1,    -1,    -1,    -1,    -1,        -1,   -1,      -1,      -1,           -1,        -1,   -1,   -1,          -1,        -1,    -1,  -1, -1;  % Cfg from case 7919, invalid params in INVALID_CFG with out-of-range csiPart2Len = 1707
     7707,  -1,           -1,      -1,   -1,   -1, -1,      -1,     -1,    -1,    -1,    -1,    -1,        -1,   -1,      -1,      -1,           -1,        -1,   -1,   -1,          -1,        -1,    -1,  -1, -1;  % Cfg from case 7919, invalid params in INVALID_CFG with in-range wrong csiPart2Len = 0
     7708,  -1,           -1,      -1,   -1,   -1, -1,      -1,     -1,    -1,    -1,    -1,    -1,        -1,   -1,      -1,      -1,           -1,        -1,   -1,   -1,          -1,        -1,    -1,  -1, -1;  % Cfg from case 7919, invalid params in INVALID_CFG with in-range wrong csiPart2Len = 255
@@ -1047,6 +1047,8 @@ parfor n = 1:NallTest
         if genTV
             nTV = nTV + 1;
             SysPar.SimCtrl.genTV.enable = 1;
+            SysPar.SimCtrl.genTV.enableUE = 1;
+            SysPar.SimCtrl.genTV.genYamlCfg = 0;
             SysPar.SimCtrl.genTV.TVname = sprintf('TVnr_%04d', caseNum);
             if ismember(caseNum, disabled_TC)
                 SysPar.SimCtrl.genTV.TVname = sprintf('disabled_TVnr_%04d', caseNum);
@@ -3048,10 +3050,10 @@ parfor n = 1:NallTest
                        0  53  27   4  4   0    0];
         elseif caseNum == 7896
             nUeCfg = [%rb0 nRb mcs nl p0 SCID idxUeg
-                       0  273  27   2  6   0    0;...
-                       0  273  27   2  0   0    0;...
-                       0  273  27   2  4   0    0;...
-                       0  273  27   2  2   0    0];
+                       0  273  25   2  6   0    0;...
+                       0  273  25   2  0   0    0;...
+                       0  273  25   2  4   0    0;...
+                       0  273  25   2  2   0    0];
         elseif caseNum == 7897 
             nUeCfg = [%rb0 nRb mcs nl p0 SCID idxUeg
                        0   20   1   2  0   0    0;...
@@ -3583,10 +3585,11 @@ parfor n = 1:NallTest
         if ismember(caseNum, [7444])
             % channel
             SysPar.Chan{1}.SNR           = 12;
-            SysPar.Chan{1}.type = 'TDL';
-            SysPar.Chan{1}.DelayProfile          = 'TDLC300';
-            SysPar.Chan{1}.MaximumDopplerShift   = 760;
-            SysPar.Chan{1}.MIMOCorrelation = 'High';
+            SysPar.Chan{1}.type          = 'TDLC300-100-Low';
+            % SysPar.Chan{1}.type = 'TDL';
+            % SysPar.Chan{1}.DelayProfile          = 'TDLC300';
+            % SysPar.Chan{1}.MaximumDopplerShift   = 760;
+            % SysPar.Chan{1}.MIMOCorrelation = 'High';
 
             %             SysPar.carrier.Nant_gNB = 2;
             SysPar.carrier.Nant_UE = 1;
@@ -3649,12 +3652,6 @@ parfor n = 1:NallTest
         % update Nre_max which is used to calculate beta value in BFP
         SysPar.SimCtrl.oranComp.Nre_max = SysPar.carrier.N_grid_size_mu*12;
 
-        % save SysPar into Cfg_<TC#>.yaml config file
-        if SysPar.SimCtrl.genTV.genYamlCfg
-            fileName = sprintf('Cfg_%04d.yaml', caseNum);
-            WriteYaml(fileName, SysPar);
-        end
-
         if SysPar.SimCtrl.genTV.enable && SysPar.SimCtrl.genTV.launchPattern
             if ~ismember(caseNum, [7324:7326, 7354:7357, 7710:7711, 7895, 7897, 7898, 7899]) % bypass HARQ TCs, 7710:7711 are invalid TV based on Cfgs from 7324
                 if ~ismember(caseNum, disabled_TC)
@@ -3698,6 +3695,15 @@ parfor n = 1:NallTest
             SysPar.SimCtrl.negTV.enable = 3;
         end
 
+        % save final SysPar passed to nrSimulator into Cfg_<TC#>.yaml
+        if SysPar.SimCtrl.genTV.genYamlCfg
+            fileName = sprintf('Cfg_%04d.yaml', caseNum);
+            tvDirName = 'GPU_test_input';
+            [status,msg] = mkdir(tvDirName);
+            fileName = [tvDirName filesep fileName];
+            WriteYaml(fileName, SysPar);
+        end
+
         [SysPar, UE, gNB] = nrSimulator(SysPar);
         SimCtrl = SysPar.SimCtrl;
 
@@ -3722,7 +3728,7 @@ parfor n = 1:NallTest
 
         testPass = 1;
         % bypass compliance test for HARQ and Precoding
-        if ismember(caseNum, [7225, 7251:7257, 7264, 7267, 7270, 7320, 7324:7326, 7910, 7354:7357, 7710:7711, 7713, 7895, 7897, 7898, 7899]) % 7710:7711 are invalid TV based on Cfgs from 7324
+        if ismember(caseNum, [7251:7257, 7324:7326, 7910, 7354:7357, 7710:7711, 7713, 7895, 7897, 7898, 7899]) % 7710:7711 are invalid TV based on Cfgs from 7324
             bypassCompTest = 1;
         else
             bypassCompTest = 0;

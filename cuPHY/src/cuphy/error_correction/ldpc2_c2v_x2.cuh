@@ -833,8 +833,8 @@ template <int   TIndex,
 ////////////////////////////////////////////////////////////////////////
 // c2v_storage_prenorm_packed
 // Trait marking a compressed C2V storage type as a 2-word PRE-NORM
-// E5M5 pack (ALGO202 compressed shared tail; see
-// cC2V_storage_x2_tail_packed in ldpc2_c2v_cache_split_band.cuh). Such a
+// E5M5 pack (ALGO202's compressed shared tail, ALGO212's register-resident
+// extension rows; see cC2V_storage_x2_tail_packed below). Such a
 // storage keeps the pre-normalization sign-product-signed E5M5
 // magnitudes -- whose low 5 mantissa bits per half are zero by
 // construction (packed-argmin index strip, then a bit-15/31-only sign
@@ -853,6 +853,63 @@ template <class T, class = void>
 struct c2v_storage_prenorm_packed : std::false_type {};
 template <class T>
 struct c2v_storage_prenorm_packed<T, typename c2v_make_void<typename T::prenorm_packed_tag>::type> : std::true_type {};
+
+#if LDPC_MICRO_PACK_ARGMIN
+////////////////////////////////////////////////////////////////////////
+// cC2V_storage_x2_tail_packed
+// 2-word pre-norm packed compressed C2V storage (see the
+// c2v_storage_prenorm_packed trait machinery above). In shared memory the
+// whole record round trip is ONE LDS.64 + ONE STS.64 per row per
+// iteration; in registers it is one register per row cheaper than the
+// 3-word cC2V_storage_x2_low_degree. The 4-arg constructor receives the
+// finalize()-captured PRE-NORM signed E5M5 magnitudes (low 5 bits per
+// half zero by construction) plus the argmin index pair and per-edge
+// signs word, and folds index+signs into the free low bits; the
+// norm-aware from-storage constructor reconstructs the normalized
+// values with finalize()'s exact __hmul2/__hsub2 sequence, so the APP
+// trajectory stays bit-identical. Requires row degree <= 7 (rows
+// 19/20: degree 6, ALGO212's BG2 extension rows: degree <= 6) and argmin
+// index <= 7.
+struct cC2V_storage_x2_tail_packed
+{
+    word_t a; // pre-norm signed min0 | idx(3b @ 2..0) | signs e0..e1 (@ 4..3)
+    word_t b; // pre-norm signed min1 | signs e2..e6 (@ 4..0)
+    //------------------------------------------------------------------
+    typedef signs_pair_low_degree signs_pair_t;
+    // Trait tag: selects the pre-norm capture / pack / norm-aware
+    // reconstruction paths in cC2V_row_context (ldpc2_c2v_x2.cuh).
+    typedef void prenorm_packed_tag;
+    //------------------------------------------------------------------
+    cC2V_storage_x2_tail_packed() = default;
+    //------------------------------------------------------------------
+    // init()
+    // Zero is the "no message from the previous iteration" state, exactly as
+    // for the unpacked storage types: it reconstructs to min0 = min1 = 0 and
+    // therefore a zero decrement. ALGO202 never needed this because its
+    // shared tail is zeroed by the cache's shared-memory fill instead.
+    __device__
+    void init()
+    {
+        a.u32 = 0;
+        b.u32 = 0;
+    }
+    //------------------------------------------------------------------
+    // Pack from pre-norm signed E5M5 magnitudes + argmin index pair +
+    // signs word (sign of edge e at bit 6+e / 22+e). Lossless for row
+    // degree <= 7: index fits 3 bits, signs e0..e1 -> a bits 4..3,
+    // signs e2..e6 -> b bits 4..0.
+    __device__
+    cC2V_storage_x2_tail_packed(word_t              pn_m0,
+                                word_t              pn_m1,
+                                word_t              m0_index,
+                                const signs_pair_t& s_pair)
+    {
+        a.u32 = pn_m0.u32 | (m0_index.u32 & 0x00070007u) |
+                ((s_pair.signs_0_9 >> 3) & 0x00180018u);
+        b.u32 = pn_m1.u32 | ((s_pair.signs_0_9 >> 8) & 0x001F001Fu);
+    }
+};
+#endif // LDPC_MICRO_PACK_ARGMIN
 
 ////////////////////////////////////////////////////////////////////////
 // Structure with expanded, in-register C2V representation (as opposed
@@ -2064,54 +2121,8 @@ struct cC2V_index<__half2, BG, TSignManager, TMinSumUpdate, TAPPLoader, TAPPWrit
     }
     //------------------------------------------------------------------
     // load_shared_strided()
-    //__device__
-    //void load_shared_strided(const LDPC_kernel_params& params,
-    //                         int                       checkIdx,
-    //                         int                       threadByteOffset,
-    //                         int                       strideBytes)
-    //{
-    //    if((BG != 1) || checkIdx >= 4)
-    //    {
-    //        #pragma unroll
-    //        for(int i = 0; i < c2v_storage_t::NUM_WORDS_SMALL; ++i)
-    //        {
-    //            c2v_storage.v.words[i] = smem_address_as<word_t>(threadByteOffset + (i * strideBytes));
-    //        }
-    //    }
-    //    else
-    //    {
-    //        #pragma unroll
-    //        for(int i = 0; i < c2v_storage_t::NUM_WORDS; ++i)
-    //        {
-    //            c2v_storage.v.words[i] = smem_address_as<word_t>(threadByteOffset + (i * strideBytes));
-    //        }
-    //    }
-    //}
     //------------------------------------------------------------------
     // store_shared_strided()
-    //__device__
-    //void store_shared_strided(const LDPC_kernel_params& params,
-    //                          int                       checkIdx,
-    //                          int                       threadByteOffset,
-    //                          int                       strideBytes)
-    //{
-    //    if((BG != 1) || checkIdx >= 4)
-    //    {
-    //        #pragma unroll
-    //        for(int i = 0; i < c2v_storage_t::NUM_WORDS_SMALL; ++i)
-    //        {
-    //            write_shared_word(c2v_storage.v.words[i], threadByteOffset + (i * strideBytes));
-    //        }
-    //    }
-    //    else
-    //    {
-    //        #pragma unroll
-    //        for(int i = 0; i < c2v_storage_t::NUM_WORDS; ++i)
-    //        {
-    //            write_shared_word(c2v_storage.v.words[i], threadByteOffset + (i * strideBytes));
-    //        }
-    //    }
-    //}
 };
 
 //------------------------------------------------------------------

@@ -1,0 +1,1042 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+---
+aerial_sdk_version: 26-3-cubb
+l2adapter_filename: l2_adapter_config_F08_SPRK.yaml
+ulpi_profiles_filename: ulpi_profiles.yaml
+aerial_metrics_backend_address: 127.0.0.1:8081
+low_priority_core: 16
+enable_ptp_svc_monitoring: 0
+ptp_rms_threshold: 20
+nic_tput_alert_threshold_mbps: 85000
+cuphydriver_config:
+  standalone: 0
+  validation: 0
+  num_slots: 8
+  log_level: DBG
+  profiler_sec: 0
+  dpdk_thread: 16
+  dpdk_verbose_logs: 0
+  accu_tx_sched_res_ns: 500
+  accu_tx_sched_disable: 0
+  fh_stats_dump_cpu_core: -1
+  pdump_client_thread: -1
+  use_green_contexts: 0
+  use_batched_memcpy: 1
+  mps_sm_pusch: 40
+  mps_sm_pucch: 4
+  mps_sm_prach: 4
+  mps_sm_ul_order: 12
+  mps_sm_pdsch: 46
+  mps_sm_pdcch: 12
+  mps_sm_pbch: 4
+  mps_sm_gpu_comms: 16
+  mps_sm_srs: 16
+  pdsch_fallback: 0
+  dpdk_file_prefix: cuphycontroller
+  nics:
+    - {nic: '0000:01:00.0', mtu: 1514, cpu_mbufs: 196608, uplane_tx_handles: 64, txq_size: 8192, rxq_size: 16384, gpu: 0}
+  cus_port_failover: 0
+  gpus: [0]
+  workers_ul: [5, 6]
+  workers_dl: [7, 8, 9]
+  debug_worker: -1
+  workers_sched_priority: 95
+  prometheus_thread: -1
+  start_section_id_srs: 3072
+  start_section_id_prach: 2048
+  enable_ul_cuphy_graphs: 1
+  enable_dl_cuphy_graphs: 1
+  ul_order_kernel_mode: 0
+  ul_order_timeout_cpu_ns: 8000000
+  ul_order_timeout_log_interval_ns: 0
+  ul_order_timeout_gpu_ns: 3000000
+  ul_order_timeout_gpu_srs_ns: 5200000
+  ul_order_timeout_gpu_ulpia_ns: 500000
+  ul_order_timeout_first_pkt_gpu_ulpia_ns: 1000000
+  ul_srs_aggr3_task_launch_offset_ns: 500000
+  ul_srs_task1_order_launch_offset_ns: 2500000
+  ul_order_timeout_gpu_log_enable: 1
+  ul_order_max_rx_pkts: 512
+  ul_order_rx_pkts_timeout_ns: 100000
+  cplane_disable: 0
+  gpu_init_comms_dl: 1
+  gpu_init_comms_via_cpu: 1
+  cpu_init_comms: 0
+  cell_group: 1
+  cell_group_num: 3
+  pucch_max_f0_uci_grps: 0
+  pucch_max_f2_ucis: 0
+  fix_beta_dl: 1
+  bfw_beta_prescaler: 16384
+  pusch_workCancelMode: 2
+  pusch_sinr: 2
+  pusch_rssi: 1
+  pusch_tdi: 1
+  pusch_cfo: 1
+  pusch_weighted_average_cfo: 0
+  pusch_dftsofdm: 0
+  pusch_to: 1
+  pusch_select_eqcoeffalgo: 3
+  pusch_select_chestalgo: 1
+  # PUSCH ML-based channel estimation. 0 = ML disabled (default), 1 = ML ChEst.
+  # With ML disabled, a TensorRT factory file still selects TensorRT.
+  # Requires an ML ChEst runtime (build with build_aerial_sdk.sh --preset perf_mlchest).
+  ml_chest_enabled: 0
+  puschrx_chest_factory_settings_filename: cuPHY/config/ml_chest_config.yaml
+  pusch_enable_perprgchest: 0
+  pusch_tbsizecheck: 1
+  pusch_deviceGraphLaunchEn: 1
+  pusch_waitTimeOutPreEarlyHarqUs: 3000
+  pusch_waitTimeOutPostEarlyHarqUs: 3000
+  enable_ul_rx_pkt_tracing: 0
+  puxch_polarDcdrListSz: 8
+  enable_cpu_task_tracing: 1
+  enable_prepare_tracing: 1
+  disable_empw: 0
+  cqe_tracer_config: {enable_dl_cqe_tracing: 0, cqe_trace_cell_mask: 1, cqe_trace_slot_mask: 196800}
+  ul_rx_pkt_tracing_level: 0
+  ul_rx_pkt_tracing_level_srs: 0
+  ul_warmup_frame_count: 8
+  pmu_metrics: 0
+  enable_h2d_copy_thread: 0
+  h2d_copy_thread_cpu_affinity: 4
+  h2d_copy_thread_sched_priority: 95
+  split_ul_cuda_streams: 1
+  serialize_pucch_pusch: 0
+  aggr_obj_non_avail_th: 5
+  enable_l1_recovery: 0 # 1: recover from slot stalls (L1_RECOVERY); 0: exit on the first recovery cause
+  dl_wait_th_ns: [500000, 4000000]
+  sendCPlane_timing_error_th_ns: 0
+  sendCPlane_ulbfw_backoff_th_ns: 300000
+  sendCPlane_dlbfw_backoff_th_ns: 300000
+  pusch_forcedNumCsi2Bits: 0
+  mMIMO_enable: 0
+  # DL ML-based beamforming. 0 = rZF (default), 1 = ML-BFW.
+  # Requires a build with build_aerial_sdk.sh --preset perf_mlbfw and mMIMO_enable: 1.
+  ml_bfw_enable: 0
+  ml_bfw_config_filename: cuPHY/config/ml_bfw_config.yaml
+  enable_srs: 0
+  ue_mode: 0
+  mCh_segment_proc_enable: 0
+  pusch_aggr_per_ctx: 3
+  prach_aggr_per_ctx: 2
+  pucch_aggr_per_ctx: 4
+  srs_aggr_per_ctx: 3
+  ul_input_buffer_per_cell: 10
+  ul_input_buffer_per_cell_srs: 6
+  max_harq_pools: 384
+  max_harq_tx_count_bundled: 10
+  max_harq_tx_count_non_bundled: 4
+  ok_testbench_config: {enable_ok_tb: 0, num_ok_tb_slot: 0}
+  max_ru_unhealthy_ul_slots: 100
+  srs_chest_algo_type: 0
+  srs_chest_tol2_normalization_algo_type: 1
+  srs_chest_tol2_constant_scaler: 32768.0
+  bfw_power_normalization_alg_selector: 1
+  total_num_srs_chest_buffers: 6144
+  send_static_bfw_wt_all_cplane: 1
+  ul_pcap_capture_enable: 0
+  ul_pcap_capture_thread_cpu_affinity: 19
+  ul_pcap_capture_thread_sched_priority: 95
+  pcap_logger_ul_cplane_enable: 0
+  pcap_logger_dl_cplane_enable: 0
+  pcap_logger_thread_cpu_affinity: 19
+  pcap_logger_thread_sched_prio: 95
+  pcap_logger_file_save_dir: ./
+  dlc_bfw_enable_divide_per_cell: 0
+  ulc_bfw_enable_divide_per_cell: 0
+  dlc_alloc_cplane_bfw_txq: 0
+  ulc_alloc_cplane_bfw_txq: 1
+  static_beam_id_start: 1
+  static_beam_id_end: 16527
+  dynamic_beam_id_start: 16528
+  dynamic_beam_id_end: 32767
+  bfw_c_plane_chaining_mode: 0
+  notify_ul_harq_buffer_release: 0
+  enable_dl_core_affinity: 1
+  dlc_core_packing_scheme: 0
+  pusch_pack_tb_d2h_to_fapi: 1
+  cells:
+    - name: O-RU 0
+      cell_id: 1
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 20:04:9B:9E:27:A3
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [8, 0, 1, 2]
+      eAxC_id_pdcch: [8, 0, 1, 2]
+      eAxC_id_pdsch: [8, 0, 1, 2]
+      eAxC_id_csirs: [8, 0, 1, 2]
+      eAxC_id_pusch: [8, 0, 1, 2]
+      eAxC_id_pucch: [8, 0, 1, 2]
+      eAxC_id_srs: [9, 3, 5, 6]
+      eAxC_id_prach: [15, 7]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 1
+      cell_id: 2
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 26:04:9D:9E:29:B3
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [1, 2, 4, 9]
+      eAxC_id_pdcch: [1, 2, 4, 9]
+      eAxC_id_pdsch: [1, 2, 4, 9]
+      eAxC_id_csirs: [1, 2, 4, 9]
+      eAxC_id_pusch: [1, 2, 4, 9]
+      eAxC_id_pucch: [1, 2, 4, 9]
+      eAxC_id_srs: [1, 2, 4, 9]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 2
+      cell_id: 3
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 20:34:9A:9E:29:B3
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [1, 2, 4, 9]
+      eAxC_id_pdcch: [1, 2, 4, 9]
+      eAxC_id_pdsch: [1, 2, 4, 9]
+      eAxC_id_csirs: [1, 2, 4, 9]
+      eAxC_id_pusch: [1, 2, 4, 9]
+      eAxC_id_pucch: [1, 2, 4, 9]
+      eAxC_id_srs: [1, 2, 4, 9]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 3
+      cell_id: 4
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 22:34:9C:9E:29:A3
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [0, 1, 2, 3]
+      eAxC_id_pdcch: [0, 1, 2, 3]
+      eAxC_id_pdsch: [0, 1, 2, 3]
+      eAxC_id_csirs: [0, 1, 2, 3]
+      eAxC_id_pusch: [0, 1, 2, 3]
+      eAxC_id_pucch: [0, 1, 2, 3]
+      eAxC_id_srs: [0, 1, 2, 3]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 4
+      cell_id: 5
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 20:04:9B:9E:27:05
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [0, 1, 2, 3]
+      eAxC_id_pdcch: [0, 1, 2, 3]
+      eAxC_id_pdsch: [0, 1, 2, 3]
+      eAxC_id_csirs: [0, 1, 2, 3]
+      eAxC_id_pusch: [0, 1, 2, 3]
+      eAxC_id_pucch: [0, 1, 2, 3]
+      eAxC_id_srs: [0, 1, 2, 3]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 5
+      cell_id: 6
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 20:04:9B:9E:27:06
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [0, 1, 2, 3]
+      eAxC_id_pdcch: [0, 1, 2, 3]
+      eAxC_id_pdsch: [0, 1, 2, 3]
+      eAxC_id_csirs: [0, 1, 2, 3]
+      eAxC_id_pusch: [0, 1, 2, 3]
+      eAxC_id_pucch: [0, 1, 2, 3]
+      eAxC_id_srs: [0, 1, 2, 3]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 6
+      cell_id: 7
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 20:04:9B:9E:27:07
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [0, 1, 2, 3]
+      eAxC_id_pdcch: [0, 1, 2, 3]
+      eAxC_id_pdsch: [0, 1, 2, 3]
+      eAxC_id_csirs: [0, 1, 2, 3]
+      eAxC_id_pusch: [0, 1, 2, 3]
+      eAxC_id_pucch: [0, 1, 2, 3]
+      eAxC_id_srs: [0, 1, 2, 3]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 7
+      cell_id: 8
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 20:04:9B:9E:27:08
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [0, 1, 2, 3]
+      eAxC_id_pdcch: [0, 1, 2, 3]
+      eAxC_id_pdsch: [0, 1, 2, 3]
+      eAxC_id_csirs: [0, 1, 2, 3]
+      eAxC_id_pusch: [0, 1, 2, 3]
+      eAxC_id_pucch: [0, 1, 2, 3]
+      eAxC_id_srs: [0, 1, 2, 3]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 8
+      cell_id: 9
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 20:04:9B:9E:27:09
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [0, 1, 2, 3]
+      eAxC_id_pdcch: [0, 1, 2, 3]
+      eAxC_id_pdsch: [0, 1, 2, 3]
+      eAxC_id_csirs: [0, 1, 2, 3]
+      eAxC_id_pusch: [0, 1, 2, 3]
+      eAxC_id_pucch: [0, 1, 2, 3]
+      eAxC_id_srs: [0, 1, 2, 3]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 9
+      cell_id: 10
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 20:04:9B:9E:27:0A
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [0, 1, 2, 3]
+      eAxC_id_pdcch: [0, 1, 2, 3]
+      eAxC_id_pdsch: [0, 1, 2, 3]
+      eAxC_id_csirs: [0, 1, 2, 3]
+      eAxC_id_pusch: [0, 1, 2, 3]
+      eAxC_id_pucch: [0, 1, 2, 3]
+      eAxC_id_srs: [0, 1, 2, 3]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 10
+      cell_id: 11
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 20:04:9B:9E:27:0B
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [0, 1, 2, 3]
+      eAxC_id_pdcch: [0, 1, 2, 3]
+      eAxC_id_pdsch: [0, 1, 2, 3]
+      eAxC_id_csirs: [0, 1, 2, 3]
+      eAxC_id_pusch: [0, 1, 2, 3]
+      eAxC_id_pucch: [0, 1, 2, 3]
+      eAxC_id_srs: [0, 1, 2, 3]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 11
+      cell_id: 12
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 20:04:9B:9E:27:0C
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [0, 1, 2, 3]
+      eAxC_id_pdcch: [0, 1, 2, 3]
+      eAxC_id_pdsch: [0, 1, 2, 3]
+      eAxC_id_csirs: [0, 1, 2, 3]
+      eAxC_id_pusch: [0, 1, 2, 3]
+      eAxC_id_pucch: [0, 1, 2, 3]
+      eAxC_id_srs: [0, 1, 2, 3]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 12
+      cell_id: 13
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 20:04:9B:9E:27:0D
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [0, 1, 2, 3]
+      eAxC_id_pdcch: [0, 1, 2, 3]
+      eAxC_id_pdsch: [0, 1, 2, 3]
+      eAxC_id_csirs: [0, 1, 2, 3]
+      eAxC_id_pusch: [0, 1, 2, 3]
+      eAxC_id_pucch: [0, 1, 2, 3]
+      eAxC_id_srs: [0, 1, 2, 3]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 13
+      cell_id: 14
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 20:04:9B:9E:27:0E
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [0, 1, 2, 3]
+      eAxC_id_pdcch: [0, 1, 2, 3]
+      eAxC_id_pdsch: [0, 1, 2, 3]
+      eAxC_id_csirs: [0, 1, 2, 3]
+      eAxC_id_pusch: [0, 1, 2, 3]
+      eAxC_id_pucch: [0, 1, 2, 3]
+      eAxC_id_srs: [0, 1, 2, 3]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 14
+      cell_id: 15
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 20:04:9B:9E:27:0F
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [0, 1, 2, 3]
+      eAxC_id_pdcch: [0, 1, 2, 3]
+      eAxC_id_pdsch: [0, 1, 2, 3]
+      eAxC_id_csirs: [0, 1, 2, 3]
+      eAxC_id_pusch: [0, 1, 2, 3]
+      eAxC_id_pucch: [0, 1, 2, 3]
+      eAxC_id_srs: [0, 1, 2, 3]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+    - name: O-RU 15
+      cell_id: 16
+      ru_type: 3
+      src_mac_addr: 4c:bb:47:2a:b8:e6
+      dst_mac_addr: 20:04:9B:9E:27:10
+      nic: 0000:01:00.0
+      vlan: 2
+      pcp: 7
+      txq_count_uplane: 1
+      eAxC_id_ssb_pbch: [0, 1, 2, 3]
+      eAxC_id_pdcch: [0, 1, 2, 3]
+      eAxC_id_pdsch: [0, 1, 2, 3]
+      eAxC_id_csirs: [0, 1, 2, 3]
+      eAxC_id_pusch: [0, 1, 2, 3]
+      eAxC_id_pucch: [0, 1, 2, 3]
+      eAxC_id_srs: [0, 1, 2, 3]
+      eAxC_id_prach: [5, 6, 7, 10]
+      dl_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      ul_iq_data_fmt: {comp_meth: 1, bit_width: 9}
+      section_3_time_offset: 484
+      fs_offset_dl: 0
+      exponent_dl: 4
+      ref_dl: 0
+      fs_offset_ul: 0
+      exponent_ul: 4
+      max_amp_ul: 65504
+      mu: 1
+      T1a_max_up_ns: 345000
+      T1a_max_cp_ul_ns: 336000
+      T1a_min_cp_ul_ns: 285000
+      Ta4_min_ns: 50000
+      Ta4_max_ns: 331000
+      Ta4_min_ns_srs: 676300
+      Ta4_max_ns_srs: 1800300
+      T1a_max_cp_dl_ns: 669000
+      T1a_min_cp_dl_ns: 419000
+      Tcp_adv_dl_ns: 125000
+      ul_u_plane_tx_offset_ns: 280000
+      fh_len_range: 0
+      pusch_prb_stride: 273
+      prach_prb_stride: 12
+      srs_prb_stride: 273
+      pusch_ldpc_max_num_itr_algo_type: 1
+      pusch_fixed_max_num_ldpc_itrs: 10
+      pusch_ldpc_early_termination: 0
+      pusch_ldpc_algo_index: 0
+      pusch_ldpc_flags: 2
+      pusch_ldpc_use_half: 1
+      pusch_nMaxPrb: 273
+      pusch_nMaxRx: 4
+      ul_gain_calibration: 48.68
+      lower_guard_bw: 845
+      tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
+  pdsch_tb_source: l1_h2d
+  # pdsch_tb_source: l1_h2d | l2_gpu_data. l1_h2d: PHY copies TB H2D into pdsch_tb_buffer (default; fapi_tb_loc 0/1/2). l2_gpu_data: L2 stages NVIPC GPU_DATA; PHY skips alloc and H2D (fapi_tb_loc 3)
+  use_gc_workqueues: 0
+  cpu_mbufs_1p_base: 196608
+  enable_compression_tracing: 1

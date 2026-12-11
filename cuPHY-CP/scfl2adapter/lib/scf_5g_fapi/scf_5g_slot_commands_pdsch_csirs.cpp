@@ -22,6 +22,8 @@
 #include "nvlog.h"
 //#include "ti_generic.hpp"
 #include "nv_phy_module.hpp"
+#include "scf_5g_fapi_lbrm.hpp"
+#include "scf_5g_fapi_beam_list_checks.hpp"
 
 #define TAG (NVLOG_TAG_BASE_SCF_L2_ADAPTER + 4) // "SCF.SLOTCMD"
 
@@ -70,13 +72,20 @@ namespace scf_5g_fapi {
             for(int index = 0; index < size; index++)
             {
                 int prb_index = prb_index_info[index];
+                // rb_map covers MAX_N_PRBS_SUPPORTED PRBs; clip any range that runs past it.
                 if(!prbs[prb_index].common.useAltPrb)
                 {
-                    std::memset(rb_map + prbs[prb_index].common.startPrbc, 1 , prbs[prb_index].common.numPrbc);
+                    const uint32_t start_prb = prbs[prb_index].common.startPrbc;
+                    const uint32_t end_prb = std::min<uint32_t>(start_prb + prbs[prb_index].common.numPrbc, MAX_N_PRBS_SUPPORTED);
+                    if(start_prb < end_prb)
+                    {
+                        std::memset(rb_map + start_prb, 1, end_prb - start_prb);
+                    }
                 }
                 else
                 {
-                    for(int i = prbs[prb_index].common.startPrbc; i < prbs[prb_index].common.numPrbc * 2; i+= 2 )
+                    // Alternate-PRB entries mark every second PRB, spanning 2 * numPrbc PRBs from startPrbc.
+                    for(int i = prbs[prb_index].common.startPrbc; i < std::min<int>(prbs[prb_index].common.startPrbc + prbs[prb_index].common.numPrbc * 2, MAX_N_PRBS_SUPPORTED); i+= 2 )
                     {
                         rb_map[i] = 1;
                     }
@@ -88,20 +97,28 @@ namespace scf_5g_fapi {
                 int prb_index = csirs_prb_index_info[index];
                 auto& csirs_prb_info{prbs[prb_index]};
                 uint16_t i = csirs_prb_info.common.startPrbc;
+                // lastRB is clipped to rb_map and tested before each rb_map read, so a run ending
+                // at the last PRB stops without reading past the array.
                 if(!csirs_prb_info.common.useAltPrb)
                 {
-                    uint16_t lastRB = i + csirs_prb_info.common.numPrbc;
+                    std::uint16_t lastRB = std::min<std::uint32_t>(i + csirs_prb_info.common.numPrbc, MAX_N_PRBS_SUPPORTED);
                     while ( i < lastRB)
                     {
                         uint16_t j = i;
                         uint16_t numPrb = 0;
-                        while((!rb_map[j]) && (j < lastRB))
+                        while((j < lastRB) && (!rb_map[j]))
                         {
                             ++j;
                             ++numPrb;
                         }
                         if(numPrb)
                         {
+                            // alt_csirs_prb_info_list holds MAX_PRB_INFO entries; keep the ones already indexed.
+                            if(slot_info->alt_csirs_prb_info_list_size >= MAX_PRB_INFO)
+                            {
+                                NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: alt CSI-RS prb_info list reached the max of {}, dropping the remaining non-overlapping CSI-RS sections", __FUNCTION__, MAX_PRB_INFO);
+                                return;
+                            }
                             alt_csirs_prb_info_list[slot_info->alt_csirs_prb_info_list_size] = prb_info_t(i, numPrb);
                             auto& prb_info{alt_csirs_prb_info_list[slot_info->alt_csirs_prb_info_list_size]};
                             prb_info.common.direction = csirs_prb_info.common.direction;
@@ -147,18 +164,24 @@ namespace scf_5g_fapi {
                 }
                 else
                 {
-                    uint16_t lastRB = i + (csirs_prb_info.common.numPrbc << 1);
+                    std::uint16_t lastRB = std::min<std::uint32_t>(i + (csirs_prb_info.common.numPrbc << 1), MAX_N_PRBS_SUPPORTED);
                     while ( i < lastRB)
                     {
                         uint16_t j = i;
                         uint16_t numPrb = 0;
-                        while((!rb_map[j]) && (j < lastRB))
+                        while((j < lastRB) && (!rb_map[j]))
                         {
                             j+=2;
                             ++numPrb;
                         }
                         if(numPrb)
                         {
+                            // alt_csirs_prb_info_list holds MAX_PRB_INFO entries; keep the ones already indexed.
+                            if(slot_info->alt_csirs_prb_info_list_size >= MAX_PRB_INFO)
+                            {
+                                NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT, "{}: alt CSI-RS prb_info list reached the max of {}, dropping the remaining non-overlapping CSI-RS sections", __FUNCTION__, MAX_PRB_INFO);
+                                return;
+                            }
                             alt_csirs_prb_info_list[slot_info->alt_csirs_prb_info_list_size] = prb_info_t(i, numPrb);
                             auto& prb_info{alt_csirs_prb_info_list[slot_info->alt_csirs_prb_info_list_size]};
                             prb_info.common.direction = csirs_prb_info.common.direction;
@@ -245,7 +268,7 @@ namespace scf_5g_fapi {
                     __func__, slotinfo.sfn_, slotinfo.slot_, cell_index, pdsch_cw_idx, msg.num_codewords, cw, ue_cw.tbSize, ue_cw.tbStartOffset);
 
             ue_cw.maxLayers = static_cast<uint8_t>(std::min<uint16_t>(num_dl_ant, 4));
-            ue_cw.maxQm = p_cw->mcs_table == 1 ? 8 : 6; // We are assuming the MCS table value in the FAPI PDU is valid and so we can use it in maxQm computation
+            ue_cw.maxQm = lbrm::compute_max_qm(p_cw->mcs_table);
             ue_cw.n_PRB_LBRM = compute_N_prb_lbrm(msg.bwp.bwp_size);
 
             info->ue_cw_index_info[pdsch_cw_idx] = pdsch_cw_idx;
@@ -2889,6 +2912,15 @@ namespace scf_5g_fapi {
         const uint32_t dig_bf_interfaces = static_cast<uint32_t>(pmi_bf_pdu.dig_bf_interfaces);
         if (unlikely((num_prgs == 0U) || (dig_bf_interfaces == 0U)))
         {
+            return;
+        }
+        // Same rule as update_beam_list: skip a PDU whose beam IDs would overflow the
+        // fixed beam list (copy_pm_idx_and_beam_idx allows up to 10 x 32 beam IDs).
+        if (unlikely(!beam_list_has_room(array_size, num_prgs, dig_bf_interfaces)))
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "{}: num_prgs={} x dig_bf_interfaces={} would overflow beam list (size={}, capacity={}) - PDU skipped",
+                       __FUNCTION__, num_prgs, dig_bf_interfaces, array_size, slot_command_api::MAX_BEAMS);
             return;
         }
         uint32_t idx = 0U;

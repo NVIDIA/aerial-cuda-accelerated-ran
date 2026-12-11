@@ -1,0 +1,123 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 560" role="img" aria-labelledby="title desc">
+  <title id="title">TR 38.901 channel-generation procedure</title>
+  <desc id="desc">Scene geometry supplies step 1. Drop generation performs steps 2 through 9 once per trial. Slot generation performs steps 10 through 12 for each slot.</desc>
+  <style>
+    :root { --fg:#24323a; --muted:#5b6870; --line:#73818a; --scene:#e5edff; --scene-stroke:#728bcc; --drop:#def4ec; --drop-stroke:#4f9a85; --slot:#fff0d8; --slot-stroke:#c98635; }
+    @media (prefers-color-scheme: dark) { :root { --fg:#f2f5f6; --muted:#c0c9ce; --line:#9dabb3; --scene:#263650; --scene-stroke:#9eb6ff; --drop:#173f37; --drop-stroke:#80d1ba; --slot:#49351e; --slot-stroke:#efb76d; } }
+    text { fill:var(--fg); font-family:system-ui,sans-serif; font-size:15px; }
+    .band { fill:none; stroke-width:1.5; rx:12; }
+    .band-label { font-size:16px; font-weight:700; }
+    .small { fill:var(--muted); font-size:13px; }
+    .step { stroke-width:1.5; rx:9; }
+    .step-label { font-weight:650; }
+    .number { font-size:13px; font-weight:750; }
+    .scene-band { stroke:var(--scene-stroke); }
+    .drop-band { stroke:var(--drop-stroke); }
+    .slot-band { stroke:var(--slot-stroke); }
+    .scene-step { fill:var(--scene); stroke:var(--scene-stroke); }
+    .drop-step { fill:var(--drop); stroke:var(--drop-stroke); }
+    .slot-step { fill:var(--slot); stroke:var(--slot-stroke); }
+    .arrow { fill:none; marker-end:url(#arrow); stroke:var(--line); stroke-width:1.8; }
+  </style>
+  <defs>
+    <marker id="arrow" markerHeight="7" markerWidth="7" orient="auto" refX="6" refY="3.5">
+      <path d="M0 0L7 3.5 0 7Z" fill="var(--line)"/>
+    </marker>
+  </defs>
+
+  <rect class="band scene-band" x="20" y="20" width="1140" height="92"/>
+  <text class="band-label" x="42" y="51">Scene</text>
+  <text class="small" x="42" y="75">geometry</text>
+  <rect class="step scene-step" x="250" y="35" width="880" height="62"/>
+  <text class="number" x="278" y="71">1</text>
+  <text class="step-label" x="315" y="71">Set scenario, network layout, and antenna panels</text>
+
+  <rect class="band drop-band" x="20" y="132" width="1140" height="264"/>
+  <text class="band-label" x="42" y="162">gen_drop()</text>
+  <text class="small" x="42" y="184">once per trial · steps 2–9</text>
+
+  <rect class="step drop-step" x="50" y="205" width="245" height="68"/>
+  <text class="number" x="68" y="234">2</text>
+  <text class="step-label" x="94" y="234">Assign propagation</text>
+  <text class="small" x="94" y="255">LOS · NLOS · O2I</text>
+
+  <rect class="step drop-step" x="325" y="205" width="245" height="68"/>
+  <text class="number" x="343" y="244">3</text>
+  <text class="step-label" x="369" y="244">Calculate path loss</text>
+
+  <rect class="step drop-step" x="600" y="205" width="245" height="68"/>
+  <text class="number" x="618" y="234">4</text>
+  <text class="step-label" x="644" y="234">Large-scale parameters</text>
+  <text class="small" x="644" y="255">DS · AS · SF · K</text>
+
+  <rect class="step drop-step" x="875" y="205" width="245" height="68"/>
+  <text class="number" x="893" y="244">5</text>
+  <text class="step-label" x="919" y="244">Generate cluster delays</text>
+
+  <path class="arrow" d="M295 239H323"/>
+  <path class="arrow" d="M570 239H598"/>
+  <path class="arrow" d="M845 239H873"/>
+
+  <rect class="step drop-step" x="875" y="306" width="245" height="68"/>
+  <text class="number" x="893" y="345">6</text>
+  <text class="step-label" x="919" y="345">Generate cluster powers</text>
+
+  <rect class="step drop-step" x="600" y="306" width="245" height="68"/>
+  <text class="number" x="618" y="335">7</text>
+  <text class="step-label" x="644" y="335">Arrival / departure angles</text>
+  <text class="small" x="644" y="356">AoD · AoA · ZoD · ZoA</text>
+
+  <rect class="step drop-step" x="325" y="306" width="245" height="68"/>
+  <text class="number" x="343" y="345">8</text>
+  <text class="step-label" x="369" y="345">Couple rays in clusters</text>
+
+  <rect class="step drop-step" x="50" y="306" width="245" height="68"/>
+  <text class="number" x="68" y="335">9</text>
+  <text class="step-label" x="94" y="335">Cross-polarization</text>
+  <text class="small" x="94" y="356">XPR</text>
+
+  <path class="arrow" d="M997.5 273V304"/>
+  <path class="arrow" d="M875 340H847"/>
+  <path class="arrow" d="M600 340H572"/>
+  <path class="arrow" d="M325 340H297"/>
+  <path id="scene-to-drop" class="arrow" d="M315 97V193H172.5V203"/>
+
+  <rect class="band slot-band" x="20" y="416" width="1140" height="124"/>
+  <text class="band-label" x="42" y="448">gen_slot()</text>
+  <text class="small" x="42" y="470">every slot · steps 10–12</text>
+
+  <rect class="step slot-step" x="300" y="444" width="240" height="68"/>
+  <text class="number" x="318" y="483">10</text>
+  <text class="step-label" x="350" y="483">Draw initial phases</text>
+
+  <rect class="step slot-step" x="600" y="444" width="240" height="68"/>
+  <text class="number" x="618" y="473">11</text>
+  <text class="step-label" x="650" y="473">Generate channel</text>
+  <text class="small" x="650" y="494">coefficient matrix H</text>
+
+  <rect class="step slot-step" x="900" y="444" width="240" height="68"/>
+  <text class="number" x="918" y="473">12</text>
+  <text class="step-label" x="950" y="473">Apply path loss and</text>
+  <text class="small" x="950" y="494">shadow fading</text>
+
+  <path class="arrow" d="M540 478H598"/>
+  <path class="arrow" d="M840 478H898"/>
+  <path id="drop-to-slot" class="arrow" d="M172.5 374V478H298"/>
+</svg>

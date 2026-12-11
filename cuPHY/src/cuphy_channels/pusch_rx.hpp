@@ -19,6 +19,7 @@
 #define PUSCH_RX_HPP_INCLUDED_
 
 #include "pusch_utils.hpp"
+#include "pusch_graph_blueprint.hpp"
 #include <vector>
 #include <string>
 #include <variant>
@@ -61,7 +62,7 @@
                            // Not currently exercised, but needs to be passed to conditional handle creation call.
 
 #define PUSCH_USE_BATCHED_MEMCPY 1 // enables batched async memcpy along with static parameter field
-#define PUSCH_MAX_OUTPUT_TO_CPU_COPIES (17 + MAX_CELLS_PER_SLOT - 1 + MAX_N_USER_GROUPS_SUPPORTED) // GT-11677 Phase 2: per-cell TB D2H (up to MAX_CELLS_PER_SLOT) + per-UE-group H-est D2H (up to MAX_N_USER_GROUPS_SUPPORTED)
+#define PUSCH_MAX_OUTPUT_TO_CPU_COPIES (17 + MAX_CELLS_PER_SLOT - 1 + MAX_N_USER_GROUPS_SUPPORTED + MAX_N_TBS_PER_CELL_GROUP_SUPPORTED) // per-cell TB D2H + per-UE payload D2H (FAPI-tight) + per-UE-group H-est D2H
 
 static constexpr unsigned int BYTES_PER_WORD               = sizeof(uint32_t) / sizeof(uint8_t);
 
@@ -371,7 +372,8 @@ public:
         RM_DECODE_CSI2                      = SPX_DECODE_CSI2 + 1,
         SPX_DECODE_EARLY                    = RM_DECODE_CSI2 + 1,
         RM_DECODE_EARLY                     = SPX_DECODE_EARLY + 1,
-        N_PUSCH_DESCR_TYPES                 = RM_DECODE_EARLY + 1
+        PUSCH_CH_EST_PRE_WORK_LIST          = RM_DECODE_EARLY + 1,
+        N_PUSCH_DESCR_TYPES                 = PUSCH_CH_EST_PRE_WORK_LIST + 1
     };
     struct OutputParams
     {
@@ -441,6 +443,8 @@ public:
         uint8_t*                     pPerCellTbPayloadsHost[MAX_CELLS_PER_SLOT]{}; //!< Per-cell host destination pointers for batched D2H
         uint32_t                     perCellTbPayloadOffset[MAX_CELLS_PER_SLOT]{}; //!< Byte offset of each cell's TB data in device buffer
         uint32_t                     perCellTbPayloadSize[MAX_CELLS_PER_SLOT]{}; //!< Byte size of each cell's TB payload
+        uint32_t*                    pStartOffsetsTbPayload{}; //!< Device-layout TB start offsets (payload+CRC+pad)
+        uint8_t                      packTbPayloadsToFapi{}; //!< D2H payload-only into FAPI-tight host layout
 
         // output parameters
         bool                         debugOutputFlag;
@@ -465,9 +469,28 @@ public:
         PUSCH_RM_CW_EARLY_PRMS   = PUSCH_SPX_EARLY_PRMS + 1,
         N_PUSCH_H2D_DATA_TYPES   = PUSCH_RM_CW_EARLY_PRMS + 1
     };
+    // The PerTbParams array relies on starting at the H2D buffer's allocation base (cudaMalloc /
+    // cudaHostAlloc alignment) to meet alignof(PerTbParams); see PerTbParams in cuphy.h.
+    // allocateInputBuf() verifies the resulting alignment at run time.
+    static_assert(PUSCH_TB_PRMS == 0,
+                  "PUSCH_TB_PRMS must be the first H2D buffer entry so the PerTbParams array starts at the allocation base");
     template<size_t N_DATA> using dataBundle = cuphy::kernelDescrs<N_DATA>;
 
-    PuschRx(cuphyPuschStatPrms_t const* pStatPrms, cudaStream_t cuStream);
+    /**
+     * Construct PUSCH RX pipeline.
+     *
+     * @param[in] pStatPrms Static PUSCH parameters.
+     * @param[in] cuStream CUDA stream for construction-time work.
+     * @param[in] graphBlueprint Construction-time graph topology recipe (built at
+     *            the C API boundary via @ref PuschGraphBlueprint::from; not derived
+     *            inside this constructor).
+     */
+    // Legacy cuPHY camelCase ctor params; rename is out of scope for this change.
+    // NOLINTBEGIN(readability-identifier-naming)
+    PuschRx(cuphyPuschStatPrms_t const* pStatPrms,
+            cudaStream_t                cuStream,
+            PuschGraphBlueprint         graphBlueprint);
+    // NOLINTEND(readability-identifier-naming)
     PuschRx(PuschRx const&) = delete;
     PuschRx& operator=(PuschRx const&) = delete;
     ~PuschRx();
@@ -484,13 +507,15 @@ public:
     cuphyStatus_t run(cuphyPuschRunPhase_t runPhase);
 
     // These two are callable without instantiating PuschRx.
-    static uint32_t expandFrontEndParameters(cuphyPuschDynPrms_t* pDynPrm,
+    // nMaxPrbOut is zero on failure and the maximum group PRB count on success.
+    [[nodiscard]] static cuphyStatus_t expandFrontEndParameters(cuphyPuschDynPrms_t* pDynPrm,
                                              cuphyPuschStatPrms_t* pStatPrm,
                                              cuphyPuschRxUeGrpPrms_t* pDrvdUeGrpPrms,
                                              bool& subSlotProcessingFrontLoadedDmrsEnabled,
                                              uint8_t& maxDmrsMaxLen,
                                              const uint8_t enableRssiMeasurement,
-                                             const uint32_t maxNPrbAlloc);
+                                             const uint32_t maxNPrbAlloc,
+                                             uint32_t& nMaxPrbOut);
     static cuphyStatus_t expandBackEndParameters(cuphyPuschDynPrms_t* pDynPrm,
                                                  cuphyPuschStatPrms_t* pStatPrm,
                                                  cuphyPuschRxUeGrpPrms_t* pDrvdUeGrpPrms,
@@ -566,7 +591,6 @@ private:
                            std::vector<uint8_t>& enabled,
                            bool enableNodes);
     void launchLDPCStreamsCB(cudaStream_t strm);
-    void launchLDPCStreamsTensor(cudaStream_t strm);
     void launchLDPCStreamsTB(cudaStream_t strm);
 
     // CUDA graph building blocks =================================================================
@@ -619,39 +643,82 @@ private:
     // ============================================================================================
 
 
-    // graph functions
+    // graph functions — topology selected by m_graphBlueprint (front-end / UCI backend policies)
+    // Legacy cuPHY camelCase API; rename is out of scope for this change.
+    // NOLINTBEGIN(readability-identifier-naming)
+    /**
+     * Create the standard (non-offloading) full-slot CUDA graph.
+     *
+     * Topology is gated by m_graphBlueprint.
+     *
+     * @param[in] fullSlotProcMode Full-slot processing mode.
+     * @param[in,out] fullSlotGraph Graph handle to populate.
+     * @param[in,out] emptyRootNode Root node used as dependency anchor.
+     * @param[in,out] condInfo Conditional-graph state for this topology.
+     * @return None.
+     */
     void createFullSlotGraph(cuphyPuschFullSlotProcMode_t fullSlotProcMode, CUgraph& fullSlotGraph, CUgraphNode& emptyRootNode, condGraphInfo& condInfo);
+    /**
+     * Create the UCI-offloading full-slot CUDA graph.
+     *
+     * Topology is gated by m_graphBlueprint.
+     *
+     * @param[in] fullSlotProcMode Full-slot processing mode.
+     * @param[in,out] fullSlotGraph Graph handle to populate.
+     * @param[in,out] emptyRootNode Root node used as dependency anchor.
+     * @param[in,out] condInfo Conditional-graph state for this topology.
+     * @return None.
+     */
     void createFullSlotOffloadingGraph(cuphyPuschFullSlotProcMode_t fullSlotProcMode, CUgraph& fullSlotGraph, CUgraphNode& emptyRootNode, condGraphInfo& condInfo);
+    /**
+     * Update enable/disable state of nodes in the standard full-slot graph.
+     *
+     * @param[in] disableAllNodes When true, disable all nodes for initialization.
+     * @param[in] fullSlotProcMode Full-slot processing mode.
+     * @param[in] graphExec Instantiated graph executable to update.
+     * @param[in,out] condInfo Conditional-graph state for this topology.
+     * @return None.
+     */
     void updateFullSlotGraph(bool disableAllNodes, cuphyPuschFullSlotProcMode_t fullSlotProcMode, CUgraphExec graphExec, condGraphInfo& condInfo);
+    /**
+     * Update enable/disable state of nodes in the UCI-offloading full-slot graph.
+     *
+     * @param[in] disableAllNodes When true, disable all nodes for initialization.
+     * @param[in] fullSlotProcMode Full-slot processing mode.
+     * @param[in] graphExec Instantiated graph executable to update.
+     * @param[in,out] condInfo Conditional-graph state for this topology.
+     * @return None.
+     */
     void updateFullSlotOffloadingGraph(bool disableAllNodes, cuphyPuschFullSlotProcMode_t fullSlotProcMode, CUgraphExec graphExec, condGraphInfo& condInfo);
-    
-    /// Creates the CUDA graph for 72e full-slot processing mode.
-    /// `@param`[in,out] fullSlotGraph The CUDA graph to populate
-    /// `@param`[in,out] emptyRootNode Root node for the graph
-    /// `@param`[in,out] condInfo Conditional graph information
-    void create72eFullSlotGraph(CUgraph& fullSlotGraph, CUgraphNode& emptyRootNode, condGraphInfo& condInfo);
-    void create72eFullSlotOffloadingGraph(CUgraph& fullSlotGraph, CUgraphNode& emptyRootNode, condGraphInfo& condInfo);
-    /// Updates the CUDA graph for 72e full-slot processing mode.
-    /// `@param`[in] disableAllNodes Whether to disable all nodes in the graph
-    /// `@param`[in] fullSlotProcMode Full slot processing mode
-    /// `@param`[in,out] graphExec Executable graph to update
-    /// `@param`[in,out] condInfo Conditional graph information
-    void update72eFullSlotGraph(bool disableAllNodes,  cuphyPuschFullSlotProcMode_t fullSlotProcMode, CUgraphExec graphExec, condGraphInfo& condInfo);
-    void update72eFullSlotOffloadingGraph(bool disableAllNodes,  cuphyPuschFullSlotProcMode_t fullSlotProcMode, CUgraphExec graphExec, condGraphInfo& condInfo);
 
-    void createEarlyHarqGraph();  // for early-HARQ portion of PUSCH pipeline
-    void createEarlyHarqOffloadingGraph(); 
+    /**
+     * Create the standard (non-offloading) early-HARQ CUDA graph.
+     *
+     * @return None.
+     */
+    void createEarlyHarqGraph();
+    /**
+     * Create the UCI-offloading early-HARQ CUDA graph.
+     *
+     * @return None.
+     */
+    void createEarlyHarqOffloadingGraph();
+    /**
+     * Update enable/disable state of nodes in the standard early-HARQ graph.
+     *
+     * @param[in] disableAllNodes When true, disable all nodes for initialization.
+     * @return None.
+     */
     void updateEarlyHarqGraph(bool disableAllNodes = false);
+    /**
+     * Update enable/disable state of nodes in the UCI-offloading early-HARQ graph.
+     *
+     * @param[in] disableAllNodes When true, disable all nodes for initialization.
+     * @return None.
+     */
     void updateEarlyHarqOffloadingGraph(bool disableAllNodes = false);
-    
-    /// Creates the CUDA graph for 72e early HARQ processing mode.
-    void create72eEarlyHarqGraph();
-    void create72eEarlyHarqOffloadingGraph();
-    /// Updates the CUDA graph for 72e early HARQ processing mode.
-    /// `@param`[in] disableAllNodes Whether to disable all nodes in the graph (default: false)
-    void update72eEarlyHarqGraph(bool disableAllNodes = false);
-    void update72eEarlyHarqOffloadingGraph(bool disableAllNodes = false);
-    
+    // NOLINTEND(readability-identifier-naming)
+
     void createFrontLoadedDmrsGraph();  // for front-loaded DMRS portion of PUSCH pipeline
     void updateFrontLoadedDmrsGraph(bool disableAllNodes =false);
 
@@ -664,6 +731,8 @@ private:
                            cuphyPuschRxWaitLaunchCfg_t& waitCfg, cuphyPuschRxDglLaunchCfg_t& dglCfg, bool enableDeviceGraphLaunch);
 
     CUresult addGraphNodeHelper(CUgraphNode* phGraphNode, CUgraph hGraph, const CUgraphNode* dependencies, size_t numDependencies, CUgraphNodeParams* nodeParams);
+
+    CUresult addGraphEventRecordNodeHelper(CUgraphNode* phGraphNode, CUgraph hGraph, const CUgraphNode* dependencies, size_t numDependencies, CUevent event);
 
     // kernel launch for early-HARQ or frontloaded DMRS
     void subSlotKernelLaunch();
@@ -706,8 +775,9 @@ private:
 
     std::vector<cuphyTensorPrm_t>  m_tPrmLLRVec, m_tPrmLLRCdm1Vec;
     std::vector<cuphy::tensor_ref> m_tRefDataRx, m_tRefLLRVec, m_tRefLLRCdm1Vec, m_tRefHEstVec, m_tRefPerPrbNoiseVarVec, m_tRefLwInvVec, m_tRefChEstDbgVec, m_tRefCfoEstVec, m_tRefReeDiagInvVec, m_tRefDataEqVec, m_tRefDataEqDftVec, m_tRefCoefVec, m_tRefEqDbgVec;
-    std::vector<cuphy::tensor_ref> m_tRefDmrsLSEstVec, m_tRefDmrsDelayMeanVec, m_tRefDmrsAccumVec;
+    std::vector<cuphy::tensor_ref> m_tRefDmrsLSEstVec, m_tRefDmrsDelayMeanVec;
 
+    cuphy::tensor_ref m_tRefDmrsAccum;
     cuphy::tensor_ref m_tRefCfoPhaseRot, m_tRefTaPhaseRot, m_tRefTaEst, m_tRefCfoTaEstInterCtaSyncCnt, m_tRefCfoEstInterCtaSyncCnt, m_tRefTaEstInterCtaSyncCnt;
     cuphy::tensor_ref m_tRefRssi, m_tRefRssiEhq, m_tRefRssiFull, m_tRefRssiInterCtaSyncCnt;
     cuphy::tensor_ref m_tRefRsrp, m_tRefRsrpEhq, m_tRefRsrpInterCtaSyncCnt, m_tRefNoiseVarPreEq, m_tRefNoiseVarPostEq, m_tRefNoiseIntfEstInterCtaSyncCnt, m_tRefSinrPreEq, m_tRefSinrPostEq;
@@ -910,22 +980,25 @@ private:
     // graph parameters
     //======================================================================================================
     bool            m_cudaGraphModeEnabled;
+    // Legacy cuPHY camelCase members; rename is out of scope for this change.
+    // NOLINTBEGIN(readability-identifier-naming)
     // for full-slot
-    CUgraph         m_fullSlotGraph;
-    CUgraphExec     m_fullSlotGraphExec;
-    CUgraph         m_frontLoadedDmrsFullSlotGraph;
-    CUgraphExec     m_frontLoadedDmrsFullSlotGraphExec;
+    CUgraph         m_fullSlotGraph{};
+    CUgraphExec     m_fullSlotGraphExec{};
+    CUgraph         m_frontLoadedDmrsFullSlotGraph{};
+    CUgraphExec     m_frontLoadedDmrsFullSlotGraphExec{};
     // for early-HARQ
-    CUgraph         m_ehqGraph;
-    CUgraphExec     m_ehqGraphExec;
+    CUgraph         m_ehqGraph{};
+    CUgraphExec     m_ehqGraphExec{};
     // for front-loaded DMRS
-    CUgraph         m_frontLoadedDmrsGraph;
-    CUgraphExec     m_frontLoadedDmrsGraphExec;
+    CUgraph         m_frontLoadedDmrsGraph{};
+    CUgraphExec     m_frontLoadedDmrsGraphExec{};
     // for symbol wait and device graph launch
-    CUgraph         m_preFullSlotGraph;
-    CUgraphExec     m_preFullSlotGraphExec;
-    CUgraph         m_preSubSlotGraph;
-    CUgraphExec     m_preSubSlotGraphExec;
+    CUgraph         m_preFullSlotGraph{};
+    CUgraphExec     m_preFullSlotGraphExec{};
+    CUgraph         m_preSubSlotGraph{};
+    CUgraphExec     m_preSubSlotGraphExec{};
+    // NOLINTEND(readability-identifier-naming)
 
     // graph kernel nodes
     CUgraphNode     m_emptyFullSlotRootNode, m_emptyFrontLoadedDmrsFullSlotRootNode;
@@ -939,7 +1012,11 @@ private:
     CUgraphNode     m_resetRateMatchNode[cuphyPuschFullSlotProcMode_t::CUPHY_MAX_PUSCH_FULL_SLOT_PROC_MODES];
     CUgraphNode     m_clampRateMatchNode[cuphyPuschFullSlotProcMode_t::CUPHY_MAX_PUSCH_FULL_SLOT_PROC_MODES];
     CUgraphNode     m_rateMatchNode[cuphyPuschFullSlotProcMode_t::CUPHY_MAX_PUSCH_FULL_SLOT_PROC_MODES];
-    CUgraphNode     m_subSlotDelayNode, m_fullSlotDelayNode;
+    // Legacy cuPHY camelCase graph-node members; rename is out of scope for this change.
+    // NOLINTBEGIN(readability-identifier-naming)
+    CUgraphNode     m_subSlotDelayNode; //!< Delay node for sub-slot symbol wait graph path.
+    CUgraphNode     m_fullSlotDelayNode[cuphyPuschFullSlotProcMode_t::CUPHY_MAX_PUSCH_FULL_SLOT_PROC_MODES]; //!< Delay nodes per full-slot processing mode.
+    // NOLINTEND(readability-identifier-naming)
     CUgraphNode     m_crcNodes[cuphyPuschFullSlotProcMode_t::CUPHY_MAX_PUSCH_FULL_SLOT_PROC_MODES][2];  // CB CRC + TB CRC
     CUgraphNode     m_uciSegLLRs0Node[cuphyPuschFullSlotProcMode_t::CUPHY_MAX_PUSCH_FULL_SLOT_PROC_MODES];
     CUgraphNode     m_simplexDecoderNode[cuphyPuschFullSlotProcMode_t::CUPHY_MAX_PUSCH_FULL_SLOT_PROC_MODES];
@@ -1091,13 +1168,19 @@ private:
 
     // Determine from PuschRx ctor passed stream if green context is used
     bool m_useGreenContext{};
+#if CUDA_VERSION >= 13040
+    CUcontext m_eventNodeCtx{}; // context the graph event record nodes are associated with
+#endif
     
-    // Open RAN Functional Splits Option for PUSCH
-    uint8_t m_openRanFunctionalSplitOption{};
+    // Legacy cuPHY camelCase members; rename is out of scope for this change.
+    // NOLINTBEGIN(readability-identifier-naming)
     uint8_t m_kernelSelOption{};
     uint8_t m_uciKernelSelOption{};
     uint32_t m_delayUs{};
     uint32_t m_subSlotDelayUs{};
+
+    const PuschGraphBlueprint m_graphBlueprint; //!< Injected construction-time graph topology recipe; no per-slot mutation.
+    // NOLINTEND(readability-identifier-naming)
     
     void*    m_subSlotDelayKernelArgs[1];
     CUDA_KERNEL_NODE_PARAMS m_subSlotDelayKernelParamsDriver;

@@ -1,27 +1,32 @@
 # Aerial PostProc Dependencies
 # Core data processing
-pandas==1.5.2
-numpy==1.24.0
+pandas==3.0.0
+numpy==2.4.2
 
-# Plotting (exact version to maintain compatibility with render_mode)
-bokeh==2.4.3
-holoviews==1.15.2
+# Plotting
+# Pinned below 3.7: bokeh 3.7+ makes a page of ~130 plots slow to first paint and
+# multi-second-unresponsive on a browser zoom, on identical content. Reproduced with a
+# synthetic 131-plot page (no holoviews, no real data): 2.4.3, 3.1.1, 3.3.4, 3.5.2 and
+# 3.6.3 are all fast; 3.7.3 and 3.8.2 are not. holoviews is pinned only to a release
+# compatible with bokeh 3.6.
+bokeh==3.6.3
+holoviews==1.20.2
 
 # Storage formats (optional - for parquet/hdf5 output formats, not used by CI/CD default)
-h5py==3.7.0
-pyarrow==14.0.1
-tables==3.7.0
+h5py==3.15.1
+pyarrow==23.0.1
+tables==3.11.1
 
 # Parsing
-pyparsing==3.0.9
-pyyaml==6.0
+pyparsing==3.3.2
+pyyaml==6.0.2
 
 # Utilities
 colorama==0.4.6
-cxxfilt
+cxxfilt==0.3.0
 
 # Power scripts
-ntplib
+ntplib==0.4.0
 
 # Dashboard upload (NVIDIA internal)
 # Dashboard scripts have their own separate venv with additional dependencies

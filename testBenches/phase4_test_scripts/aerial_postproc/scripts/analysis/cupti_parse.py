@@ -22,7 +22,7 @@ from functools import partial
 import cxxfilt
 from bokeh.layouts import column, row
 
-from aerial_postproc.logplot import whisker_comparison, ccdf_breakout, comparison_legend, plot_all_tasks_cpu_timeline
+from aerial_postproc.logplot import whisker_comparison, ccdf_breakout, comparison_legend, plot_all_tasks_cpu_timeline, to_cds, add_html_titles
 from aerial_postproc.perfplotter import create_interactive_stats_table
 
 # Saving these patterns here in case we add communications task messages back in
@@ -373,11 +373,11 @@ def create_t0_coverage_plots(df_ti, df_kernel):
                 y_axis_label="Source")
     
     # TI data (y=1)
-    p1.circle(ti_t0_sorted, np.ones(len(ti_t0_sorted)), 
+    p1.scatter(ti_t0_sorted, np.ones(len(ti_t0_sorted)),
               size=3, color='blue', alpha=0.5, legend_label='TI Data')
     
     # CUPTI data (y=0)
-    p1.circle(kernel_t0_sorted, np.zeros(len(kernel_t0_sorted)), 
+    p1.scatter(kernel_t0_sorted, np.zeros(len(kernel_t0_sorted)),
               size=3, color='red', alpha=0.5, legend_label='CUPTI Data')
     
     p1.legend.location = "top_right"
@@ -394,13 +394,13 @@ def create_t0_coverage_plots(df_ti, df_kernel):
     if len(ti_t0_sorted) > 1:
         ti_diff = np.diff(ti_t0_sorted)
         ti_t0_mid = ti_t0_sorted[1:]  # x-coordinates for differences
-        p2.circle(ti_t0_mid, ti_diff, 
+        p2.scatter(ti_t0_mid, ti_diff,
                   size=3, color='blue', alpha=0.5, legend_label='TI Data')
     
     if len(kernel_t0_sorted) > 1:
         kernel_diff = np.diff(kernel_t0_sorted)
         kernel_t0_mid = kernel_t0_sorted[1:]  # x-coordinates for differences
-        p2.circle(kernel_t0_mid, kernel_diff, 
+        p2.scatter(kernel_t0_mid, kernel_diff,
                   size=3, color='red', alpha=0.5, legend_label='CUPTI Data')
     
     p2.legend.location = "top_right"
@@ -459,22 +459,24 @@ def create_gpu_kernel_timeline(df_kernel, x_range=None, crosshair_tool=None):
     ]
     
     # Create figure (exactly matching CPU timeline style)
-    fig1 = figure(
+    fig_kwargs = dict(
         title="GPU Kernel Timeline",
         x_axis_type="datetime",
         tooltips=TOOLTIPS,
         tools="tap,hover,xwheel_zoom,ywheel_zoom,xwheel_pan,ywheel_pan,box_zoom,reset",
-        plot_width=1600,
-        plot_height=600,
-        x_range=x_range
+        width=1600,
+        height=600,
     )
+    if x_range is not None:
+        fig_kwargs['x_range'] = x_range
+    fig1 = figure(**fig_kwargs)
     
     # Draw bars for each slot color (0-9)
     for slot_mod in range(10):
         df_slot = df_plot[df_plot['slot_mod'] == slot_mod]
         if len(df_slot) > 0:
             # Create ColumnDataSource with only needed columns
-            source = ColumnDataSource({
+            source = to_cds({
                 'yy': df_slot['yy'].values,
                 'start_datetime': df_slot['start_datetime'].values,
                 'end_datetime': df_slot['end_datetime'].values,
@@ -707,12 +709,13 @@ def unit_test(args):
         out_filename = args.out_filename
     else:
         out_filename = "result.html"
+    final_layout = add_html_titles(column(fig_list))
     output_file(filename=out_filename, title=os.path.split(__file__)[1])
     print(f"\nWriting output to {out_filename}")
     if(args.out_filename):
-        save(column(fig_list))
+        save(final_layout)
     else:
-        show(column(fig_list))
+        show(final_layout)
 
 if __name__ == '__main__':
     import argparse

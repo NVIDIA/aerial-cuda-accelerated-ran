@@ -21,6 +21,7 @@
 #include "enum_utils.hpp"
 #include "nv_fapi_tti_pdu_counts.hpp"
 #include "nv_phy_mac_transport.hpp"
+#include "nv_tx_data_retire.hpp"
 #include "scf_5g_fapi.h"
 
 #include <algorithm>
@@ -30,6 +31,7 @@
 #include <concepts>
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -124,6 +126,7 @@ public:
         : msgs_(std::move(other.msgs_)),
           capacity_per_type_(other.capacity_per_type_),
           tracked_slot_(other.tracked_slot_),
+          tx_data_owner_(other.tx_data_owner_),
           ready_(other.ready_)
     {
         dl_tti_pdu_counts_ = other.dl_tti_pdu_counts_;
@@ -144,6 +147,7 @@ public:
             ul_tti_pdu_counts_ = other.ul_tti_pdu_counts_;
             capacity_per_type_ = other.capacity_per_type_;
             tracked_slot_      = other.tracked_slot_;
+            tx_data_owner_     = other.tx_data_owner_;
             ready_             = other.ready_;
             for (std::size_t i = 0; i < NUM_TYPES; ++i)
             {
@@ -199,8 +203,66 @@ public:
             }
         }
         tracked_slot_.reset();
+        tx_data_owner_.reset();
         ready_ = false;
     }
+
+    /**
+     * Return the previous owner's TX_DATA before @p incoming_slot reuses this entry.
+     *
+     * The TX_DATA lane outlives unbind(); this is the only place, apart from
+     * release_all() at teardown, where it is released. See tx_data_retire_action()
+     * for when the release is allowed.
+     * @tparam Transport  Type satisfying the FapiTransport concept.
+     * @param[in] incoming_slot  Packed SFN/slot about to (re)use this entry.
+     * @param[in] drained        Whether the owner slot has no L2A task in flight.
+     * @param[in] transport      Transport used to release each stored TX_DATA buffer.
+     * @return Release when the buffers were returned (the owner is cleared), Hold when
+     *         they are kept because the owner is still being parsed, None otherwise.
+     */
+    template <FapiTransport Transport>
+    [[nodiscard]] TxDataRetireAction retire_tx_data(uint32_t          incoming_slot,
+                                                    OwnerTasksDrained drained,
+                                                    Transport&        transport)
+    {
+        const auto action = tx_data_retire_action(tx_data_owner_, incoming_slot, drained);
+        if (action == TxDataRetireAction::Release)
+        {
+            release_lane(MsgType::TX_DATA, transport);
+            tx_data_owner_.reset();
+        }
+        return action;
+    }
+
+    /**
+     * Whether a TX_DATA.request for @p slot_u32 may be stored in this entry.
+     * @param[in] slot_u32  Packed SFN/slot carried by the TX_DATA.request.
+     * @return true while @p slot_u32 owns the lane; false once its TX_DATA was retired.
+     */
+    [[nodiscard]] bool accepts_tx_data_for(uint32_t slot_u32) const noexcept
+    {
+        return tx_data_owner_ == slot_u32;
+    }
+
+    /**
+     * Whether @p slot_u32 already released its messages here but still holds its TX_DATA.
+     *
+     * True between unbind() of @p slot_u32 and the retire that reuses this entry.
+     * Rebinding the entry for that slot would clear() the retained TX_DATA lane.
+     * @param[in] slot_u32  Packed SFN/slot of an incoming message.
+     * @return true if @p slot_u32 is the unbound owner of this entry.
+     */
+    [[nodiscard]] bool is_released_owner(uint32_t slot_u32) const noexcept
+    {
+        return !tracked_slot_.has_value() && tx_data_owner_ == slot_u32;
+    }
+
+    /**
+     * Slot whose TX_DATA the lane currently holds.
+     * @return The slot bound by the last reset_for_slot(), until retire_tx_data()
+     *         or release_all() returns its buffers; empty otherwise.
+     */
+    [[nodiscard]] std::optional<uint32_t> tx_data_owner() const noexcept { return tx_data_owner_; }
 
     /**
      * Release a single lane's messages via any FapiTransport implementation.
@@ -213,11 +275,9 @@ public:
     {
         const auto        idx       = to_underlying(type);
         phy_mac_msg_desc* lane_base = msgs_.data() + idx * capacity_per_type_;
-        // Atomically claim the lane count so two threads racing to release the
-        // same lane cannot double-free. This matters for the TX_DATA lane, which
-        // the H2D-completion callback and the inline message thread may both try
-        // to release: whichever performs the exchange first frees the buffers,
-        // the other observes 0 and frees nothing.
+        // Atomically claim the lane count so a repeated release of the same lane
+        // frees nothing. acq_rel pairs with store_message()'s release store of the
+        // count, so the descriptors read below are the ones that were stored.
         const uint16_t n = counts_[idx].exchange(0, std::memory_order_acq_rel);
         for(uint16_t i = 0; i < n; ++i)
         {
@@ -228,19 +288,23 @@ public:
     /**
      * Discard all stored messages without releasing transport buffers.
      * @details Resets every per-lane message count to zero, clears the
-     *          tracked-slot binding, and clears the ready flag.  The flat
-     *          buffer allocation is preserved.  Typically called via
+     *          tracked-slot binding, the TX_DATA owner and the ready flag.  The
+     *          flat buffer allocation is preserved.  Typically called via
      *          reset_for_slot(), which immediately re-binds the entry to a
-     *          new slot after clearing.
+     *          new slot after clearing.  A non-empty TX_DATA lane here leaks its
+     *          nvIPC buffers and is logged as an error: callers must
+     *          retire_tx_data() first.
      */
     void clear();
 
     /**
      * Bind this ring entry to a new slot and clear accumulated state.
-     * @details Calls clear() and then records @p slot_u32 as the tracked slot,
-     *          transitioning the entry from unbound (or previously bound) to
-     *          bound-and-empty.  Subsequent store_message() calls are accepted
-     *          only for this slot until the entry is cleared or reset again.
+     * @details Calls clear() and then records @p slot_u32 as the tracked slot
+     *          and as the TX_DATA owner, transitioning the entry from unbound
+     *          (or previously bound) to bound-and-empty.  Subsequent
+     *          store_message() calls are accepted only for this slot until the
+     *          entry is cleared or reset again.  Precondition: the previous
+     *          owner's TX_DATA was released with retire_tx_data().
      * @param[in] slot_u32  Absolute slot encoded as a packed uint32_t
      *                      (upper 16 bits: SFN, lower 16 bits: slot).
      */
@@ -283,8 +347,8 @@ public:
      * Clear the slot binding and ready flag without touching lane counts.
      *
      * Called after lane buffers have been individually released via release_lane()
-     * so that has_slot() returns false.  Deferred TX_DATA lane counts are
-     * intentionally preserved for the cuphydriver callback.
+     * so that has_slot() returns false.  The TX_DATA lane and its owner are kept
+     * until retire_tx_data() runs when a later slot reuses this entry.
      */
     void unbind()
     {
@@ -298,6 +362,16 @@ public:
      *         clear() or unbind() has discarded the binding; @c false otherwise.
      */
     [[nodiscard]] bool has_slot() const { return tracked_slot_.has_value(); }
+
+    /**
+     * Check whether this entry is bound to @p slot_u32.
+     * @param[in] slot_u32  Absolute packed slot to compare against the current binding.
+     * @return @c true if this entry has a binding and it matches @p slot_u32.
+     */
+    [[nodiscard]] bool is_current_tracked_slot(uint32_t slot_u32) const
+    {
+        return tracked_slot_.has_value() && tracked_slot_.value() == slot_u32;
+    }
 
     /**
      * Return the absolute slot this entry is currently bound to.
@@ -418,8 +492,33 @@ public:
      */
     [[nodiscard]] bool dl_tti_has_pdsch_pdu(uint16_t index) const;
 
+    /**
+     * Whether the DL_TTI message at @p index carries at least one CSI-RS PDU.
+     *
+     * Cached at @c store_message() time, same sidecar as dl_tti_has_pdsch_pdu().
+     * @param[in] index  @c 0 .. dl_tti_count()-1, parallel to @c dl_tti_messages()[index].
+     * @return @c true if the DL_TTI at @p index contains at least one CSI-RS PDU; @c false
+     *         otherwise (including when @p index is out of range, in which case the
+     *         function returns @c false rather than reading past the lane).
+     *         Return value must be checked.
+     */
+    [[nodiscard]] bool dl_tti_has_csirs_pdu(uint16_t index) const;
+
     /// Cached per-type PDU counts for DL_TTI at @p index (empty if out of range).
     [[nodiscard]] NvDlTtiPduCounts dl_tti_pdu_counts(uint16_t index) const noexcept;
+
+    /**
+     * The DL_TTI PDU-count sidecars of this slot, parallel to @c dl_tti_messages().
+     * Lets DL slot processing skip messages and reuse the store-time counts
+     * instead of re-walking the payload.
+     *
+     * @return One entry per stored DL_TTI message (dl_tti_count() entries).
+     *         Valid until the storage is next written or reset.
+     */
+    [[nodiscard]] std::span<const NvDlTtiPduCounts> dl_tti_pdu_counts_span() const noexcept
+    {
+        return {dl_tti_pdu_counts_.data(), static_cast<std::size_t>(dl_tti_count())};
+    }
 
     /// Cached per-type PDU counts for UL_TTI at @p index (empty if out of range).
     [[nodiscard]] NvUlTtiPduCounts ul_tti_pdu_counts(uint16_t index) const noexcept;
@@ -430,6 +529,12 @@ public:
     [[nodiscard]] const NvUlTtiPduCounts* ul_tti_pdu_counts_data() const noexcept
     {
         return ul_tti_pdu_counts_.data();
+    }
+
+    /// Read-only view of the populated UL_TTI PDU-count sidecars for this slot.
+    [[nodiscard]] std::span<const NvUlTtiPduCounts> ul_tti_pdu_counts_span() const noexcept
+    {
+        return {ul_tti_pdu_counts_.data(), static_cast<std::size_t>(ul_tti_count())};
     }
 
     /**
@@ -457,6 +562,12 @@ public:
     /** Number of UL_BFW messages currently stored. @return Message count; 0 if none stored. @see MsgType::UL_BFW, ul_bfw_messages() */
     [[nodiscard]] uint16_t ul_bfw_count() const { return count(MsgType::UL_BFW); }
 
+    /**
+     * Name of a payload already stored for this cell, or nullptr.
+     * Covers DL_TTI, UL_TTI, UL_DCI, TX_DATA, DL_BFW_CVI, and UL_BFW_CVI.
+     */
+    [[nodiscard]] const char* stored_duplicate_name(uint8_t msg_id, int32_t cell_id) const noexcept;
+
     ///@}
 
 private:
@@ -475,12 +586,12 @@ private:
     /// @c by_type[DL_TTI_NPDUS_IDX_PDSCH] > 0).
     std::array<NvDlTtiPduCounts, k_fapi_lane_capacity_max> dl_tti_pdu_counts_{};
     std::array<NvUlTtiPduCounts, k_fapi_lane_capacity_max> ul_tti_pdu_counts_{};
-    /// Per-lane occupancy; zeroed on clear(). Atomic so the TX_DATA lane can be
-    /// released concurrently by the H2D-completion callback and the inline
-    /// message thread without a torn read or a double-free (see release_lane).
+    /// Per-lane occupancy; zeroed on clear(). Atomic so a lane released from another
+    /// thread than the one storing into it never sees a torn count (see release_lane).
     std::atomic<uint16_t>   counts_[NUM_TYPES]{};
     std::size_t             capacity_per_type_ = 0;
-    std::optional<uint32_t> tracked_slot_{}; // empty == "no slot assigned"
+    std::optional<uint32_t> tracked_slot_{};  // empty == "no slot assigned"
+    std::optional<uint32_t> tx_data_owner_{}; // slot owning the TX_DATA lane; survives unbind()
     bool                    ready_ = false;
 };
 

@@ -74,16 +74,38 @@ int task_work_function_ul_aggr_1_prach(Worker* worker, void*, int, int,int);
 int task_work_function_ul_aggr_1_srs(Worker* worker, void*, int, int,int);
 /** @brief UL aggregated ordering kernel task (stage 1). */
 int task_work_function_ul_aggr_1_orderKernel(Worker* worker, void*, int, int,int);
+/**
+ * @brief UL aggregated ULPI-A ordering kernel task.
+ *
+ * Drives the ULPI-A (DMRS-BF-EQ) UL packet reorder kernel for one
+ * aggregated slot across the assigned cell range.
+ *
+ * @param worker      Worker context owning the execution thread.
+ * @param param       Opaque per-slot context (cast to SlotMapUl*).
+ * @param first_cell  First cell index in the aggregated batch.
+ * @param ok_task_num Order-kernel task number (unused; fixed by the task callback signature).
+ * @return 0 on success, non-zero on error.
+ */
+int task_work_function_ul_aggr_ulpia_orderKernel(Worker* worker, void* param, int first_cell, int ok_task_num, int /*unused*/);
 /** @brief UL aggregated C-plane processing task. */
 int task_work_function_ul_aggr_1_cplane(Worker* worker, void*, int, int,int);
 /** @brief UL aggregated stage 2 processing task. */
 int task_work_function_ul_aggr_2(Worker* worker, void*, int, int,int);
-/** @brief UL aggregated stage 3 early UCI indication task. */
-int task_work_function_ul_aggr_3_early_uci_ind(Worker* worker, void*,int, int,int);
 /** @brief UL aggregated stage 3 processing task. */
 int task_work_function_ul_aggr_3(Worker* worker, void*, int, int,int);
 /** @brief UL aggregated stage 3 SRS processing task. */
 int task_work_function_ul_aggr_3_srs(Worker* worker, void*, int, int,int);
+/**
+ * UL ULPI-A PUSCH setup/run, gated on the ULPI-A order kernel's completion event.
+ *
+ * @param[in] worker Worker that executes this task.
+ * @param[in] param Opaque per-slot context (cast to SlotMapUl*).
+ * @param[in] first_cell First cell index to process.
+ * @param[in] num_cells Number of cells to process.
+ * @param[in] num_ul_tasks Number of UL tasks for this slot.
+ * @return 0 on success. Non-zero on failure.
+ */
+int task_work_function_ul_aggr_1_ulpia(Worker* worker, void* param, int first_cell, int num_cells, int num_ul_tasks);
 /** @brief UL aggregated stage 3 UL BFW processing task. */
 int task_work_function_ul_aggr_3_ulbfw(Worker* worker, void*, int, int,int);
 /** @brief DL aggregated BFW (beamforming weights) task function. */
@@ -485,6 +507,15 @@ public:
      * @return Number of tasks successfully pushed; must be checked for partial failures.
      */
     [[nodiscard]] int push_bulk(std::span<Task* const> tasks);
+
+    /**
+     * @brief Publish a complete UL task graph, checking capacity per target queue first.
+     * @param[in] tasks Non-owning view of the preallocated slot tasks.
+     * @return True if all tasks were pushed. False means no task was pushed (null
+     *         entry, larger than TASK_MAX_PER_SLOT, or insufficient queue capacity).
+     *         A rejected batch may still register a worker-to-queue mapping.
+     */
+    [[nodiscard]] bool push_slot(std::span<Task* const> tasks);
 
     /**
      * @brief Gets the next ready task for a worker.

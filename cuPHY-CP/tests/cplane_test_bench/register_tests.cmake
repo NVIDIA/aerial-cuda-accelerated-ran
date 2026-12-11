@@ -20,10 +20,9 @@
 # Delegates execution to the existing run_all_pattern_tests.sh, whose exit
 # code is already an aggregate pass/fail signal across the patterns it ran.
 #
-# Three tests are registered, one per phase. Each carries exactly ONE label
-# so that `ctest --print-labels` returns one label per test — preventing
-# CI label-discovery loops from running the suite multiple times under
-# overlapping labels.
+# Three tests are registered, one per phase. Each carries a per-phase label
+# (cplane_tb_4t4r / cplane_tb_mmimo / cplane_tb_nrsim) so CI can select a
+# single phase without running the whole suite.
 #
 #   ctest                              # no filter: runs all = full suite
 #   ctest -L cplane_tb_4t4r    --output-on-failure   # 4T4R phase only
@@ -31,7 +30,13 @@
 #   ctest -L cplane_tb_nrsim   --output-on-failure   # nrSim phase only
 #   ctest -R cplane_tb_       --output-on-failure   # by name regex (full suite)
 #
-# Both tests share RESOURCE_LOCK cplane_tb_global_config so that ctest -j N
+# Runtime knobs are process environment, not extra CMake workflow presets
+# (cmake --workflow cannot pass CLI args; multiplying presets for each
+# flag combination does not scale):
+#   CPLANE_TB_SKIP_COPY=1 cmake --workflow --preset cplane-test-bench-arm-perf
+#   CPLANE_TB_SKIP_COPY=1 ctest --preset cplane-test-bench-arm-perf
+#
+# All three tests share RESOURCE_LOCK cplane_tb_global_config so that ctest -j N
 # still serializes them — the per-pattern setup helpers mutate yaml files
 # under cuPHY-CP/.../config/ and cannot run concurrently. ctest's default
 # alphabetical ordering runs cplane_tb_4t4r before cplane_tb_nrsim, matching
@@ -48,10 +53,11 @@ file(RELATIVE_PATH _cptb_build_rel "${CUBB_HOME}" "${CMAKE_BINARY_DIR}")
 set(_cptb_run_all "${CMAKE_CURRENT_SOURCE_DIR}/run_all_pattern_tests.sh")
 set(_cptb_env     "cuBB_SDK=${CUBB_HOME};BUILD_DIR=${_cptb_build_rel}")
 
-# 4T4R phase: patterns from test_patterns_4t4r.csv. `--cleanup` is required
-# because run_all_pattern_tests.sh only auto-enables FORCE_CLEANUP when no
-# phase flag is passed; a bare `--4t4r` would otherwise inherit yaml
-# mutations from a previous run.
+# 4T4R phase: F08_1C_* strings from test_patterns_4t4r.csv, parsed with
+# parse_test_config_params.sh (CG1_CG1) plus the bench overlay. `--cleanup`
+# is required because run_all_pattern_tests.sh only auto-enables
+# FORCE_CLEANUP when no phase flag is passed; a bare `--4t4r` would
+# otherwise inherit yaml mutations from a previous run.
 add_test(
     NAME    cplane_tb_4t4r
     COMMAND bash "${_cptb_run_all}" --4t4r --cleanup
@@ -64,8 +70,9 @@ set_tests_properties(cplane_tb_4t4r PROPERTIES
     TIMEOUT       7200
 )
 
-# mMIMO phase: patterns from test_patterns_mmimo.csv (BFW C-plane). Same
-# --cleanup rationale as cplane_tb_4t4r above.
+# mMIMO phase: F08_1C_* strings from test_patterns_mmimo.csv (MODCOMP and,
+# for pattern 79, BFP9). Same parse + overlay as 4T4R. Same --cleanup
+# rationale as cplane_tb_4t4r above.
 add_test(
     NAME    cplane_tb_mmimo
     COMMAND bash "${_cptb_run_all}" --mmimo --cleanup

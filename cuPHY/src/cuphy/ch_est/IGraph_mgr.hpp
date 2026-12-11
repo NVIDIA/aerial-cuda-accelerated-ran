@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -147,12 +147,6 @@ public:
     virtual void init() = 0;
 
     /**
-     * @brief Set boolean of early HARQ if needed. no-op otherwise.
-     * @param earlyHarqModeEnabled true/false
-     */
-    virtual void setEarlyHarqModeEnabled(bool earlyHarqModeEnabled) = 0;
-
-    /**
      * @brief Given a graph, add the internal kernel nodes to the graph.
      * @param graph CUDA graph
      * @param currNodeDeps Current dependencies to use when adding the next node
@@ -193,12 +187,6 @@ public:
      */
     virtual void
     setSecondaryNodeStatus(ch_est::ChestCudaUtils::DisableAllNodes disableAllNodes, CUgraphExec graphExec) = 0;
-
-    /**
-     * @brief disable nodes in slot0
-     * @param graphExec CUDA graph exec
-     */
-    virtual void disableNodes0Slot(CUgraphExec graphExec) = 0;
 };
 
 } // namespace ch_est

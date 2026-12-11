@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -39,6 +39,7 @@ end
 end
 
 
+
 function [bfwBuf,bfwCompBuf, ueGrpsBfwPrms_cell] = genBfw_cuphy(bfwPduList, srsChEstDatabase, bfwPowerNormAlg_selector)
 global SimCtrl;
 %%
@@ -70,6 +71,9 @@ for ueGrpIdx = 0 : (nUeGrps - 1)
     ueGrpsBfwPrms.beta             = bfwPdu.beta;
     ueGrpsBfwPrms.bfwPrbGrpSize    = bfwPdu.bfwPrbGrpSize;
     ueGrpsBfwPrms.nPrbGrp          = ceil(ueGrpsBfwPrms.nPrb / ueGrpsBfwPrms.bfwPrbGrpSize);
+    if isfield(bfwPdu, 'snrDb')
+        ueGrpsBfwPrms.snrDb = single(bfwPdu.snrDb(:));
+    end
     
     % mapping from ueGrpLayerIdx to ueIdx:
     ueGrpsBfwPrms.ueIdxs = zeros(ueGrpsBfwPrms.nBfLayers, 1);
@@ -77,7 +81,7 @@ for ueGrpIdx = 0 : (nUeGrps - 1)
     ueGrpLayerIdx = 0;
     for ueIdxInUeGrp = 0 : (bfwPdu.nUes - 1)
         for ueAntIdx = 0 : (bfwPdu.numOfUeAnt(ueIdxInUeGrp + 1) - 1)
-            ueGrpsBfwPrms.ueIdxs(ueGrpLayerIdx + 1) = bfwPdu.RNTI(ueIdxInUeGrp + 1)-1;
+            ueGrpsBfwPrms.ueIdxs(ueGrpLayerIdx + 1) = bfwPdu.srsChestBufferIndex(ueIdxInUeGrp + 1);
             ueGrpLayerIdx = ueGrpLayerIdx + 1;
         end
     end
@@ -287,15 +291,15 @@ for ueGrpIdx = 0 : (sizes.nUeGrps - 1)
     cuphyBfwUeGrpPrm(ueGrpIdx + 1).bfLayerPrmStartIdx = uint16(bfLayerPrmStartIdx);
     cuphyBfwUeGrpPrm(ueGrpIdx + 1).coefBufIdx         = uint16(ueGrpsBfwPrms_cell{ueGrpIdx + 1}.coefBufIdx);
     cuphyBfwUeGrpPrm(ueGrpIdx + 1).bfwPrbGrpSize      = uint16(ueGrpsBfwPrms_cell{ueGrpIdx + 1}.bfwPrbGrpSize);
+    if isfield(ueGrpsBfwPrms_cell{ueGrpIdx + 1}, 'snrDb')
+        cuphyBfwUeGrpPrm(ueGrpIdx + 1).snrDb = single(ueGrpsBfwPrms_cell{ueGrpIdx + 1}.snrDb(:));
+    end
     bfLayerPrmStartIdx = bfLayerPrmStartIdx + ueGrpsBfwPrms_cell{ueGrpIdx + 1}.nBfLayers;
 end
 hdf5_write_nv_exp(h5File, 'cuphyBfwUeGrpPrm', cuphyBfwUeGrpPrm);
    
 % chEst buff:
 for i = 0 : (nSrsUes - 1)
-    nameStr = strcat('chEstBuf',num2str(i));
-    hdf5_write_nv(h5File, nameStr, complex(single(srsChEstBuff{i + 1})));
-
     nameStr = strcat('chEstBufHalf',num2str(i));
     hdf5_write_nv(h5File, nameStr, complex(single(srsChEstBuff{i + 1})), 'fp16');
 end
@@ -321,6 +325,4 @@ if isfield(SimCtrl.genTV, 'srsTv')
 end
 
 end
-
-
 

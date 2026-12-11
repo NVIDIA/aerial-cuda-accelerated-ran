@@ -38,6 +38,7 @@
 
 #include "nv_phy_mac_transport.hpp"
 #include "nv_phy_config_option.hpp"
+#include "slot_command/slot_command_test_layout.hpp"
 
 namespace cuphy_cp::tests
 {
@@ -101,13 +102,14 @@ struct MockUlModuleView final
     int32_t   carrier_id_val_{0};
     uint16_t  phy_cell_id_val_{0};
     bool      enable_weighted_avg_cfo_{false};
+    scf_5g_fapi::PuschUlpiUeIdConfig ulpi_ueid_cfg_{};
     uint8_t   lbrm_{0};
     bool      mmimo_enabled_{false};
     bool      bf_enabled_{false};
     ::ru_type ru_type_{OTHER_MODE};
     slot_command_api::bfw_coeff_mem_info_t* bfw_coeff_mem_info_{nullptr};
 
-    mutable slot_command_api::slot_command     slot_cmd_{};
+    mutable slot_command_api::slot_command     slot_cmd_{slot_command_api::make_test_slot_command_layout()};
     mutable slot_command_api::cell_sub_command cell_sub_cmd_{};
     mutable nv::phy_config_option              config_opt_{};
     mutable nv::pucch_dtx_t_list               dtx_list_{};
@@ -170,6 +172,24 @@ struct MockUlModuleView final
     /// @brief Whether weighted-average CFO is enabled.
     /// @return The configured enable_weighted_avg_cfo_ flag.
     [[nodiscard]] bool enable_weighted_avg_cfo() const noexcept { return enable_weighted_avg_cfo_; }
+
+    /**
+     * Cached FAPI field-check bit. Off in this harness.
+     * @param[in] channel Channel whose mask bit is tested (ignored).
+     * @return Always false. The return value must be checked.
+     */
+    [[nodiscard]] bool fapi_channel_check_enabled(
+        [[maybe_unused]] const slot_command_api::channel_type channel) const noexcept
+    {
+        return false;
+    }
+
+    /// @brief Per-cell ULPI-A base-ueId inputs. Defaults to disabled.
+    [[nodiscard]] scf_5g_fapi::PuschUlpiUeIdConfig
+    pusch_ulpi_ueid_config(uint32_t) const noexcept
+    {
+        return ulpi_ueid_cfg_;
+    }
 
     /// @brief Transport accessor required by the UlModuleView concept; unreachable
     ///        on the PUSCH parse path.

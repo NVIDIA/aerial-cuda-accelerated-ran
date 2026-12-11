@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -131,6 +131,12 @@ def generate_ru_config_files(input_dir, output_dir, ru_emulator_template_file, t
                         if os.path.exists(l2adapter_Cfg):
                             with open(l2adapter_Cfg, 'r') as l2adapter_Cfg_content:
                                 l2adapter_Cfg_yaml_file = yaml.safe_load(l2adapter_Cfg_content)
+
+                                # tti (us) = 1000 / 2^mu. Template defaults to 500 (μ=1); set from L2 adapter.
+                                mu_val = int(l2adapter_Cfg_yaml_file.get('mu_highest', 1))
+                                if mu_val < 0 or mu_val > 4:
+                                    mu_val = 1
+                                ru_emulator_yaml_file['ru_emulator']['tti'] = 1000 // (1 << mu_val)
 
                                 if 'F08' in cuphyCfg:
                                     ru_emulator_yaml_file['ru_emulator']['dl_approx_validation'] = 0

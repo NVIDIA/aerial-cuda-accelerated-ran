@@ -93,8 +93,11 @@ struct FronthaulInfo
     int32_t            fh_stats_dump_cpu_core; //!< CPU core to use for FH stats dump. -1 to disable
     bool               cpu_rx_only;            //!< Override to only use CPU memory to RX for UE Mode
     uint8_t            enable_gpu_comm_via_cpu; //!< GPU Comms via CPU memory (typically enabled on platforms which do not support P2P)
+    bool               disable_empw{false};          //!< Disable enhanced multi-packet write (from context config)
+    bool               enable_dl_cqe_tracing{false}; //!< Enable DL CQE tracing (from context config)
     uint8_t            bfw_chaining_mode{0};       //!< 0: No chaining 1: CPU chaining 2: GPU chaining
     uint16_t           max_dl_antenna_ports{0};   //!< From ContextConfig / YAML (DL eAxC port count). Nic caps to kMaxFlows (MAX_DL_EAXCIDS).
+    CUcontext          dl_cuda_ctx{nullptr};      //!< DL CUDA context; used to create graph events that must match compression_stop_evt context.
 };
 
 /**
@@ -411,6 +414,9 @@ struct PeerInfo
     FhBfwCplaneInfo         bfw_cplane_info;        //!< BFW C-plane information
     uint8_t                 mMIMO_enable;           //!< Set to 1 if 32T32R feature is enabled
     uint8_t                 enable_srs;             //!< Set to 1 if SRS channel is enabled
+    bool                    fapi_to_cplane_direct{}; //!< FAPI-to-C-plane-direct active; driver skips the per-cell C-plane sections cache
+    bool                    enable_ulpia{};          //!< True if ULPI-A (DMRS-BF-EQ) channel is enabled
+    bool                    enable_ulpia_cplane_rx{}; //!< True to also steer the O-RU's C-plane (eCPRI real-time control: ST9, ST10) on the ULPI-A eAxCs into the ULPI-A RX queue
     uint16_t                max_num_prbs_per_symbol;//!< Cell BW
     bool                    share_txqs = false;     //!< Set to true if you want to share txqs among all peers
 };
@@ -423,11 +429,12 @@ struct PeerInfo
  * \param peer - Output peer handle
  * \param eAxC_list_ul - UL eAxC ID list
  * \param eAxC_list_srs - SRS eAxC ID list (Only used for mMIMO)
+ * \param eAxC_list_ulpia - ULPI-A eAxC ID list (empty when ULPI-A disabled)
  * \param eAxC_list_dl - DL eAxC ID list (Only used for UE mode)
  *
  * \return \p 0 on success, Linux error code otherwise
  */
-int add_peer(NicHandle nic, PeerInfo const* info, PeerHandle* peer,std::vector<uint16_t>& eAxC_list_ul,std::vector<uint16_t>& eAxC_list_srs, std::vector<uint16_t>& eAxC_list_dl);
+[[nodiscard]] int add_peer(NicHandle nic, PeerInfo const* info, PeerHandle* peer, std::vector<uint16_t>& eAxC_list_ul, std::vector<uint16_t>& eAxC_list_srs, const std::vector<uint16_t>& eAxC_list_ulpia, std::vector<uint16_t>& eAxC_list_dl);
 
 /******************************************************************/ /**
  * \brief Get GPU regular memory size for peer
@@ -601,6 +608,7 @@ struct doca_gpu_inline_cfg {
 
 int get_doca_rxq_items(PeerHandle handle,void* rxq_items);
 int get_doca_rxq_items_srs(PeerHandle handle,void* rxq_items);
+int get_doca_rxq_items_ulpia(PeerHandle handle, void* rxq_items);
 
 /**
  * Flow type classification
@@ -1126,6 +1134,40 @@ int prepare_uplane(PeerHandle peer, UPlaneMsgSendInfo const* info, size_t num_ms
 int prepare_uplane_with_preallocated_tx_request(PeerHandle peer, UPlaneMsgMultiSectionSendInfo const* info, UPlaneTxCompleteNotification notification, TxRequestHandle* tx_request, int txq_index = 0);
 
 /******************************************************************/ /**
+ * \brief C-plane message whose radio application part the sender has already built
+ *
+ * For C-plane messages that the section-type based C-plane API does not build, such as the
+ * Section Type 9 messages that an O-RU sends to the O-DU.
+ */
+struct CPlaneRawMsgSendInfo
+{
+    FlowHandle     flow;        //!< C-plane flow: its header template sets the MAC addresses, VLAN, eCPRI message type and eAxC ID
+    MsgSendWindow  tx_window;   //!< TX timing window; only tx_window_start is used
+    const uint8_t* payload;     //!< Radio application header, sections and section data, in network byte order
+    uint16_t       payload_len; //!< Payload size in bytes
+};
+
+/******************************************************************/ /**
+ * \brief Prepare one prebuilt C-plane message in a TX request with preallocated mbufs
+ *
+ * The message takes one mbuf: the flow's packet header template, then the payload. The eCPRI
+ * sequence ID comes from the flow's counter for the dataDirection in the first payload octet,
+ * as for the C-plane messages that prepare_cplane() builds. Send the message, together with
+ * the other messages prepared in the request, with send_uplane_without_freeing_tx_request().
+ * When the preallocated mbufs are all used, one more mbuf is taken; the messages already
+ * prepared stay in the request.
+ *
+ * \param peer - Destination peer
+ * \param info - Message descriptor
+ * \param tx_request - TX request handle which is already pre-allocated
+ *
+ * \return \p 0 on success, Linux error code otherwise: EINVAL when the flow is not a C-plane flow,
+ * the payload is empty, or the packet is larger than the MTU; ENOBUFS when the request is full;
+ * ENOMEM when no mbuf is free. On error the request does not change.
+ */
+[[nodiscard]] int prepare_cplane_raw_with_preallocated_tx_request(PeerHandle peer, CPlaneRawMsgSendInfo const* info, TxRequestHandle* tx_request);
+
+/******************************************************************/ /**
  * \brief For FH Gen: Count number of U-Plane packets to be sent
  *
  * \param peer - Destination peer
@@ -1647,6 +1689,24 @@ public:
     [[nodiscard]] int alloc(rte_mbuf** mbufs, unsigned count);
     [[nodiscard]] std::error_code send(rte_mbuf** mbufs, std::size_t count);
     void free(rte_mbuf** mbufs, unsigned count);
+
+    /**
+     * Return the TX queue to the NIC's free pool and clear this sender.
+     *
+     * Safe on a default-constructed (empty) sender. After release, alloc/send
+     * must not be called until the sender is reassigned.
+     *
+     * @param nic NIC that owns the TX queue assigned to this sender.
+     */
+    void release(NicHandle nic);
+
+    /**
+     * Check whether the sender has no TX queue.
+     *
+     * @return true when `txq_handle_` is `nullptr`
+     * @return false when `txq_handle_` is not `nullptr`
+     */
+    [[nodiscard]] bool empty() const noexcept { return txq_handle_ == nullptr; }
 
 private:
     TxqHandle txq_handle_{};

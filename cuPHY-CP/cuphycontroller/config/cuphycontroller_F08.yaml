@@ -13,8 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-aerial_sdk_version: 26-2-cubb
+aerial_sdk_version: 26-3-cubb
 l2adapter_filename: l2_adapter_config_F08.yaml
+# ULPI-A (DMRS-BF-EQ) PUSCH profile definitions, shared across cuphycontroller configurations.
+# Omit this key to leave ULPI-A unavailable to every cell in this configuration.
+ulpi_profiles_filename: ulpi_profiles.yaml
 aerial_metrics_backend_address: 127.0.0.1:8081
 
 # CPU core shared by all low-priority threads
@@ -107,6 +110,9 @@ cuphydriver_config:
   pusch_select_chestalgo: 1
   pusch_enable_perprgchest: 0
   mMIMO_enable: 0
+  ml_bfw_enable: 0
+  ml_bfw_config_filename: cuPHY/config/ml_bfw_config.yaml
+  enable_l1_recovery: 0 # 1: recover from slot stalls (L1_RECOVERY); 0: exit on the first recovery cause
   pusch_forcedNumCsi2Bits: 0
   pusch_nMaxLdpcHetConfigs: 32
   enable_srs: 0
@@ -182,6 +188,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 1
       cell_id: 2
       ru_type: 3
@@ -230,6 +237,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 2
       cell_id: 3
       ru_type: 3
@@ -278,6 +286,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 3
       cell_id: 4
       ru_type: 3
@@ -326,6 +335,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 4
       cell_id: 5
       ru_type: 3
@@ -374,6 +384,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 5
       cell_id: 6
       ru_type: 3
@@ -422,6 +433,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 6
       cell_id: 7
       ru_type: 3
@@ -470,6 +482,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 7
       cell_id: 8
       ru_type: 3
@@ -518,6 +531,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 8
       cell_id: 9
       ru_type: 3
@@ -566,6 +580,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 9
       cell_id: 10
       ru_type: 3
@@ -614,6 +629,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 10
       cell_id: 11
       ru_type: 3
@@ -662,6 +678,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 11
       cell_id: 12
       ru_type: 3
@@ -710,6 +727,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 12
       cell_id: 13
       ru_type: 3
@@ -758,6 +776,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 13
       cell_id: 14
       ru_type: 3
@@ -806,6 +825,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 14
       cell_id: 15
       ru_type: 3
@@ -854,6 +874,7 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled
     - name: O-RU 15
       cell_id: 16
       ru_type: 3
@@ -902,3 +923,4 @@ cuphydriver_config:
       ul_gain_calibration: 48.68
       lower_guard_bw: 845
       tv_pusch: cuPhyChEstCoeffs.h5
+      ulpi_profile: ulpi_disabled

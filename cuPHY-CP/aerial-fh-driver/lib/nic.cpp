@@ -34,6 +34,10 @@
 #include <doca_error.h>
 #pragma GCC diagnostic pop
 
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+#include "doca_flow_obj.hpp"
+#endif
+
 // TODO FIXME remove when DOCA warnings are fixed
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -598,7 +602,8 @@ void Nic::create_cpu_pinned_mbuf_pool()
 
 void Nic::create_tx_request_uplane_pool()
 {
-    size_t      num_entries = rte_align32pow2(info_.tx_request_num) - 1;
+    // DPDK mempools hold (2^k - 1) entries; round up from n+1 so at least n fit.
+    size_t      num_entries = rte_align32pow2(info_.tx_request_num + 1) - 1;
     size_t      object_size = sizeof(TxRequestUplane);
     std::string name        = StringBuilder() << "tx_request_" << info_.name;
 
@@ -616,7 +621,8 @@ void Nic::create_tx_request_uplane_pool()
 
 void Nic::create_tx_request_cplane_pool()
 {
-    size_t      num_entries = rte_align32pow2(info_.tx_request_num) - 1;
+    // DPDK mempools hold (2^k - 1) entries; round up from n+1 so at least n fit.
+    size_t      num_entries = rte_align32pow2(info_.tx_request_num + 1) - 1;
     size_t      object_size = sizeof(TxRequestCplane);
     std::string name        = StringBuilder() << "tx_request_c_" << info_.name;
 
@@ -898,10 +904,29 @@ void Nic::restrict_ingress_traffic()
 
     NVLOGD_FMT(TAG, "Restricting ingress traffic for NIC {}", info_.name.c_str());
 
+    // IMPORTANT: rte_flow_isolate() must still be called even though all
+    // user-installed steering rules now go through DOCA Flow. The two
+    // "isolated" concepts are orthogonal:
+    //
+    //   - DOCA Flow's "isolated" mode arg (passed to doca_flow_init via
+    //     doca_flow_cfg_set_mode_args) only affects DOCA Flow's own engine.
+    //   - rte_flow_isolate(port, 1) tells the underlying PMD (mlx5 here) to
+    //     skip installing its default control flows during rte_eth_dev_start().
+    //     Without it, mlx5 errors out at port-start time with:
+    //         "Failed to create ctrl flow actions template: ... queue is not
+    //          configured"
+    //         "port 0 failed to set defaults flows"
+    //     which makes rte_eth_dev_start() return -EINVAL.
+    //
+    // The actual DOCA Flow per-port setup (doca_flow_obj_register_port ->
+    // doca_flow_port_start) happens in Nic::start(), after rte_eth_dev_start
+    // succeeds.
     auto ret = rte_flow_isolate(port_id_, 1, &flowerr);
     if(ret)
     {
-        NVLOGE_FMT(TAG,AERIAL_DPDK_API_EVENT, "Failed to enable flow isolation on NIC {}: {}", info_.name, flowerr.message);
+        NVLOGE_FMT(TAG, AERIAL_DPDK_API_EVENT,
+                   "Failed to enable flow isolation on NIC {}: {}",
+                   info_.name, flowerr.message ? flowerr.message : "(no message)");
     }
 }
 
@@ -1123,30 +1148,27 @@ void Nic::disable_ethernet_flow_control()
 
 void Nic::start()
 {
-#if 0
-    #define DPDK_LAYER_UT_DEFAULT_QUEUE_DEPTH (256)
-    #define DPDK_LAYER_UT_DEFAULT_QUEUE (16)
-
-    struct rte_flow_port_attr port_attr = {0};
-    struct rte_flow_queue_attr queue_attr;
-    const struct rte_flow_queue_attr *queue_attrs[DPDK_LAYER_UT_DEFAULT_QUEUE];
-    struct rte_flow_error err = {0};
-
-    port_attr.nb_counters = 1;
-    port_attr.nb_aging_objects = 1;
-    port_attr.nb_meters = 1;
-    queue_attr.size = DPDK_LAYER_UT_DEFAULT_QUEUE_DEPTH;
-    for (i = 0; i < 1; ++i)
-        queue_attrs[i] = &queue_attr;
-
-    ret = rte_flow_configure(port_id_, &port_attr, 1, queue_attrs, &err);
-#endif
-
     auto ret = rte_eth_dev_start(port_id_);
     if(ret != 0)
     {
         NVLOGE_FMT(TAG,AERIAL_DPDK_API_EVENT, "Failed to start NIC {} with error {}", info_.name,rte_strerror(ret));
+        THROW_FH(-ret, StringBuilder() << "Failed to start NIC " << info_.name);
     }
+
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+    // Register the DOCA Flow port AFTER rte_eth_dev_start() so the PMD's
+    // default flows are already installed. If registration throws, stop the
+    // DPDK port so a retry of Nic::start() is not stuck with -EBUSY.
+    try
+    {
+        doca_flow_obj_register_port(port_id_, ddev_);
+    }
+    catch (...)
+    {
+        rte_eth_dev_stop(port_id_);
+        throw;
+    }
+#endif
 }
 
 void Nic::warm_up_txqs()
@@ -1206,6 +1228,9 @@ uint16_t Nic::get_nxt_flow_idx()
     if(flow_idx_q_.empty())
     {
         NVLOGE_FMT(TAG, AERIAL_MEMORY_EVENT, "No more flow id available, please increase buffer size");
+        // Do not pop an empty queue. The returned index would alias another
+        // cell's GPU-comm slot and wipe that cell's DL U-plane.
+        THROW_FH(ENOMEM, "No more DL flow indices; max_dl_antenna_ports is smaller than the eAxC set");
     }
     auto flow_idx = flow_idx_q_.front();
     flow_idx_q_.pop();
@@ -1348,16 +1373,44 @@ void Nic::gpu_comm_init_tx_queues()
 }
 
 
+namespace {
+void log_gpu_comm_fatal(const char* func, uint32_t err)
+{
+    switch (static_cast<GpuCommError>(err)) {
+    case GpuCommError::TooManyPackets:
+        NVLOGE_FMT(TAG, AERIAL_ORAN_FH_EVENT,
+                   "FATAL ERROR: {} more packets expected than MAX_PACKETS_PER_SYM {}",
+                   func, MAX_PACKETS_PER_SYM);
+        break;
+    case GpuCommError::TooManyMessages:
+        NVLOGE_FMT(TAG, AERIAL_ORAN_FH_EVENT,
+                   "FATAL ERROR: {} more messages than TMP_MAX_MESSAGES_PER_SYMBOL {}",
+                   func, TMP_MAX_MESSAGES_PER_SYMBOL);
+        break;
+    case GpuCommError::InvalidFlowIndex:
+        NVLOGE_FMT(TAG, AERIAL_ORAN_FH_EVENT,
+                   "FATAL ERROR: {} invalid flow_index_info (>= MAX_DL_EAXCIDS {})",
+                   func, MAX_DL_EAXCIDS);
+        break;
+    default:
+        NVLOGE_FMT(TAG, AERIAL_ORAN_FH_EVENT,
+                   "FATAL ERROR: {} GPU comm error {}", func, err);
+        break;
+    }
+}
+} // namespace
+
 int Nic::ring_cpu_doorbell(TxRequestGpuPercell* pTxRequestGpuPercell, PreparePRBInfo &prb_info, PacketTimingInfo &packet_timing_info) {
     int ret = 0;
 
+    // Existing empty-request guard; left unbraced to match surrounding nic.cpp.
     if (pTxRequestGpuPercell->size == 0)
         return -EINVAL;
 
-    // TODO add error code for GPU Comm
-    if(gcomm_->getErrorFlag() != 0)
+    const uint32_t gpu_comm_err = gcomm_->getErrorFlag();
+    if(gpu_comm_err != static_cast<uint32_t>(GpuCommError::Ok))
     {
-        NVLOGE_FMT(TAG, AERIAL_ORAN_FH_EVENT, "FATAL ERROR: {} more packets expected than MAX_PACKETS_PER_SYM {}", __FUNCTION__, MAX_PACKETS_PER_SYM);
+        log_gpu_comm_fatal(__FUNCTION__, gpu_comm_err);
         return -1;
     }
 
@@ -1374,13 +1427,14 @@ int Nic::gpu_comm_send_uplane(TxRequestGpuPercell *pTxRequestGpuPercell, Prepare
 {
     int ret = 0;
 
+    // Existing empty-request guard; left unbraced to match surrounding nic.cpp.
     if (pTxRequestGpuPercell->size == 0)
         return -EINVAL;
 
-    // TODO add error code for GPU Comm
-    if(gcomm_->getErrorFlag() != 0)
+    const uint32_t gpu_comm_err = gcomm_->getErrorFlag();
+    if(gpu_comm_err != static_cast<uint32_t>(GpuCommError::Ok))
     {
-        NVLOGE_FMT(TAG, AERIAL_ORAN_FH_EVENT, "FATAL ERROR: {} more packets expected than MAX_PACKETS_PER_SYM {}", __FUNCTION__, MAX_PACKETS_PER_SYM);
+        log_gpu_comm_fatal(__FUNCTION__, gpu_comm_err);
         return -1;
     }
 

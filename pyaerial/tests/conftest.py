@@ -16,6 +16,8 @@
 """The conftest.py file for pytest. Contains common fixtures etc."""
 import gc
 import os
+from collections.abc import Callable
+
 import pytest
 
 import cuda.bindings.runtime as cudart
@@ -172,6 +174,22 @@ def fixture_pusch_config():
         return pusch_configs
 
     return _pusch_config
+
+
+@pytest.fixture(name="compact_pusch_llrs", scope="module")
+def fixture_compact_pusch_llrs() -> Callable[[np.ndarray, PuschConfig], np.ndarray]:
+    """Extract data REs from a reference LLR grid in transmission order."""
+    def _compact(llrs: np.ndarray, config: PuschConfig) -> np.ndarray:
+        if config.num_dmrs_cdm_grps_no_data != 1:
+            return llrs
+        symbols = []
+        for offset in range(config.num_symbols):
+            symbol = config.start_sym + offset
+            # Type-1 DMRS occupy the even subcarriers in the CDM-1 allocation.
+            tones = slice(1, None, 2) if config.dmrs_syms[symbol] else slice(None)
+            symbols.append(llrs[:, :, tones, offset])
+        return np.concatenate(symbols, axis=2)[..., None]
+    return _compact
 
 
 @pytest.fixture(name="csi_rs_config", scope="module")

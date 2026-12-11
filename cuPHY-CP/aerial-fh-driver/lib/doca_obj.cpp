@@ -21,11 +21,30 @@
 #include "aerial-fh-driver/api.hpp"
 #include "app_config.hpp"
 
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+#include <atomic>
+#endif
+
 
 #define GPU_PAGE_SHIFT 16
 #define GPU_PAGE_SIZE (1UL << GPU_PAGE_SHIFT)
 
 #define TAG "FH.DOCA"
+
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+namespace {
+// Logical DOCA Flow queue IDs for GPUNetIO RXQs. Starts above the DPDK
+// 0..N-1 range. Namespace-scoped (not function-local) so
+// doca_flow_obj_destroy() can reset it across DOCA Flow reinit cycles.
+constexpr uint16_t kDocaFlowQidBase = 0x0100; // 256
+std::atomic<uint16_t> g_next_doca_flow_qid{kDocaFlowQidBase};
+} // namespace
+
+void doca_flow_reset_logical_queue_id_allocator(void)
+{
+	g_next_doca_flow_qid.store(kDocaFlowQidBase, std::memory_order_relaxed);
+}
+#endif
 
 /*
  * DOCA PE callback to be invoked if any Eth Txq get an error
@@ -243,7 +262,41 @@ doca_create_rx_queue(struct doca_rx_items *item, struct doca_gpu *gpu_dev, struc
 	if (result != DOCA_SUCCESS) {
 		NVLOGE_FMT(TAG, AERIAL_INVALID_PARAM_EVENT, "Failed doca_eth_rxq_get_hw_queue_num: {}", doca_error_get_descr(result));
 		return DOCA_ERROR_BAD_STATE;
-	}	
+	}
+
+#ifdef AERIAL_FH_USE_DOCA_FLOW
+	// Register this GPUNetIO RXQ as a logical queue ID for DOCA Flow so HWS
+	// pipes can use it as a fwd-queue target.
+	//
+	// doca_eth_rxq_apply_queue_id() must be called exactly once per rxq and
+	// only after doca_ctx_start(). The logical ID is our choice; the only
+	// constraint is uniqueness across all RX queues on the device (DPDK +
+	// DOCA libs) and that it fits in uint16_t.
+	//
+	// We can NOT reuse hw_queue_idx here: in some DOCA builds it returns an
+	// encoded uint32_t (e.g. 0x00C0000B) that doesn't fit in uint16_t. We
+	// instead allocate from g_next_doca_flow_qid (reset by
+	// doca_flow_reset_logical_queue_id_allocator() on DOCA Flow teardown).
+	uint16_t flow_qid = g_next_doca_flow_qid.fetch_add(1, std::memory_order_relaxed);
+	if (flow_qid < kDocaFlowQidBase) { // overflowed past UINT16_MAX
+		NVLOGE_FMT(TAG, AERIAL_INVALID_PARAM_EVENT,
+		           "DOCA Flow logical queue ID space exhausted (allocated > {} queues)",
+		           UINT16_MAX - kDocaFlowQidBase);
+		return DOCA_ERROR_BAD_STATE;
+	}
+	result = doca_eth_rxq_apply_queue_id(item->eth_rxq_cpu, flow_qid);
+	if (result != DOCA_SUCCESS) {
+		NVLOGE_FMT(TAG, AERIAL_INVALID_PARAM_EVENT,
+		           "Failed doca_eth_rxq_apply_queue_id (queue_id={}): {}",
+		           flow_qid, doca_error_get_descr(result));
+		return DOCA_ERROR_BAD_STATE;
+	}
+	item->flow_queue_id = flow_qid;
+	NVLOGI_FMT(TAG, "Registered DOCA Flow logical queue id {} for GPU RXQ (hw_queue_idx=0x{:x})",
+	           flow_qid, item->hw_queue_idx);
+#else
+	item->flow_queue_id = 0;
+#endif
 
 	return DOCA_SUCCESS;
 }

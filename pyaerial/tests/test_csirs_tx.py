@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -81,7 +81,13 @@ def test_csirs_tx_run(test_case_number, cupy):
     csirs_tx_config = CsiRsTxConfig(csirs_configs=[csirs_configs],
                                     precoding_matrices=precoding_matrices)
 
-    ref_tx_buffer = np.array(input_file["X_tf"])["re"] + 1j * np.array(input_file["X_tf"])["im"]
+    if "X_tf_fp16" in input_file:
+        iq_fp16 = np.array(input_file["X_tf_fp16"])
+        ref_tx_buffer = (np.array(iq_fp16["re"], dtype=np.float32) +
+                         1j * np.array(iq_fp16["im"], dtype=np.float32))
+    else:
+        xtf = np.array(input_file["X_tf"])
+        ref_tx_buffer = np.array(xtf["re"]) + 1j * np.array(xtf["im"])
     ref_tx_buffer = np.ascontiguousarray(ref_tx_buffer.T)
     num_ant_dl = [1]
     if len(ref_tx_buffer.shape) == 3:

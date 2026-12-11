@@ -32,14 +32,6 @@ public:
     // Constructor
     reg_box_plus_fp(ldpc::decoder& desc);
     //------------------------------------------------------------------
-    // decode()
-    virtual cuphyStatus_t decode(ldpc::decoder&                     dec,
-                                 LDPC_output_t&                     tDst,
-                                 const_tensor_pair&                 tLLR,
-                                 const cuphy_optional<tensor_pair>& optSoftOutputs,
-                                 const cuphyLDPCDecodeConfigDesc_t& config,
-                                 cudaStream_t                       strm) override;
-    //------------------------------------------------------------------
     // decode_tb()
     virtual cuphyStatus_t decode_tb(ldpc::decoder&               dec,
                                     const cuphyLDPCDecodeDesc_t& decodeDesc,
@@ -49,6 +41,17 @@ public:
     virtual std::pair<bool, size_t> get_workspace_size(const ldpc::decoder&               dec,
                                                        const cuphyLDPCDecodeConfigDesc_t& config,
                                                        int                                num_cw) override;
+    //------------------------------------------------------------------
+    /**
+     * Determine whether this algorithm supports a decode configuration.
+     *
+     * @param[in] dec Decoder instance providing device capability information.
+     * @param[in] config LDPC decode configuration to validate.
+     * @return true when the configuration is supported.
+     * @return false when the configuration is not supported.
+     */
+    virtual bool can_decode_config(const ldpc::decoder&               dec,
+                                   const cuphyLDPCDecodeConfigDesc_t& config) override;
     //------------------------------------------------------------------
     // get_launch_config()
     virtual cuphyStatus_t get_launch_config(const ldpc::decoder&           dec,

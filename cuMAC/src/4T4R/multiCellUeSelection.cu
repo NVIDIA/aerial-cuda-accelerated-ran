@@ -133,7 +133,9 @@ namespace cumac {
                float dataRate = 0.0f;
                const int ueAntOffset = uIdx * nUeAnt;
                for (int j = 0; j < nUeAnt; j++) {
-                  dataRate += log2f(1.0f + pDynDescr->wbSinr[ueAntOffset + j]);
+                  // log2 in double, rounded to float: CUDA and host log2f may differ by 1 ulp, which flips
+                  // near-tied UEs at the selection boundary; this keeps GPU and CPU reference bit-identical.
+                  dataRate += static_cast<float>(log2(static_cast<double>(1.0f + pDynDescr->wbSinr[ueAntOffset + j])));
                }
                dataRate *= W;
                constexpr float kEps = 1e-6f;
@@ -248,7 +250,9 @@ namespace cumac {
                float dataRate = 0.0f;
                const int ueAntOffset = uIdx * nUeAnt;
                for (int j = 0; j < nUeAnt; j++) {
-                  dataRate += log2f(1.0f + pDynDescr->wbSinr[ueAntOffset + j]);
+                  // log2 in double, rounded to float: CUDA and host log2f may differ by 1 ulp, which flips
+                  // near-tied UEs at the selection boundary; this keeps GPU and CPU reference bit-identical.
+                  dataRate += static_cast<float>(log2(static_cast<double>(1.0f + pDynDescr->wbSinr[ueAntOffset + j])));
                }
                dataRate *= W;
                constexpr float kEps = 1e-6f;

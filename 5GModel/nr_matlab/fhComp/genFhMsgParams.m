@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -23,7 +23,7 @@ nPdu = length(FAPIpdu);
 idxFhMsgParams = 0;
 fhMsgParams = [];
 Xtf_remap = zeros(12*carrier.N_grid_size_mu, 14);
-qamScaler = [2/sqrt(2), 4/sqrt(10), 8/sqrt(42), 16/sqrt(170)]/sqrt(2);
+qamScaler = [2/sqrt(2), 4/sqrt(10), 8/sqrt(42), 16/sqrt(170), 32/sqrt(682)]/sqrt(2);
 
 % Determine maximum number of ports needed (including CSI-RS ports)
 maxPorts = carrier.numTxPort;

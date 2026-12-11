@@ -187,6 +187,7 @@ typedef struct cuphyLdpcCbKernelTraits_s {
     uint16_t bits_base_alignment_bytes; /*!< Required alignment for `bits_base` pointers. */
     uint8_t  codewords_per_cta;         /*!< Number of codewords processed per CTA. */
     uint8_t  kernel_arg_count;          /*!< Number of kernel arguments used by this family. */
+    uint8_t  requires_host_group_index; /*!< Nonzero if launch packing must prepare the per-span CTA index. */
 } cuphyLdpcCbKernelTraits_t;
 
 /**

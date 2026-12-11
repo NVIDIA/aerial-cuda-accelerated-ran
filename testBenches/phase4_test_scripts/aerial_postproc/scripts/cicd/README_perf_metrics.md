@@ -104,7 +104,7 @@ at the RU on time.
 
 | Column | Reference | TI Task | TI Subtask | Description |
 |--------|-----------|---------|------------|-------------|
-| `tick_to_fhcb_completion` | tick | `DL Task FH Callback` | `Full Task` | Time from tick to Fronthaul Callback completion. This is when the DL fronthaul data transfer is acknowledged as complete. |
+| `tick_to_fhcb_completion` | tick | `DL Task FH Callback` | `Full Task` | **Omitted by default.** Present only with `--include-fhcb-completion` (legacy C-plane path). Time from tick to Fronthaul Callback completion. Store-replay does not emit this TI marker; DL U-plane completion is `tick_to_dlu_completion`. |
 | `tick_to_dlu_completion`  | tick | `Debug Task` | `Trigger synchronize` | Time from tick to DL User-plane (DLU) processing completion. Covers the full DL L1 processing chain from L2A start through GPU completion. Requires the debug thread to be enabled in the cuPHY controller config (`debug_worker: 17`). |
 | `tick_to_dlc_bfw_completion` | tick | `DL Task C-Plane N` | `bfw_prepare cell_X sym_0` | Time from tick to DL Control-plane BFW preparation completion. Covers the beamforming-weight (BFW) portion of DL C-plane message generation. When legacy subtask format is used, falls back to `CPlane Prepare`. |
 | `tick_to_dlc_nonbfw_completion` | tick | `DL Task C-Plane N` | `nonbfw_prepare cell_X sym_0` | Time from tick to DL Control-plane non-BFW preparation completion. Covers the non-BFW portion of DL C-plane message generation (e.g., section headers, frequency-domain data). |
@@ -132,7 +132,8 @@ data arrives after OTA, so these timelines are naturally referenced to T0.
 
 | Column | Reference | TI Task | TI Subtask | Description |
 |--------|-----------|---------|------------|-------------|
-| `t0_to_order_kernel_completion` | T0 | `UL Task UL AGGR 3` | `Wait Order` | Time from T0 to UL ordering kernel completion. This is an asynchronous wait for the ordering kernel to finish. |
+| `t0_to_order_kernel_completion` | T0 | `UL Task UL AGGR 3` | `Wait Order` | Time from T0 to legacy UL ordering-kernel completion. In a mixed ULPI-A slot this orders PUCCH/PRACH, not PUSCH. |
+| `t0_to_ulpia_order_kernel_completion` | T0 | `UL Task UL AGGR 3` | `Wait ULPI-A Order` | Time from T0 to ULPI-A PUSCH ordering-kernel completion. Mixed ULPI-A slots populate both order metrics. |
 | `t0_to_pucch_completion` | T0 | `UL Task UL AGGR 3` | `Callback PUCCH` | Time from T0 to PUCCH processing completion. |
 | `t0_to_pusch_completion` | T0 | `UL Task UL AGGR 3` | `Callback PUSCH` | Time from T0 to PUSCH processing completion. |
 | `t0_to_pusch_eh_completion` | T0 | `UL Task AGGR3 Early UCI IND` | `Signal Completion` | Time from T0 to PUSCH Early HARQ (EH) indication signaling. Unlike other `t0_to_*` metrics which use `end_deadline`, this metric uses `start_deadline` — the start of the `Signal Completion` section marks the moment the early UCI indication is signaled. Only populated when EH is enabled; `None` for non-EH runs. |
@@ -288,7 +289,7 @@ be enabled in the cuPHY controller configuration.
 
 | Metric | TI Task | TI Subtask | Completion Trigger |
 |--------|---------|------------|--------------------|
-| `tick_to_fhcb_completion` | `DL Task FH Callback` | `Full Task` | CPU — task scope (FH callback is CPU-only) |
+| `tick_to_fhcb_completion` | `DL Task FH Callback` | `Full Task` | CPU — task scope (FH callback is CPU-only). Column omitted unless `--include-fhcb-completion`. |
 | `tick_to_dlu_completion` | `Debug Task` | `Trigger synchronize` | CUDA event — non-blocking poll on TX end event (`getTxEndEvt`), or CPU atomic doorbell (`waitDlCpuDoorBellTaskDone`) when GPU-comm-via-CPU is enabled |
 | `tick_to_dlc_bfw_completion` | `DL Task C-Plane N` | `bfw_prepare cell_X sym_0` (legacy: `CPlane Prepare`) | CPU — fronthaul C-plane message send (`send_cplane_mmimo`) |
 | `tick_to_dlc_nonbfw_completion` | `DL Task C-Plane N` | `nonbfw_prepare cell_X sym_0` (legacy: `CPlane Prepare`) | CPU — fronthaul C-plane message send (`send_cplane_mmimo`) |
@@ -306,7 +307,8 @@ be enabled in the cuPHY controller configuration.
 
 | Metric | TI Task | TI Subtask | Completion Trigger |
 |--------|---------|------------|--------------------|
-| `t0_to_order_kernel_completion` | `UL Task UL AGGR 3` | `Wait Order` | GPU host-pinned write — `OrderWaiter` polls a host-pinned flag written by the GPU order kernel |
+| `t0_to_order_kernel_completion` | `UL Task UL AGGR 3` | `Wait Order` | GPU host-pinned write — `OrderWaiter` polls the legacy order kernel used by PUCCH/PRACH (and legacy PUSCH). |
+| `t0_to_ulpia_order_kernel_completion` | `UL Task UL AGGR 3` | `Wait ULPI-A Order` | `checkOrderUlpiaCPU()` observes completion of the ULPI-A PUSCH order kernel. |
 | `t0_to_pucch_completion` | `UL Task UL AGGR 3` | `Callback PUCCH` | CUDA event — `PhyWaiter` polls `run_completion` event, then CPU validate + callback |
 | `t0_to_pusch_completion` | `UL Task UL AGGR 3` | `Callback PUSCH` | CUDA event — `PhyWaiter` polls `run_completion` event, then CPU validate + callback |
 | `t0_to_pusch_eh_completion` | `UL Task AGGR3 Early UCI IND` | `Signal Completion` | CUDA event — polls `subSlotCompletedEvent` for early UCI detection, then CPU callback to L2A, then GPU full-slot D2H copy launch |

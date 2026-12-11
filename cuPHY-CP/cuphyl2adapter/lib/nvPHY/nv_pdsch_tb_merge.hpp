@@ -30,6 +30,7 @@
 #ifndef NV_PDSCH_TB_MERGE_HPP_
 #define NV_PDSCH_TB_MERGE_HPP_
 
+#include <algorithm>
 #include <concepts>
 #include <cstdint>
 #include <cstring>
@@ -81,6 +82,19 @@ struct MergeStats
     uint32_t overflow_count{};     //!< PDSCH ordinals that exceeded MAX_PDSCH_UE_PER_TTI.
 };
 
+/**
+ * PDSCH quota of DL_TTI message @p i; a message past the end of
+ * @p pdsch_quota has none.
+ *
+ * @param[in] pdsch_quota  PDSCH quota per DL_TTI message.
+ * @param[in] i            DL_TTI message index.
+ * @return The quota. Return value must be checked.
+ */
+[[nodiscard]] constexpr uint16_t pdsch_quota_at(std::span<const uint16_t> pdsch_quota, const uint16_t i) noexcept
+{
+    return (i < pdsch_quota.size()) ? pdsch_quota[i] : uint16_t{0};
+}
+
 // ---------------------------------------------------------------------------
 // patch_tb_start_offsets
 // ---------------------------------------------------------------------------
@@ -93,6 +107,10 @@ struct MergeStats
  * padded byte offset from tag == @c SCF_TX_DATA_OFFSET.  The per-cell CW start
  * index accumulates from @c tx_req->num_pdus so that multi-PDU cells work correctly.
  *
+ * With a non-empty @p pdsch_quota, message @p i has PDSCH when its quota is
+ * non-zero, only its first quota TX_DATA PDUs are mapped, and the CW start
+ * index advances by the quota, also when the message's TX_DATA is missing.
+ *
  * Promoted from the anonymous-namespace helper @c apply_tb_start_offsets_from_tx_data
  * in nv_phy_dl_channels.cpp.  No nvlog calls (template in header).
  *
@@ -101,6 +119,8 @@ struct MergeStats
  * @param[in,out] ue_cw_info      Span over the per-CW parameter array; tbStartOffset is written.
  * @param[in]     slot_u32        Unused in this template (kept for signature symmetry with callers
  *                                that may add logging); named parameter deliberately omitted.
+ * @param[in]     pdsch_quota     PDSCH PDUs admitted per DL_TTI message; empty when every
+ *                                PDSCH PDU is admitted.
  * @return Number of tbStartOffset fields successfully patched.
  *         Return value must be checked.
  */
@@ -110,16 +130,19 @@ requires requires(CwPrm& cw, uint32_t v) { cw.tbStartOffset = v; }
     const Storage&               slot_store,
     std::span<const void* const> staged_msg_bufs,
     std::span<CwPrm>             ue_cw_info,
-    uint32_t /*slot_u32*/) noexcept
+    uint32_t /*slot_u32*/,
+    std::span<const uint16_t>    pdsch_quota = {}) noexcept
 {
-    uint32_t       cw_start = 0;
-    uint32_t       applied  = 0;
-    const uint16_t n_dl_tti = slot_store.dl_tti_count();
-    const uint32_t n_staged = static_cast<uint32_t>(staged_msg_bufs.size());
+    uint32_t       cw_start  = 0;
+    uint32_t       applied   = 0;
+    const uint16_t n_dl_tti  = slot_store.dl_tti_count();
+    const uint32_t n_staged  = static_cast<uint32_t>(staged_msg_bufs.size());
+    const bool     use_quota = !pdsch_quota.empty();
 
     for(uint16_t i = 0; i < n_dl_tti; ++i)
     {
-        if(!slot_store.dl_tti_has_pdsch_pdu(i))
+        const uint16_t quota = use_quota ? pdsch_quota_at(pdsch_quota, i) : uint16_t{0};
+        if(use_quota ? quota == 0 : !slot_store.dl_tti_has_pdsch_pdu(i))
         {
             continue;
         }
@@ -131,7 +154,9 @@ requires requires(CwPrm& cw, uint32_t v) { cw.tbStartOffset = v; }
             // cell id is out of range. Subsequent cells with valid staging are
             // still processed; cell-with-missing-staging leaves its codewords
             // at their default tbStartOffset (no harm: PDSCH for that cell
-            // won't transmit without TB data).
+            // won't transmit without TB data). With quotas the message's
+            // codewords are known, so later messages keep their positions.
+            cw_start += quota;
             continue;
         }
 
@@ -155,7 +180,9 @@ requires requires(CwPrm& cw, uint32_t v) { cw.tbStartOffset = v; }
             ? body_len - k_tx_data_req_prefix_bytes
             : 0u;
 
-        for(uint16_t p = 0; p < tx_req->num_pdus; ++p)
+        const uint16_t tx_pdus = tx_req->num_pdus;
+        const uint16_t n_pdus  = use_quota ? std::min(tx_pdus, quota) : tx_pdus;
+        for(uint16_t p = 0; p < n_pdus; ++p)
         {
             // Stop on truncated buffer: not enough room for the fixed pdu_info
             // header at the current offset.
@@ -194,7 +221,7 @@ requires requires(CwPrm& cw, uint32_t v) { cw.tbStartOffset = v; }
             }
             pdu_walk_offset += pdu_total_bytes;
         }
-        cw_start += static_cast<uint32_t>(tx_req->num_pdus);
+        cw_start += use_quota ? quota : tx_pdus;
     }
     return applied;
 }
@@ -213,6 +240,9 @@ requires requires(CwPrm& cw, uint32_t v) { cw.tbStartOffset = v; }
  *   3. If staged_msg_bufs is non-empty, calls patch_tb_start_offsets to override
  *      tbStartOffset fields from TX_DATA TLV metadata.
  *
+ * With a non-empty @p pdsch_quota, a DL_TTI message has PDSCH when its quota
+ * is non-zero, for both the ordinal map and the offset patch.
+ *
  * Templated on both Storage (satisfies FapiSlotStorage) and PdschParams so that
  * tests can use a lightweight surrogate without CUDA/cuPHY dependencies.
  *
@@ -221,6 +251,8 @@ requires requires(CwPrm& cw, uint32_t v) { cw.tbStartOffset = v; }
  * @param[in]     staged_msg_bufs  Span of TX_DATA msg_buf pointers indexed by cell_id; may be empty.
  * @param[in,out] pdsch            PDSCH params struct to populate (ue_tb_ptr, tb_data, ue_cw_info).
  * @param[in]     slot_u32         Packed SFN/slot forwarded to patch_tb_start_offsets.
+ * @param[in]     pdsch_quota      PDSCH PDUs admitted per DL_TTI message; empty when every
+ *                                 PDSCH PDU is admitted.
  * @return MergeStats with ue_tb_assigned, tb_offsets_applied, overflow_count.
  *         Return value must be checked.
  */
@@ -230,14 +262,18 @@ template <FapiSlotStorage Storage, typename PdschParams>
     std::span<uint8_t* const>    staged_gpu_ptrs,
     std::span<const void* const> staged_msg_bufs,
     PdschParams&                 pdsch,
-    uint32_t                     slot_u32) noexcept
+    uint32_t                     slot_u32,
+    std::span<const uint16_t>    pdsch_quota = {}) noexcept
 {
     MergeStats stats{};
+    const bool use_quota = !pdsch_quota.empty();
 
     // Merge gpu_ptrs into ue_tb_ptr[ordinal] using DL_TTI storage order.
     const auto merge_result = nv::tx_data_h2d::merge_ue_tb_ptr_ordinal(
         slot_store.dl_tti_count(),
-        [&](std::uint16_t i) { return slot_store.dl_tti_has_pdsch_pdu(i); },
+        [&](std::uint16_t i) {
+            return use_quota ? pdsch_quota_at(pdsch_quota, i) > 0 : slot_store.dl_tti_has_pdsch_pdu(i);
+        },
         [&](std::uint16_t i) { return slot_store.dl_tti_cell_id(i); },
         staged_gpu_ptrs.data(),
         staged_gpu_ptrs.size(),
@@ -257,7 +293,7 @@ template <FapiSlotStorage Storage, typename PdschParams>
     {
         auto cw_span = std::span{std::data(pdsch.ue_cw_info), std::size(pdsch.ue_cw_info)};
         stats.tb_offsets_applied = patch_tb_start_offsets(
-            slot_store, staged_msg_bufs, cw_span, slot_u32);
+            slot_store, staged_msg_bufs, cw_span, slot_u32, pdsch_quota);
     }
 
     return stats;

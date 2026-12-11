@@ -54,6 +54,7 @@ target_compile_options(nvphy_generic PRIVATE ${AERIAL_ARCH_TUNE_FLAGS})
 target_link_libraries(nvphy_generic PRIVATE CUDA::cudart CUDA::cuda_driver)
 target_link_libraries(nvphy_generic PUBLIC cuphyoamlib app_config nvlog nvipc)
 target_link_libraries(nvphy_generic PUBLIC aerial_utils)
+target_link_system_libraries(nvphy_generic PUBLIC NamedType::NamedType)
 
 install(TARGETS nvphy_generic DESTINATION ${PROJECT_NAME}/lib)
 
@@ -77,16 +78,14 @@ target_include_directories(nvphy_fapi_tasks PUBLIC
 # nvipc and nvlog_static are not yet warning-clean; mark as SYSTEM to suppress
 # their header warnings while sdk::warnings enforces strict checks on our code.
 # scf::scf_5g_fapi_h is already declared SYSTEM in its own CMakeLists.txt.
-target_link_system_libraries(nvphy_fapi_tasks PUBLIC nvipc nvlog_static)
-target_link_libraries(nvphy_fapi_tasks PUBLIC scf::scf_5g_fapi_h task_instrumentation)
+target_link_system_libraries(nvphy_fapi_tasks PUBLIC nvipc nvlog_static wise_enum::wise_enum)
+target_link_libraries(nvphy_fapi_tasks PUBLIC scf::scf_5g_fapi_h task_instrumentation slot_command)
 target_link_libraries(nvphy_fapi_tasks PRIVATE sdk::options sdk::warnings)
 # NVLOGE_FMT and similar macros emit VectorCAST instrumentation pragmas that
 # GCC does not recognise. Suppress until nvlog migrates away from VectorCAST.
 target_compile_options(nvphy_fapi_tasks PRIVATE ${AERIAL_ARCH_TUNE_FLAGS} -Wno-unknown-pragmas)
 # Example target opt-in. Re-enable after nvphy_fapi_tasks cppcheck findings are addressed.
-# if(ENABLE_CPPCHECK)
-#     set_property(TARGET nvphy_fapi_tasks PROPERTY CXX_CPPCHECK ${CUBB_CPPCHECK_COMMAND})
-# endif()
+# enable_cppcheck(nvphy_fapi_tasks)
 
 # Guinea-pig target for staged clang-tidy rollout. Enable temporarily for local
 # validation with -DENABLE_CLANG_TIDY=ON; keep opt-in commented in normal builds.
@@ -112,6 +111,8 @@ set(SOURCES_NVPHY
             nv_phy_epoll_context.cpp
             nv_mac.cpp
             nv_phy_module.hpp
+            nv_fapi_rx_dispatch.hpp
+            nv_fapi_msg_rx_window.hpp
             nv_phy_module.cpp
             nv_phy_factory.hpp
             nv_phy_factory.cpp
@@ -152,18 +153,25 @@ set_property(TARGET nvphy PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_include_directories(nvphy PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
 target_include_directories(nvphy PRIVATE ${CUDA_INCLUDE_DIRS})
 target_include_directories(nvphy PUBLIC ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-target_include_directories(nvphy PUBLIC $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/cuphydriver/include/>)
 target_compile_options(nvphy PRIVATE ${AERIAL_ARCH_TUNE_FLAGS})
 target_link_libraries(nvphy PRIVATE gRPC::grpc++ gRPC::grpc++_reflection)
 target_link_libraries(nvphy PUBLIC nvphy_generic cuphydriver scf::scf_5g_fapi_h cuda_driver_utils)
 target_link_libraries(nvphy PUBLIC aerial_utils nvphy_fapi_tasks)
 target_link_libraries(nvphy PRIVATE cuphy_hdf5 cuphy_cpp_header_only)
 target_link_system_libraries(nvphy PRIVATE gsl-lite::gsl-lite)
+if(TARGET tl::expected)
+    target_link_system_libraries(nvphy PUBLIC tl::expected)
+endif()
 
 # scf_5g_*_helpers are only used by the store-replay aggregation sources
 # (gated above); link them only when those sources are compiled.
+#
+# slot_command_reset is likewise store-replay-only: reset_group_command() and
+# reset_cell_sub_command() call reset_active() under ENABLE_FAPI_STORE_REPLAY and fall
+# back to the legacy reset() otherwise. Keeping it out of non-replay builds also keeps
+# its C++20-only header off targets that do not need it.
 if(ENABLE_FAPI_STORE_REPLAY)
-    target_link_libraries(nvphy PRIVATE scf_5g_csirs_helpers scf_5g_ssb_helpers)
+    target_link_libraries(nvphy PRIVATE scf_5g_csirs_helpers scf_5g_ssb_helpers scf_5g_fapi_validate slot_command_reset::slot_command_reset)
 endif()
 
 if (TARGET aerial_metrics)

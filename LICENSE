@@ -1,10 +1,11 @@
-The contents of this repository are licensed under Apache 2.0. When pulling
-the Aerial container from NGC (NVIDIA GPU Cloud) and building the Aerial 
-CUDA-Accelerated RAN SDK, you will download NVIDIA and 3rd party software 
-and materials, which are governed by licenses and terms as described at 
-https://docs.nvidia.com/aerial/cuda-accelerated-ran/latest/release_notes/acknowledgements.html
+The agent skill in skills/aerial-sdk-troubleshooting/ is dual-licensed under
+CC-BY-4.0 AND Apache-2.0. See skills/aerial-sdk-troubleshooting/LICENSE for
+the copyright notice, scope, and full license texts. All other repository
+content remains licensed under Apache 2.0 as described below.
 
 ###########################################################################
+
+Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
                                  Apache License
                            Version 2.0, January 2004
@@ -186,7 +187,7 @@ https://docs.nvidia.com/aerial/cuda-accelerated-ran/latest/release_notes/acknowl
    APPENDIX: How to apply the Apache License to your work.
 
       To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets "{}"
+      boilerplate notice, with the fields enclosed by brackets "[]"
       replaced with your own identifying information. (Don't include
       the brackets!)  The text should be enclosed in the appropriate
       comment syntax for the file format. We also recommend that a
@@ -194,7 +195,7 @@ https://docs.nvidia.com/aerial/cuda-accelerated-ran/latest/release_notes/acknowl
       same "printed page" as the copyright notice for easier
       identification within third-party archives.
 
-   Copyright 2025 NVIDIA Corporation
+   Copyright [yyyy] [name of copyright owner]
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -207,3 +208,15 @@ https://docs.nvidia.com/aerial/cuda-accelerated-ran/latest/release_notes/acknowl
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+###########################################################################
+
+Third-party and separately retrieved materials
+
+Third-party material identified in ATTRIBUTION.rst or component-specific notices
+retains its applicable license terms. Building the container and the Aerial
+CUDA-Accelerated RAN SDK downloads NVIDIA and third-party software and materials
+that are governed by their separate licenses and terms. See also:
+https://docs.nvidia.com/aerial/cuda-accelerated-ran/latest/release_notes/acknowledgements.html
+
+NOTICE AND DISCLAIMER: This software automatically retrieves, accesses or interacts with external materials.  Those retrieved materials are not distributed with this software and are governed solely by separate terms, conditions and licenses.  You are solely responsible for finding, reviewing and complying with all applicable terms, conditions, and licenses, and for verifying the security, integrity and suitability of any retrieved materials for your specific use case. This software is provided "AS IS", without warranty of any kind. The author makes no representations or warranties regarding any retrieved materials, and assumes no liability for any losses, damages, liabilities or legal consequences from your use or inability to use this software or any retrieved materials. Use this software and the retrieved materials at your own risk.

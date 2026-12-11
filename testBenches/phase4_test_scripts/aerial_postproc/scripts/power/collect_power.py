@@ -59,7 +59,7 @@ def read_file(file_name):
 
     return data
 
-def get_gpu_data():
+def get_gpu_data(gpu_id="0"):
     print_wrapper("Retrieving GPU data...")
     #Note: use "nvidia-smi --help-query-gpu" to see descriptions of all fields
     fields = ["clocks.current.graphics","clocks.current.sm","clocks.current.memory","clocks.current.video",
@@ -79,12 +79,13 @@ def get_gpu_data():
                    str,
                    int,int,int,int,int]
 
-    cmd = "nvidia-smi --id=0 --query-gpu=%s --format=csv,noheader,nounits"%(",".join(fields))
+    cmd = ["nvidia-smi", f"--id={gpu_id}",
+           f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"]
     print_wrapper(cmd)
-    values1 = subprocess.check_output(cmd, shell=True, text=True)
-    cmd = "nvidia-smi -q -d Power"
+    values1 = subprocess.check_output(cmd, text=True)
+    cmd = ["nvidia-smi", f"--id={gpu_id}", "-q", "-d", "Power"]
     print_wrapper(cmd)
-    values2 = subprocess.check_output(cmd, shell=True, text=True)
+    values2 = subprocess.check_output(cmd, text=True)
 
     #Post process the first command
     print_wrapper("values1:\n%s"%values1)
@@ -375,7 +376,7 @@ def main(args):
             #Collect all power measurements
             time1 = time.time()
             try:
-                gpu_data = get_gpu_data()
+                gpu_data = get_gpu_data(args.gpu_id)
                 gpu_data = {"[GPU]"+key: value for key,value in gpu_data.items()}
                 module_data = get_module_data()
                 module_data = {"[MOD]"+key: value for key,value in module_data.items()}
@@ -485,12 +486,19 @@ if __name__ == "__main__":
     default_pdu_ip = "10.112.210.187"
     default_pdu_outlets = "1,2"
     default_pdu_type = "raritan"
+    default_gpu_id = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if default_gpu_id is None:
+        default_gpu_id = "0002:06:00.0" if os.environ.get("CUPHY_HOST_TYPE") == "_MGX1" else "0"
 
     parser = argparse.ArgumentParser(
         description="Script able to collect both power and clock frequency information"
     )
     parser.add_argument(
         "output_csv", type=str, help="Output csv containing raw power measurements"
+    )
+    parser.add_argument(
+        "--gpu_id", default=default_gpu_id,
+        help="GPU index, UUID, or PCI bus address. Default: CUDA_VISIBLE_DEVICES, MGX RAN PCI address, or GPU 0"
     )
     parser.add_argument(
         "-c", "--cpu_clock_csv", help="If specified enables CPU clock collection and write to this csv file"
@@ -523,5 +531,7 @@ if __name__ == "__main__":
         "--pdu-password", help="Password for Raritan PDU authentication (required for raritan type)"
     )
     args = parser.parse_args()
+    if not args.gpu_id.strip() or "," in args.gpu_id:
+        parser.error("--gpu_id must identify one GPU; specify it explicitly when CUDA_VISIBLE_DEVICES is empty or lists multiple GPUs")
 
     main(args)

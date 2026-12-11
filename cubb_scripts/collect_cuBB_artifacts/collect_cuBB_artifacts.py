@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -56,75 +56,13 @@ ARTIFACTS_LIST = [
 ]
 
 F08_TVS = [
-    'testVectors/demo_msg2_4_ant_pdcch_dl_gNB_FAPI_s7.h5',
-    'testVectors/demo_msg4_4_ant_pdcch_ul_gNB_FAPI_s7.h5',
-    'testVectors/multi-cell/launch_pattern_F08_1C.yaml',
-    'testVectors/multi-cell/launch_pattern_F08_2C.yaml',
-    'testVectors/multi-cell/launch_pattern_F08_3C.yaml',
-    'testVectors/multi-cell/launch_pattern_F08_4C.yaml',
     'testVectors/multi-cell/testMac_config_params_F08.h5',
     'testVectors/testMac_DL_ctrl-TC2002_pdcch.h5',
     'testVectors/testMac_DL_ctrl-TC2006_pdcch.h5',
-    'testVectors/TV_cuphy_V14-DS-08_slot0_MIMO2x16_PRB82_DataSyms10_qam64.h5',
     'testVectors/TVnr_1902_gNB_FAPI_s0.h5',
     'testVectors/TVnr_1902_SSB_gNB_CUPHY_s0p0.h5',
     'testVectors/TVnr_5901_PRACH_gNB_CUPHY_s1p0.h5',
-    'testVectors/TVnr_CP_F08_DS_01.1_126_gNB_FAPI_s5.h5',
-    'testVectors/TVnr_CP_F08_DS_01.1_gNB_FAPI_s5.h5',
-    'testVectors/TVnr_CP_F08_DS_01.1_PDSCH_gNB_CUPHY_s5p0.h5',
-    'testVectors/TVnr_CP_F08_DS_01.2_gNB_FAPI_s5.h5',
-    'testVectors/TVnr_CP_F08_US_01.1_gNB_FAPI_s5.h5',
-    'testVectors/TVnr_CP_F08_US_01.1_PUSCH_gNB_CUPHY_s5p0.h5',
     'testVectors/WFreq.h5',
-]
-
-F13_TVS = [
-    'testVectors/TVnr_CP_F14_US_33_gNB_FAPI_s5.h5',
-    'testVectors/TVnr_CP_F14_US_01.yaml',
-    'testVectors/TVnr_CP_F14_DS_01.yaml',
-    'testVectors/TVnr_CP_F14_US_34_gNB_FAPI_s5.h5',
-    'testVectors/TVnr_CP_F14_US_33.yaml',
-    'testVectors/TV_cuphy_F14-DC-02_PRB273.h5',
-    'testVectors/TV_cuphy_F14-RA-02.h5',
-    'testVectors/TV_fapi_F14-UC-02_PRB273.h5',
-    'testVectors/TVnr_CP_F14_US_33_PUSCH_gNB_CUPHY_s5p1.h5',
-    'testVectors/TV_cuphy_F14-RA-01.h5',
-    'testVectors/TV_fapi_F14-US-31_snrdb40.00_MIMO2x16_PRB40_DataSyms12_qam64.h5',
-    'testVectors/TV_fapi_F14-DS-31_slot0_MIMO4x16_PRB40_DataSyms10_qam64.h5',
-    'testVectors/TVnr_CP_F14_US_01_gNB_FAPI_s5.h5',
-    'testVectors/TVnr_CP_F14_DS_34_gNB_FAPI_s5.h5',
-    'testVectors/TVnr_CP_F14_DS_35.yaml',
-    'testVectors/TVnr_CP_F14_US_35_PUSCH_gNB_CUPHY_s5p0.h5',
-    'testVectors/TVnr_CP_F14_DS_35_gNB_FAPI_s5.h5',
-    'testVectors/TVnr_CP_F14_DS_33_PDSCH_gNB_CUPHY_s5p3.h5',
-    'testVectors/TVnr_CP_F14_DS_01_gNB_FAPI_s5.h5',
-    'testVectors/TVnr_CP_F14_US_35_gNB_FAPI_s5.h5',
-    'testVectors/TV_cuphy_F14-UC-02_PRB273.h5',
-    'testVectors/TVnr_CP_F14_US_34.yaml',
-    'testVectors/TVnr_CP_F14_US_01_PUSCH_gNB_CUPHY_s5p1.h5',
-    'testVectors/TVnr_CP_F14_US_35.yaml',
-    'testVectors/TVnr_CP_F14_DS_34_PDSCH_gNB_CUPHY_s5p1.h5',
-    'testVectors/TVnr_CP_F14_DS_35_PDSCH_gNB_CUPHY_s5p1.h5',
-    'testVectors/TV_cuphy_F14-UC-01_PRB273.h5',
-    'testVectors/TVnr_CP_F14_US_34_PUSCH_gNB_CUPHY_s5p1.h5',
-    'testVectors/TV_fapi_F14-UC-01_PRB273.h5',
-    'testVectors/TVnr_CP_F14_DS_33.yaml',
-    'testVectors/TV_fapi_F14-RA-01_PRB273.h5',
-    'testVectors/TV_fapi_F14-DC-01_PRB273.h5',
-    'testVectors/multi-cell/testMac_config_params_F14.h5',
-    'testVectors/TV_fapi_F14-RA-02_PRB273.h5',
-    'testVectors/TVnr_CP_F14_DS_34.yaml',
-    'testVectors/TVnr_CP_F14_DS_33_gNB_FAPI_s5.h5',
-    'testVectors/TV_cuphy_F14-DC-01_PRB273.h5',
-    'testVectors/TV_fapi_F14-DC-02_PRB273.h5',
-    'testVectors/TVnr_CP_F14_DS_01_PDSCH_gNB_CUPHY_s5p3.h5',
-    'testVectors/multi-cell/testMac_config_params_F13.h5',
-    'testVectors/multi-cell/launch_pattern_F13_3C.yaml',
-    'testVectors/multi-cell/testMac_config_params_F13.h5',
-    'testVectors/multi-cell/launch_pattern_F13_2C.yaml',
-    'testVectors/multi-cell/launch_pattern_F13_4C.yaml',
-    'testVectors/multi-cell/launch_pattern_F13_1C.yaml',
-    'testVectors/multi-cell/launch_pattern_F13_1C_31.yaml',
 ]
 
 
@@ -152,16 +90,13 @@ def add_tvs_to_artifacts(testVectors):
     if 'F08' in testVectors:
         ARTIFACTS_LIST.extend(F08_TVS)
 
-    if 'F13' in testVectors:
-        ARTIFACTS_LIST.extend(F13_TVS)
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(prog="collect_cuBB_artifacts.py", description="Collect cuBB executables, libs, scripts and TVs into a separate directory")
     parser.add_argument("destination", help="destination directory", type=str)
     parser.add_argument("-d", "--dpdk", help="DPDK libs", action='store_true')
     parser.add_argument("-f", "--fh_generator", help="FH traffic generator config files", action='store_true')
-    parser.add_argument("-t", "--testVectors", help="TVs and launch patterns", action="extend", nargs="+", type=str, choices=['F08', 'F13'])
+    parser.add_argument("-t", "--testVectors", help="TVs and launch patterns", action="extend", nargs="+", type=str, choices=['F08'])
     args = parser.parse_args()
 
     if args.dpdk:

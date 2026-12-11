@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -40,7 +40,7 @@ end
 
 
 selected_TC = [];
-compact_TC = [];
+compact_TC = [8001:8999];
 full_TC = [8001:8999];
 
 if isnumeric(caseSet)
@@ -136,7 +136,7 @@ parfor n = 1:NallTest
     idxSet = n;
     caseNum = CFG{idxSet, 1};
     if ismember(caseNum, TcToTest)
-        rng(caseNum);
+        rng(caseNum, 'threefry');
         SysPar = initSysPar(testAlloc);
         SysPar.SimCtrl.N_frame = N_frame;
         SysPar.SimCtrl.N_slot_run = 0;

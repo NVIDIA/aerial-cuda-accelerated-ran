@@ -21,6 +21,10 @@
 #include "yaml.hpp"
 #include "nv_phy_utils.hpp"
 #include "common_utils.hpp"
+#include "nv_ipc.h"
+#include <chrono>
+#include <cstdint>
+#include <optional>
 #include <vector>
 
 #ifdef AERIAL_CUMAC_ENABLE
@@ -94,6 +98,18 @@ typedef struct
 } cell_update_cmd_t;
 
 /**
+ * Report whether a YAML CUDA ordinal names a device CUDA can open.
+ *
+ * Call this before PrimaryCtxGuard. cuDeviceGet under CUDA_DRIVER_CHECK
+ * treats an out-of-range ordinal as a driver fault and aborts.
+ *
+ * @param[in] cuda_device_id Ordinal from transport.shm_config.cuda_device_id
+ * @return true when the ordinal is in 0 .. device_count-1
+ * @return false when the ordinal is negative, cuInit or cuDeviceGetCount fails, or the ordinal is past the last device
+ */
+[[nodiscard]] bool cuda_device_id_is_present(int cuda_device_id);
+
+/**
  * Test MAC configuration class
  * 
  * Manages all configuration parameters for test MAC operation including:
@@ -136,6 +152,26 @@ public:
     {
         return fapi_tb_loc;
     }
+
+    // CUDA ordinal shared with cuphycontroller. 0 on a single-GPU host.
+    int get_cuda_device_id() const
+    {
+        return cuda_device_id;
+    }
+
+    // fapi_tb_loc values (YAML / NVIPC data pool selection)
+    static constexpr int FAPI_TB_LOC_INLINE     = 0; //!< msg_buf / inline
+    static constexpr int FAPI_TB_LOC_CPU_DATA   = 1;
+    static constexpr int FAPI_TB_LOC_CPU_LARGE  = 2;
+    static constexpr int FAPI_TB_LOC_GPU_DATA   = 3;
+
+    //! Defaults for NVIPC GPU_DATA attach (must match phase4 --gpu-tb=1 / test_config.sh).
+    static constexpr int GPU_TB_DEFAULT_BUF_SIZE   = 576000;
+    static constexpr int GPU_TB_POOL_LEN_PER_CELL  = 50;
+    //! Latest permitted batched-copy launch offset (mid-slot at 30 kHz SCS).
+    static constexpr int GPU_TB_MAX_BATCH_OFFSET_NS = 250 * 1000;
+    //! YAML sentinel for immediate per-cell cudaMemcpyAsync; parsed to @c std::nullopt.
+    static constexpr int GPU_TB_OFFSET_YAML_IMMEDIATE = -1;
 
     int get_test_slots()
     {
@@ -287,6 +323,14 @@ public:
     int enable_empty_slot_resp{}; //!< Enable SLOT.response for empty slots
 
     int builder_thread_enable; //!< Enable FAPI builder thread for pre-building messages
+    /**
+     * GPU_DATA TB H2D launch time relative to SLOT.ind.
+     * - YAML absent or -1: @c nullopt — Mode A, immediate per-cell cudaMemcpyAsync.
+     * - YAML 0: Mode B, cuMemcpyBatchAsync at commit (no sleep).
+     * - YAML 1..GPU_TB_MAX_BATCH_OFFSET_NS: Mode B, sleep until SLOT.ind + offset
+     *   then cuMemcpyBatchAsync. Must stay inside the 500 us slot budget.
+     */
+    std::optional<std::chrono::nanoseconds> offset_to_start_gpu_batched_copy_ns{};
 
     int estimate_send_time; //!< Estimated time cost for L2 to send one message (nanoseconds)
 
@@ -325,6 +369,12 @@ public:
         return is_dummy_tti_enabled;
     }
 
+    /// @return true when UL BFW C-plane is expected; false when ULPI-A is enabled.
+    [[nodiscard]] bool expects_ul_bfw_cplane() const noexcept
+    {
+        return !is_ulpi_a_enabled;
+    }
+
 private:
 
     // Parameters loaded from YAML configuration file
@@ -335,6 +385,7 @@ private:
     int restart_option = 0; //!< Cell restart behavior option
 
     int fapi_tb_loc = 0; //!< Data pool option (0=msg_buf/inline, 1=CPU_DATA, 2=CPU_LARGE, 3=GPU_DATA)
+    int cuda_device_id = 0; //!< CUDA device for the primary context and GPU_DATA registration
 
     // All cells restart test configuration
     int test_slots = 0;       //!< Total slots to run before restarting all cells
@@ -359,8 +410,55 @@ private:
     std::vector<cell_update_cmd_t> cell_update_commands; //!< Network reconfiguration test procedures
 
     bool is_dummy_tti_enabled = false;    //!< Enable dummy TTI for testing
+    bool is_ulpi_a_enabled = false;       //!< Enable ULPI-A (YAML ulpi_a_enable)
     int enableTickDynamicSfnSlot = 0; //!< Enable dynamic SFN/slot in tick events
     int enable_srs_l1_limit_testing = 0; //!< Enable SRS L1 limit testing
 };
+
+/**
+ * Whether YAML @c offset_to_start_gpu_batched_copy_ns is -1 or in 0..max.
+ * @param[in] raw YAML @c offset_to_start_gpu_batched_copy_ns.
+ * @return true when @p raw is -1 or 0..max.
+ */
+[[nodiscard]] constexpr bool yaml_gpu_tb_batch_offset_ok(const int raw) noexcept
+{
+    return raw == test_mac_configs::GPU_TB_OFFSET_YAML_IMMEDIATE ||
+           (raw >= 0 && raw <= test_mac_configs::GPU_TB_MAX_BATCH_OFFSET_NS);
+}
+
+/**
+ * Map fapi_tb_loc to the NVIPC data mempool used for TB payload (same rules as
+ * test_mac::start). GPU_DATA=3 maps to NV_IPC_MEMPOOL_GPU_DATA.
+ * @param[in] fapi_tb_loc YAML @c fapi_tb_loc (0/1 -> CPU_DATA, 2 -> CPU_LARGE, 3 -> GPU_DATA).
+ * @return @c NV_IPC_MEMPOOL_* as int for valid inputs; @c -1 for unexpected @p fapi_tb_loc
+ *         (must not be treated as CPU_DATA). Callers must check.
+ */
+[[nodiscard]] inline int nvipc_data_pool_for_fapi_tb_loc(const int fapi_tb_loc) noexcept
+{
+    switch(fapi_tb_loc)
+    {
+    case test_mac_configs::FAPI_TB_LOC_INLINE:
+    case test_mac_configs::FAPI_TB_LOC_CPU_DATA:
+        return static_cast<int>(NV_IPC_MEMPOOL_CPU_DATA);
+    case test_mac_configs::FAPI_TB_LOC_CPU_LARGE:
+        return static_cast<int>(NV_IPC_MEMPOOL_CPU_LARGE);
+    case test_mac_configs::FAPI_TB_LOC_GPU_DATA:
+        return static_cast<int>(NV_IPC_MEMPOOL_GPU_DATA);
+    default:
+        return -1;
+    }
+}
+
+/**
+ * GPU_DATA TB (@c fapi_tb_loc=3) requires the FAPI builder thread.
+ * @param[in] fapi_tb_loc           YAML @c fapi_tb_loc.
+ * @param[in] builder_thread_enable YAML @c builder_thread_enable.
+ * @return false only for GPU_DATA with @p builder_thread_enable <= 0; true otherwise.
+ */
+[[nodiscard]] inline bool fapi_tb_loc_builder_valid(const int fapi_tb_loc,
+                                                    const int builder_thread_enable) noexcept
+{
+    return fapi_tb_loc != test_mac_configs::FAPI_TB_LOC_GPU_DATA || builder_thread_enable > 0;
+}
 
 #endif /* _TEST_MAC_CONFIGS_HPP */

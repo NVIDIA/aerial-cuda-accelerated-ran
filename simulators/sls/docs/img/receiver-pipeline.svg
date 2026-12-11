@@ -1,0 +1,68 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 300" role="img" aria-labelledby="title desc">
+  <title id="title">Receiver interface and MMSE-IRC pipeline</title>
+  <desc id="desc">The completed schedule, precoded channel, interference covariance, and thermal noise enter a batched MMSE-IRC solve. The receiver returns one post-combining linear SINR sample per scheduled stream and frequency sample.</desc>
+  <style>
+    :root { --fg:#24323a; --muted:#5b6870; --line:#73818a; --blue:#e5edff; --blue-stroke:#728bcc; --green:#def4ec; --green-stroke:#4f9a85; --orange:#fff0d8; --orange-stroke:#c98635; --gray:#eef1f3; }
+    @media (prefers-color-scheme: dark) { :root { --fg:#f2f5f6; --muted:#c0c9ce; --line:#9dabb3; --blue:#263650; --blue-stroke:#9eb6ff; --green:#173f37; --green-stroke:#80d1ba; --orange:#49351e; --orange-stroke:#efb76d; --gray:#293238; } }
+    text { fill:var(--fg); font-family:system-ui,sans-serif; font-size:15px; }
+    .small { fill:var(--muted); font-size:12px; }
+    .label { font-weight:700; }
+    .box { stroke-width:1.5; rx:9; }
+    .input { fill:var(--blue); stroke:var(--blue-stroke); }
+    .process { fill:var(--green); stroke:var(--green-stroke); }
+    .output { fill:var(--orange); stroke:var(--orange-stroke); }
+    .neutral { fill:var(--gray); stroke:var(--line); }
+    .arrow { fill:none; marker-end:url(#arrow); stroke:var(--line); stroke-width:1.7; }
+  </style>
+  <defs><marker id="arrow" markerHeight="7" markerWidth="7" orient="auto" refX="6" refY="3.5"><path d="M0 0L7 3.5 0 7Z" fill="var(--line)"/></marker></defs>
+
+  <rect class="box input" x="30" y="28" width="220" height="64"/>
+  <text class="label" x="140" y="54" text-anchor="middle">completed schedule</text>
+  <text class="small" x="140" y="76" text-anchor="middle">UEs · layers · precoders</text>
+  <rect class="box input" x="30" y="118" width="220" height="64"/>
+  <text class="label" x="140" y="144" text-anchor="middle">channel chunks</text>
+  <text class="small" x="140" y="166" text-anchor="middle">desired and interfering links</text>
+  <rect class="box input" x="30" y="208" width="220" height="64"/>
+  <text class="label" x="140" y="234" text-anchor="middle">noise and covariance</text>
+  <text class="small" x="140" y="256" text-anchor="middle">R per allocation</text>
+
+  <rect class="box neutral" x="310" y="76" width="225" height="148"/>
+  <text class="label" x="422" y="112" text-anchor="middle">assemble batches</text>
+  <text class="small" x="422" y="140" text-anchor="middle">effective channel H</text>
+  <text class="small" x="422" y="162" text-anchor="middle">interference-plus-noise R</text>
+  <text class="small" x="422" y="190" text-anchor="middle">consume one UE chunk at a time</text>
+
+  <rect class="box process" x="585" y="76" width="245" height="148"/>
+  <text class="label" x="708" y="110" text-anchor="middle">MMSE-IRC</text>
+  <text class="small" x="708" y="140" text-anchor="middle">G = HᴴR⁻¹H</text>
+  <text class="small" x="708" y="165" text-anchor="middle">E = (I + G)⁻¹</text>
+  <text class="small" x="708" y="190" text-anchor="middle">γᵢ = 1 / Re(Eᵢᵢ) − 1</text>
+
+  <rect class="box output" x="880" y="98" width="190" height="104"/>
+  <text class="label" x="975" y="132" text-anchor="middle">linear SINR</text>
+  <text class="small" x="975" y="158" text-anchor="middle">scheduled stream</text>
+  <text class="small" x="975" y="180" text-anchor="middle">× frequency sample</text>
+
+  <path class="arrow" d="M250 60H280V116H308"/>
+  <path class="arrow" d="M250 150H308"/>
+  <path class="arrow" d="M250 240H280V184H308"/>
+  <path id="assemble-to-mmse" class="arrow" d="M535 150H583"/>
+  <path id="mmse-to-sinr" class="arrow" d="M830 150H878"/>
+</svg>

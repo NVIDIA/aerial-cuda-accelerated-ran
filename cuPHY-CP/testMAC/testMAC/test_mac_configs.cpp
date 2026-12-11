@@ -17,12 +17,56 @@
 
 #include "nvlog.hpp"
 
+#include <utility>
+
 #include "fapi_defines.hpp"
 #include "test_mac_configs.hpp"
+#include "cuda_driver_utils/cuda_driver_utils.hpp"
 
 #define TAG (NVLOG_TAG_BASE_TEST_MAC + 6) // "MAC.CFG"
 
 using namespace std;
+
+// See cuda_device_id_is_present() in test_mac_configs.hpp.
+[[nodiscard]] bool cuda_device_id_is_present(int cuda_device_id)
+{
+    if (cuda_device_id < 0)
+    {
+        NVLOGE_FMT(TAG, AERIAL_INVALID_PARAM_EVENT,
+                   "transport.shm_config.cuda_device_id={} is invalid (must be >= 0)",
+                   cuda_device_id);
+        return false;
+    }
+
+    const CUresult init_rc = cuInit(0);
+    if (init_rc != CUDA_SUCCESS)
+    {
+        const char* err = nullptr;
+        cuGetErrorString(init_rc, &err);
+        NVLOGE_FMT(TAG, AERIAL_CUDA_API_EVENT, "cuInit failed: {} ({})",
+                   static_cast<unsigned>(init_rc), err != nullptr ? err : "");
+        return false;
+    }
+
+    int device_count = 0;
+    const CUresult count_rc = cuDeviceGetCount(&device_count);
+    if (count_rc != CUDA_SUCCESS)
+    {
+        const char* err = nullptr;
+        cuGetErrorString(count_rc, &err);
+        NVLOGE_FMT(TAG, AERIAL_CUDA_API_EVENT, "cuDeviceGetCount failed: {} ({})",
+                   static_cast<unsigned>(count_rc), err != nullptr ? err : "");
+        return false;
+    }
+    if (cuda_device_id >= device_count)
+    {
+        NVLOGE_FMT(TAG, AERIAL_INVALID_PARAM_EVENT,
+                   "transport.shm_config.cuda_device_id={} is outside the {} CUDA device(s) CUDA reports",
+                   cuda_device_id, device_count);
+        return false;
+    }
+    return true;
+}
 
 /**
  * Convert FAPI group name to FAPI group ID
@@ -77,6 +121,45 @@ test_mac_configs::test_mac_configs(yaml::node config_node) :
     }
 
     fapi_tb_loc         = config_node["fapi_tb_loc"].as<int>();
+    cuda_device_id      = 0;
+    if (config_node.has_key("transport"))
+    {
+        yaml::node transport = config_node["transport"];
+        if (transport.has_key("shm_config") && transport["shm_config"].has_key("cuda_device_id"))
+        {
+            cuda_device_id = transport["shm_config"]["cuda_device_id"].as<int>();
+            // Presence against cuDeviceGetCount is cuda_device_id_is_present(),
+            // called before PrimaryCtxGuard. This constructor does not cuInit:
+            // YAML unit tests construct it with no GPU session.
+            if (cuda_device_id < 0)
+            {
+                NVLOGF_FMT(TAG, AERIAL_INVALID_PARAM_EVENT,
+                           "transport.shm_config.cuda_device_id={} is invalid (must be >= 0)",
+                           cuda_device_id);
+            }
+        }
+    }
+    // YAML ternary:
+    //   missing/-1 -> Mode A: immediate per-cell cudaMemcpyAsync (nullopt)
+    //   0          -> Mode B: immediate cuMemcpyBatchAsync at commit
+    //   1..250000 ns -> Mode B: cuMemcpyBatchAsync at SLOT.ind + offset
+    //                   (max GPU_TB_MAX_BATCH_OFFSET_NS; slot budget 500 us)
+    // nvlog yaml::node has no as<int64_t>/as<long> specialization (link fail on aarch64).
+    offset_to_start_gpu_batched_copy_ns = std::nullopt;
+    if (config_node.has_key("offset_to_start_gpu_batched_copy_ns"))
+    {
+        const int raw = config_node["offset_to_start_gpu_batched_copy_ns"].as<int>();
+        if (!yaml_gpu_tb_batch_offset_ok(raw))
+        {
+            NVLOGF_FMT(TAG, AERIAL_INVALID_PARAM_EVENT,
+                       "offset_to_start_gpu_batched_copy_ns={} is invalid (must be -1 or 0..{} ns)",
+                       raw, GPU_TB_MAX_BATCH_OFFSET_NS);
+        }
+        else if (raw >= 0)
+        {
+            offset_to_start_gpu_batched_copy_ns = std::chrono::nanoseconds{raw};
+        }
+    }
     test_slots          = config_node["test_slots"].as<int>();
     restart_option      = config_node["restart_option"].as<int>();
     restart_interval    = config_node["restart_interval"].as<int>();
@@ -101,6 +184,12 @@ test_mac_configs::test_mac_configs(yaml::node config_node) :
 
     validate_enable = config_node["validate_enable"].as<int>();
     validate_log_opt = config_node["validate_log_opt"].as<int>();
+    const int ulpi_a_enable = config_node.has_key("ulpi_a_enable") ? config_node["ulpi_a_enable"].as<int>() : 0;
+    if (ulpi_a_enable != 0 && ulpi_a_enable != 1)
+    {
+        NVLOGF_FMT(TAG, AERIAL_INVALID_PARAM_EVENT, "Invalid config: ulpi_a_enable = {} (must be 0 or 1)", ulpi_a_enable);
+    }
+    is_ulpi_a_enabled = (ulpi_a_enable == 1);
 
     tv_data_map_enable = config_node["tv_data_map_enable"].as<int>();
 
@@ -301,9 +390,18 @@ test_mac_configs::test_mac_configs(yaml::node config_node) :
     }
 
     // Config validation
+    if (builder_thread_enable != 0 && builder_thread_enable != 1)
+    {
+        NVLOGF_FMT(TAG, AERIAL_INVALID_PARAM_EVENT, "builder_thread_enable must be 0 or 1 (got {})",
+                   builder_thread_enable);
+    }
     if (fapi_tx_deadline_enable != 0 && builder_thread_enable == 0)
     {
         NVLOGF_FMT(TAG, AERIAL_INVALID_PARAM_EVENT, "builder_thread_enable must be enabled when fapi_tx_deadline_enable is enabled");
+    }
+    if (!fapi_tb_loc_builder_valid(fapi_tb_loc, builder_thread_enable))
+    {
+        NVLOGF_FMT(TAG, AERIAL_INVALID_PARAM_EVENT, "builder_thread_enable must be 1 when fapi_tb_loc=3 (GPU_DATA)");
     }
 }
 

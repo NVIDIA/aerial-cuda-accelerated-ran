@@ -52,7 +52,8 @@ struct SlotParseError
         NullBuffer,       //!< msg.msg_buf is null.
         PduCountMismatch, //!< sum(nPDUsOfEachType) != num_pdus in message header.
         PerTypeMismatch,  //!< per-type dispatch count differs from nPDUsOfEachType declaration.
-        BfParamsInvalid,  //!< check_bf_pc_params() rejected numPRGs/digBFInterfaces.
+        FapiConfigCheck,  //!< fapi_config_check_mask rejected one or more PDUs.
+        BfParamsInvalid,  //!< BF/PC bounds or SU-MIMO PM numPRGs!=1 reject.
     };
 
     Code     code{};   //!< Error code identifying the failure reason.
@@ -74,6 +75,7 @@ struct SlotParseError
         case SlotParseError::Code::NullBuffer:       return "NullBuffer";
         case SlotParseError::Code::PduCountMismatch: return "PduCountMismatch";
         case SlotParseError::Code::PerTypeMismatch:  return "PerTypeMismatch";
+        case SlotParseError::Code::FapiConfigCheck:  return "FapiConfigCheck";
         case SlotParseError::Code::BfParamsInvalid:  return "BfParamsInvalid";
         default:                                      return "Unknown";
     }
@@ -121,7 +123,7 @@ using MessageBatchParseResult = tl::expected<void, FapiMessageParseError>;
 WISE_ENUM_CLASS((UeGroupErrorCode, std::uint8_t),
     NoCells,            //!< params.cell_grp_info.nCells == 0 at entry.
     UeGroupsFull,       //!< nUeGrps would exceed MAX_PDSCH_UE_GROUPS.
-    UeGroupAtCapacity); //!< ue_grp.nUes would exceed MAX_PDSCH_UE_PER_TTI.
+    UeGroupAtCapacity); //!< ue_grp.nUes would exceed MAX_PDSCH_UES_PER_GROUP.
 
 } // namespace scf_5g_fapi
 

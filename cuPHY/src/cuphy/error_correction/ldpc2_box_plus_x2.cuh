@@ -129,7 +129,7 @@ class box_plus_fwd_bwd_x2_row_proc
 private:
 #if LDPC2_C2V_SELECTIVE_WRITEBACK
     template <bool ORDERED_STORE>
-    __device__ static void bg1_z256up_bp_shwin_x2_persist_word(word_t& dst, const word_t& value)
+    __device__ static void bg1_z32up_bp_shwin_x2_persist_word(word_t& dst, const word_t& value)
     {
         if constexpr(ORDERED_STORE)
         {
@@ -428,7 +428,7 @@ public:
                     // un-normalized output; the next iteration's subtract
                     // applies norm via __hfma2 (see Step 1).
 #if LDPC2_C2V_SELECTIVE_WRITEBACK
-                    bg1_z256up_bp_shwin_x2_persist_word<ORDERED_STORE>(row_storage.w[i], loo[i]);
+                    bg1_z32up_bp_shwin_x2_persist_word<ORDERED_STORE>(row_storage.w[i], loo[i]);
 #else
                     row_storage.w[i] = loo[i];
 #endif
@@ -436,7 +436,7 @@ public:
                     word_t next;
                     next.f16x2 = __hmul2(loo[i].f16x2, norm);
 #if LDPC2_C2V_SELECTIVE_WRITEBACK
-                    bg1_z256up_bp_shwin_x2_persist_word<ORDERED_STORE>(row_storage.w[i], next);
+                    bg1_z32up_bp_shwin_x2_persist_word<ORDERED_STORE>(row_storage.w[i], next);
 #else
                     row_storage.w[i] = next;
 #endif

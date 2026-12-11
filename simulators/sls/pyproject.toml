@@ -1,0 +1,251 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[project]
+name = "aerial-sls"
+version = "0.1.0"
+description = "Vectorized PyTorch 5G system-level simulator."
+license = "Apache-2.0"
+license-files = ["LICENSE.txt", "README.md", "THIRD_PARTY_NOTICES.md"]
+authors = [
+    { name = "João Morais", email = "joaom@nvidia.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "torch>=2.15.0,<3",
+    "matplotlib>=3.9,<4",  # Layout and result plots
+    "tqdm>=4.67.3,<5",
+    # Linux wheels require glibc >= 2.34; GPU use requires CUDA 13 and SM >= 8.0.
+    "cupy-cuda13x>=14; sys_platform == 'linux' or sys_platform == 'win32'",
+    "cuda-python>=13; sys_platform == 'linux' or sys_platform == 'win32'",
+    "gpu3gppchan==0.1.7; sys_platform == 'linux' or sys_platform == 'win32'",
+    # ONLY needed for RANPerf benchmarks in the 26-3 release.
+    # Already an indirect dependency through Matplotlib and GPU packages.
+    "numpy>=2,<3",
+]
+
+[project.optional-dependencies]
+# NVTX Python markers for Nsight Systems profiling.
+# nsys is shipped with CUDA Toolkit / NVIDIA HPC SDK — not a Python package.
+# Install:  uv sync --extra profile
+#           nsys profile --output profile.nsys-rep uv run python script.py
+profile = [
+    "nvtx>=0.2.10",
+]
+
+[project.scripts]
+aerial-sls = "aerial_sls.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9.11,<0.10.0"]
+build-backend = "uv_build"
+
+[tool.uv]
+# A plain `uv sync` gives contributors every development tool below.
+default-groups = ["dev"]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu132", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+
+[tool.complexipy]
+paths = ["src/aerial_sls"]
+max-complexity-allowed = 20
+snapshot-ignore = true
+no-ignore = true
+failed = true
+sort = "desc"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+exclude = ["src/aerial_sls/phy/tables"]
+
+[tool.ruff.lint]
+# Hand-run measurement scripts (see benchmarks/README.md) are not library code:
+# a printed table is the deliverable and imports sit inside functions so
+# instrumentation can be patched in before aerial_sls loads, so the rule set
+# below does not apply usefully to them. Excluded here rather than in the
+# top-level `exclude` so the *formatter* still covers them and the folder
+# cannot drift stylistically. Needs a file glob: the top-level `exclude` prunes
+# directories while this filters files after discovery.
+exclude = ["benchmarks/**"]
+# Keep the rule set tight and meaningful rather than maximal. One per line so
+# each rule family is self-documenting.
+allowed-confusables = ["×", "σ"]
+select = [
+    "E",    # pycodestyle errors (whitespace, indentation, statement layout)
+    "W",    # pycodestyle warnings (trailing whitespace, blank-line conventions)
+    "F",    # pyflakes (undefined names, unused imports/variables)
+    "I",    # isort (import ordering / grouping)
+    "UP",   # pyupgrade (modernise to the target-version syntax)
+    "B",    # flake8-bugbear (likely-bug patterns, e.g. mutable defaults)
+    "D",    # pydocstyle (docstring presence/format; Google convention below)
+    "A",    # flake8-builtins (shadowing a builtin)
+    "ARG",  # flake8-unused-arguments (dead parameters)
+    "C4",   # flake8-comprehensions (needless list/dict/set round-trips)
+    "EXE",  # flake8-executable (shebang / +x agreement)
+    "FURB", # refurb (modernisation the other families miss)
+    "G",    # flake8-logging-format (no f-strings in log calls)
+    "ICN",  # flake8-import-conventions (np/pd/torch alias conventions)
+    "INT",  # flake8-gettext
+    "ISC",  # flake8-implicit-str-concat (accidental adjacent literals)
+    "LOG",  # flake8-logging
+    "N",    # pep8-naming
+    "NPY",  # numpy-specific rules (legacy random, deprecated aliases)
+    "PERF", # perflint (avoidable per-iteration overhead)
+    "PIE",  # flake8-pie (misc. simplifications)
+    "PL",   # pylint (C/E/R/W — includes import-outside-top-level)
+    "PT",   # flake8-pytest-style
+    "PTH",  # flake8-use-pathlib
+    "Q",    # flake8-quotes
+    "RET",  # flake8-return (redundant assign/else after return)
+    "RUF",  # ruff-specific rules
+    "SIM",  # flake8-simplify
+    "SLOT", # flake8-slots
+    "T20",  # flake8-print (no stray print in library code)
+    "TRY",  # tryceratops (exception antipatterns)
+    "YTT",  # flake8-2020 (sys.version comparisons)
+]
+# Project-wide conventions used throughout the numerical model.
+ignore = [
+    "PLR0913", # (too-many-arguments) numerical kernels and builders have wide signatures
+    "PLR0917", # (too-many-positional-arguments) parameters follow specification order
+    "N803",    # (invalid-argument-name) specification names include Ncl, Nty, and M_r
+    "N806",    # (non-lowercase-variable-in-function) domain tensors include H and SF
+    "TRY003",  # (raise-vanilla-args) exception messages carry diagnostic context
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.pylint]
+allow-magic-value-types = ["str", "bytes", "int"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests favour readability of numeric intent over lint purity and are not part
+# of the documented API surface, so docstring + a few style rules are relaxed.
+"**/tests/**" = [
+    # Test idioms, not debt: composite asserts read as one claim.
+    "ARG",     # unused-argument — fixtures used for effect, pytest hook signatures
+    "PT018",   # pytest-composite-assertion
+    "PT011",   # pytest-raises-too-broad
+    "PT006",   # pytest-parametrize-names-wrong-type
+    "RUF043",  # pytest-raises-ambiguous-pattern
+    "RUF059",  # unused-unpacked-variable — named for what it is, then ignored
+    "C408",    # unnecessary-collection-call — dict(...) reads as a fixture
+    "ICN001",  # unconventional-import-alias
+    "N811",    # constant-imported-as-non-constant
+    "PLW2901", # redefined-loop-name
+    "PLR2004", # literal expected values keep assertions explicit
+    "D",    # pydocstyle — tests don't need docstrings
+    "E501", # line too long — wide numeric fixtures/assertions read better intact
+    "E741", # ambiguous variable name (l/I/O) — fine in short test math
+    "E731", # lambda assignment — handy for tiny test stubs
+    "B905", # zip() without explicit strict= — terse in tests
+]
+# Jupytext cell-scripts: imports live in their own cells, and a bare trailing
+# expression is the notebook display idiom.
+"docs/tutorials/**" = [
+    "T201", # print — the whole output of a script/cell
+    "D",    # pydocstyle — narrative cells, not API
+    "E501", # line too long
+]
+# Unused parameters that exist for interface conformance: a backend or block
+# must match a shared signature even where it ignores an argument. Enumerated
+# rather than globally ignored, so ARG bites on every other file and this list
+# is a burn-down list.
+"src/aerial_sls/channel/native/cir.py" = ["ARG"]
+"src/aerial_sls/channel/native/lsp.py" = ["ARG"]
+"src/aerial_sls/channel/native/uma.py" = ["ARG"]
+"src/aerial_sls/api/simulation.py" = ["ARG"]
+"src/aerial_sls/feedback/codebook.py" = ["ARG"]
+"src/aerial_sls/feedback/srs.py" = ["ARG"]
+"src/aerial_sls/harq/no_harq.py" = ["ARG"]
+"src/aerial_sls/phy/parameters.py" = ["ARG"]
+"src/aerial_sls/receiver/pass1_batch.py" = ["ARG"]
+"src/aerial_sls/receiver/receive_batch.py" = ["PLW2901"]
+"src/aerial_sls/receiver/ul_interference.py" = ["ARG"]
+
+"src/aerial_sls/report.py" = ["T201"]                  # printing is its public API
+"src/aerial_sls/cli.py" = ["T201"]                    # command output
+"src/aerial_sls/sim.py" = ["ARG"]
+"src/aerial_sls/feedback/csirs.py" = ["ARG"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "fern/tests"]
+addopts = "-n 32 --dist=worksteal -m 'not slow'"
+markers = [
+    "slow: integration tests that run full simulations (deselect with '-m \"not slow\"'); excluded from CI by default.",
+]
+filterwarnings = [
+    # We intentionally run without NumPy; torch warns once at import.
+    "ignore:Failed to initialize NumPy:UserWarning",
+]
+
+[tool.ty.environment]
+extra-paths = ["tests", "fern/scripts", "benchmarks"]
+
+[tool.ty.src]
+include = ["src/aerial_sls", "tests", "fern/tests"]
+
+[dependency-groups]
+lint = [
+    # Exact pin: bump and reformat in the same commit, or the CI gate fails.
+    "ruff==0.16.1",
+    "ty==0.0.104",
+]
+complexity = [
+    "complexipy==8.0.1",
+]
+test = [
+    "certifi>=2024.2.2",
+    "griffelib>=2,<3",
+    "pathspec>=0.12,<2",
+    "pytest>=9.0.3,<10",
+    "pytest-xdist>=3.8.0,<4",
+    "pyyaml>=6,<7",
+    "tinycss2>=1.4,<2",
+]
+docs = [
+    "certifi>=2024.2.2",
+    "griffelib>=2,<3",
+    "pathspec>=0.12,<2",
+    "mkdocs>=1.6,<2",
+    "mkdocs-jupyter>=0.25,<1",
+    "mkdocs-material>=9.5,<10",
+    "mkdocstrings[python]>=1.0.4,<2",
+    "pymdown-extensions>=10,<11",
+    "pyyaml>=6,<7",
+]
+notebooks = [
+    "jupyterlab>=4,<5",
+    "ipykernel>=7,<8",
+    "ipywidgets>=8,<9",
+    "jupytext>=1.19.3,<2",
+    "nbconvert>=7.17.1,<8",
+]
+dev = [
+    { include-group = "lint" },
+    { include-group = "test" },
+    { include-group = "docs" },
+    { include-group = "notebooks" },
+]

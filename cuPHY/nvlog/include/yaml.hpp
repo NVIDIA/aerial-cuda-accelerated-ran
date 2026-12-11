@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cctype>
 #include <algorithm>
+#include <charconv>
 
 namespace yaml
 {
@@ -217,6 +218,12 @@ public:
     template <typename T>
     T as();
 
+    // Parse a complete unsigned scalar, throwing on invalid input or overflow.
+    // Leading whitespace and '+' are accepted; negative values and trailing
+    // characters are rejected. Leading zeroes remain decimal unless prefixed
+    // with 0x/0X. Existing as<T>() conversions retain their legacy behavior.
+    [[nodiscard]] uint64_t as_uint64_checked() const;
+
     //------------------------------------------------------------------
     // set_key_context() - Set key context for better error messages
     void set_key_context(const std::string& key_name) { key_context_ = key_name; }
@@ -254,6 +261,41 @@ private:
     yaml_node_t*     node_;
     std::string      key_context_; // Store key context for better error messages
 };
+
+////////////////////////////////////////////////////////////////////////
+// node::as_uint64_checked()
+inline uint64_t node::as_uint64_checked() const
+{
+    const auto error = [this]() {
+        return std::runtime_error("YAML invalid checked uint64_t value for key='" + key_context_ + "'");
+    };
+    if (YAML_SCALAR_NODE != type())
+    {
+        throw error();
+    }
+    const std::string text(reinterpret_cast<const char*>(node_->data.scalar.value),
+                           node_->data.scalar.length);
+    auto offset = text.find_first_not_of(" \t\n\r\f\v");
+    if (offset == std::string::npos)
+    {
+        throw error();
+    }
+    if (text[offset] == '+') ++offset;
+    int base = 10;
+    if (text.compare(offset, 2, "0x") == 0 || text.compare(offset, 2, "0X") == 0)
+    {
+        base = 16;
+        offset += 2;
+    }
+    uint64_t value = 0;
+    const auto* end = text.data() + text.size();
+    const auto result = std::from_chars(text.data() + offset, end, value, base);
+    if (result.ec != std::errc{} || result.ptr != end)
+    {
+        throw error();
+    }
+    return value;
+}
 
 ////////////////////////////////////////////////////////////////////////
 // node::as<float>()

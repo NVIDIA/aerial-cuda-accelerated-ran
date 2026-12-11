@@ -23,7 +23,7 @@
  *   Group NPRB — compute_n_prb_lbrm(): N_PRB_LBRM bucket lookup, every
  *                boundary of TS 38.212 Table 5.4.2.1-2 (expected values taken
  *                directly from the spec table, not recomputed by the test).
- *   Group QM   — compute_max_qm(): 256-QAM vs 64-QAM maxQm derivation.
+ *   Group QM   — compute_max_qm(): 64/256/1024-QAM maxQm derivation.
  *   Group LAYERS — compute_max_layers(): antenna-count clamp to k_max_layers.
  */
 
@@ -87,8 +87,8 @@ INSTANTIATE_TEST_SUITE_P(
 // Group QM — compute_max_qm()
 // ---------------------------------------------------------------------------
 
-// mcs_table == 1 selects the 256-QAM table (maxQm 8); every other table index
-// is 64-QAM or lower (maxQm 6).  See TS 38.214 Table 5.1.3.1-2 / 6.1.4.1-2.
+// mcs_table 1 -> maxQm 8 (256-QAM); mcs_table 3 -> maxQm 10 (1024-QAM);
+// every other known/unknown index is 64-QAM or lower (maxQm 6).
 struct MaxQmCase
 {
     const char* name;             //!< Test case name (used as the GTest suffix).
@@ -111,6 +111,7 @@ INSTANTIATE_TEST_SUITE_P(
         MaxQmCase{"Table0_64qam",        0u,    6u},
         MaxQmCase{"Table1_256qam",       1u,    8u},
         MaxQmCase{"Table2_64qam",        2u,    6u},
+        MaxQmCase{"Table3_1024qam",      3u,   10u},
         MaxQmCase{"TableMax_64qam",    255u,    6u}),
     [](const ::testing::TestParamInfo<MaxQmCase>& info) {
         return std::string(info.param.name);
@@ -156,8 +157,12 @@ static_assert(scf_5g_fapi::lbrm::compute_n_prb_lbrm(0u) == 32u);
 static_assert(scf_5g_fapi::lbrm::compute_n_prb_lbrm(59u) == 66u);
 static_assert(scf_5g_fapi::lbrm::compute_n_prb_lbrm(273u) == 273u);
 static_assert(scf_5g_fapi::lbrm::compute_n_prb_lbrm(300u) == 273u);
-static_assert(scf_5g_fapi::lbrm::compute_max_qm(scf_5g_fapi::lbrm::k_mcs_table_256qam)
+static_assert(scf_5g_fapi::lbrm::compute_max_qm(
+                  static_cast<std::uint8_t>(scf_5g_fapi::McsTable::Qam256))
               == scf_5g_fapi::lbrm::k_max_qm_256qam);
+static_assert(scf_5g_fapi::lbrm::compute_max_qm(
+                  static_cast<std::uint8_t>(scf_5g_fapi::McsTable::Qam1024))
+              == scf_5g_fapi::lbrm::k_max_qm_1024qam);
 static_assert(scf_5g_fapi::lbrm::compute_max_qm(0u) == scf_5g_fapi::lbrm::k_max_qm_64qam);
 static_assert(scf_5g_fapi::lbrm::compute_max_layers(2u) == 2u);
 static_assert(scf_5g_fapi::lbrm::compute_max_layers(64u) == scf_5g_fapi::lbrm::k_max_layers);

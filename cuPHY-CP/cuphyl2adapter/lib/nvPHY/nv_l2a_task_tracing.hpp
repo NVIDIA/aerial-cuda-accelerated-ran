@@ -40,14 +40,14 @@ namespace detail
  *
  * Currently @c DlAggrTaskArg, @c UlAggrTaskArg and @c CplaneBatchTaskArg all
  * satisfy this duck-typed contract without any explicit tagging. The factory
- * pulls only @c slot_u32 from the arg: SFN/slot are decoded via the
- * @c sfn_slot_t union, and @c slot_u32 itself is reused as the
+ * pulls only @c packed_slot from the arg: SFN/slot are decoded via the
+ * @c sfn_slot_t union, and @c packed_slot itself is reused as the
  * @c TaskInstrumentationContext slot-id (it is unique within the SFN cycle,
  * unlike @c ring_idx which wraps modulo @c SLOT_STORAGE_DEPTH).
  */
 template<typename T>
 concept L2ATaskArg = requires(const T& ctx) {
-    { ctx.slot_u32 } -> std::convertible_to<uint32_t>;
+    { ctx.packed_slot.get() } -> std::convertible_to<uint32_t>;
 };
 
 /**
@@ -69,8 +69,8 @@ concept L2ATaskArg = requires(const T& ctx) {
  * Mirrors the cuphydriver factories in
  * @c task_instrumentation_v3_factories.hpp but operates on the L2A task arg
  * shapes (DlAggrTaskArg / UlAggrTaskArg / CplaneBatchTaskArg) rather than
- * SlotMap pointers. Pulls only @c ctx.slot_u32: SFN/slot are decoded via the
- * @c sfn_slot_t union, and @c slot_u32 itself is reused as the slot-id
+ * SlotMap pointers. Pulls only @c ctx.packed_slot: SFN/slot are decoded via the
+ * @c sfn_slot_t union, and @c packed_slot itself is reused as the slot-id
  * (it is unique within the SFN cycle, whereas @c ring_idx would wrap modulo
  * @c SLOT_STORAGE_DEPTH and collide across nearby slots). Tracing mode comes
  * from @c l1_get_cpu_task_tracing_mode (configurable via the cuphycontroller
@@ -90,10 +90,10 @@ template<detail::L2ATaskArg TaskArg>
 [[nodiscard]] inline TaskInstrumentationContext
 makeL2AInstrumentationContext(const TaskArg& ctx, Worker* worker = nullptr) noexcept
 {
-    const sfn_slot_t ss{.u32 = ctx.slot_u32};
+    const sfn_slot_t ss{.u32 = ctx.packed_slot.get()};
     return TaskInstrumentationContext(
         detail::l2a_cpu_tracing_mode(),
-        static_cast<uint64_t>(ctx.slot_u32),
+        static_cast<uint64_t>(ctx.packed_slot.get()),
         ss.u16.sfn, ss.u16.slot,
         l1_get_worker_pmu(worker));
 }

@@ -27,6 +27,8 @@ from bokeh.models import ColumnDataSource, TableColumn, DataTable, StringFormatt
 # Imported color_select function directly to remove dependency
 from bokeh.palettes import Category10, Category20
 
+from aerial_postproc.logplot import add_html_titles
+
 def color_select(current_index, num_colors=10):
     if(num_colors <= 10):
         DEFAULT_PALETTE = Category10
@@ -40,7 +42,6 @@ def color_select(current_index, num_colors=10):
     return DEFAULT_PALETTE[color_count][current_index%color_count]
 
 def format_figure(fig,xlabel,ylabel):
-    fig.title.render_mode = 'css'
     fig.xaxis.axis_label_text_font_size = '16pt'
     fig.yaxis.axis_label_text_font_size = '16pt'
     fig.xaxis.axis_label = xlabel
@@ -228,19 +229,19 @@ def main(args):
     num_colors = len(fields)
     if(args.external_overlay):
         num_colors += 1+len(outlet_data)
-    fig1 = figure(title="Power vs Time",tooltips=tooltips,plot_width=width, plot_height=height)
+    fig1 = figure(title="Power vs Time",tooltips=tooltips,width=width, height=height)
     for ii,field in enumerate(fields):
         if(field in data.columns):
-            fig1.circle(x='collection_end_tir',y=field,source=source,legend_label=field,color=color_select(ii,num_colors))
+            fig1.scatter(x='collection_end_tir',y=field,source=source,legend_label=field,color=color_select(ii,num_colors))
         else:
             print("Unable to find field %s in power data"%field)
 
     if(args.external_overlay):
         external_source = ColumnDataSource(perflab_data)
-        fig1.circle(x='tir',y="total_power",source=external_source,legend_label="Perflab Total Power",color=color_select(ii+1,num_colors))
+        fig1.scatter(x='tir',y="total_power",source=external_source,legend_label="Perflab Total Power",color=color_select(ii+1,num_colors))
         for jj,od in enumerate(outlet_data):
             external_source = ColumnDataSource(od)
-            fig1.circle(x='tir',y="power",source=external_source,legend_label="Perflab Outlet %i Power"%(jj+1),color=color_select(ii+jj+2,num_colors))
+            fig1.scatter(x='tir',y="power",source=external_source,legend_label="Perflab Outlet %i Power"%(jj+1),color=color_select(ii+jj+2,num_colors))
 
 
     if(TRACK_ACTIVITY):
@@ -272,10 +273,10 @@ def main(args):
     #Temps vs Time plots
     fields = ["[GPU]temperature.memory","[GPU]temperature.gpu","[GPU]temperature.gpu.tlimit"]
     fields.extend([aa for aa in data.columns if aa.find("TJMax")>=0])
-    fig2 = figure(title="Temperature vs Time",tooltips=tooltips,plot_width=width, plot_height=height, x_range=fig1.x_range)
+    fig2 = figure(title="Temperature vs Time",tooltips=tooltips,width=width, height=height, x_range=fig1.x_range)
     for ii,field in enumerate(fields):
         if(field in data.columns):
-            fig2.circle(x='collection_end_tir',y=field,source=source,legend_label=field,color=color_select(ii,len(fields)))
+            fig2.scatter(x='collection_end_tir',y=field,source=source,legend_label=field,color=color_select(ii,len(fields)))
         else:
             print("Unable to find field %s in power data"%field)
 
@@ -284,10 +285,10 @@ def main(args):
 
     #Clocks vs Time plots
     fields = ["[GPU]clocks.current.graphics","[GPU]clocks.current.sm","[GPU]clocks.current.memory","[GPU]clocks.current.video"]
-    fig3 = figure(title="Clock vs Time",tooltips=tooltips,plot_width=width, plot_height=height, x_range=fig1.x_range)
+    fig3 = figure(title="Clock vs Time",tooltips=tooltips,width=width, height=height, x_range=fig1.x_range)
     for ii,field in enumerate(fields):
         if(field in data.columns):
-            fig3.circle(x='collection_end_tir',y=field,source=source,legend_label=field,color=color_select(ii,len(fields)))
+            fig3.scatter(x='collection_end_tir',y=field,source=source,legend_label=field,color=color_select(ii,len(fields)))
         else:
             print("Unable to find field %s in power data"%field)
 
@@ -306,8 +307,8 @@ def main(args):
                 return float('nan')
         data[bitmask_int_col] = data[bitmask_col].apply(_parse_bitmask)
         source_with_bitmask = ColumnDataSource(data)
-        fig4 = figure(title="Clock Throttle Reasons vs Time",tooltips=tooltips,plot_width=width, plot_height=height, x_range=fig1.x_range)
-        fig4.circle(x='collection_end_tir',y=bitmask_int_col,source=source_with_bitmask,legend_label="clocks_event_reasons.active",color=color_select(0,1))
+        fig4 = figure(title="Clock Throttle Reasons vs Time",tooltips=tooltips,width=width, height=height, x_range=fig1.x_range)
+        fig4.scatter(x='collection_end_tir',y=bitmask_int_col,source=source_with_bitmask,legend_label="clocks_event_reasons.active",color=color_select(0,1))
         format_figure(fig4,"Time in run (sec)","Throttle Reasons (bitmask)")
         col_list.append(fig4)
 
@@ -327,10 +328,10 @@ def main(args):
             data[delta_col] = pd.to_numeric(data[field], errors='coerce').diff().fillna(0)
             delta_cols[field] = delta_col
         source_with_deltas = ColumnDataSource(data)
-        fig5 = figure(title="Clock Throttle Duration vs Time",tooltips=tooltips,plot_width=width, plot_height=height, x_range=fig1.x_range)
+        fig5 = figure(title="Clock Throttle Duration vs Time",tooltips=tooltips,width=width, height=height, x_range=fig1.x_range)
         for ii,(orig_field,delta_col) in enumerate(delta_cols.items()):
             label = orig_field.replace("[GPU]clocks_event_reasons_counters.","")
-            fig5.circle(x='collection_end_tir',y=delta_col,source=source_with_deltas,legend_label=label,color=color_select(ii,len(delta_cols)))
+            fig5.scatter(x='collection_end_tir',y=delta_col,source=source_with_deltas,legend_label=label,color=color_select(ii,len(delta_cols)))
         format_figure(fig5,"Time in run (sec)","Throttle Duration (us per interval)")
         col_list.append(fig5)
 
@@ -339,12 +340,13 @@ def main(args):
         out_filename = args.out_filename
     else:
         out_filename = "result.html"
+    final_layout = add_html_titles(column(col_list))
     output_file(filename=out_filename, title=os.path.split(__file__)[1])
     print("Writing output to %s"%out_filename)
     if(args.out_filename):
-        save(column(col_list))
+        save(final_layout)
     else:
-        show(column(col_list))
+        show(final_layout)
 
 if __name__ == "__main__":
 

@@ -121,7 +121,8 @@ inline uint32_t apply_tb_start_offsets(
                 const auto* tlv = reinterpret_cast<const scf_fapi_tl_t*>(dl_pdu->tlvs);
                 if (tlv->tag == SCF_TX_DATA_OFFSET && (cw_start + p) < max_cws)
                 {
-                    const uint32_t offset = *reinterpret_cast<const uint32_t*>(tlv->val);
+                    uint32_t offset{};
+                    std::memcpy(&offset, tlv->val, sizeof(uint32_t));
                     ue_cw_info[cw_start + p].tbStartOffset = offset;
                     ++applied;
                 }

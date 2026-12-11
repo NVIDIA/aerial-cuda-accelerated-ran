@@ -69,11 +69,27 @@ switch lower(char(action))
         varargout = {genPerfPatternNames(cfg, caseSet)};
 
     case 'genperf_commands'
-        if numel(varargin) ~= 1
-            error('perfPatternTvYaml(''genperf_commands'', patternId) expects one pattern id argument.');
+        if numel(varargin) < 1 || numel(varargin) > 2
+            error('perfPatternTvYaml(''genperf_commands'', patternId, num_cells) expects a pattern id and optional cell count.');
+        end
+        patternEntry = genPerfPatternEntry(cfg.patterns, char(varargin{1}));
+        if numel(varargin) == 2
+            validateRequestedCells(patternEntry, varargin{2});
         end
         [dlmixCmd, ulmixCmd, bfwCmd] = genPerfCommands(cfg, char(varargin{1}));
+        if numel(varargin) == 2
+            dlmixCmd = genPerfSideCommand(patternEntry, ...
+                'DLMIX', 'testCompGenTV_dlmix', varargin{2});
+            ulmixCmd = genPerfSideCommand(patternEntry, ...
+                'ULMIX', 'testCompGenTV_ulmix', varargin{2});
+        end
         varargout = {dlmixCmd, ulmixCmd, bfwCmd};
+
+    case 'validate_cell_count'
+        if numel(varargin) ~= 2
+            error('perfPatternTvYaml(''validate_cell_count'', patternId, num_cells) expects two arguments.');
+        end
+        validateRequestedCells(genPerfPatternEntry(cfg.patterns, char(varargin{1})), varargin{2});
 
     case 'base_tv_only'
         if numel(varargin) ~= 1
@@ -105,6 +121,46 @@ switch lower(char(action))
 
     otherwise
         error('Unsupported perfPatternTvYaml action "%s".', char(action));
+end
+
+end
+
+function validateRequestedCells(patternEntry, num_cells)
+
+if isempty(num_cells)
+    return;
+end
+validateattributes(num_cells, {'numeric'}, ...
+    {'scalar', 'real', 'finite', 'integer', 'positive'}, mfilename, 'num_cells');
+configCells = poc2ConfigCells(patternEntry);
+if ~isscalar(configCells)
+    error('Cell count overrides are supported only for single-band patterns.');
+end
+pattern = yamlScalar(patternEntry.pattern);
+if num_cells > configCells
+    error('perfPatternTvYaml:CellCountExceedsConfig', ...
+        'Requested %d cells for pattern %.10g exceeds config_cells=%d.', ...
+        num_cells, pattern, configCells);
+end
+if ~isfield(patternEntry, 'ranges')
+    return;
+end
+for side = {'DLMIX', 'ULMIX'}
+    sideCfg = getStructField(patternEntry.ranges, side{1});
+    if isempty(sideCfg)
+        continue;
+    end
+    [entries, stride, fullCells, compactCells] = sideRangeEntriesAndCells(sideCfg, patternEntry);
+    for idxEntry = 1:numel(entries)
+        [startTv, endTv, includeInTable, rangeStride] = ...
+            tvTableRangeInfo(entries{idxEntry}, stride, fullCells, compactCells);
+        % Singleton and non-table entries are shared auxiliary TVs.
+        if includeInTable && endTv > startTv && ~isempty(rangeStride) && num_cells > rangeStride
+            error('perfPatternTvYaml:CellCountExceedsConfig', ...
+                'Requested %d cells for pattern %.10g exceeds ranges.%s config_cells=%d.', ...
+                num_cells, pattern, side{1}, rangeStride);
+        end
+    end
 end
 
 end
@@ -275,8 +331,8 @@ end
 if numel(compactCells) ~= numel(fullCells)
     error('Pattern %.10g %s compact_cells must have the same width as full_cells.', pattern, context);
 end
-if any(fullCells <= 0)
-    error('Pattern %.10g %s full_cells must be positive.', pattern, context);
+if any(fullCells < 0)
+    error('Pattern %.10g %s full_cells cannot be negative.', pattern, context);
 end
 if any(compactCells < 0)
     error('Pattern %.10g %s compact_cells cannot be negative.', pattern, context);
@@ -527,7 +583,7 @@ function patternEntry = genPerfPatternEntry(patterns, patternId)
 
 patternEntries = yamlEntries(patterns);
 % Match on the exact id string first (covers letter ids like 59a and decimal
-% ids like 52.1).
+% ids like 59.1).
 for idxEntry = 1:numel(patternEntries)
     patternEntry = patternEntries{idxEntry};
     if strcmpi(yamlText(patternEntry.id), patternId)
@@ -535,9 +591,9 @@ for idxEntry = 1:numel(patternEntries)
     end
 end
 % Fall back to matching the numeric pattern value. genPerfPattern maps a
-% numeric input like 52.1 to the string "52a" via the .1-.6 -> a-f rule, but
-% POC2-only patterns keep a decimal id ('52.1'). Resolving both forms here lets
-% genPerfPattern still emit the launch-pattern command for such patterns.
+% numeric input like 59.1 to the string "59a" via the .1-.6 -> a-f rule.
+% Resolving both forms here lets genPerfPattern still emit the launch-pattern
+% command when a caller passes the decimal form.
 patternNum = patternIdToNumber(patternId);
 if ~isnan(patternNum)
     for idxEntry = 1:numel(patternEntries)
@@ -554,7 +610,7 @@ end
 
 function patternNum = patternIdToNumber(patternId)
 % Convert a genperf pattern id string to its numeric pattern value: letter
-% suffixes ('59a' -> 59.1 .. '59f' -> 59.6), decimal ids ('52.1' -> 52.1), and
+% suffixes ('59a' -> 59.1 .. '59f' -> 59.6), decimal ids ('59.1' -> 59.1), and
 % plain integers ('60' -> 60). Returns NaN if it cannot be parsed.
 patternId = char(patternId);
 patternNum = NaN;
@@ -574,11 +630,11 @@ end
 
 end
 
-function cmd = genPerfSideCommand(patternEntry, side, funcName)
+function cmd = genPerfSideCommand(patternEntry, side, funcName, num_cells)
 
-% POC2-only patterns (e.g. CA pattern 52.1) carry no ranges block and generate
-% no DLMIX/ULMIX/BFW TVs; return an empty command so the caller can still emit
-% the launch-pattern command.
+% POC2-only patterns with no ranges block generate no DLMIX/ULMIX/BFW TVs;
+% return an empty command so the caller can still emit the launch-pattern
+% command.
 if ~isfield(patternEntry, 'ranges')
     cmd = '';
     return;
@@ -588,6 +644,35 @@ rangeExpr = genPerfCommandExpr(rangeValue);
 if isempty(rangeExpr)
     cmd = '';
     return;
+end
+if nargin == 4
+    if ~isempty(num_cells)
+        validateattributes(num_cells, {'numeric'}, ...
+            {'scalar', 'real', 'finite', 'integer', 'positive'}, mfilename, 'num_cells');
+    end
+    [entries, configCells, fullCells, compactCells] = sideRangeEntriesAndCells(rangeValue, patternEntry);
+    selectedTvs = [];
+    for idxEntry = 1:numel(entries)
+        [startTv, endTv, includeInTable, stride, ~, compactCount] = ...
+            tvTableRangeInfo(entries{idxEntry}, configCells, fullCells, compactCells);
+        if ~includeInTable || isempty(stride) || isempty(compactCount)
+            selectedTvs = [selectedTvs, startTv:endTv];
+            continue;
+        end
+        if isempty(num_cells)
+            count = compactCount;
+        else
+            count = num_cells;
+        end
+        % Each block supplies a different slot configuration for the same cells.
+        % Select count TVs from every block, not count TVs across the command.
+        % For example, 20 cells in pattern 103 need 60 DLMIX and 80 ULMIX TVs.
+        for startBlock = startTv:stride:endTv
+            selectedTvs = [selectedTvs, startBlock:min(endTv, startBlock + count - 1)];
+        end
+    end
+    % Preserve command_expr exclusions and command_args while selecting cells.
+    rangeExpr = sprintf('intersect(%s, %s)', rangeExpr, tvIndexExpr(selectedTvs));
 end
 
 argText = '';
@@ -603,6 +688,27 @@ if isempty(argText)
 else
     cmd = sprintf('%s(%s, ''%s'')', funcName, rangeExpr, argText);
 end
+
+end
+
+function expr = tvIndexExpr(tvs)
+
+tvs = unique(tvs);
+parts = {};
+idx = 1;
+while idx <= numel(tvs)
+    last = idx;
+    while last < numel(tvs) && tvs(last + 1) == tvs(last) + 1
+        last = last + 1;
+    end
+    if last == idx
+        parts{end + 1} = sprintf('%d', tvs(idx));
+    else
+        parts{end + 1} = sprintf('%d:%d', tvs(idx), tvs(last));
+    end
+    idx = last + 1;
+end
+expr = ['[' strjoin(parts, ' ') ']'];
 
 end
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -37,7 +37,7 @@ pids=()
 stats=()
 
 python3 -u ./example_5GModel_regression.py allChannels
-python3 -u ./genPerfTVs.py 69 1 0  # ensure the gen perf pattern is checked; only print the cmd by using input 0 at the last argument
+python3 -u ./genPerfTVs.py 69 launchPatternFile 1  # check perf-pattern launch file generation
 
 # Finished
 echo $SCRIPT finished

@@ -15,14 +15,23 @@
  * limitations under the License.
  */
 
+#include <array>
 #include <cstddef>
+#include <climits>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <stdexcept>
+#include "uci_on_pusch/uciOnPusch_csi2Validation.hpp"
+#include <utility>
 #include "pusch_rx.hpp"
+#include "alignment_check.hpp"
+#include "pusch_tb_fapi_pack.hpp"
 #include "pusch_utils.hpp"
 #include "channel_eq/channel_eq.hpp"
 #include "channel_eq/dft_s_ofdm_bluestein_workspace.hpp"
 #include "cuphy.hpp"
+#include "cuphy_context.hpp"  // cuphy_i::context (cached SM count via m_ctx.handle())
 #include "cuphy_api.h"
 #include "util.hpp"
 #include "utils.cuh"
@@ -34,6 +43,7 @@
 #include "hdf5hpp.hpp"
 
 #include "ch_est/chest_factory.hpp"
+#include "ch_est/ch_est_types.hpp"
 #include "ch_est/ch_est_utils.hpp"
 
 #include "pucch_receiver/rm_decoder.hpp"
@@ -52,6 +62,98 @@ void* alignPointer(void* ptr, size_t alignment)
     const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
     const auto aligned = (addr + alignment - 1) & ~(static_cast<std::uintptr_t>(alignment) - 1);
     return reinterpret_cast<void*>(aligned);
+}
+
+// Owns the single 24-byte placeholder argument until cuGraphAddKernelNode copies it.
+// Used for the primary (Pre) nodes only; the ChEst graph managers create their secondary-kernel
+// nodes from placeholders matching those kernels.
+struct ChEstGraphNodePlaceholder
+{
+    ch_est::puschRxChEstPreKernelArgs_t m_arg{};                     //!< Placeholder fused-Pre kernel argument.
+    std::array<void*, 1>                m_kernelParams{&m_arg};      //!< Kernel argument pointer array.
+    CUDA_KERNEL_NODE_PARAMS             m_nodeParams{};              //!< Fused-work-list placeholder node parameters.
+
+    /**
+     * Select the placeholder node parameters for the channel-estimation algorithm.
+     * @param[in] algo Channel-estimation algorithm to inspect.
+     * @param[in,out] fallback Node parameters used when the fused work list is not required.
+     * @return `fallback` when ch_est::chEstPreUsesFusedWorkList(algo) is false; otherwise
+     *         `m_nodeParams` after cuphySetGenericEmptyKernelNodeGridConstantParams updates it.
+     */
+    CUDA_KERNEL_NODE_PARAMS& select(cuphyPuschChEstAlgoType_t algo,
+                                    CUDA_KERNEL_NODE_PARAMS&  fallback)
+    {
+        if(!ch_est::chEstPreUsesFusedWorkList(algo))
+        {
+            return fallback;
+        }
+
+        CUPHY_CHECK(cuphySetGenericEmptyKernelNodeGridConstantParams(
+            &m_nodeParams, m_kernelParams.data(), 0, sizeof(m_arg)));
+        return m_nodeParams;
+    }
+};
+
+[[nodiscard]] constexpr size_t conventionalMmseChestDescrBytes()
+{
+    using ChEstDescr = ch_est::puschRxChEstDynDescr_t;
+    return static_cast<size_t>(CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST) *
+           static_cast<size_t>(CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS) *
+           sizeof(ChEstDescr);
+}
+
+// Conventional MMSE does not read the RKHS arrays. Preserve the descriptor
+// layout by copying the common prefix and wait-symbol suffix with strided
+// transfers. No GPU unpack kernel is needed.
+[[nodiscard]] cuphyStatus_t submitConventionalMmseChestDescrH2d(void const* cpuPtr,
+                                                                void*       gpuPtr,
+                                                                cudaStream_t stream)
+{
+    using ChEstDescr = ch_est::puschRxChEstDynDescr_t;
+    constexpr size_t skipBegin = offsetof(ChEstDescr, rkhsUeGrpPrms);
+    constexpr size_t skipEnd = offsetof(ChEstDescr, nSymPreSubSlotWaitKernel);
+    constexpr size_t descriptorCount = CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST *
+        CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS;
+    static_assert(PuschRx::PUSCH_CH_EST == 0);
+    static_assert(PuschRx::PUSCH_NOISE_INTF_EST == CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST);
+    static_assert(skipBegin < skipEnd && skipEnd < sizeof(ChEstDescr));
+    static_assert(sizeof(ChEstDescr) % alignof(ChEstDescr) == 0);
+
+    CUDA_MEMCPY2D copy{};
+    copy.srcMemoryType = CU_MEMORYTYPE_HOST;
+    copy.srcHost = cpuPtr;
+    copy.srcPitch = sizeof(ChEstDescr);
+    copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    copy.dstDevice = reinterpret_cast<CUdeviceptr>(gpuPtr);
+    copy.dstPitch = sizeof(ChEstDescr);
+    copy.WidthInBytes = skipBegin;
+    copy.Height = descriptorCount;
+
+    auto submitStridedCopy = [&]() -> cuphyStatus_t {
+        CUresult const result = cuMemcpy2DAsync(&copy, stream);
+        if(result != CUDA_SUCCESS)
+        {
+            const char* pErrStr = nullptr;
+            cuGetErrorString(result, &pErrStr);
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                       "[{}:{}] CUDA driver error {}",
+                       __FILE__,
+                       __LINE__,
+                       pErrStr);
+            return CUPHY_STATUS_MEMCPY_ERROR;
+        }
+        return CUPHY_STATUS_SUCCESS;
+    };
+
+    if(cuphyStatus_t const prefixStatus = submitStridedCopy();
+       prefixStatus != CUPHY_STATUS_SUCCESS)
+    {
+        return prefixStatus;
+    }
+    copy.srcXInBytes = skipEnd;
+    copy.dstXInBytes = skipEnd;
+    copy.WidthInBytes = sizeof(ChEstDescr) - skipEnd;
+    return submitStridedCopy();
 }
 
 } // namespace
@@ -190,7 +292,10 @@ void PuschRx::allocateDescr()
         throw cuphy::cuphy_fn_exception(status, "cuphyCompCwTreeTypesGetDescrInfo()");
     }
 
-    pDynDescrSizeBytes[POL_COMP_CW_TREE_ADDRS]  = sizeof(uint8_t*) * CUPHY_MAX_N_POL_UCI_SEGS * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    // CUPHY_MAX_N_POL_* are cell-group limits, not per-cell limits.
+    // Multiplying by nMaxCellsPerSlot needlessly inflates every setup upload.
+    // Codeword address tables need the CW bound (two codewords per segment).
+    pDynDescrSizeBytes[POL_COMP_CW_TREE_ADDRS]  = sizeof(uint8_t*) * CUPHY_MAX_N_POL_UCI_SEGS;
     pDynDescrAlignBytes[POL_COMP_CW_TREE_ADDRS] = alignof(uint8_t*);
 
     status = cuphyCompCwTreeTypesGetDescrInfo(&pDynDescrSizeBytes[POL_COMP_CW_TREE_EARLY], &pDynDescrAlignBytes[POL_COMP_CW_TREE_EARLY]);
@@ -199,7 +304,7 @@ void PuschRx::allocateDescr()
         throw cuphy::cuphy_fn_exception(status, "cuphyCompCwTreeTypesGetDescrInfo_early()");
     }
 
-    pDynDescrSizeBytes[POL_COMP_CW_TREE_ADDRS_EARLY]  = sizeof(uint8_t*) * CUPHY_MAX_N_POL_UCI_SEGS * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[POL_COMP_CW_TREE_ADDRS_EARLY]  = sizeof(uint8_t*) * CUPHY_MAX_N_POL_UCI_SEGS;
     pDynDescrAlignBytes[POL_COMP_CW_TREE_ADDRS_EARLY] = alignof(uint8_t*);
 
     status = cuphyPolSegDeRmDeItlGetDescrInfo(&pDynDescrSizeBytes[POL_SEG_DERM_DEITL], &pDynDescrAlignBytes[POL_SEG_DERM_DEITL]);
@@ -208,10 +313,10 @@ void PuschRx::allocateDescr()
         throw cuphy::cuphy_fn_exception(status, "cuphyPolSegDeRmDeItlGetDescrInfo()");
     }
 
-    pDynDescrSizeBytes[POL_SEG_DERM_DEITL_CW_ADDRS]  = sizeof(__half*) * CUPHY_MAX_N_POL_UCI_SEGS * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[POL_SEG_DERM_DEITL_CW_ADDRS]  = sizeof(__half*) * CUPHY_MAX_N_POL_CWS;
     pDynDescrAlignBytes[POL_SEG_DERM_DEITL_CW_ADDRS] = alignof(__half*);
 
-    pDynDescrSizeBytes[POL_SEG_DERM_DEITL_UCI_ADDRS]  = sizeof(__half*) * CUPHY_MAX_N_POL_UCI_SEGS * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[POL_SEG_DERM_DEITL_UCI_ADDRS]  = sizeof(__half*) * CUPHY_MAX_N_POL_UCI_SEGS;
     pDynDescrAlignBytes[POL_SEG_DERM_DEITL_UCI_ADDRS] = alignof(__half*);
 
     status = cuphyPolSegDeRmDeItlGetDescrInfo(&pDynDescrSizeBytes[POL_SEG_DERM_DEITL_EARLY], &pDynDescrAlignBytes[POL_SEG_DERM_DEITL_EARLY]);
@@ -220,10 +325,10 @@ void PuschRx::allocateDescr()
         throw cuphy::cuphy_fn_exception(status, "cuphyPolSegDeRmDeItlGetDescrInfo()");
     }
 
-    pDynDescrSizeBytes[POL_SEG_DERM_DEITL_CW_ADDRS_EARLY]  = sizeof(__half*) * CUPHY_MAX_N_POL_UCI_SEGS * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[POL_SEG_DERM_DEITL_CW_ADDRS_EARLY]  = sizeof(__half*) * CUPHY_MAX_N_POL_CWS;
     pDynDescrAlignBytes[POL_SEG_DERM_DEITL_CW_ADDRS_EARLY] = alignof(__half*);
 
-    pDynDescrSizeBytes[POL_SEG_DERM_DEITL_UCI_ADDRS_EARLY]  = sizeof(__half*) * CUPHY_MAX_N_POL_UCI_SEGS * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[POL_SEG_DERM_DEITL_UCI_ADDRS_EARLY]  = sizeof(__half*) * CUPHY_MAX_N_POL_UCI_SEGS;
     pDynDescrAlignBytes[POL_SEG_DERM_DEITL_UCI_ADDRS_EARLY] = alignof(__half*);
 
     status = cuphyPolarDecoderGetDescrInfo(&pDynDescrSizeBytes[POL_DECODE], &pDynDescrAlignBytes[POL_DECODE]);
@@ -232,13 +337,13 @@ void PuschRx::allocateDescr()
         throw cuphy::cuphy_fn_exception(status, "cuphyPolarDecoderGetDescrInfo()");
     }
 
-    pDynDescrSizeBytes[POL_DECODE_LLR_ADDRS]  = sizeof(__half*) * CUPHY_MAX_N_POL_CWS * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[POL_DECODE_LLR_ADDRS]  = sizeof(__half*) * CUPHY_MAX_N_POL_CWS;
     pDynDescrAlignBytes[POL_DECODE_LLR_ADDRS] = alignof(__half*);
 
-    pDynDescrSizeBytes[POL_DECODE_CB_ADDRS]  = sizeof(uint32_t*) * CUPHY_MAX_N_POL_CWS * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[POL_DECODE_CB_ADDRS]  = sizeof(uint32_t*) * CUPHY_MAX_N_POL_CWS;
     pDynDescrAlignBytes[POL_DECODE_CB_ADDRS] = alignof(uint32_t*);
 
-    pDynDescrSizeBytes[LIST_POL_DECODE_SCRATCH_ADDRS]  = sizeof(bool*) * CUPHY_MAX_N_POL_CWS * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[LIST_POL_DECODE_SCRATCH_ADDRS]  = sizeof(bool*) * CUPHY_MAX_N_POL_CWS;
     pDynDescrAlignBytes[LIST_POL_DECODE_SCRATCH_ADDRS] = alignof(bool*);
 
     status = cuphyPolarDecoderGetDescrInfo(&pDynDescrSizeBytes[POL_DECODE_EARLY], &pDynDescrAlignBytes[POL_DECODE_EARLY]);
@@ -247,13 +352,13 @@ void PuschRx::allocateDescr()
         throw cuphy::cuphy_fn_exception(status, "cuphyPolarDecoderGetDescrInfo()");
     }
 
-    pDynDescrSizeBytes[POL_DECODE_LLR_ADDRS_EARLY]  = sizeof(__half*) * CUPHY_MAX_N_POL_CWS * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[POL_DECODE_LLR_ADDRS_EARLY]  = sizeof(__half*) * CUPHY_MAX_N_POL_CWS;
     pDynDescrAlignBytes[POL_DECODE_LLR_ADDRS_EARLY] = alignof(__half*);
 
-    pDynDescrSizeBytes[POL_DECODE_CB_ADDRS_EARLY]  = sizeof(uint32_t*) * CUPHY_MAX_N_POL_CWS * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[POL_DECODE_CB_ADDRS_EARLY]  = sizeof(uint32_t*) * CUPHY_MAX_N_POL_CWS;
     pDynDescrAlignBytes[POL_DECODE_CB_ADDRS_EARLY] = alignof(uint32_t*);
 
-    pDynDescrSizeBytes[LIST_POL_DECODE_SCRATCH_ADDRS_EARLY]  = sizeof(bool*) * CUPHY_MAX_N_POL_CWS * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[LIST_POL_DECODE_SCRATCH_ADDRS_EARLY]  = sizeof(bool*) * CUPHY_MAX_N_POL_CWS;
     pDynDescrAlignBytes[LIST_POL_DECODE_SCRATCH_ADDRS_EARLY] = alignof(bool*);
 
     status = cuphySimplexDecoderGetDescrInfo(&pDynDescrSizeBytes[SPX_DECODE], &pDynDescrAlignBytes[SPX_DECODE]);
@@ -301,7 +406,7 @@ void PuschRx::allocateDescr()
         throw cuphy::cuphy_fn_exception(status, "cuphyCompCwTreeTypesGetDescrInfo()");
     }
 
-    pDynDescrSizeBytes[POL_COMP_CW_TREE_ADDRS_CSI2]  = sizeof(uint8_t*) * CUPHY_MAX_N_POL_UCI_SEGS_CSI2 * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[POL_COMP_CW_TREE_ADDRS_CSI2]  = sizeof(uint8_t*) * CUPHY_MAX_N_POL_UCI_SEGS_CSI2;
     pDynDescrAlignBytes[POL_COMP_CW_TREE_ADDRS_CSI2] = alignof(uint8_t*);
 
     status = cuphyPolSegDeRmDeItlGetDescrInfo(&pDynDescrSizeBytes[POL_SEG_DERM_DEITL_CSI2], &pDynDescrAlignBytes[POL_SEG_DERM_DEITL_CSI2]);
@@ -310,10 +415,10 @@ void PuschRx::allocateDescr()
         throw cuphy::cuphy_fn_exception(status, "cuphyPolSegDeRmDeItlGetDescrInfo()");
     }
 
-    pDynDescrSizeBytes[POL_SEG_DERM_DEITL_CW_ADDRS_CSI2]  = sizeof(__half*) * CUPHY_MAX_N_POL_CWS_CSI2 * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[POL_SEG_DERM_DEITL_CW_ADDRS_CSI2]  = sizeof(__half*) * CUPHY_MAX_N_POL_CWS_CSI2;
     pDynDescrAlignBytes[POL_SEG_DERM_DEITL_CW_ADDRS_CSI2] = alignof(__half*);
 
-    pDynDescrSizeBytes[POL_SEG_DERM_DEITL_UCI_ADDRS_CSI2]  = sizeof(__half*) * CUPHY_MAX_N_POL_CWS_CSI2 * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[POL_SEG_DERM_DEITL_UCI_ADDRS_CSI2]  = sizeof(__half*) * CUPHY_MAX_N_POL_UCI_SEGS_CSI2;
     pDynDescrAlignBytes[POL_SEG_DERM_DEITL_UCI_ADDRS_CSI2] = alignof(__half*);
 
     status = cuphyPolarDecoderGetDescrInfo(&pDynDescrSizeBytes[POL_DECODE_CSI2], &pDynDescrAlignBytes[POL_DECODE_CSI2]);
@@ -322,14 +427,22 @@ void PuschRx::allocateDescr()
         throw cuphy::cuphy_fn_exception(status, "cuphyPolarDecoderGetDescrInfo()");
     }
 
-    pDynDescrSizeBytes[POL_DECODE_LLR_ADDRS_CSI2]  = sizeof(__half*) * CUPHY_MAX_N_POL_CWS_CSI2 * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[POL_DECODE_LLR_ADDRS_CSI2]  = sizeof(__half*) * CUPHY_MAX_N_POL_CWS_CSI2;
     pDynDescrAlignBytes[POL_DECODE_LLR_ADDRS_CSI2] = alignof(__half*);
 
-    pDynDescrSizeBytes[POL_DECODE_CB_ADDRS_CSI2]  = sizeof(uint32_t*) * CUPHY_MAX_N_POL_CWS_CSI2 * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[POL_DECODE_CB_ADDRS_CSI2]  = sizeof(uint32_t*) * CUPHY_MAX_N_POL_CWS_CSI2;
     pDynDescrAlignBytes[POL_DECODE_CB_ADDRS_CSI2] = alignof(uint32_t*);
 
-    pDynDescrSizeBytes[LIST_POL_DECODE_SCRATCH_ADDRS_CSI2]  = sizeof(bool*) * CUPHY_MAX_N_POL_CWS_CSI2 * m_cuphyPuschStatPrms.nMaxCellsPerSlot;
+    pDynDescrSizeBytes[LIST_POL_DECODE_SCRATCH_ADDRS_CSI2]  = sizeof(bool*) * CUPHY_MAX_N_POL_CWS_CSI2;
     pDynDescrAlignBytes[LIST_POL_DECODE_SCRATCH_ADDRS_CSI2] = alignof(bool*);
+
+    if(ch_est::chEstPreUsesFusedWorkList(
+           static_cast<cuphyPuschChEstAlgoType_t>(m_chEstSettings.chEstAlgo)))
+    {
+        pDynDescrSizeBytes[PUSCH_CH_EST_PRE_WORK_LIST] =
+            sizeof(uint16_t) * ch_est::CH_EST_PRE_MAX_WORK_ENTRIES;
+        pDynDescrAlignBytes[PUSCH_CH_EST_PRE_WORK_LIST] = alignof(uint16_t);
+    }
 
     // Allocate descriptor
     m_kernelStatDescr.alloc(statDescrSizeBytes, statDescrAlignBytes, &m_memoryFootprint);
@@ -382,6 +495,15 @@ void PuschRx::allocateInputBuf(uint32_t nMaxTbs, uint32_t maxNumTbsSupported)
 
     // Allocate input buffer
     m_h2dBuffer.alloc(m_inputBufSizeBytes, m_inputBufAlignBytes, &m_memoryFootprint);
+
+    // The PerTbParams array is the first entry, so it starts at the allocation base. The kernels require
+    // alignof(PerTbParams).
+    const void* pTbPrmsCpuBase = m_h2dBuffer.getCpuStartAddrs()[PUSCH_TB_PRMS];
+    const void* pTbPrmsGpuBase = m_h2dBuffer.getGpuStartAddrs()[PUSCH_TB_PRMS];
+    if(!cuphy::is_aligned_for<PerTbParams>(pTbPrmsCpuBase, pTbPrmsGpuBase))
+    {
+        throw cuphy::cuphy_fn_exception(CUPHY_STATUS_INTERNAL_ERROR, "PuschRx::allocateInputBuf(): PerTbParams array is misaligned");
+    }
 
     // update pointers in pusch
     auto h2dBufCpuStartAddrs = m_h2dBuffer.getCpuStartAddrs();
@@ -570,9 +692,34 @@ void PuschRx::createComponents(cudaStream_t cuStrm,
 {
     auto statCpuDescrStartAddrs      = m_kernelStatDescr.getCpuStartAddrs();
     auto statGpuDescrStartAddrs      = m_kernelStatDescr.getGpuStartAddrs();
+    const auto dynCpuDescrStartAddrs = m_kernelDynDescr.getCpuStartAddrs();
+    const auto dynGpuDescrStartAddrs = m_kernelDynDescr.getGpuStartAddrs();
     constexpr bool enableCpuToGpuDescrAsyncCpy = true;
 
-    m_chestKernelBuilder = ch_est::factory::createPuschRxChEstKernelBuilder();
+    gsl_lite::span<uint16_t> preWorkEntriesCpu{};
+    gsl_lite::span<uint16_t> preWorkEntriesGpu{};
+    if(ch_est::chEstPreUsesFusedWorkList(
+           static_cast<cuphyPuschChEstAlgoType_t>(m_chEstSettings.chEstAlgo)))
+    {
+        preWorkEntriesCpu = {
+            reinterpret_cast<uint16_t*>(dynCpuDescrStartAddrs[PUSCH_CH_EST_PRE_WORK_LIST]),
+            ch_est::CH_EST_PRE_MAX_WORK_ENTRIES};
+        preWorkEntriesGpu = {
+            reinterpret_cast<uint16_t*>(dynGpuDescrStartAddrs[PUSCH_CH_EST_PRE_WORK_LIST]),
+            ch_est::CH_EST_PRE_MAX_WORK_ENTRIES};
+    }
+
+    m_chestKernelBuilder = ch_est::factory::createPuschRxChEstKernelBuilder(
+        m_chEstSettings.chEstAlgo, &m_memoryFootprint, preWorkEntriesCpu, preWorkEntriesGpu);
+
+    // Give the ch-est kernel builder the device SM count (cached by cuphy_i::context) so its
+    // per-slot wave-quantisation K selection avoids a CUDA runtime query. The full device SM count
+    // may exceed the MPS / GC allocation, but that will only lead to over-filling rather than
+    // under-filling the SM allocation with CTAs.
+    if(const auto* ctx = static_cast<const cuphy_i::context*>(m_ctx.handle()))
+    {
+        m_chestKernelBuilder->setDeviceSmCount(ctx->sm_count());
+    }
     auto [puschRxChEst, status] = ch_est::factory::createPuschRxChEst(m_chestKernelBuilder.get(),
                                                                      m_chEstSettings,
                                                                      m_earlyHarqModeEnabled,
@@ -940,7 +1087,13 @@ void PuschRx::destroyComponents()
     }
 }
 
-PuschRx::PuschRx(cuphyPuschStatPrms_t const* pStatPrms, cudaStream_t cuStream) :
+// Legacy cuPHY camelCase ctor params; rename is out of scope for this change.
+// NOLINTBEGIN(readability-identifier-naming)
+PuschRx::PuschRx(cuphyPuschStatPrms_t const* pStatPrms,
+                 cudaStream_t                cuStream,
+                 PuschGraphBlueprint         graphBlueprint)
+// NOLINTEND(readability-identifier-naming)
+    :
     m_cuphyPuschStatPrms(*(pStatPrms)),
     m_ldpcPrms(pStatPrms),
     m_maxNPrbAlloc(getMaxNPrbAlloc(pStatPrms)),
@@ -984,11 +1137,11 @@ PuschRx::PuschRx(cuphyPuschStatPrms_t const* pStatPrms, cudaStream_t cuStream) :
     m_useBatchedMemcpy((PUSCH_USE_BATCHED_MEMCPY == 1) && (pStatPrms->enableBatchedMemcpy == 1)),
     // Reminders about the batched memcpy helper:  first 2 elements have PUSCH_MAX_OUTPUT_TO_CPU_COPIES or 2 otherwise; hints are host,device for the last element or device,host otherwise.
     m_batchedMemcpyHelper{{PUSCH_MAX_OUTPUT_TO_CPU_COPIES, batchedMemcpySrcHint::srcIsDevice, batchedMemcpyDstHint::dstIsHost, m_useBatchedMemcpy}, {PUSCH_MAX_OUTPUT_TO_CPU_COPIES, batchedMemcpySrcHint::srcIsDevice, batchedMemcpyDstHint::dstIsHost, m_useBatchedMemcpy}, {2, batchedMemcpySrcHint::srcIsHost, batchedMemcpyDstHint::dstIsDevice, m_useBatchedMemcpy}},
-    m_openRanFunctionalSplitOption(pStatPrms->openRanFunctionalSplitOption),
     m_kernelSelOption(pStatPrms->kernelSelOption),
     m_uciKernelSelOption(pStatPrms->uciKernelSelOption),
     m_delayUs(pStatPrms->delayUs),
-    m_subSlotDelayUs(pStatPrms->subSlotDelayUs)
+    m_subSlotDelayUs(pStatPrms->subSlotDelayUs),
+    m_graphBlueprint(std::move(graphBlueprint))
 {
     // Log cond. graph and DGL options in log to be clear on what we're running during this initial testing phase
     /*NVLOGC_FMT(NVLOG_PUSCH, "TRY_COND_GRAPH_NODES {}, TRY_DGL_INSTEAD_OF_COND_GRAPHS {}, TRY_COND_GRAPH_NODES_OR_DGL {}, USE_COND_GRAPH_NODE_C0 {}, USE_COND_GRAPH_NODE_C1 {}, USE_COND_GRAPH_NODE_C2 {}, DEFAULT_COND_VAL {}, USE_KERNEL_TO_SET_COND_VAL {}", (m_workCancelMode == PUSCH_COND_IF_NODES_W_KERNEL),
@@ -1005,10 +1158,32 @@ PuschRx::PuschRx(cuphyPuschStatPrms_t const* pStatPrms, cudaStream_t cuStream) :
         NVLOGW_FMT(NVLOG_PUSCH, "An invalid work cancellation mode {} was set. Valid range is [0, {}). Will fall back to PUSCH_NO_WORK_CANCEL.", +m_workCancelMode, +PUSCH_MAX_WORK_CANCEL_MODES);
         m_workCancelMode = PUSCH_NO_WORK_CANCEL;
     }
-    
-    if(m_openRanFunctionalSplitOption >= PUSCH_MAX_SPLIT_MODES)
+
+    // Optional pacing of the full-slot output D2H (copyOutputToCPU), which TB payloads
+    // dominate (~2 MB per slot at 32 cells): the helper issues the batch in chunks with
+    // a GPU-side gap between them so it does not monopolize the PCIe link that the
+    // fronthaul NIC uses to read DL U-plane payload. The early-HARQ and H2D setup
+    // batches are small and stay unpaced.
+    if(const cuphyCopyPacingCfg d2hPaceCfg{pStatPrms->tbPayloadD2hPaceChunkBytes, pStatPrms->tbPayloadD2hPaceGapNs}; d2hPaceCfg.enabled())
     {
-        NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,  "ERROR: unsupported PUSCH O-RAN functional split mode {}.", m_openRanFunctionalSplitOption);
+        bool paced = false;
+        {
+            MemtraceDisableScope md;
+            paced = m_batchedMemcpyHelper[batchedMemcpyHelperTarget::NON_EH].configurePacing(d2hPaceCfg);
+        }
+        NVLOGC_FMT(NVLOG_PUSCH, "PUSCH full-slot D2H pacing: chunk {} B, gap {} ns, {}",
+                   d2hPaceCfg.chunkBytes, d2hPaceCfg.gapNs,
+                   paced ? "enabled" : "delay kernel unresolved (pacing disabled)");
+    }
+    else if((pStatPrms->tbPayloadD2hPaceChunkBytes != 0) || (pStatPrms->tbPayloadD2hPaceGapNs != 0))
+    {
+        NVLOGW_FMT(NVLOG_PUSCH, "PUSCH full-slot D2H pacing disabled: chunk {} B and gap {} ns must both be non-zero",
+                   pStatPrms->tbPayloadD2hPaceChunkBytes, pStatPrms->tbPayloadD2hPaceGapNs);
+    }
+    
+    if(pStatPrms->openRanFunctionalSplitOption >= PUSCH_MAX_SPLIT_MODES)
+    {
+        NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,  "ERROR: unsupported PUSCH O-RAN functional split mode {}.", pStatPrms->openRanFunctionalSplitOption);
     }
     
     if(m_kernelSelOption >= PUSCH_MAX_KERNEL_SEL_MODES)
@@ -1100,17 +1275,40 @@ PuschRx::PuschRx(cuphyPuschStatPrms_t const* pStatPrms, cudaStream_t cuStream) :
 #if CUDA_VERSION >= 12040
     // Determine if green context is used
     // Will use that to modify the m_preSubSlotGraph and m_preFullSlotGraph, so the event record node and its preceding
-    // symbol wait kernel are moved outside the corresponding graph, if GC is used.
+    // symbol wait kernel are moved outside the corresponding graph, if GC is used and CUDA < 13.4
+    // (event record nodes can be associated with a context (e.g., GC) since CUDA 13.4).
     CUgreenCtx green_ctx{};
     CU_CHECK(cuStreamGetGreenCtx(cuStream, &green_ctx));
     m_useGreenContext = (green_ctx != nullptr);
+#endif
+
+#if CUDA_VERSION >= 13040
+    // Early exit with an error if built with CTK >= 13.4 but running on an older driver (not recommended)
+    int driverVersion = 0;
+    CU_CHECK_EXCEPTION(cuDriverGetVersion(&driverVersion));
+    if(driverVersion < 13040)
+    {
+        NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                   "CUDA driver too old: it supports CUDA {}.{}, but this build (CUDA toolkit {}.{}) needs a driver supporting CUDA >= 13.4 for graph event record nodes associated with a context. Upgrade the driver or build with a CUDA < 13.4 toolkit.",
+                   driverVersion / 1000, (driverVersion % 1000) / 10, CUDA_VERSION / 1000, (CUDA_VERSION % 1000) / 10);
+        throw cuphy::cuphy_fn_exception(CUPHY_STATUS_UNSUPPORTED_CONFIG, "PuschRx(): CUDA driver older than 13.4");
+    }
+
+    // Context to associate graph event record nodes with
+    if(m_useGreenContext)
+    {
+        CU_CHECK_EXCEPTION(cuCtxFromGreenCtx(&m_eventNodeCtx, green_ctx));
+    }
+    else
+    {
+        CU_CHECK_EXCEPTION(cuCtxGetCurrent(&m_eventNodeCtx));
+    }
 #endif
 
     // Resize (not reserve) front end tensors to avoid constructor/destructor calls later. Unused
     // tensors are OK.
     m_tRefDataRx.resize(pStatPrms->nMaxCellsPerSlot);
 
-    m_tRefDmrsAccumVec.resize(MAX_N_USER_GROUPS_SUPPORTED);
     m_tRefDmrsDelayMeanVec.resize(MAX_N_USER_GROUPS_SUPPORTED);
     m_tRefDmrsLSEstVec.resize(MAX_N_USER_GROUPS_SUPPORTED);
     m_tRefLLRVec.resize(MAX_N_USER_GROUPS_SUPPORTED);
@@ -1121,7 +1319,7 @@ PuschRx::PuschRx(cuphyPuschStatPrms_t const* pStatPrms, cudaStream_t cuStream) :
     m_tRefChEstDbgVec.resize(MAX_N_USER_GROUPS_SUPPORTED);
     m_tRefCfoEstVec.resize(MAX_N_USER_GROUPS_SUPPORTED);
     m_tRefReeDiagInvVec.resize(MAX_N_USER_GROUPS_SUPPORTED);
-    if((m_cuphyPuschStatPrms.enableDebugEqOutput || m_kernelSelOption==PUSCH_NO_SD_DERATE_MATCHING_FEC)&&(m_openRanFunctionalSplitOption==PUSCH_7_2_A))
+    if((m_cuphyPuschStatPrms.enableDebugEqOutput || m_kernelSelOption==PUSCH_NO_SD_DERATE_MATCHING_FEC) && m_graphBlueprint.includeFrontEnd())
     {
         m_tRefDataEqVec.resize(MAX_N_USER_GROUPS_SUPPORTED);
     }
@@ -1313,123 +1511,117 @@ PuschRx::PuschRx(cuphyPuschStatPrms_t const* pStatPrms, cudaStream_t cuStream) :
 
     createComponents(cuStream, rmFPconfig, descrmOn);
 
-    // create (device) graph for full-slot processing in PUSCH
-    if(m_openRanFunctionalSplitOption==PUSCH_7_2_E)
+    // create (device) graph for full-slot processing in PUSCH (topology from m_graphBlueprint)
+    if(m_graphBlueprint.usesStandardUciBackend())
     {
-        if((m_kernelSelOption == PUSCH_ALL) && (m_uciKernelSelOption == PUSCH_UCI_ALL))
-        {
-            create72eFullSlotGraph(m_fullSlotGraph, m_emptyFullSlotRootNode, m_fullSlotGraphCondInfo);
-        }
-        else
-        {
-            create72eFullSlotOffloadingGraph(m_fullSlotGraph, m_emptyFullSlotRootNode, m_fullSlotGraphCondInfo);
-        }
+        createFullSlotGraph(PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraph, m_emptyFullSlotRootNode, m_fullSlotGraphCondInfo);
     }
     else
     {
-        if((m_kernelSelOption == PUSCH_ALL) && (m_uciKernelSelOption == PUSCH_UCI_ALL))
+        createFullSlotOffloadingGraph(PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraph, m_emptyFullSlotRootNode, m_fullSlotGraphCondInfo);
+    }
+    if(m_graphBlueprint.includeFrontLoadedDmrs())
+    {
+        if(m_graphBlueprint.usesStandardUciBackend())
         {
-            createFullSlotGraph(PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraph, m_emptyFullSlotRootNode, m_fullSlotGraphCondInfo);
+            createFullSlotGraph(PUSCH_FRONT_LOADED_DMRS_FULL_SLOT_PROC,
+                                m_frontLoadedDmrsFullSlotGraph,
+                                m_emptyFrontLoadedDmrsFullSlotRootNode,
+                                m_frontLoadedDmrsFullSlotGraphCondInfo);
         }
         else
         {
-            createFullSlotOffloadingGraph(PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraph, m_emptyFullSlotRootNode, m_fullSlotGraphCondInfo);
-        }  
+            createFullSlotOffloadingGraph(PUSCH_FRONT_LOADED_DMRS_FULL_SLOT_PROC,
+                                          m_frontLoadedDmrsFullSlotGraph,
+                                          m_emptyFrontLoadedDmrsFullSlotRootNode,
+                                          m_frontLoadedDmrsFullSlotGraphCondInfo);
+        }
     }
-    createFullSlotGraph(PUSCH_FRONT_LOADED_DMRS_FULL_SLOT_PROC, m_frontLoadedDmrsFullSlotGraph, m_emptyFrontLoadedDmrsFullSlotRootNode, m_frontLoadedDmrsFullSlotGraphCondInfo);
-    
+
     if(m_deviceGraphLaunchEnabled)
     {
         CU_CHECK_EXCEPTION(cuGraphInstantiate(&m_fullSlotGraphExec, m_fullSlotGraph, CUDA_GRAPH_INSTANTIATE_FLAG_DEVICE_LAUNCH));
-        CU_CHECK_EXCEPTION(cuGraphInstantiate(&m_frontLoadedDmrsFullSlotGraphExec, m_frontLoadedDmrsFullSlotGraph, CUDA_GRAPH_INSTANTIATE_FLAG_DEVICE_LAUNCH));
+        if(m_graphBlueprint.includeFrontLoadedDmrs())
+        {
+            CU_CHECK_EXCEPTION(cuGraphInstantiate(&m_frontLoadedDmrsFullSlotGraphExec, m_frontLoadedDmrsFullSlotGraph, CUDA_GRAPH_INSTANTIATE_FLAG_DEVICE_LAUNCH));
+        }
     }
     else
     {
         CU_CHECK_EXCEPTION(cuGraphInstantiate(&m_fullSlotGraphExec, m_fullSlotGraph, 0));
-        CU_CHECK_EXCEPTION(cuGraphInstantiate(&m_frontLoadedDmrsFullSlotGraphExec, m_frontLoadedDmrsFullSlotGraph, 0));
+        if(m_graphBlueprint.includeFrontLoadedDmrs())
+        {
+            CU_CHECK_EXCEPTION(cuGraphInstantiate(&m_frontLoadedDmrsFullSlotGraphExec, m_frontLoadedDmrsFullSlotGraph, 0));
+        }
     }
-    if(m_openRanFunctionalSplitOption==PUSCH_7_2_E)
+    if(m_graphBlueprint.usesStandardUciBackend())
     {
-        if((m_kernelSelOption == PUSCH_ALL) && (m_uciKernelSelOption == PUSCH_UCI_ALL))
-        {
-            update72eFullSlotGraph(true, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);    //initially disable all nodes
-        }
-        else
-        {
-            update72eFullSlotOffloadingGraph(true, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo); 
-        }
+        updateFullSlotGraph(true, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);     //initially disable all nodes
     }
     else
     {
-        if((m_kernelSelOption == PUSCH_ALL) && (m_uciKernelSelOption == PUSCH_UCI_ALL))
+        updateFullSlotOffloadingGraph(true, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);
+    }
+    if(m_graphBlueprint.includeFrontLoadedDmrs())
+    {
+        if(m_graphBlueprint.usesStandardUciBackend())
         {
-            updateFullSlotGraph(true, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);     //initially disable all nodes
+            updateFullSlotGraph(true,
+                                PUSCH_FRONT_LOADED_DMRS_FULL_SLOT_PROC,
+                                m_frontLoadedDmrsFullSlotGraphExec,
+                                m_frontLoadedDmrsFullSlotGraphCondInfo); // initially disable all nodes
         }
         else
         {
-            updateFullSlotOffloadingGraph(true, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);  
+            updateFullSlotOffloadingGraph(true,
+                                          PUSCH_FRONT_LOADED_DMRS_FULL_SLOT_PROC,
+                                          m_frontLoadedDmrsFullSlotGraphExec,
+                                          m_frontLoadedDmrsFullSlotGraphCondInfo); // initially disable all nodes
         }
-        updateFullSlotGraph(true, PUSCH_FRONT_LOADED_DMRS_FULL_SLOT_PROC, m_frontLoadedDmrsFullSlotGraphExec, m_frontLoadedDmrsFullSlotGraphCondInfo);  //initially disable all nodes
     }
 
     //CU_CHECK_EXCEPTION(cuGraphUpload(m_deviceGraphExec, cuStream));
 
     // create (device) graph for early-HARQ/front-loaded DMRS processing in PUSCH
-    if(m_openRanFunctionalSplitOption==PUSCH_7_2_E)
+    if(m_graphBlueprint.useStandardEarlyHarqGraph())
     {
-        if((m_kernelSelOption == PUSCH_ALL) && (m_uciKernelSelOption == PUSCH_UCI_ALL))
-        {
-            create72eEarlyHarqGraph();
-        }
-        else
-        {
-            create72eEarlyHarqOffloadingGraph();
-        }
+        createEarlyHarqGraph();
     }
     else
-    {  
-        if((m_kernelSelOption == PUSCH_ALL) && (m_uciKernelSelOption == PUSCH_UCI_ALL))
-        {
-            createEarlyHarqGraph();
-        }
-        else
-        {
-            createEarlyHarqOffloadingGraph();
-        }
+    {
+        createEarlyHarqOffloadingGraph();
     }
-    createFrontLoadedDmrsGraph();
-    
+    if(m_graphBlueprint.includeFrontLoadedDmrs())
+    {
+        createFrontLoadedDmrsGraph();
+    }
+
     if(m_deviceGraphLaunchEnabled)
     {
         CU_CHECK_EXCEPTION(cuGraphInstantiate(&m_ehqGraphExec, m_ehqGraph, CUDA_GRAPH_INSTANTIATE_FLAG_DEVICE_LAUNCH));
-        CU_CHECK_EXCEPTION(cuGraphInstantiate(&m_frontLoadedDmrsGraphExec, m_frontLoadedDmrsGraph, CUDA_GRAPH_INSTANTIATE_FLAG_DEVICE_LAUNCH));
+        if(m_graphBlueprint.includeFrontLoadedDmrs())
+        {
+            CU_CHECK_EXCEPTION(cuGraphInstantiate(&m_frontLoadedDmrsGraphExec, m_frontLoadedDmrsGraph, CUDA_GRAPH_INSTANTIATE_FLAG_DEVICE_LAUNCH));
+        }
     }
     else
     {
         CU_CHECK_EXCEPTION(cuGraphInstantiate(&m_ehqGraphExec, m_ehqGraph, 0));
-        CU_CHECK_EXCEPTION(cuGraphInstantiate(&m_frontLoadedDmrsGraphExec, m_frontLoadedDmrsGraph, 0));
+        if(m_graphBlueprint.includeFrontLoadedDmrs())
+        {
+            CU_CHECK_EXCEPTION(cuGraphInstantiate(&m_frontLoadedDmrsGraphExec, m_frontLoadedDmrsGraph, 0));
+        }
     }
-    if(m_openRanFunctionalSplitOption==PUSCH_7_2_E)
+    if(m_graphBlueprint.useStandardEarlyHarqGraph())
     {
-        if((m_kernelSelOption == PUSCH_ALL) && (m_uciKernelSelOption == PUSCH_UCI_ALL))
-        {
-            update72eEarlyHarqGraph(true);      // initially disable all nodes
-        }
-        else
-        {
-            update72eEarlyHarqOffloadingGraph(true); 
-        }
+        updateEarlyHarqGraph(true);         // initially disable all nodes
     }
     else
     {
-        if((m_kernelSelOption == PUSCH_ALL) && (m_uciKernelSelOption == PUSCH_UCI_ALL))
-        {
-            updateEarlyHarqGraph(true);         // initially disable all nodes
-        }
-        else
-        {
-            updateEarlyHarqOffloadingGraph(true); 
-        }
+        updateEarlyHarqOffloadingGraph(true);
+    }
+    if(m_graphBlueprint.includeFrontLoadedDmrs())
+    {
         updateFrontLoadedDmrsGraph(true);   // initially disable all nodes
     }
     //CU_CHECK_EXCEPTION(cuGraphUpload(m_ehqGraphExec, cuStream));
@@ -1488,12 +1680,9 @@ cuphyStatus_t PuschRx::setupCmnPhase1(cuphyPuschDynPrms_t* pDynPrm)
     m_drvdUeGrpPrmsCpu         = gsl_lite::span(reinterpret_cast<cuphyPuschRxUeGrpPrms_t*>(dynCpuDescrStartAddrs[PUSCH_FRONT_END_PARAMS]), MAX_N_USER_GROUPS_SUPPORTED);
     m_drvdUeGrpPrmsGpu         = gsl_lite::span(reinterpret_cast<cuphyPuschRxUeGrpPrms_t*>(dynGpuDescrStartAddrs[PUSCH_FRONT_END_PARAMS]), MAX_N_USER_GROUPS_SUPPORTED);
 
-    m_nMaxPrb                  = expandFrontEndParameters(pDynPrm, pStatPrm, m_drvdUeGrpPrmsCpu.data(), m_subSlotProcessingFrontLoadedDmrsEnabled, m_maxDmrsMaxLen, m_cuphyPuschStatPrms.enableRssiMeasurement, m_maxNPrbAlloc);
-    if((pDynPrm->pStatusOut->status == cuphyPuschStatusType_t::CUPHY_PUSCH_STATUS_NPRBS_OUT_OF_RANGE) && (m_nMaxPrb == 0xFFFFFFFF))
-    {
-        return CUPHY_STATUS_VALUE_OUT_OF_RANGE;
-    }
-    cuphyStatus_t status = expandBackEndParameters(pDynPrm, pStatPrm, m_drvdUeGrpPrmsCpu.data(), m_pTbPrmsCpu, m_ldpcPrms, m_maxNCbs, m_maxNCbsPerTb);
+    cuphyStatus_t status = expandFrontEndParameters(pDynPrm, pStatPrm, m_drvdUeGrpPrmsCpu.data(), m_subSlotProcessingFrontLoadedDmrsEnabled, m_maxDmrsMaxLen, m_cuphyPuschStatPrms.enableRssiMeasurement, m_maxNPrbAlloc, m_nMaxPrb);
+    if(status != CUPHY_STATUS_SUCCESS) return status;
+    status = expandBackEndParameters(pDynPrm, pStatPrm, m_drvdUeGrpPrmsCpu.data(), m_pTbPrmsCpu, m_ldpcPrms, m_maxNCbs, m_maxNCbsPerTb);
     if(status != CUPHY_STATUS_SUCCESS) return status;
 
 
@@ -1536,7 +1725,7 @@ cuphyStatus_t PuschRx::setupCmnPhase1(cuphyPuschDynPrms_t* pDynPrm)
     // the new early SCH CB decode mode both need that same early frontend.
     m_earlyHarqModeEnabled = subSlotProcessingRequested && (earlyHarqRequested || earlySchCbDecodeRequested);
 
-    if(m_openRanFunctionalSplitOption==PUSCH_7_2_E)
+    if(!m_graphBlueprint.includeFrontLoadedDmrs())
     {
         m_subSlotProcessingFrontLoadedDmrsEnabled = false;
     }
@@ -1624,12 +1813,8 @@ cuphyStatus_t PuschRx::setupCmnPhase1(cuphyPuschDynPrms_t* pDynPrm)
                 hasEarlySchCbDecodeWork = computeLeadingEarlySchCbCount(m_pTbPrmsCpu[ueIdx], nAvailableEarlyRmBits) > 0;
             }
 
-            uint8_t  crcSizeBytes = m_pTbPrmsCpu[ueIdx].tbSize > 3824 ? 3 : 2;     // 38.212, section 7.2.1
-            uint32_t tbSizeBytes  = m_pTbPrmsCpu[ueIdx].tbSize / 8 + crcSizeBytes; // in cuPHY each TB includes TB payload + TB CRC
-            m_outputPrms.totNumPayloadBytes += tbSizeBytes;
-
-            uint32_t tbWordAlignPaddingBytes = (sizeof(uint32_t) - (tbSizeBytes % sizeof(uint32_t))) % sizeof(uint32_t);
-            m_outputPrms.totNumPayloadBytes += tbWordAlignPaddingBytes;
+            m_outputPrms.totNumPayloadBytes +=
+                pusch_tb_fapi_pack::device_stride_bytes(m_pTbPrmsCpu[ueIdx].tbSize);
 
             /* printf("ueIdx %d tbSize %d tbSizeBytes %d totNumPayloadBytes %d pStartOffsetsTbPayload %d\n",
                 ueIdx, m_tbPrmsArrayCpu[ueIdx].tbSize, m_tbPrmsArrayCpu[ueIdx].tbSize / 8, m_outputPrms.totNumPayloadBytes,
@@ -1752,6 +1937,8 @@ cuphyStatus_t PuschRx::setupCmnPhase1(cuphyPuschDynPrms_t* pDynPrm)
     m_outputPrms.pTbCrcsHost                = pDynPrm->pDataOut->pTbCrcs;
     m_outputPrms.pCbCrcsHost                = pDynPrm->pDataOut->pCbCrcs;
     m_outputPrms.pTbPayloadsHost            = pDynPrm->pDataOut->pTbPayloads;
+    m_outputPrms.pStartOffsetsTbPayload     = pDynPrm->pDataOut->pStartOffsetsTbPayload;
+    m_outputPrms.packTbPayloadsToFapi       = pDynPrm->pDataOut->packTbPayloadsToFapi;
     m_outputPrms.pTaEstsHost                = pDynPrm->pDataOut->pTaEsts;
     m_outputPrms.pRssiHost                  = pDynPrm->pDataOut->pRssi;
     m_outputPrms.pRsrpHost                  = pDynPrm->pDataOut->pRsrp;
@@ -1872,7 +2059,10 @@ cuphyStatus_t PuschRx::setupCmnPhase2(cuphyPuschDynPrms_t* pDynPrm)
         }
     }
 
-    // debug output -- this is cheap, do it all the time
+    // Set up DataRx references only when an output path consumes them. Normal
+    // PUSCH processing neither copies DataRx to host nor writes a debug HDF5
+    // file, so configuring these debug-only descriptors is unnecessary.
+    if((m_outputPrms.pDataRxHost != nullptr) || m_outputPrms.debugOutputFlag)
     {
         cuphyPuschCellGrpDynPrm_t const& cellGrpDynPrm = *(pDynPrm->pCellGrpDynPrm);
         cuphyTensorPrm_t* pTDataRx = pDynPrm->pDataIn->pTDataRx;
@@ -2210,7 +2400,7 @@ cuphyStatus_t PuschRx::setupComponents(bool enableCpuToGpuDescrAsyncCpy, cuphyPu
                                                                        m_nMaxPrb,
                                                                        m_chEstSettings.enableCfoCorrection,
                                                                        m_chEstSettings.enablePuschTdi,
-                                                                       m_openRanFunctionalSplitOption,
+                                                                       m_cuphyPuschStatPrms.openRanFunctionalSplitOption,
                                                                        m_kernelSelOption,
                                                                        (m_chEstSettings.enableMassiveMIMO && (m_maxDmrsMaxLen==2)) ? CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK_MMIMO_EXTRA_DMRS: CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK, // for the early-HARQ processing at symbol 4/3
                                                                        enableCpuToGpuDescrAsyncCpy ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0),
@@ -2227,7 +2417,7 @@ cuphyStatus_t PuschRx::setupComponents(bool enableCpuToGpuDescrAsyncCpy, cuphyPu
                                                                         m_nMaxPrb,
                                                                         m_chEstSettings.enableCfoCorrection,
                                                                         m_chEstSettings.enablePuschTdi,
-                                                                        m_openRanFunctionalSplitOption,
+                                                                        m_cuphyPuschStatPrms.openRanFunctionalSplitOption,
                                                                         m_kernelSelOption,
                                                                         CUPHY_PUSCH_RX_SOFT_DEMAPPER_FULL_SLOT_SYMBOL_BITMASK, // for full-slot processing
                                                                         enableCpuToGpuDescrAsyncCpy ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0),
@@ -2318,41 +2508,57 @@ cuphyStatus_t PuschRx::setupComponents(bool enableCpuToGpuDescrAsyncCpy, cuphyPu
     if(m_nUciUes > 0)
     {
         cuphyUciToSeg_t uciToSeg = SEG_ALL_UCI;
-        cuphySetupUciOnPuschSegLLRs0(m_uciOnPuschSegLLRs0Hndl,
-                                     m_nUciUes,
-                                     m_uciUserIdxsVec.data(),
-                                     m_pTbPrmsCpu,
-                                     m_pTbPrmsGpu,
-                                     m_cuphyPuschCellGrpDynPrm.nUeGrps,
-                                     m_tPrmLLRVec.data(),
-                                     m_drvdUeGrpPrmsCpu.data(),
-                                     m_drvdUeGrpPrmsGpu.data(),
-                                     uciToSeg,
-                                     static_cast<void*>(dynCpuDescrStartAddrs[PUSCH_SEG_UCI_LLRS0]),
-                                     static_cast<void*>(dynGpuDescrStartAddrs[PUSCH_SEG_UCI_LLRS0]),
-                                     enableCpuToGpuDescrAsyncCpy ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0),
-                                     &m_uciOnPuschSegLLRs0LaunchCfg,
-                                     phase1Stream);
+        cuphyStatus_t segLLRs0SetupStatus = cuphySetupUciOnPuschSegLLRs0(m_uciOnPuschSegLLRs0Hndl,
+                                                                         m_nUciUes,
+                                                                         m_uciUserIdxsVec.data(),
+                                                                         m_pTbPrmsCpu,
+                                                                         m_pTbPrmsGpu,
+                                                                         m_cuphyPuschCellGrpDynPrm.nUeGrps,
+                                                                         m_tPrmLLRVec.data(),
+                                                                         m_drvdUeGrpPrmsCpu.data(),
+                                                                         m_drvdUeGrpPrmsGpu.data(),
+                                                                         uciToSeg,
+                                                                         static_cast<void*>(dynCpuDescrStartAddrs[PUSCH_SEG_UCI_LLRS0]),
+                                                                         static_cast<void*>(dynGpuDescrStartAddrs[PUSCH_SEG_UCI_LLRS0]),
+                                                                         enableCpuToGpuDescrAsyncCpy ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0),
+                                                                         &m_uciOnPuschSegLLRs0LaunchCfg,
+                                                                         phase1Stream);
+        if(CUPHY_STATUS_SUCCESS != segLLRs0SetupStatus)
+        {
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "cuphySetupUciOnPuschSegLLRs0()");
+            pDynPrm->pStatusOut->status = cuphyPuschStatusType_t::CUPHY_PUSCH_STATUS_UCI_SEG_LLR0_SETUP_ERROR;
+            pDynPrm->pStatusOut->ueIdx = MAX_UINT16;
+            pDynPrm->pStatusOut->cellPrmStatIdx = MAX_UINT16;
+            return CUPHY_STATUS_INTERNAL_ERROR;
+        }
     }
 
     if(m_nEarlyHarqUes > 0)
     {
         cuphyUciToSeg_t uciToSeg = SEG_ONLY_EARLY_UCI;
-        cuphySetupUciOnPuschSegLLRs0(m_uciOnPuschEarlySegLLRs0Hndl,
-                                     m_nUciUes,
-                                     m_uciUserIdxsVec.data(),
-                                     m_pTbPrmsCpu,
-                                     m_pTbPrmsGpu,
-                                     m_cuphyPuschCellGrpDynPrm.nUeGrps,
-                                     m_tPrmLLRVec.data(),
-                                     m_drvdUeGrpPrmsCpu.data(),
-                                     m_drvdUeGrpPrmsGpu.data(),
-                                     uciToSeg,
-                                     static_cast<void*>(dynCpuDescrStartAddrs[PUSCH_SEG_EARLY_UCI_LLRS0]),
-                                     static_cast<void*>(dynGpuDescrStartAddrs[PUSCH_SEG_EARLY_UCI_LLRS0]),
-                                     enableCpuToGpuDescrAsyncCpy ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0),
-                                     &m_uciOnPuschEarlySegLLRs0LaunchCfg,
-                                     phase1Stream);
+        cuphyStatus_t earlySegLLRs0SetupStatus = cuphySetupUciOnPuschSegLLRs0(m_uciOnPuschEarlySegLLRs0Hndl,
+                                                                              m_nUciUes,
+                                                                              m_uciUserIdxsVec.data(),
+                                                                              m_pTbPrmsCpu,
+                                                                              m_pTbPrmsGpu,
+                                                                              m_cuphyPuschCellGrpDynPrm.nUeGrps,
+                                                                              m_tPrmLLRVec.data(),
+                                                                              m_drvdUeGrpPrmsCpu.data(),
+                                                                              m_drvdUeGrpPrmsGpu.data(),
+                                                                              uciToSeg,
+                                                                              static_cast<void*>(dynCpuDescrStartAddrs[PUSCH_SEG_EARLY_UCI_LLRS0]),
+                                                                              static_cast<void*>(dynGpuDescrStartAddrs[PUSCH_SEG_EARLY_UCI_LLRS0]),
+                                                                              enableCpuToGpuDescrAsyncCpy ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0),
+                                                                              &m_uciOnPuschEarlySegLLRs0LaunchCfg,
+                                                                              phase1Stream);
+        if(CUPHY_STATUS_SUCCESS != earlySegLLRs0SetupStatus)
+        {
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "cuphySetupUciOnPuschSegLLRs0() early HARQ");
+            pDynPrm->pStatusOut->status = cuphyPuschStatusType_t::CUPHY_PUSCH_STATUS_UCI_SEG_LLR0_SETUP_ERROR;
+            pDynPrm->pStatusOut->ueIdx = MAX_UINT16;
+            pDynPrm->pStatusOut->cellPrmStatIdx = MAX_UINT16;
+            return CUPHY_STATUS_INTERNAL_ERROR;
+        }
     }
 
     if(m_nSpxCws > 0)
@@ -2528,6 +2734,14 @@ cuphyStatus_t PuschRx::setupComponents(bool enableCpuToGpuDescrAsyncCpy, cuphyPu
                                                                          static_cast<uint8_t>(enableCpuToGpuDescrAsyncCpy),
                                                                          &m_uciOnPuschCsi2CtrlLaunchCfg,
                                                                          phase1Stream);
+        if(CUPHY_STATUS_SUCCESS != csi2CtrlSetupStatus)
+        {
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "cuphySetupUciOnPuschCsi2Ctrl()");
+            pDynPrm->pStatusOut->status = cuphyPuschStatusType_t::CUPHY_PUSCH_STATUS_UCI_CSI2_CTRL_SETUP_ERROR;
+            pDynPrm->pStatusOut->ueIdx = MAX_UINT16;
+            pDynPrm->pStatusOut->cellPrmStatIdx = MAX_UINT16;
+            return CUPHY_STATUS_INTERNAL_ERROR;
+        }
 
         cuphyStatus_t segLLRs2SetupStatus = cuphySetupUciOnPuschSegLLRs2(m_uciOnPuschSegLLRs2Hndl,
                                                                          m_nCsi2Ues,
@@ -2543,6 +2757,14 @@ cuphyStatus_t PuschRx::setupComponents(bool enableCpuToGpuDescrAsyncCpy, cuphyPu
                                                                          static_cast<uint8_t>(enableCpuToGpuDescrAsyncCpy),
                                                                          &m_uciOnPuschSegLLRs2LaunchCfg,
                                                                          phase1Stream);
+        if(CUPHY_STATUS_SUCCESS != segLLRs2SetupStatus)
+        {
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "cuphySetupUciOnPuschSegLLRs2()");
+            pDynPrm->pStatusOut->status = cuphyPuschStatusType_t::CUPHY_PUSCH_STATUS_UCI_SEG_LLR2_SETUP_ERROR;
+            pDynPrm->pStatusOut->ueIdx = MAX_UINT16;
+            pDynPrm->pStatusOut->cellPrmStatIdx = MAX_UINT16;
+            return CUPHY_STATUS_INTERNAL_ERROR;
+        }
 
         cuphyStatus_t rmSetupStatus_csi2 = cuphySetupRmDecoder(m_rmDecodeHndl_csi2,
                                                                m_nCsi2Ues,
@@ -2931,6 +3153,7 @@ void PuschRx::createLaunchGraph(CUgraph &graph,
     // DynDescr, DeviceGraph - nullptrs
     m_chest->startKernels().setDeviceGraphLaunchKernelParams(&dglCfg, enableDeviceGraphLaunch, puschRxFullSlotMode, nullptr, nullptr);
 
+#if CUDA_VERSION < 13040
     if(m_useGreenContext)
     {
         // Only add kernel node for device graph launch (only enabled when DGL is allowed)
@@ -2938,11 +3161,12 @@ void PuschRx::createLaunchGraph(CUgraph &graph,
        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&graphDglNode, graph, nullptr, 0, &dglCfg.kernelNodeParamsDriver));
     }
     else
+#endif
     {
         // add wait kernel node to wait for arrival of required number of symbols before starting the PUSCH pipeline
         CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&graphWaitNode, graph, nullptr, 0, &waitCfg.kernelNodeParamsDriver));
         // event node is to notify the end of the wait time and start of the PUSCH pipeline
-        CU_CHECK_EXCEPTION(cuGraphAddEventRecordNode(&graphEventNode, graph, &graphWaitNode, 1, waitEndEvent));
+        CU_CHECK_EXCEPTION(addGraphEventRecordNodeHelper(&graphEventNode, graph, &graphWaitNode, 1, waitEndEvent));
         // add kernel node for device graph launch (only enabled when DGL is allowed)
         CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&graphDglNode, graph, &graphEventNode, 1, &dglCfg.kernelNodeParamsDriver));
     }
@@ -2976,63 +3200,73 @@ void PuschRx::createEarlyHarqGraph()
     //==========================================================================================================/
     currNodeDeps[0].emplace_back(m_ehqRootNode);
 
-    // FIXME, settings should be part of the chest itself.
-    //  But it is used in too many places.
-    m_chest->earlyHarqGraph().addKernelNodeToGraph(m_ehqGraph,
-                                                       currNodeDeps[0],
-                                                       nextNodeDeps[0],
-                                                       m_emptyNode2paramsDriver);
-
-    //==========================================================================================================/
-    // add m_ehqNoiseIntfEstNodes, parent node(s) : m_ehqChEstNodes/m_ehqChEstSecondNodes                       /
-    //                             sibling node(s): other m_ehqNoiseIntfEstNodes                                /
-    //==========================================================================================================/
-    // At minimum equalizer coefficient compute depends on channel estimation. Additionally, if noise-interference estimation
-    // is enabled then it depends on that as well
-    nextNodeDeps[1] = nextNodeDeps[0];
-
-    if(m_chEstSettings.enableSinrMeasurement  || EqCoeffAlgoIsMMSEVariant(m_chEstSettings.eqCoeffAlgo))
+    if(m_graphBlueprint.includeFrontEnd())
     {
-        CUDA_KERNEL_NODE_PARAMS noiseIntfEstParamsDriver;
-        pusch_noise_intf_est::puschRxNoiseIntfEstDynDescr_t descr;
-        void* kernelParams[] = {&descr};
-        const int numPtrArgs = 0;
-        CUPHY_CHECK(cuphySetGenericEmptyKernelNodeGridConstantParams(&noiseIntfEstParamsDriver, &kernelParams[0], numPtrArgs, sizeof(pusch_noise_intf_est::puschRxNoiseIntfEstDynDescr_t)));
-        // Noise-interference estimation depends on all channel estimations
-        for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_NOISE_INTF_EST_N_MAX_HET_CFGS; ++hetCfgIdx)
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqNoiseIntfEstNodes[hetCfgIdx], m_ehqGraph, nextNodeDeps[0].data(), nextNodeDeps[0].size(), &noiseIntfEstParamsDriver));
-            nextNodeDeps[1].emplace_back(m_ehqNoiseIntfEstNodes[hetCfgIdx]);
-        }
-    }
+        // FIXME, settings should be part of the chest itself.
+        //  But it is used in too many places.
+        ChEstGraphNodePlaceholder emptyChEstNode;
+        m_chest->earlyHarqGraph().addKernelNodeToGraph(m_ehqGraph,
+                                                           currNodeDeps[0],
+                                                           nextNodeDeps[0],
+                                                           emptyChEstNode.select(
+                                                               static_cast<cuphyPuschChEstAlgoType_t>(m_chEstSettings.chEstAlgo),
+                                                               m_emptyNode2paramsDriver));
 
-    //================================================================================================================================/
-    // add m_ehqChEqCoefCompNodes, parent node(s) : m_ehqChEstNodes/m_ehqChEstSecondNodes (and conditionally m_ehqNoiseIntfEstNodes)  /
-    //                             sibling node(s): other m_ehqChEqCoefCompNodes                                                      /
-    //================================================================================================================================/
-    // Since equalizer coefficient compute depends on channel, and noise-interference when enabled, soft demap
-    // only depend on equalizer coefficient compute
-    nextNodeDeps[0].clear();
+        //==========================================================================================================/
+        // add m_ehqNoiseIntfEstNodes, parent node(s) : m_ehqChEstNodes/m_ehqChEstSecondNodes                       /
+        //                             sibling node(s): other m_ehqNoiseIntfEstNodes                                /
+        //==========================================================================================================/
+        // At minimum equalizer coefficient compute depends on channel estimation. Additionally, if noise-interference estimation
+        // is enabled then it depends on that as well
+        nextNodeDeps[1] = nextNodeDeps[0];
 
-    {
-        CUDA_KERNEL_NODE_PARAMS chEqCoefCompParamsDriver;
-        channel_eq::puschRxChEqCoefCompDynDescr_t coef_comp_arg;
-        void* kernelParams[] = {&arg, &coef_comp_arg};
-        const int numPtrArgs = 1;
-        CUPHY_CHECK(cuphySetGenericEmptyKernelNodeGridConstantParams(&chEqCoefCompParamsDriver, &kernelParams[0], numPtrArgs, sizeof(channel_eq::puschRxChEqCoefCompDynDescr_t)));
-        for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS; ++hetCfgIdx)
+        if(m_chEstSettings.enableSinrMeasurement  || EqCoeffAlgoIsMMSEVariant(m_chEstSettings.eqCoeffAlgo))
         {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqChEqCoefCompNodes[hetCfgIdx], m_ehqGraph, nextNodeDeps[1].data(), nextNodeDeps[1].size(), &chEqCoefCompParamsDriver));
-            nextNodeDeps[0].emplace_back(m_ehqChEqCoefCompNodes[hetCfgIdx]);
+            CUDA_KERNEL_NODE_PARAMS noiseIntfEstParamsDriver;
+            pusch_noise_intf_est::puschRxNoiseIntfEstDynDescr_t descr;
+            void* kernelParams[] = {&descr};
+            const int numPtrArgs = 0;
+            CUPHY_CHECK(cuphySetGenericEmptyKernelNodeGridConstantParams(&noiseIntfEstParamsDriver, &kernelParams[0], numPtrArgs, sizeof(pusch_noise_intf_est::puschRxNoiseIntfEstDynDescr_t)));
+            // Noise-interference estimation depends on all channel estimations
+            for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_NOISE_INTF_EST_N_MAX_HET_CFGS; ++hetCfgIdx)
+            {
+                CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqNoiseIntfEstNodes[hetCfgIdx], m_ehqGraph, nextNodeDeps[0].data(), nextNodeDeps[0].size(), &noiseIntfEstParamsDriver));
+                nextNodeDeps[1].emplace_back(m_ehqNoiseIntfEstNodes[hetCfgIdx]);
+            }
         }
+
+        //================================================================================================================================/
+        // add m_ehqChEqCoefCompNodes, parent node(s) : m_ehqChEstNodes/m_ehqChEstSecondNodes (and conditionally m_ehqNoiseIntfEstNodes)  /
+        //                             sibling node(s): other m_ehqChEqCoefCompNodes                                                      /
+        //================================================================================================================================/
+        // Since equalizer coefficient compute depends on channel, and noise-interference when enabled, soft demap
+        // only depend on equalizer coefficient compute
+        nextNodeDeps[0].clear();
+
+        {
+            CUDA_KERNEL_NODE_PARAMS chEqCoefCompParamsDriver;
+            channel_eq::puschRxChEqCoefCompDynDescr_t coef_comp_arg;
+            void* kernelParams[] = {&arg, &coef_comp_arg};
+            const int numPtrArgs = 1;
+            CUPHY_CHECK(cuphySetGenericEmptyKernelNodeGridConstantParams(&chEqCoefCompParamsDriver, &kernelParams[0], numPtrArgs, sizeof(channel_eq::puschRxChEqCoefCompDynDescr_t)));
+            for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS; ++hetCfgIdx)
+            {
+                CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqChEqCoefCompNodes[hetCfgIdx], m_ehqGraph, nextNodeDeps[1].data(), nextNodeDeps[1].size(), &chEqCoefCompParamsDriver));
+                nextNodeDeps[0].emplace_back(m_ehqChEqCoefCompNodes[hetCfgIdx]);
+            }
+        }
+
+        // EQ-coefficient compute nodes become soft-demap parents (7.2a).
+        currNodeDeps[0] = nextNodeDeps[0];
+        nextNodeDeps[0].clear();
     }
+    // else: currNodeDeps[0] still holds m_ehqRootNode (ULPIA soft-demap parents).
 
     //==========================================================================================================/
-    // add m_ehqChEqSoftDemapNodes, parent node(s) : m_ehqChEqCoefCompNodes                                     /
+    // add m_ehqChEqSoftDemapNodes, parent node(s) : EQ coef (7.2a) or root (ULPIA)                               /
     //                              sibling node(s): other m_ehqChEqSoftDemapNodes                              /
     //==========================================================================================================/
-    currNodeDeps[0] = nextNodeDeps[0];
-    nextNodeDeps[0].clear();
+
 
     {
         CUDA_KERNEL_NODE_PARAMS chEqSoftDemapParamsDriver;
@@ -3231,63 +3465,73 @@ void PuschRx::createEarlyHarqOffloadingGraph()
     //==========================================================================================================/
     currNodeDeps[0].emplace_back(m_ehqRootNode);
 
-    // FIXME, settings should be part of the chest itself.
-    //  But it is used in too many places.
-    m_chest->earlyHarqGraph().addKernelNodeToGraph(m_ehqGraph,
-                                                       currNodeDeps[0],
-                                                       nextNodeDeps[0],
-                                                       m_emptyNode2paramsDriver);
-
-    //==========================================================================================================/
-    // add m_ehqNoiseIntfEstNodes, parent node(s) : m_ehqChEstNodes/m_ehqChEstSecondNodes                       /
-    //                             sibling node(s): other m_ehqNoiseIntfEstNodes                                /
-    //==========================================================================================================/
-    // At minimum equalizer coefficient compute depends on channel estimation. Additionally, if noise-interference estimation
-    // is enabled then it depends on that as well
-    nextNodeDeps[1] = nextNodeDeps[0];
-
-    if(m_chEstSettings.enableSinrMeasurement  || EqCoeffAlgoIsMMSEVariant(m_chEstSettings.eqCoeffAlgo))
+    if(m_graphBlueprint.includeFrontEnd())
     {
-        CUDA_KERNEL_NODE_PARAMS noiseIntfEstParamsDriver;
-        pusch_noise_intf_est::puschRxNoiseIntfEstDynDescr_t descr;
-        void* kernelParams[] = {&descr};
-        const int numPtrArgs = 0;
-        CUPHY_CHECK(cuphySetGenericEmptyKernelNodeGridConstantParams(&noiseIntfEstParamsDriver, &kernelParams[0], numPtrArgs, sizeof(pusch_noise_intf_est::puschRxNoiseIntfEstDynDescr_t)));
-        // Noise-interference estimation depends on all channel estimations
-        for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_NOISE_INTF_EST_N_MAX_HET_CFGS; ++hetCfgIdx)
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqNoiseIntfEstNodes[hetCfgIdx], m_ehqGraph, nextNodeDeps[0].data(), nextNodeDeps[0].size(), &noiseIntfEstParamsDriver));
-            nextNodeDeps[1].emplace_back(m_ehqNoiseIntfEstNodes[hetCfgIdx]);
-        }
-    }
+        // FIXME, settings should be part of the chest itself.
+        //  But it is used in too many places.
+        ChEstGraphNodePlaceholder emptyChEstNode;
+        m_chest->earlyHarqGraph().addKernelNodeToGraph(m_ehqGraph,
+                                                           currNodeDeps[0],
+                                                           nextNodeDeps[0],
+                                                           emptyChEstNode.select(
+                                                               static_cast<cuphyPuschChEstAlgoType_t>(m_chEstSettings.chEstAlgo),
+                                                               m_emptyNode2paramsDriver));
 
-    //================================================================================================================================/
-    // add m_ehqChEqCoefCompNodes, parent node(s) : m_ehqChEstNodes/m_ehqChEstSecondNodes (and conditionally m_ehqNoiseIntfEstNodes)  /
-    //                             sibling node(s): other m_ehqChEqCoefCompNodes                                                      /
-    //================================================================================================================================/
-    // Since equalizer coefficient compute depends on channel, and noise-interference when enabled, soft demap
-    // only depend on equalizer coefficient compute
-    nextNodeDeps[0].clear();
+        //==========================================================================================================/
+        // add m_ehqNoiseIntfEstNodes, parent node(s) : m_ehqChEstNodes/m_ehqChEstSecondNodes                       /
+        //                             sibling node(s): other m_ehqNoiseIntfEstNodes                                /
+        //==========================================================================================================/
+        // At minimum equalizer coefficient compute depends on channel estimation. Additionally, if noise-interference estimation
+        // is enabled then it depends on that as well
+        nextNodeDeps[1] = nextNodeDeps[0];
 
-    {
-        CUDA_KERNEL_NODE_PARAMS chEqCoefCompParamsDriver;
-        channel_eq::puschRxChEqCoefCompDynDescr_t coef_comp_arg;
-        void* kernelParams[] = {&arg, &coef_comp_arg};
-        const int numPtrArgs = 1;
-        CUPHY_CHECK(cuphySetGenericEmptyKernelNodeGridConstantParams(&chEqCoefCompParamsDriver, &kernelParams[0], numPtrArgs, sizeof(channel_eq::puschRxChEqCoefCompDynDescr_t)));
-        for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS; ++hetCfgIdx)
+        if(m_chEstSettings.enableSinrMeasurement  || EqCoeffAlgoIsMMSEVariant(m_chEstSettings.eqCoeffAlgo))
         {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqChEqCoefCompNodes[hetCfgIdx], m_ehqGraph, nextNodeDeps[1].data(), nextNodeDeps[1].size(), &chEqCoefCompParamsDriver));
-            nextNodeDeps[0].emplace_back(m_ehqChEqCoefCompNodes[hetCfgIdx]);
+            CUDA_KERNEL_NODE_PARAMS noiseIntfEstParamsDriver;
+            pusch_noise_intf_est::puschRxNoiseIntfEstDynDescr_t descr;
+            void* kernelParams[] = {&descr};
+            const int numPtrArgs = 0;
+            CUPHY_CHECK(cuphySetGenericEmptyKernelNodeGridConstantParams(&noiseIntfEstParamsDriver, &kernelParams[0], numPtrArgs, sizeof(pusch_noise_intf_est::puschRxNoiseIntfEstDynDescr_t)));
+            // Noise-interference estimation depends on all channel estimations
+            for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_NOISE_INTF_EST_N_MAX_HET_CFGS; ++hetCfgIdx)
+            {
+                CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqNoiseIntfEstNodes[hetCfgIdx], m_ehqGraph, nextNodeDeps[0].data(), nextNodeDeps[0].size(), &noiseIntfEstParamsDriver));
+                nextNodeDeps[1].emplace_back(m_ehqNoiseIntfEstNodes[hetCfgIdx]);
+            }
         }
+
+        //================================================================================================================================/
+        // add m_ehqChEqCoefCompNodes, parent node(s) : m_ehqChEstNodes/m_ehqChEstSecondNodes (and conditionally m_ehqNoiseIntfEstNodes)  /
+        //                             sibling node(s): other m_ehqChEqCoefCompNodes                                                      /
+        //================================================================================================================================/
+        // Since equalizer coefficient compute depends on channel, and noise-interference when enabled, soft demap
+        // only depend on equalizer coefficient compute
+        nextNodeDeps[0].clear();
+
+        {
+            CUDA_KERNEL_NODE_PARAMS chEqCoefCompParamsDriver;
+            channel_eq::puschRxChEqCoefCompDynDescr_t coef_comp_arg;
+            void* kernelParams[] = {&arg, &coef_comp_arg};
+            const int numPtrArgs = 1;
+            CUPHY_CHECK(cuphySetGenericEmptyKernelNodeGridConstantParams(&chEqCoefCompParamsDriver, &kernelParams[0], numPtrArgs, sizeof(channel_eq::puschRxChEqCoefCompDynDescr_t)));
+            for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS; ++hetCfgIdx)
+            {
+                CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqChEqCoefCompNodes[hetCfgIdx], m_ehqGraph, nextNodeDeps[1].data(), nextNodeDeps[1].size(), &chEqCoefCompParamsDriver));
+                nextNodeDeps[0].emplace_back(m_ehqChEqCoefCompNodes[hetCfgIdx]);
+            }
+        }
+
+        // EQ-coefficient compute nodes become soft-demap parents (7.2a).
+        currNodeDeps[0] = nextNodeDeps[0];
+        nextNodeDeps[0].clear();
     }
+    // else: currNodeDeps[0] still holds m_ehqRootNode (ULPIA soft-demap parents).
 
     //==========================================================================================================/
-    // add m_ehqChEqSoftDemapNodes, parent node(s) : m_ehqChEqCoefCompNodes                                     /
+    // add m_ehqChEqSoftDemapNodes, parent node(s) : EQ coef (7.2a) or root (ULPIA)                               /
     //                              sibling node(s): other m_ehqChEqSoftDemapNodes                              /
     //==========================================================================================================/
-    currNodeDeps[0] = nextNodeDeps[0];
-    nextNodeDeps[0].clear();
+
 
     {
         CUDA_KERNEL_NODE_PARAMS chEqSoftDemapParamsDriver;
@@ -3302,7 +3546,22 @@ void PuschRx::createEarlyHarqOffloadingGraph()
         }
     }
 
-    if(m_chEstSettings.enableDftSOfdm == 1)
+    // Capture ULPIA offloading delay parents before soft-demap outputs are consumed by UCI wiring.
+    // Former createULPIAEarlyHarqOffloadingGraph: NO_SD -> root; else -> soft-demap nodes.
+    if(!m_graphBlueprint.includeFrontEnd())
+    {
+        if(m_kernelSelOption == PUSCH_NO_SD_DERATE_MATCHING_FEC)
+        {
+            delayDepsNode = currNodeDeps[0];
+        }
+        else
+        {
+            delayDepsNode = nextNodeDeps[0];
+        }
+    }
+
+    // ULPIA early-HARQ offloading historically omitted DFT-S-OFDM graph nodes.
+    if(m_graphBlueprint.includeFrontEnd() && m_chEstSettings.enableDftSOfdm == 1)
     {
         //==========================================================================================================/
         // add m_ehqChEqSoftDemapIdftNodes, parent node(s) : m_ehqChEqSoftDemapNodes                                /
@@ -3336,6 +3595,13 @@ void PuschRx::createEarlyHarqOffloadingGraph()
     nextNodeDeps[1].clear();
     currNodeDeps[1].clear();
 
+    // 7.2a: delay must always have soft-demap (or after-DFT) parents. RSRP/RSSI are
+    // optional fan-out; without them delayDepsNode would otherwise stay empty.
+    if(m_graphBlueprint.includeFrontEnd())
+    {
+        delayDepsNode = currNodeDeps[0];
+    }
+
     //==========================================================================================================/
     // add m_ehqCompCwTreeTypesNode, parent node(s) : m_ehqChEqSoftDemapAfterDftNodes                           /
     //                               sibling node(s): m_ehqUciSegLLRs0Node, m_ehqRsrpNodes                      /
@@ -3353,7 +3619,10 @@ void PuschRx::createEarlyHarqOffloadingGraph()
         for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_RSRP_N_MAX_HET_CFGS; ++hetCfgIdx)
         {
             CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqRsrpNodes[hetCfgIdx], m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode1paramDriver));
-            delayDepsNode.emplace_back(m_ehqRsrpNodes[hetCfgIdx]);
+            if(m_graphBlueprint.includeFrontEnd())
+            {
+                delayDepsNode.emplace_back(m_ehqRsrpNodes[hetCfgIdx]);
+            }
         }
     }
 
@@ -3366,7 +3635,10 @@ void PuschRx::createEarlyHarqOffloadingGraph()
         for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_RSSI_N_MAX_HET_CFGS; ++hetCfgIdx)
         {
             CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqRssiNodes[hetCfgIdx], m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode1paramDriver));
-            delayDepsNode.emplace_back(m_ehqRssiNodes[hetCfgIdx]);
+            if(m_graphBlueprint.includeFrontEnd())
+            {
+                delayDepsNode.emplace_back(m_ehqRssiNodes[hetCfgIdx]);
+            }
         }
     }
 
@@ -3445,369 +3717,6 @@ void PuschRx::createEarlyHarqOffloadingGraph()
 
 } // createEarlyHarqOffloadingGraph
 
-void PuschRx::create72eEarlyHarqGraph()
-{
-#if CUDART_VERSION < 12000
-    throw cuphy::cuda_driver_exception("Device graph launch requires CUDA 12.0 or higher");
-#endif
-
-    CU_CHECK_EXCEPTION(cuGraphCreate(&m_ehqGraph, 0));
-
-    std::vector<CUgraphNode> currNodeDeps[2], nextNodeDeps[2];
-
-    void* arg;
-    void* kernelParams[2] = {&arg, &arg};
-
-    // Initialize empty nodes with 0, 1, and 2 input pointer args
-    CUPHY_CHECK(cuphySetEmptyKernelNodeParams(&m_emptyNode0paramDriver));
-    CUPHY_CHECK(cuphySetGenericEmptyKernelNodeParams(&m_emptyNode1paramDriver, 1, &(kernelParams[0])));
-    CUPHY_CHECK(cuphySetGenericEmptyKernelNodeParams(&m_emptyNode2paramsDriver, 2, &(kernelParams[0])));
-
-    // Use empty node as a root
-    CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqRootNode, m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode0paramDriver));
-    currNodeDeps[0].emplace_back(m_ehqRootNode);
-
-
-    //==========================================================================================================/
-    // add m_ehqChEqSoftDemapNodes, parent node(s) : m_ehqRootNode                                              /
-    //                              sibling node(s): other m_ehqChEqSoftDemapNodes                              /
-    //==========================================================================================================/
-
-    {
-        CUDA_KERNEL_NODE_PARAMS chEqSoftDemapParamsDriver;
-        channel_eq::puschRxChEqSoftDemapDynDescr_t soft_demap_arg;
-        void* kernelParams[] = {&arg, &soft_demap_arg};
-        const int numPtrArgs = 1;
-        CUPHY_CHECK(cuphySetGenericEmptyKernelNodeGridConstantParams(&chEqSoftDemapParamsDriver, &kernelParams[0], numPtrArgs, sizeof(channel_eq::puschRxChEqSoftDemapDynDescr_t)));
-        for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS; ++hetCfgIdx)
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqChEqSoftDemapNodes[hetCfgIdx], m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &chEqSoftDemapParamsDriver));
-            nextNodeDeps[0].emplace_back(m_ehqChEqSoftDemapNodes[hetCfgIdx]);
-        }
-    }
-    
-    if(m_chEstSettings.enableDftSOfdm == 1)
-    {
-        //==========================================================================================================/
-        // add m_ehqChEqSoftDemapIdftNodes, parent node(s) : m_ehqChEqSoftDemapNodes                                /
-        //                                   sibling node(s): other m_ehqChEqSoftDemapIdftNodes                     /
-        //==========================================================================================================/
-        currNodeDeps[0] = nextNodeDeps[0];
-        nextNodeDeps[0].clear();
-        for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS; ++hetCfgIdx)
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqChEqSoftDemapIdftNodes[hetCfgIdx], m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode2paramsDriver));
-            nextNodeDeps[0].emplace_back(m_ehqChEqSoftDemapIdftNodes[hetCfgIdx]);
-        }
-
-        //==========================================================================================================/
-        // add m_ehqChEqSoftDemapAfterDftNodes, parent node(s) : m_ehqChEqSoftDemapIDftNodes                        /
-        //                                      sibling node(s): other m_ehqChEqSoftDemapAfterDftNodes              /
-        //==========================================================================================================/
-        currNodeDeps[0] = nextNodeDeps[0];
-        nextNodeDeps[0].clear();
-        for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS; ++hetCfgIdx)
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqChEqSoftDemapAfterDftNodes[hetCfgIdx], m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode2paramsDriver));
-            nextNodeDeps[0].emplace_back(m_ehqChEqSoftDemapAfterDftNodes[hetCfgIdx]);
-        }
-    }
-
-    // SCH backend and UCI backend kernels can start after soft demap
-    currNodeDeps[0] = nextNodeDeps[0];
-    nextNodeDeps[0].clear();
-    nextNodeDeps[1].clear();
-    currNodeDeps[1].clear();
-
-    if (m_useCbLdpc)
-    {
-        // Early-HARQ SCH backend: rate-match/clamp + CB decode child graph.
-        std::vector<CUgraphNode> schDeps = currNodeDeps[0];
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqResetRateMatchNode,
-                                                m_ehqGraph,
-                                                schDeps.data(),
-                                                schDeps.size(),
-                                                &m_emptyNode1paramDriver));
-        schDeps.clear();
-        schDeps.emplace_back(m_ehqResetRateMatchNode);
-
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqRateMatchNode,
-                                                m_ehqGraph,
-                                                schDeps.data(),
-                                                schDeps.size(),
-                                                &m_emptyNode1paramDriver));
-        schDeps.clear();
-        schDeps.emplace_back(m_ehqRateMatchNode);
-
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqClampRateMatchNode,
-                                                m_ehqGraph,
-                                                schDeps.data(),
-                                                schDeps.size(),
-                                                &m_emptyNode1paramDriver));
-        schDeps.clear();
-        schDeps.emplace_back(m_ehqClampRateMatchNode);
-
-        auto& cb = std::get<CbLdpcState>(m_ldpcState);
-        addCbLdpcNodes(m_ehqGraph, schDeps, cb.early_nodes);
-    }
-
-    //==========================================================================================================/
-    // add m_ehqCompCwTreeTypesNode, parent node(s) : m_ehqChEqSoftDemapNodes                                   /
-    //                               sibling node(s): m_ehqUciSegLLRs0Node, m_ehqRsrpNodes                      /
-    //==========================================================================================================/
-    CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqCompCwTreeTypesNode, m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode1paramDriver));
-    currNodeDeps[1].emplace_back(m_ehqCompCwTreeTypesNode);
-
-    //==========================================================================================================/
-    // add m_ehqRsrpNodes,  parent node(s) : m_ehqChEqSoftDemapNodes                                            /
-    //                      sibling node(s): m_ehqRssiNodes, m_ehqUciSegLLRs0Node, m_ehqCompCwTreeTypesNode     /
-    //==========================================================================================================/
-    // SINR and RSSI estimation can go in parallel with SCH backend and UCI backend kernels
-    if(m_chEstSettings.enableSinrMeasurement)
-    {
-        for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_RSRP_N_MAX_HET_CFGS; ++hetCfgIdx)
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqRsrpNodes[hetCfgIdx], m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode1paramDriver));
-        }
-    }
-
-    //==========================================================================================================/
-    // add m_ehqRssiNodes, parent node(s) : m_ehqChEqSoftDemapNodes                                             /
-    //                     sibling node(s): m_ehqRsrpNodes, m_uciSegLLRs0Node, m_compCwTreeTypesNode            /
-    //==========================================================================================================/
-    if(m_chEstSettings.enableRssiMeasurement)
-    {
-        for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_RSSI_N_MAX_HET_CFGS; ++hetCfgIdx)
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqRssiNodes[hetCfgIdx], m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode1paramDriver));
-        }
-    }
-
-    //==========================================================================================================/
-    // add m_ehqUciSegLLRs0Node, parent node(s) : m_ehqChEqSoftDemapNodes                                       /
-    //                           sibling node(s): m_ehqCompCwTreeTypesNode, m_ehqRsrpNodes, m_ehqRssiNodes      /
-    //==========================================================================================================/
-    // Most of these kernels are run optionally, and calling the setup function here during m_ehqGraph creation can cause issues
-    // if there's nothing to set up. Instead, we just use the null kernel here and update the nodes during updateGraph().
-    //if(m_nUciUes > 0)
-    {
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqUciSegLLRs0Node, m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode1paramDriver));
-        nextNodeDeps[0].emplace_back(m_ehqUciSegLLRs0Node);
-
-        // We have a dependency on the CSI-P1 control kernel for the next 3 kernels: simplex, RM and polar
-        // Simplex, RM and polar run in parallel
-        currNodeDeps[0] = nextNodeDeps[0];
-    }
-
-    //==========================================================================================================/
-    // add m_ehqSimplexDecoderNode, parent node(s) : m_ehqUciSegLLRs0Node                                       /
-    //                          sibling node(s): m_ehqRmDecoderNode, m_ehqCompCwTreeTypesNode                   /
-    //==========================================================================================================/
-    //if(m_nSpxCws_early > 0)
-    {
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqSimplexDecoderNode, m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode1paramDriver));
-        nextNodeDeps[1].emplace_back(m_ehqSimplexDecoderNode);
-    }
-
-    //==========================================================================================================/
-    // add m_ehqRmDecoderNode, parent node(s) : m_ehqUciSegLLRs0Node                                            /
-    //                     sibling node(s): m_ehqSimplexDecoderNode, m_ehqCompCwTreeTypesNode                   /
-    //==========================================================================================================/
-    //if(m_nRmCws > 0)
-    {
-        CUDA_KERNEL_NODE_PARAMS rmDecoderParamsDriver;
-        rmDecoderDynDescr_t arg;
-        void* kernelParams[] = {&arg};
-        const int numPtrArgs = 0;
-        CUPHY_CHECK(cuphySetGenericEmptyKernelNodeGridConstantParams(&rmDecoderParamsDriver, &kernelParams[0], numPtrArgs, sizeof(rmDecoderDynDescr_t)));
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqRmDecoderNode, m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &rmDecoderParamsDriver));
-        nextNodeDeps[1].emplace_back(m_ehqRmDecoderNode);
-    }
-
-    //if(m_nPolUciSegs_early > 0)
-    {
-        //==========================================================================================================/
-        // add m_ehqPolSegDeRmDeItlNode, parent node(s) : m_ehqUciSegLLRs0Node, m_ehqCompCwTreeTypesNode            /
-        //                               sibling node(s): none                                                      /
-        //==========================================================================================================/
-        currNodeDeps[1].insert(currNodeDeps[1].end(), currNodeDeps[0].begin(), currNodeDeps[0].end());
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqPolSegDeRmDeItlNode, m_ehqGraph, currNodeDeps[1].data(), currNodeDeps[1].size(), &m_emptyNode1paramDriver));
-        currNodeDeps[1].clear();
-        currNodeDeps[1].emplace_back(m_ehqPolSegDeRmDeItlNode);
-
-        //==========================================================================================================/
-        // add m_ehqPolarDecoderNode, parent node(s) : m_ehqPolSegDeRmDeItlNode                                     /
-        //                            sibling node(s): none                                                         /
-        //==========================================================================================================/
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqPolarDecoderNode, m_ehqGraph, currNodeDeps[1].data(), currNodeDeps[1].size(), &m_emptyNode1paramDriver));
-        nextNodeDeps[1].emplace_back(m_ehqPolarDecoderNode);
-    }
-
-} // create72eEarlyHarqGraph
-
-void PuschRx::create72eEarlyHarqOffloadingGraph()
-{
-#if CUDART_VERSION < 12000
-    throw cuphy::cuda_driver_exception("Device graph launch requires CUDA 12.0 or higher");
-#endif
-
-    CU_CHECK_EXCEPTION(cuGraphCreate(&m_ehqGraph, 0));
-
-    std::vector<CUgraphNode> currNodeDeps[2], nextNodeDeps[2], delayDepsNode;
-
-    void* arg;
-    void* kernelParams[2] = {&arg, &arg};
-
-    // Initialize empty nodes with 0, 1, and 2 input pointer args
-    CUPHY_CHECK(cuphySetEmptyKernelNodeParams(&m_emptyNode0paramDriver));
-    CUPHY_CHECK(cuphySetGenericEmptyKernelNodeParams(&m_emptyNode1paramDriver, 1, &(kernelParams[0])));
-    CUPHY_CHECK(cuphySetGenericEmptyKernelNodeParams(&m_emptyNode2paramsDriver, 2, &(kernelParams[0])));
-
-    // Use empty node as a root
-    CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqRootNode, m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode0paramDriver));
-    currNodeDeps[0].emplace_back(m_ehqRootNode);
-
-
-    //==========================================================================================================/
-    // add m_ehqChEqSoftDemapNodes, parent node(s) : m_ehqRootNode                                              /
-    //                              sibling node(s): other m_ehqChEqSoftDemapNodes                              /
-    //==========================================================================================================/
-
-    {
-        CUDA_KERNEL_NODE_PARAMS chEqSoftDemapParamsDriver;
-        channel_eq::puschRxChEqSoftDemapDynDescr_t soft_demap_arg;
-        void* kernelParams[] = {&arg, &soft_demap_arg};
-        const int numPtrArgs = 1;
-        CUPHY_CHECK(cuphySetGenericEmptyKernelNodeGridConstantParams(&chEqSoftDemapParamsDriver, &kernelParams[0], numPtrArgs, sizeof(channel_eq::puschRxChEqSoftDemapDynDescr_t)));
-        for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS; ++hetCfgIdx)
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqChEqSoftDemapNodes[hetCfgIdx], m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &chEqSoftDemapParamsDriver));
-            nextNodeDeps[0].emplace_back(m_ehqChEqSoftDemapNodes[hetCfgIdx]);
-        }
-    }
-    
-    if(m_kernelSelOption == PUSCH_NO_SD_DERATE_MATCHING_FEC)
-    {
-        delayDepsNode = currNodeDeps[0];
-    }
-    else
-    {
-        delayDepsNode = nextNodeDeps[0];
-    }
-
-    // SCH backend and UCI backend kernels can start after soft demap
-    currNodeDeps[0] = nextNodeDeps[0];
-    nextNodeDeps[0].clear();
-    nextNodeDeps[1].clear();
-    currNodeDeps[1].clear();
-
-    //==========================================================================================================/
-    // add m_ehqCompCwTreeTypesNode, parent node(s) : m_ehqChEqSoftDemapNodes                                   /
-    //                               sibling node(s): m_ehqUciSegLLRs0Node, m_ehqRsrpNodes                      /
-    //==========================================================================================================/
-    CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqCompCwTreeTypesNode, m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode1paramDriver));
-    currNodeDeps[1].emplace_back(m_ehqCompCwTreeTypesNode);
-
-    //==========================================================================================================/
-    // add m_ehqRsrpNodes,  parent node(s) : m_ehqChEqSoftDemapNodes                                            /
-    //                      sibling node(s): m_ehqRssiNodes, m_ehqUciSegLLRs0Node, m_ehqCompCwTreeTypesNode     /
-    //==========================================================================================================/
-    // SINR and RSSI estimation can go in parallel with SCH backend and UCI backend kernels
-    if(m_chEstSettings.enableSinrMeasurement)
-    {
-        for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_RSRP_N_MAX_HET_CFGS; ++hetCfgIdx)
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqRsrpNodes[hetCfgIdx], m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode1paramDriver));
-        }
-    }
-
-    //==========================================================================================================/
-    // add m_ehqRssiNodes, parent node(s) : m_ehqChEqSoftDemapNodes                                             /
-    //                     sibling node(s): m_ehqRsrpNodes, m_uciSegLLRs0Node, m_compCwTreeTypesNode            /
-    //==========================================================================================================/
-    if(m_chEstSettings.enableRssiMeasurement)
-    {
-        for(int hetCfgIdx = 0; hetCfgIdx < CUPHY_PUSCH_RX_RSSI_N_MAX_HET_CFGS; ++hetCfgIdx)
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqRssiNodes[hetCfgIdx], m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode1paramDriver));
-        }
-    }
-
-    //==========================================================================================================/
-    // add m_ehqUciSegLLRs0Node, parent node(s) : m_ehqChEqSoftDemapNodes                                       /
-    //                           sibling node(s): m_ehqCompCwTreeTypesNode, m_ehqRsrpNodes, m_ehqRssiNodes      /
-    //==========================================================================================================/
-    // Most of these kernels are run optionally, and calling the setup function here during m_ehqGraph creation can cause issues
-    // if there's nothing to set up. Instead, we just use the null kernel here and update the nodes during updateGraph().
-    //if(m_nUciUes > 0)
-    {
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqUciSegLLRs0Node, m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode1paramDriver));
-        nextNodeDeps[0].emplace_back(m_ehqUciSegLLRs0Node);
-
-        // We have a dependency on the CSI-P1 control kernel for the next 3 kernels: simplex, RM and polar
-        // Simplex, RM and polar run in parallel
-        currNodeDeps[0] = nextNodeDeps[0];
-    }
-
-    //==========================================================================================================/
-    // add m_ehqSimplexDecoderNode, parent node(s) : m_ehqUciSegLLRs0Node                                       /
-    //                          sibling node(s): m_ehqRmDecoderNode, m_ehqCompCwTreeTypesNode                   /
-    //==========================================================================================================/
-    //if(m_nSpxCws_early > 0)
-    {
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqSimplexDecoderNode, m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &m_emptyNode1paramDriver));
-        nextNodeDeps[1].emplace_back(m_ehqSimplexDecoderNode);
-    }
-
-    //==========================================================================================================/
-    // add m_ehqRmDecoderNode, parent node(s) : m_ehqUciSegLLRs0Node                                            /
-    //                     sibling node(s): m_ehqSimplexDecoderNode, m_ehqCompCwTreeTypesNode                   /
-    //==========================================================================================================/
-    //if(m_nRmCws > 0)
-    {
-        CUDA_KERNEL_NODE_PARAMS rmDecoderParamsDriver;
-        rmDecoderDynDescr_t arg;
-        void* kernelParams[] = {&arg};
-        const int numPtrArgs = 0;
-        CUPHY_CHECK(cuphySetGenericEmptyKernelNodeGridConstantParams(&rmDecoderParamsDriver, &kernelParams[0], numPtrArgs, sizeof(rmDecoderDynDescr_t)));
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqRmDecoderNode, m_ehqGraph, currNodeDeps[0].data(), currNodeDeps[0].size(), &rmDecoderParamsDriver));
-        nextNodeDeps[1].emplace_back(m_ehqRmDecoderNode);
-    }
-
-    //if(m_nPolUciSegs_early > 0)
-    {
-        //==========================================================================================================/
-        // add m_ehqPolSegDeRmDeItlNode, parent node(s) : m_ehqUciSegLLRs0Node, m_ehqCompCwTreeTypesNode            /
-        //                               sibling node(s): none                                                      /
-        //==========================================================================================================/
-        currNodeDeps[1].insert(currNodeDeps[1].end(), currNodeDeps[0].begin(), currNodeDeps[0].end());
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqPolSegDeRmDeItlNode, m_ehqGraph, currNodeDeps[1].data(), currNodeDeps[1].size(), &m_emptyNode1paramDriver));
-        currNodeDeps[1].clear();
-        currNodeDeps[1].emplace_back(m_ehqPolSegDeRmDeItlNode);
-
-        //==========================================================================================================/
-        // add m_ehqPolarDecoderNode, parent node(s) : m_ehqPolSegDeRmDeItlNode                                     /
-        //                            sibling node(s): none                                                         /
-        //==========================================================================================================/
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_ehqPolarDecoderNode, m_ehqGraph, currNodeDeps[1].data(), currNodeDeps[1].size(), &m_emptyNode1paramDriver));
-        nextNodeDeps[1].emplace_back(m_ehqPolarDecoderNode);
-    }
-    
-    if(m_subSlotDelayUs!=0)
-    {
-        if(m_uciKernelSelOption == PUSCH_UCI_NO_UCI)
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_subSlotDelayNode, m_ehqGraph, delayDepsNode.data(), delayDepsNode.size(), &m_emptyNode1paramDriver));
-        }
-        else if(m_uciKernelSelOption == PUSCH_UCI_NO_UCI_WITH_SEG)
-        {
-        
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_subSlotDelayNode, m_ehqGraph, &m_ehqUciSegLLRs0Node, 1, &m_emptyNode1paramDriver));
-        }
-    }
-
-} // create72eEarlyHarqOffloadingGraph
-
 void PuschRx::createFrontLoadedDmrsGraph()
 {
 #if CUDART_VERSION < 12000
@@ -3835,10 +3744,13 @@ void PuschRx::createFrontLoadedDmrsGraph()
     //==========================================================================================================/
     currNodeDeps[0].emplace_back(m_frontLoadedDmrsRootNode);
 
+    ChEstGraphNodePlaceholder emptyChEstNode;
     m_chest->frontDmrsGraph().addKernelNodeToGraph(m_frontLoadedDmrsGraph,
                                                        currNodeDeps[0],
                                                        nextNodeDeps[0],
-                                                       m_emptyNode2paramsDriver);
+                                                       emptyChEstNode.select(
+                                                           static_cast<cuphyPuschChEstAlgoType_t>(m_chEstSettings.chEstAlgo),
+                                                           m_emptyNode2paramsDriver));
 
     //=======================================================================================================================/
     // add m_frontLoadedDmrsNoiseIntfEstNodes, parent node(s) : m_frontLoadedDmrsChEstNodes/m_frontLoadedDmrsChEstSecondNodes/
@@ -3892,6 +3804,23 @@ CUresult PuschRx::addGraphNodeHelper(CUgraphNode* phGraphNode, CUgraph hGraph, c
     return cuGraphAddNode(phGraphNode, hGraph, dependencies, nullptr /* edge data*/, numDependencies, nodeParams);
 #else
     return cuGraphAddNode(phGraphNode, hGraph, dependencies, numDependencies, nodeParams);
+#endif
+}
+
+CUresult PuschRx::addGraphEventRecordNodeHelper(CUgraphNode* phGraphNode, CUgraph hGraph, const CUgraphNode* dependencies, size_t numDependencies, CUevent event)
+{
+#if CUDA_VERSION >= 13000
+    CUgraphNodeParams eventNodeParams{};
+    eventNodeParams.type              = CU_GRAPH_NODE_TYPE_EVENT_RECORD;
+    eventNodeParams.eventRecord.event = event;
+#if CUDA_VERSION >= 13040
+    // Set the ctx field, to associate event node with specific context.
+    // Not setting any, will associate the event node with the primary context, the default before CUDA 13.4.
+    eventNodeParams.eventRecord.ctx = m_eventNodeCtx;
+#endif
+    return cuGraphAddNode(phGraphNode, hGraph, dependencies, nullptr /* edge data*/, numDependencies, &eventNodeParams);
+#else
+    return cuGraphAddEventRecordNode(phGraphNode, hGraph, dependencies, numDependencies, event);
 #endif
 }
 
@@ -4067,7 +3996,7 @@ StageResult PuschRx::buildSchBackendStage(cuphyPuschFullSlotProcMode_t    fullSl
     //==========================================================================================================/
     {
         CUDA_KERNEL_NODE_PARAMS crcDecodeParamsDriver;
-        puschRxCrcDecodeDescr_t crc_arg;
+        puschRxCrcDecodeDescr_t crc_arg{};
         void* kernelParams[] = { &crc_arg };
         const int numPtrArgs = 0;
 
@@ -4127,10 +4056,13 @@ StageResult PuschRx::buildFrontEndStage(cuphyPuschFullSlotProcMode_t    fullSlot
     // add m_chEstNodes, parent node  : m_emptyRootNode                                             /
     //                   sibling nodes: other m_chEstNodes                                          /
     //==============================================================================================/
+    ChEstGraphNodePlaceholder emptyChEstNode;
     m_chest->chestGraph().addKernelNodeToGraph(*pGraph,
                                                currDeps,
                                                chEstNodes,
-                                               m_emptyNode2paramsDriver);
+                                               emptyChEstNode.select(
+                                                   static_cast<cuphyPuschChEstAlgoType_t>(m_chEstSettings.chEstAlgo),
+                                                   m_emptyNode2paramsDriver));
 
     //==============================================================================
     // Branch on enableWeightedAverageCfo
@@ -4612,7 +4544,7 @@ StageResult PuschRx::buildUciP1OffloadingBackendStage(cuphyPuschFullSlotProcMode
         result.terminalNodes.emplace_back(m_uciSegLLRs0Node[fullSlotProcMode]);
     }
     
-    if((m_openRanFunctionalSplitOption==PUSCH_7_2_A) && (m_uciKernelSelOption == PUSCH_UCI_NO_UCI_WITH_SEG || m_uciKernelSelOption == PUSCH_UCI_NO_UCI))
+    if(m_graphBlueprint.rssiRsrpInUciOffload() && (m_uciKernelSelOption == PUSCH_UCI_NO_UCI_WITH_SEG || m_uciKernelSelOption == PUSCH_UCI_NO_UCI))
     {
         if(m_chEstSettings.enableRssiMeasurement)
         {
@@ -5119,8 +5051,9 @@ void PuschRx::createFullSlotGraph(cuphyPuschFullSlotProcMode_t fullSlotProcMode,
 
     //==========================================================================================================/
     // Front-end stage: ChEst + (optional) noise/intf, RSRP, CFO/TA + EQ coefficient compute                    /
+    // Omitted when blueprint.includeFrontEnd is false (O-RAN ULPIA).                                          /
     //==========================================================================================================/
-    if (fullSlotProcMode == PUSCH_LEGACY_FULL_SLOT_PROC)
+    if (m_graphBlueprint.buildsFrontEndStage(fullSlotProcMode))
     {
         StageResult frontEndStage = buildFrontEndStage(fullSlotProcMode,
                                                        condInfo.m_pGraph[0],
@@ -5130,13 +5063,18 @@ void PuschRx::createFullSlotGraph(cuphyPuschFullSlotProcMode_t fullSlotProcMode,
         // EQ-coefficient compute nodes become the parents for the soft-demapper stage.
         softDemapParents = std::move(frontEndStage.terminalNodes);
     }
+    else if (!m_graphBlueprint.includeFrontEnd())
+    {
+        // ULPIA: soft demap parents are the C0 root (equalized symbols arrive externally).
+        softDemapParents = rootParents;
+    }
 
     //==========================================================================================================/
     // Soft-demapper stage (incl. optional DFT-S-OFDM)                                                          /
     //==========================================================================================================/
     {
-        // For legacy mode, softDemapParents holds all m_chEqCoefCompNodes at this point.
-        // For other modes, this will follow the existing behavior (empty parents unless set elsewhere).
+        // For legacy 7.2a, softDemapParents holds all m_chEqCoefCompNodes at this point.
+        // For ULPIA, softDemapParents is the C0 root. Front-loaded DMRS leaves parents empty unless set elsewhere.
         StageResult softDemapStage = buildSoftDemapStage(fullSlotProcMode,
                                                          condInfo.m_pGraph[0],
                                                          softDemapParents,
@@ -5323,8 +5261,9 @@ void PuschRx::createFullSlotOffloadingGraph(cuphyPuschFullSlotProcMode_t fullSlo
 
     //==========================================================================================================/
     // Front-end stage: ChEst + (optional) noise/intf, RSRP, CFO/TA + EQ coefficient compute                    /
+    // Omitted when blueprint.includeFrontEnd is false (O-RAN ULPIA).                                          /
     //==========================================================================================================/
-    if (fullSlotProcMode == PUSCH_LEGACY_FULL_SLOT_PROC)
+    if (m_graphBlueprint.buildsFrontEndStage(fullSlotProcMode))
     {
         StageResult frontEndStage = buildFrontEndStage(fullSlotProcMode,
                                                        condInfo.m_pGraph[0],
@@ -5334,13 +5273,18 @@ void PuschRx::createFullSlotOffloadingGraph(cuphyPuschFullSlotProcMode_t fullSlo
         // EQ-coefficient compute nodes become the parents for the soft-demapper stage.
         softDemapParents = std::move(frontEndStage.terminalNodes);
     }
+    else if (!m_graphBlueprint.includeFrontEnd())
+    {
+        // ULPIA: soft demap parents are the C0 root (equalized symbols arrive externally).
+        softDemapParents = rootParents;
+    }
 
     //==========================================================================================================/
     // Soft-demapper stage (incl. optional DFT-S-OFDM)                                                          /
     //==========================================================================================================/
     {
-        // For legacy mode, softDemapParents holds all m_chEqCoefCompNodes at this point.
-        // For other modes, this will follow the existing behavior (empty parents unless set elsewhere).
+        // For legacy 7.2a, softDemapParents holds all m_chEqCoefCompNodes at this point.
+        // For ULPIA, softDemapParents is the C0 root. Front-loaded DMRS leaves parents empty unless set elsewhere.
         StageResult softDemapStage = buildSoftDemapStage(fullSlotProcMode,
                                                          condInfo.m_pGraph[0],
                                                          softDemapParents,
@@ -5419,15 +5363,15 @@ void PuschRx::createFullSlotOffloadingGraph(cuphyPuschFullSlotProcMode_t fullSlo
     // add event record for the UCI-on-PUSCH completion
     if(m_uciKernelSelOption==PUSCH_UCI_NO_UCI)
     {
-        CU_CHECK_EXCEPTION(cuGraphAddEventRecordNode(&m_uciOnPuschCompletedEventNode[fullSlotProcMode], *(condInfo.m_pGraph[2]), uciP1Parents.data(), uciP1Parents.size(), m_cuphyPuschStatPrms.uciOnPuschCompletedEvent));
+        CU_CHECK_EXCEPTION(addGraphEventRecordNodeHelper(&m_uciOnPuschCompletedEventNode[fullSlotProcMode], *(condInfo.m_pGraph[2]), uciP1Parents.data(), uciP1Parents.size(), m_cuphyPuschStatPrms.uciOnPuschCompletedEvent));
     }
     else if(m_uciKernelSelOption==PUSCH_UCI_NO_UCI_WITH_SEG)
     {
-        CU_CHECK_EXCEPTION(cuGraphAddEventRecordNode(&m_uciOnPuschCompletedEventNode[fullSlotProcMode], *(condInfo.m_pGraph[2]), csiP2Parents.data(), csiP2Parents.size(), m_cuphyPuschStatPrms.uciOnPuschCompletedEvent));
+        CU_CHECK_EXCEPTION(addGraphEventRecordNodeHelper(&m_uciOnPuschCompletedEventNode[fullSlotProcMode], *(condInfo.m_pGraph[2]), csiP2Parents.data(), csiP2Parents.size(), m_cuphyPuschStatPrms.uciOnPuschCompletedEvent));
     }
     else
     {
-        CU_CHECK_EXCEPTION(cuGraphAddEventRecordNode(&m_uciOnPuschCompletedEventNode[fullSlotProcMode], *(condInfo.m_pGraph[2]), schParents.data(), schParents.size(), m_cuphyPuschStatPrms.uciOnPuschCompletedEvent));
+        CU_CHECK_EXCEPTION(addGraphEventRecordNodeHelper(&m_uciOnPuschCompletedEventNode[fullSlotProcMode], *(condInfo.m_pGraph[2]), schParents.data(), schParents.size(), m_cuphyPuschStatPrms.uciOnPuschCompletedEvent));
     }
 
     //===================================== SCH backend (LDPC + CRC) ===========================================/
@@ -5447,14 +5391,36 @@ void PuschRx::createFullSlotOffloadingGraph(cuphyPuschFullSlotProcMode_t fullSlo
     
     if(m_delayUs!=0)
     {
-        if(m_kernelSelOption==PUSCH_NO_DERATE_MATCHING_FEC || m_kernelSelOption==PUSCH_NO_SD_DERATE_MATCHING_FEC)
+        // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index)
+        if(!m_graphBlueprint.includeFrontEnd())
         {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_fullSlotDelayNode, *(condInfo.m_pGraph[2]), csiP2Parents.data(), csiP2Parents.size(), &m_emptyNode1paramDriver));
+            // Former createULPIAFullSlotOffloadingGraph delay-parent selection.
+            if(m_kernelSelOption==PUSCH_NO_DERATE_MATCHING_FEC && m_uciKernelSelOption==PUSCH_UCI_NO_UCI)
+            {
+                CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_fullSlotDelayNode[fullSlotProcMode], *(condInfo.m_pGraph[2]), uciP1Parents.data(), uciP1Parents.size(), &m_emptyNode1paramDriver));
+            }
+            else if(m_kernelSelOption==PUSCH_NO_DERATE_MATCHING_FEC && m_uciKernelSelOption==PUSCH_UCI_NO_UCI_WITH_SEG)
+            {
+                CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_fullSlotDelayNode[fullSlotProcMode], *(condInfo.m_pGraph[2]), csiP2Parents.data(), csiP2Parents.size(), &m_emptyNode1paramDriver));
+            }
+            else if(m_kernelSelOption==PUSCH_NO_SD_DERATE_MATCHING_FEC)
+            {
+                CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_fullSlotDelayNode[fullSlotProcMode], *(condInfo.m_pGraph[2]), softDemapParents.data(), softDemapParents.size(), &m_emptyNode1paramDriver));
+            }
+            else
+            {
+                CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_fullSlotDelayNode[fullSlotProcMode], *(condInfo.m_pGraph[2]), schParents.data(), schParents.size(), &m_emptyNode1paramDriver));
+            }
+        }
+        else if(m_kernelSelOption==PUSCH_NO_DERATE_MATCHING_FEC || m_kernelSelOption==PUSCH_NO_SD_DERATE_MATCHING_FEC)
+        {
+            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_fullSlotDelayNode[fullSlotProcMode], *(condInfo.m_pGraph[2]), csiP2Parents.data(), csiP2Parents.size(), &m_emptyNode1paramDriver));
         }
         else
         {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_fullSlotDelayNode, *(condInfo.m_pGraph[2]), schParents.data(), schParents.size(), &m_emptyNode1paramDriver));
+            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_fullSlotDelayNode[fullSlotProcMode], *(condInfo.m_pGraph[2]), schParents.data(), schParents.size(), &m_emptyNode1paramDriver));
         }
+        // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index)
     }
 
     //===================================== Device-graph launch wiring (DGL) ===================================/
@@ -5506,417 +5472,13 @@ void PuschRx::createFullSlotOffloadingGraph(cuphyPuschFullSlotProcMode_t fullSlo
     }
 } // createFullSlotOffloadingGraph
 
-void PuschRx::create72eFullSlotGraph(CUgraph& fullSlotGraph, CUgraphNode& emptyRootNode, condGraphInfo& condInfo)
-{
-    CU_CHECK_EXCEPTION(cuGraphCreate(&fullSlotGraph, 0));
-
-    // Dependency vectors (xParents = inputs to stage x)
-    std::vector<CUgraphNode> rootParents;       // inputs to Front-end (after C0)
-    std::vector<CUgraphNode> softDemapParents;  // inputs to Soft-demapper (EQ-coef outputs)
-    std::vector<CUgraphNode> uciP1Parents;      // inputs to UCI-P1 (Soft-demapper outputs)
-    std::vector<CUgraphNode> csiP2Parents;      // inputs to CSI-P2 (UCI-P1 decoders' outputs)
-    std::vector<CUgraphNode> schParents;        // inputs to SCH backend (SegLLRs2)
-
-    // For device-graphs, stash parents per stage
-    std::vector<CUgraphNode> dglParentsC1;      // parents for C1 device graph launch
-    std::vector<CUgraphNode> dglParentsC2;      // parents for C2 device graph launch
-
-    void* arg;
-    void* kernelParams[2] = {&arg, &arg};
-
-    // Initialize empty nodes with 0, 1, and 2 input pointer args
-    CUPHY_CHECK(cuphySetEmptyKernelNodeParams(&m_emptyNode0paramDriver));
-    CUPHY_CHECK(cuphySetGenericEmptyKernelNodeParams(&m_emptyNode1paramDriver, 1, &(kernelParams[0])));
-    CUPHY_CHECK(cuphySetGenericEmptyKernelNodeParams(&m_emptyNode2paramsDriver, 2, &(kernelParams[0])));
-
-    // Only useful if at least any one of USE_COND_GRAPH_NODE_C[0-2] is set to 1
-    CUcontext current_context;
-    CU_CHECK_EXCEPTION(cuCtxGetCurrent(&current_context));
-    unsigned int cond_handle_flags = 0; // Relevant for cond. handle creation in PUSCH_COND_IF_NODES_W_KERNEL mode.
-
-    // C0: root conditional / graph selection stage
-    {
-        CondStage c0Stage = enterConditionalStage0(fullSlotGraph,
-                                                   emptyRootNode,
-                                                   condInfo,
-                                                   current_context,
-                                                   cond_handle_flags,
-                                                   rootParents); // initial parents, currently empty
-
-        // Subsequent stages (front-end, soft demap, etc.) use this graph and parents.
-        condInfo.m_pGraph[0] = c0Stage.pGraph;
-        rootParents          = std::move(c0Stage.parents);
-    }
-
-    //==========================================================================================================/
-    // Soft-demapper stage (incl. optional DFT-S-OFDM)                                                          /
-    //==========================================================================================================/
-    {
-        softDemapParents = rootParents;
-        // For legacy mode, softDemapParents holds all m_chEqCoefCompNodes at this point.
-        // For other modes, this will follow the existing behavior (empty parents unless set elsewhere).
-        StageResult softDemapStage = buildSoftDemapStage(PUSCH_LEGACY_FULL_SLOT_PROC,
-                                                         condInfo.m_pGraph[0],
-                                                         softDemapParents,
-                                                         arg);
-
-        // UCI backend kernels can start after soft demap.
-        uciP1Parents = std::move(softDemapStage.terminalNodes);
-    }
-    
-    //==========================================================================================================/
-    // C1: optional conditional/device graph stage after soft demap                                             /
-    //==========================================================================================================/
-    {
-        CondStage c1Stage = enterConditionalStage1(condInfo,
-                                                   current_context,
-                                                   cond_handle_flags,
-                                                   uciP1Parents, // parents = soft-demap (or after-DFT) nodes
-                                                   dglParentsC1);
-
-        condInfo.m_pGraph[1] = c1Stage.pGraph;
-        uciP1Parents         = std::move(c1Stage.parents); // inputs to UCI-P1 (post-C1)
-    }
-
-    //==========================================================================================================/
-    // Post-soft-demap fan-out: compute UCI metrics and launch UCI-P1 decoders (Simplex, RM, Polar)             /
-    //==========================================================================================================/
-    {
-        StageResult uciP1Stage = buildUciP1BackendStage(PUSCH_LEGACY_FULL_SLOT_PROC,
-                                                        condInfo.m_pGraph[1],
-                                                        uciP1Parents);
-
-        // The three UCI P1 decoders (Simplex, RM, Polar) become the parents for
-        // the CSI-P2 control / C2 conditional-graph logic that follows.
-        csiP2Parents = std::move(uciP1Stage.terminalNodes); // inputs to CSI-P2
-    }
-
-    //==========================================================================================================/
-    // C2: optional conditional/device graph stage between UCI-P1 and CSI-P2/SCH                                /
-    //==========================================================================================================/
-    bool use_cond_if_node_c2 =
-        (m_workCancelMode == PUSCH_COND_IF_NODES_W_KERNEL) && (USE_COND_GRAPH_NODE_C2 == 1);
-    bool use_cond_if_or_dgl_node_c2 =
-        (m_workCancelMode != PUSCH_NO_WORK_CANCEL) && (USE_COND_GRAPH_NODE_C2 == 1);
-
-    {
-        // csiP2Parents currently holds the UCI-P1 decoder nodes.
-        CondStage c2Stage = enterConditionalStage2(condInfo,
-                                                   current_context,
-                                                   cond_handle_flags,
-                                                   use_cond_if_node_c2,
-                                                   csiP2Parents,  // parents for C2
-                                                   dglParentsC2);
-
-        condInfo.m_pGraph[2] = c2Stage.pGraph;
-        // We intentionally do NOT override csiP2Parents here:
-        // buildCsiP2BackendStage() still needs these parents.
-        // Whether they are used as actual parents for CSI-P2 control is governed
-        // by use_cond_if_or_dgl_node_c2 (passed to buildCsiP2BackendStage).
-    }
-
-    //===================================== CSI-P2 =======================================
-
-    //if(m_nCsi2Ues > 0) // If this gets uncommented, then the conditional graph node code above also has to be updated
-    {
-        // CSI-P2 backend (control + UCI decoders) built off UCI-P1 decoder outputs.
-        // csiP2Parents currently holds [simplexP1, rmP1, polarP1].
-        StageResult csi2Stage = buildCsiP2BackendStage(PUSCH_LEGACY_FULL_SLOT_PROC,
-                                                       condInfo.m_pGraph[2],
-                                                       csiP2Parents,
-                                                       use_cond_if_or_dgl_node_c2);
-
-        // For SCH backend, we need SegLLRs2 as the parent.
-        schParents = std::move(csi2Stage.terminalNodes);
-    }
-
-    //===================================== SCH backend (LDPC + CRC) ===========================================/
-
-    // if (m_nSchUes > 0)
-    {
-        StageResult schStage = buildSchBackendStage(PUSCH_LEGACY_FULL_SLOT_PROC,
-                                                    condInfo.m_pGraph[2],
-                                                    schParents);
-
-        // No further graph nodes depend on SCH backend in this function today,
-        // but keep / move the terminal nodes if needed for future extensions.
-        schParents = std::move(schStage.terminalNodes);
-    }
-
-    //===================================== Device-graph launch wiring (DGL) ===================================/
-
-    if (m_workCancelMode == PUSCH_DEVICE_GRAPHS)
-    {
-        // C2 device graph
-        CU_CHECK_EXCEPTION(cuGraphInstantiate(&condInfo.m_graphExec[2],
-                                              *condInfo.m_pGraph[2],
-                                              CUDA_GRAPH_INSTANTIATE_FLAG_DEVICE_LAUNCH));
-        void* pKArgs_node_c2[2] = {&m_workCancelPtr, &condInfo.m_graphExec[2]};
-        CUPHY_CHECK(cuphySetWorkCancelKernelNodeParams(&condInfo.m_init_C2_node_params,
-                                                       &pKArgs_node_c2[0],
-                                                       1 /* device graph launch */));
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&(condInfo.m_graph_G2_init_cond_node),
-                                                condInfo.m_graph[1],
-                                                dglParentsC2.data(),
-                                                dglParentsC2.size(),
-                                                &(condInfo.m_init_C2_node_params)));
-
-        // C1 device graph
-        CU_CHECK_EXCEPTION(cuGraphInstantiate(&condInfo.m_graphExec[1],
-                                              *condInfo.m_pGraph[1],
-                                              CUDA_GRAPH_INSTANTIATE_FLAG_DEVICE_LAUNCH));
-        void* pKArgs_node_c1[2] = {&m_workCancelPtr, &condInfo.m_graphExec[1]};
-        CUPHY_CHECK(cuphySetWorkCancelKernelNodeParams(&condInfo.m_init_C1_node_params,
-                                                       &pKArgs_node_c1[0],
-                                                       1 /* device graph launch */));
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&(condInfo.m_graph_G1_init_cond_node),
-                                                condInfo.m_graph[0],
-                                                dglParentsC1.data(),
-                                                dglParentsC1.size(),
-                                                &(condInfo.m_init_C1_node_params)));
-
-        // C0 device graph
-        CU_CHECK_EXCEPTION(cuGraphInstantiate(&condInfo.m_graphExec[0],
-                                              *condInfo.m_pGraph[0],
-                                              CUDA_GRAPH_INSTANTIATE_FLAG_DEVICE_LAUNCH));
-        void* pKArgs_node_c0[2] = {&m_workCancelPtr, &condInfo.m_graphExec[0]};
-        CUPHY_CHECK(cuphySetWorkCancelKernelNodeParams(&condInfo.m_init_C0_node_params,
-                                                       &pKArgs_node_c0[0],
-                                                       1 /* device graph launch */));
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&(condInfo.m_graph_G0_init_cond_node),
-                                                fullSlotGraph,
-                                                nullptr,
-                                                0,
-                                                &(condInfo.m_init_C0_node_params)));
-        // Need to explicitly upload to the device before launching the graph
-    }
-} // create72eFullSlotGraph
-
-void PuschRx::create72eFullSlotOffloadingGraph(CUgraph& fullSlotGraph, CUgraphNode& emptyRootNode, condGraphInfo& condInfo)
-{
-    CU_CHECK_EXCEPTION(cuGraphCreate(&fullSlotGraph, 0));
-
-    // Dependency vectors (xParents = inputs to stage x)
-    std::vector<CUgraphNode> rootParents;       // inputs to Front-end (after C0)
-    std::vector<CUgraphNode> softDemapParents;  // inputs to Soft-demapper (EQ-coef outputs)
-    std::vector<CUgraphNode> uciP1Parents;      // inputs to UCI-P1 (Soft-demapper outputs)
-    std::vector<CUgraphNode> csiP2Parents;      // inputs to CSI-P2 (UCI-P1 decoders' outputs)
-    std::vector<CUgraphNode> schParents;        // inputs to SCH backend (SegLLRs2)
-
-    // For device-graphs, stash parents per stage
-    std::vector<CUgraphNode> dglParentsC1;      // parents for C1 device graph launch
-    std::vector<CUgraphNode> dglParentsC2;      // parents for C2 device graph launch
-
-    void* arg;
-    void* kernelParams[2] = {&arg, &arg};
-
-    // Initialize empty nodes with 0, 1, and 2 input pointer args
-    CUPHY_CHECK(cuphySetEmptyKernelNodeParams(&m_emptyNode0paramDriver));
-    CUPHY_CHECK(cuphySetGenericEmptyKernelNodeParams(&m_emptyNode1paramDriver, 1, &(kernelParams[0])));
-    CUPHY_CHECK(cuphySetGenericEmptyKernelNodeParams(&m_emptyNode2paramsDriver, 2, &(kernelParams[0])));
-
-    // Only useful if at least any one of USE_COND_GRAPH_NODE_C[0-2] is set to 1
-    CUcontext current_context;
-    CU_CHECK_EXCEPTION(cuCtxGetCurrent(&current_context));
-    unsigned int cond_handle_flags = 0; // Relevant for cond. handle creation in PUSCH_COND_IF_NODES_W_KERNEL mode.
-
-    // C0: root conditional / graph selection stage
-    {
-        CondStage c0Stage = enterConditionalStage0(fullSlotGraph,
-                                                   emptyRootNode,
-                                                   condInfo,
-                                                   current_context,
-                                                   cond_handle_flags,
-                                                   rootParents); // initial parents, currently empty
-
-        // Subsequent stages (front-end, soft demap, etc.) use this graph and parents.
-        condInfo.m_pGraph[0] = c0Stage.pGraph;
-        rootParents          = std::move(c0Stage.parents);
-    }
-
-    //==========================================================================================================/
-    // Soft-demapper stage (incl. optional DFT-S-OFDM)                                                          /
-    //==========================================================================================================/
-    {
-        softDemapParents = rootParents;
-        // For legacy mode, softDemapParents holds all m_chEqCoefCompNodes at this point.
-        // For other modes, this will follow the existing behavior (empty parents unless set elsewhere).
-        StageResult softDemapStage = buildSoftDemapStage(PUSCH_LEGACY_FULL_SLOT_PROC,
-                                                         condInfo.m_pGraph[0],
-                                                         softDemapParents,
-                                                         arg);
-
-        // UCI backend kernels can start after soft demap.
-        uciP1Parents = std::move(softDemapStage.terminalNodes);
-    }
-    
-    //==========================================================================================================/
-    // C1: optional conditional/device graph stage after soft demap                                             /
-    //==========================================================================================================/
-    {
-        CondStage c1Stage = enterConditionalStage1(condInfo,
-                                                   current_context,
-                                                   cond_handle_flags,
-                                                   uciP1Parents, // parents = soft-demap (or after-DFT) nodes
-                                                   dglParentsC1);
-
-        condInfo.m_pGraph[1] = c1Stage.pGraph;
-        uciP1Parents         = std::move(c1Stage.parents); // inputs to UCI-P1 (post-C1)
-    }
-
-    //==========================================================================================================/
-    // Post-soft-demap fan-out: compute UCI metrics and launch UCI-P1 decoders (Simplex, RM, Polar)             /
-    //==========================================================================================================/
-    {
-        StageResult uciP1Stage = buildUciP1OffloadingBackendStage(PUSCH_LEGACY_FULL_SLOT_PROC,
-                                                                  condInfo.m_pGraph[1],
-                                                                  uciP1Parents);
-
-        // The three UCI P1 decoders (Simplex, RM, Polar) become the parents for
-        // the CSI-P2 control / C2 conditional-graph logic that follows.
-        csiP2Parents = std::move(uciP1Stage.terminalNodes); // inputs to CSI-P2
-    }
-
-    //==========================================================================================================/
-    // C2: optional conditional/device graph stage between UCI-P1 and CSI-P2/SCH                                /
-    //==========================================================================================================/
-    bool use_cond_if_node_c2 =
-        (m_workCancelMode == PUSCH_COND_IF_NODES_W_KERNEL) && (USE_COND_GRAPH_NODE_C2 == 1);
-    bool use_cond_if_or_dgl_node_c2 =
-        (m_workCancelMode != PUSCH_NO_WORK_CANCEL) && (USE_COND_GRAPH_NODE_C2 == 1);
-
-    {
-        // csiP2Parents currently holds the UCI-P1 decoder nodes.
-        CondStage c2Stage = enterConditionalStage2(condInfo,
-                                                   current_context,
-                                                   cond_handle_flags,
-                                                   use_cond_if_node_c2,
-                                                   csiP2Parents,  // parents for C2
-                                                   dglParentsC2);
-
-        condInfo.m_pGraph[2] = c2Stage.pGraph;
-        // We intentionally do NOT override csiP2Parents here:
-        // buildCsiP2BackendStage() still needs these parents.
-        // Whether they are used as actual parents for CSI-P2 control is governed
-        // by use_cond_if_or_dgl_node_c2 (passed to buildCsiP2BackendStage).
-    }
-
-    //===================================== CSI-P2 =======================================
-
-    //if(m_nCsi2Ues > 0) // If this gets uncommented, then the conditional graph node code above also has to be updated
-    {
-        // CSI-P2 backend (control + UCI decoders) built off UCI-P1 decoder outputs.
-        // csiP2Parents currently holds [simplexP1, rmP1, polarP1].
-        StageResult csi2Stage = buildCsiP2BackendStage(PUSCH_LEGACY_FULL_SLOT_PROC,
-                                                       condInfo.m_pGraph[2],
-                                                       csiP2Parents,
-                                                       use_cond_if_or_dgl_node_c2);
-
-        // For SCH backend, we need SegLLRs2 as the parent.
-        schParents = std::move(csi2Stage.terminalNodes);
-    }
-    
-    // add event record for the UCI-on-PUSCH completion
-    if(m_uciKernelSelOption==PUSCH_UCI_NO_UCI)
-    {
-        CU_CHECK_EXCEPTION(cuGraphAddEventRecordNode(&m_uciOnPuschCompletedEventNode[PUSCH_LEGACY_FULL_SLOT_PROC], *(condInfo.m_pGraph[2]), uciP1Parents.data(), uciP1Parents.size(), m_cuphyPuschStatPrms.uciOnPuschCompletedEvent));
-    }
-    else if(m_uciKernelSelOption==PUSCH_UCI_NO_UCI_WITH_SEG)
-    {
-        CU_CHECK_EXCEPTION(cuGraphAddEventRecordNode(&m_uciOnPuschCompletedEventNode[PUSCH_LEGACY_FULL_SLOT_PROC], *(condInfo.m_pGraph[2]), csiP2Parents.data(), csiP2Parents.size(), m_cuphyPuschStatPrms.uciOnPuschCompletedEvent));
-    }
-    else
-    {
-        CU_CHECK_EXCEPTION(cuGraphAddEventRecordNode(&m_uciOnPuschCompletedEventNode[PUSCH_LEGACY_FULL_SLOT_PROC], *(condInfo.m_pGraph[2]), schParents.data(), schParents.size(), m_cuphyPuschStatPrms.uciOnPuschCompletedEvent));
-    }
-
-    //===================================== SCH backend (LDPC + CRC) ===========================================/
-
-    // if (m_nSchUes > 0)
-    {
-        StageResult schStage = buildSchBackendStage(PUSCH_LEGACY_FULL_SLOT_PROC,
-                                                    condInfo.m_pGraph[2],
-                                                    schParents);
-
-        // No further graph nodes depend on SCH backend in this function today,
-        // but keep / move the terminal nodes if needed for future extensions.
-        schParents = std::move(schStage.terminalNodes);
-    }
-   
-    if(m_delayUs!=0)
-    {
-        if(m_kernelSelOption==PUSCH_NO_DERATE_MATCHING_FEC && m_uciKernelSelOption==PUSCH_UCI_NO_UCI)
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_fullSlotDelayNode, *(condInfo.m_pGraph[2]), uciP1Parents.data(), uciP1Parents.size(), &m_emptyNode1paramDriver));
-        }
-        else if(m_kernelSelOption==PUSCH_NO_DERATE_MATCHING_FEC && m_uciKernelSelOption==PUSCH_UCI_NO_UCI_WITH_SEG)
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_fullSlotDelayNode, *(condInfo.m_pGraph[2]), csiP2Parents.data(), csiP2Parents.size(), &m_emptyNode1paramDriver));
-        }
-        else if(m_kernelSelOption==PUSCH_NO_SD_DERATE_MATCHING_FEC)
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_fullSlotDelayNode, *(condInfo.m_pGraph[2]), softDemapParents.data(), softDemapParents.size(), &m_emptyNode1paramDriver));
-        }
-        else
-        {
-            CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&m_fullSlotDelayNode, *(condInfo.m_pGraph[2]), schParents.data(), schParents.size(), &m_emptyNode1paramDriver));
-        }
-    }
-
-    //===================================== Device-graph launch wiring (DGL) ===================================/
-
-    if (m_workCancelMode == PUSCH_DEVICE_GRAPHS)
-    {
-        // C2 device graph
-        CU_CHECK_EXCEPTION(cuGraphInstantiate(&condInfo.m_graphExec[2],
-                                              *condInfo.m_pGraph[2],
-                                              CUDA_GRAPH_INSTANTIATE_FLAG_DEVICE_LAUNCH));
-        void* pKArgs_node_c2[2] = {&m_workCancelPtr, &condInfo.m_graphExec[2]};
-        CUPHY_CHECK(cuphySetWorkCancelKernelNodeParams(&condInfo.m_init_C2_node_params,
-                                                       &pKArgs_node_c2[0],
-                                                       1 /* device graph launch */));
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&(condInfo.m_graph_G2_init_cond_node),
-                                                condInfo.m_graph[1],
-                                                dglParentsC2.data(),
-                                                dglParentsC2.size(),
-                                                &(condInfo.m_init_C2_node_params)));
-
-        // C1 device graph
-        CU_CHECK_EXCEPTION(cuGraphInstantiate(&condInfo.m_graphExec[1],
-                                              *condInfo.m_pGraph[1],
-                                              CUDA_GRAPH_INSTANTIATE_FLAG_DEVICE_LAUNCH));
-        void* pKArgs_node_c1[2] = {&m_workCancelPtr, &condInfo.m_graphExec[1]};
-        CUPHY_CHECK(cuphySetWorkCancelKernelNodeParams(&condInfo.m_init_C1_node_params,
-                                                       &pKArgs_node_c1[0],
-                                                       1 /* device graph launch */));
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&(condInfo.m_graph_G1_init_cond_node),
-                                                condInfo.m_graph[0],
-                                                dglParentsC1.data(),
-                                                dglParentsC1.size(),
-                                                &(condInfo.m_init_C1_node_params)));
-
-        // C0 device graph
-        CU_CHECK_EXCEPTION(cuGraphInstantiate(&condInfo.m_graphExec[0],
-                                              *condInfo.m_pGraph[0],
-                                              CUDA_GRAPH_INSTANTIATE_FLAG_DEVICE_LAUNCH));
-        void* pKArgs_node_c0[2] = {&m_workCancelPtr, &condInfo.m_graphExec[0]};
-        CUPHY_CHECK(cuphySetWorkCancelKernelNodeParams(&condInfo.m_init_C0_node_params,
-                                                       &pKArgs_node_c0[0],
-                                                       1 /* device graph launch */));
-        CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&(condInfo.m_graph_G0_init_cond_node),
-                                                fullSlotGraph,
-                                                nullptr,
-                                                0,
-                                                &(condInfo.m_init_C0_node_params)));
-        // Need to explicitly upload to the device before launching the graph
-    }
-} // create72eFullSlotOffloadingGraph
-
 void PuschRx::updateLaunchGraph(CUgraphExec &graphExec, CUgraphNode & graphWaitNode, CUgraphNode &graphDglNode,
                                 cuphyPuschRxWaitLaunchCfg_t& waitCfg, cuphyPuschRxDglLaunchCfg_t& dglCfg, bool enableDeviceGraphLaunch)
 {
     //CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graphExec, graphWaitNode, 1));
+#if CUDA_VERSION < 13040
     if(!m_useGreenContext)
+#endif
     {
         CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graphExec, graphWaitNode, &(waitCfg.kernelNodeParamsDriver)));
     }
@@ -5940,22 +5502,32 @@ void PuschRx::updateLaunchGraph(CUgraphExec &graphExec, CUgraphNode & graphWaitN
 
 void PuschRx::updateEarlyHarqGraph(bool disableAllNodes /*=false*/)
 {
-    m_chest->earlyHarqGraph().setNodeStatus(
-            ch_est::ChestCudaUtils::toDisableAllNodes(disableAllNodes),
-            m_ehqGraphExec);
-
     int nCfgs{};
-    if(m_chEstSettings.enableSinrMeasurement || EqCoeffAlgoIsMMSEVariant(m_chEstSettings.eqCoeffAlgo)) {
-        nCfgs = disableAllNodes? 0 : m_noiseIntfEstLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_NOISE_INTF_EST_N_MAX_HET_CFGS, m_noiseIntfEstLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs, m_ehqNoiseIntfEstNodesEnabled, m_ehqNoiseIntfEstNodes, m_ehqGraphExec);
+    if(m_graphBlueprint.includeFrontEnd())
+    {
+        m_chest->earlyHarqGraph().setNodeStatus(
+                ch_est::ChestCudaUtils::toDisableAllNodes(disableAllNodes),
+                m_ehqGraphExec);
+
+        if(m_chEstSettings.enableSinrMeasurement || EqCoeffAlgoIsMMSEVariant(m_chEstSettings.eqCoeffAlgo)) {
+            nCfgs = disableAllNodes? 0 : m_noiseIntfEstLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
+            cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_NOISE_INTF_EST_N_MAX_HET_CFGS, m_noiseIntfEstLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs, m_ehqNoiseIntfEstNodesEnabled, m_ehqNoiseIntfEstNodes, m_ehqGraphExec);
+        }
+
+        nCfgs = disableAllNodes? 0 : m_chEqCoefCompLaunchCfgs[0].nCfgs;
+        cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS, m_chEqCoefCompLaunchCfgs[0].cfgs, m_ehqChEqCoefCompNodesEnabled, m_ehqChEqCoefCompNodes, m_ehqGraphExec);
     }
 
-    nCfgs = disableAllNodes? 0 : m_chEqCoefCompLaunchCfgs[0].nCfgs;
-    cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS, m_chEqCoefCompLaunchCfgs[0].cfgs, m_ehqChEqCoefCompNodesEnabled, m_ehqChEqCoefCompNodes, m_ehqGraphExec);
-
     nCfgs = disableAllNodes? 0 : m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
+    // ULPIA + NO_SD can now land on the standard EH updater via useStandardEarlyHarqGraph
+    // (UCI-capable offload modes). Match former updateULPIA*OffloadingGraph: keep soft-demap off.
+    if(m_graphBlueprint.forceDisableSoftDemap())
+    {
+        nCfgs = 0;
+    }
     cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS, m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs, m_ehqChEqSoftDemapNodesEnabled, m_ehqChEqSoftDemapNodes, m_ehqGraphExec);
 
+    // Standard early-HARQ (including ULPIA) still creates DFT-S-OFDM nodes when enabled.
     if(m_chEstSettings.enableDftSOfdm==1)
     {
         nCfgs = disableAllNodes? 0 : m_chEqSoftDemapIdftLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
@@ -5967,7 +5539,8 @@ void PuschRx::updateEarlyHarqGraph(bool disableAllNodes /*=false*/)
 
     if(m_chEstSettings.enableSinrMeasurement)
     {
-        nCfgs = disableAllNodes? 0 : m_rsrpLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
+        // ULPIA keeps RSRP nodes in the graph but always disabled (no front-end measurements).
+        nCfgs = (disableAllNodes || !m_graphBlueprint.frontEndMeasurementsEnabled()) ? 0 : m_rsrpLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
         cuphy_utils::setHetCfgNodeStatus(nCfgs,
                             CUPHY_PUSCH_RX_RSRP_N_MAX_HET_CFGS,
                             m_rsrpLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs,
@@ -5978,7 +5551,7 @@ void PuschRx::updateEarlyHarqGraph(bool disableAllNodes /*=false*/)
 
     if(m_chEstSettings.enableRssiMeasurement)
     {
-        nCfgs = disableAllNodes? 0 : m_rssiLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
+        nCfgs = (disableAllNodes || !m_graphBlueprint.frontEndMeasurementsEnabled()) ? 0 : m_rssiLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
         cuphy_utils::setHetCfgNodeStatus(nCfgs,
                             CUPHY_PUSCH_RX_RSSI_N_MAX_HET_CFGS,
                             m_rssiLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs,
@@ -6120,23 +5693,32 @@ void PuschRx::updateEarlyHarqGraph(bool disableAllNodes /*=false*/)
 
 void PuschRx::updateEarlyHarqOffloadingGraph(bool disableAllNodes /*=false*/)
 {
-    m_chest->earlyHarqGraph().setNodeStatus(
-            ch_est::ChestCudaUtils::toDisableAllNodes(disableAllNodes),
-            m_ehqGraphExec);
-
     int nCfgs{};
-    if(m_chEstSettings.enableSinrMeasurement || EqCoeffAlgoIsMMSEVariant(m_chEstSettings.eqCoeffAlgo)) {
-        nCfgs = disableAllNodes? 0 : m_noiseIntfEstLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_NOISE_INTF_EST_N_MAX_HET_CFGS, m_noiseIntfEstLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs, m_ehqNoiseIntfEstNodesEnabled, m_ehqNoiseIntfEstNodes, m_ehqGraphExec);
+    if(m_graphBlueprint.includeFrontEnd())
+    {
+        m_chest->earlyHarqGraph().setNodeStatus(
+                ch_est::ChestCudaUtils::toDisableAllNodes(disableAllNodes),
+                m_ehqGraphExec);
+
+        if(m_chEstSettings.enableSinrMeasurement || EqCoeffAlgoIsMMSEVariant(m_chEstSettings.eqCoeffAlgo)) {
+            nCfgs = disableAllNodes? 0 : m_noiseIntfEstLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
+            cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_NOISE_INTF_EST_N_MAX_HET_CFGS, m_noiseIntfEstLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs, m_ehqNoiseIntfEstNodesEnabled, m_ehqNoiseIntfEstNodes, m_ehqGraphExec);
+        }
+
+        nCfgs = disableAllNodes? 0 : m_chEqCoefCompLaunchCfgs[0].nCfgs;
+        cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS, m_chEqCoefCompLaunchCfgs[0].cfgs, m_ehqChEqCoefCompNodesEnabled, m_ehqChEqCoefCompNodes, m_ehqGraphExec);
     }
 
-    nCfgs = disableAllNodes? 0 : m_chEqCoefCompLaunchCfgs[0].nCfgs;
-    cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS, m_chEqCoefCompLaunchCfgs[0].cfgs, m_ehqChEqCoefCompNodesEnabled, m_ehqChEqCoefCompNodes, m_ehqGraphExec);
-
     nCfgs = disableAllNodes? 0 : m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
+    // Former updateULPIAEarlyHarqOffloadingGraph always disabled soft-demap when NO_SD mode.
+    if(m_graphBlueprint.forceDisableSoftDemap())
+    {
+        nCfgs = 0;
+    }
     cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS, m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs, m_ehqChEqSoftDemapNodesEnabled, m_ehqChEqSoftDemapNodes, m_ehqGraphExec);
 
-    if(m_chEstSettings.enableDftSOfdm==1)
+    // ULPIA early-HARQ offloading omits DFT-S-OFDM nodes; do not update missing handles.
+    if(m_graphBlueprint.includeFrontEnd() && m_chEstSettings.enableDftSOfdm==1)
     {
         nCfgs = disableAllNodes? 0 : m_chEqSoftDemapIdftLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
         cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS, m_chEqSoftDemapIdftLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs, m_ehqChEqSoftDemapIdftNodesEnabled, m_ehqChEqSoftDemapIdftNodes, m_ehqGraphExec);
@@ -6147,7 +5729,8 @@ void PuschRx::updateEarlyHarqOffloadingGraph(bool disableAllNodes /*=false*/)
 
     if(m_chEstSettings.enableSinrMeasurement)
     {
-        nCfgs = disableAllNodes? 0 : m_rsrpLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
+        // ULPIA keeps RSRP nodes in the graph but always disabled (no front-end measurements).
+        nCfgs = (disableAllNodes || !m_graphBlueprint.frontEndMeasurementsEnabled()) ? 0 : m_rsrpLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
         cuphy_utils::setHetCfgNodeStatus(nCfgs,
                             CUPHY_PUSCH_RX_RSRP_N_MAX_HET_CFGS,
                             m_rsrpLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs,
@@ -6158,7 +5741,7 @@ void PuschRx::updateEarlyHarqOffloadingGraph(bool disableAllNodes /*=false*/)
 
     if(m_chEstSettings.enableRssiMeasurement)
     {
-        nCfgs = disableAllNodes? 0 : m_rssiLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
+        nCfgs = (disableAllNodes || !m_graphBlueprint.frontEndMeasurementsEnabled()) ? 0 : m_rssiLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
         cuphy_utils::setHetCfgNodeStatus(nCfgs,
                             CUPHY_PUSCH_RX_RSSI_N_MAX_HET_CFGS,
                             m_rssiLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs,
@@ -6167,14 +5750,16 @@ void PuschRx::updateEarlyHarqOffloadingGraph(bool disableAllNodes /*=false*/)
                             m_ehqGraphExec);
     }
 
-    if(m_nUciUes > 0 && !disableAllNodes && m_uciKernelSelOption != PUSCH_UCI_NO_UCI)
+    // Match stream subSlotKernelLaunch / updateEarlyHarqGraph: early path must use
+    // SEG_ONLY_EARLY_UCI, not the full-slot SEG_ALL_UCI launch cfg.
+    if(m_nEarlyHarqUes > 0 && !disableAllNodes && m_uciKernelSelOption != PUSCH_UCI_NO_UCI)
     {
         if(m_ehqUciSegLLRs0NodeEnabled != 1)
         {
             m_ehqUciSegLLRs0NodeEnabled = 1;
             CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqUciSegLLRs0Node, 1));
         }
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqUciSegLLRs0Node, &(m_uciOnPuschSegLLRs0LaunchCfg.kernelNodeParamsDriver)));
+        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqUciSegLLRs0Node, &(m_uciOnPuschEarlySegLLRs0LaunchCfg.kernelNodeParamsDriver)));
     }
     else
     {
@@ -6275,315 +5860,6 @@ void PuschRx::updateEarlyHarqOffloadingGraph(bool disableAllNodes /*=false*/)
     }
 } // updateEarlyHarqOffloadingGraph
 
-void PuschRx::update72eEarlyHarqGraph(bool disableAllNodes /*=false*/)
-{
-    int nCfgs{};
-    nCfgs = disableAllNodes? 0 : m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
-    cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS, m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs, m_ehqChEqSoftDemapNodesEnabled, m_ehqChEqSoftDemapNodes, m_ehqGraphExec);
-    
-    if(m_chEstSettings.enableDftSOfdm==1)
-    {
-        nCfgs = disableAllNodes? 0 : m_chEqSoftDemapIdftLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS, m_chEqSoftDemapIdftLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs, m_ehqChEqSoftDemapIdftNodesEnabled, m_ehqChEqSoftDemapIdftNodes, m_ehqGraphExec);
-
-        nCfgs = disableAllNodes? 0 : m_chEqSoftDemapAfterDftLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS, m_chEqSoftDemapAfterDftLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs, m_ehqChEqSoftDemapAfterDftNodesEnabled, m_ehqChEqSoftDemapAfterDftNodes, m_ehqGraphExec);
-    }
-
-    if(m_chEstSettings.enableSinrMeasurement)
-    {
-        nCfgs = 0;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs,
-                            CUPHY_PUSCH_RX_RSRP_N_MAX_HET_CFGS,
-                            m_rsrpLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs,
-                            m_ehqRsrpNodesEnabled,
-                            m_ehqRsrpNodes,
-                            m_ehqGraphExec);
-    }
-
-    if(m_chEstSettings.enableRssiMeasurement)
-    {
-        nCfgs = 0;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs,
-                            CUPHY_PUSCH_RX_RSSI_N_MAX_HET_CFGS,
-                            m_rssiLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs,
-                            m_ehqRssiNodesEnabled,
-                            m_ehqRssiNodes,
-                            m_ehqGraphExec);
-    }
-
-    if (m_useCbLdpc && (m_nEarlyDecodedSchCbs > 0) && !disableAllNodes)
-    {
-        auto& cb = std::get<CbLdpcState>(m_ldpcState);
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqResetRateMatchNode, &(m_rateMatchLaunchCfgEarly.resetKernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqRateMatchNode, &(m_rateMatchLaunchCfgEarly.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqClampRateMatchNode, &(m_rateMatchLaunchCfgEarly.clampKernelNodeParamsDriver)));
-        updateCbLdpcNodes(m_ehqGraphExec,
-                          cb.early_nodes,
-                          cb.early_batch.node_params,
-                          cb.early_batch.configs.size(),
-                          m_ehqCbLdpcNodesEnabled,
-                          true);
-
-        if (m_ehqRateMatchNodeEnabled != 1)
-        {
-            m_ehqRateMatchNodeEnabled = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqResetRateMatchNode, 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqRateMatchNode, 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqClampRateMatchNode, 1));
-        }
-        if (m_ehqCbDecoderNodeEnabled != 1)
-        {
-            m_ehqCbDecoderNodeEnabled = 1;
-        }
-    }
-    else if (m_useCbLdpc)
-    {
-        auto& cb = std::get<CbLdpcState>(m_ldpcState);
-        if (m_ehqRateMatchNodeEnabled != 0)
-        {
-            m_ehqRateMatchNodeEnabled = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqResetRateMatchNode, 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqRateMatchNode, 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqClampRateMatchNode, 0));
-        }
-        if (m_ehqCbDecoderNodeEnabled != 0)
-        {
-            updateCbLdpcNodes(m_ehqGraphExec,
-                              cb.early_nodes,
-                              cb.early_batch.node_params,
-                              cb.early_batch.configs.size(),
-                              m_ehqCbLdpcNodesEnabled,
-                              false);
-            m_ehqCbDecoderNodeEnabled = 0;
-        }
-    }
-
-    if(m_nUciUes > 0 && !disableAllNodes)
-    {
-        if(m_ehqUciSegLLRs0NodeEnabled != 1)
-        {
-            m_ehqUciSegLLRs0NodeEnabled = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqUciSegLLRs0Node, 1));
-        }
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqUciSegLLRs0Node, &(m_uciOnPuschSegLLRs0LaunchCfg.kernelNodeParamsDriver)));
-    }
-    else
-    {
-        if(m_ehqUciSegLLRs0NodeEnabled != 0)
-        {
-            m_ehqUciSegLLRs0NodeEnabled = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqUciSegLLRs0Node, 0));
-        }
-    }
-
-    if(m_nSpxCws_early > 0 && !disableAllNodes)
-    {
-        if (m_ehqSimplexDecoderNodeEnabled != 1) {
-            m_ehqSimplexDecoderNodeEnabled = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqSimplexDecoderNode, 1));
-        }
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqSimplexDecoderNode, &(m_simplexDecoderLaunchCfg_early.kernelNodeParamsDriver)));
-    }
-    else
-    {
-        if (m_ehqSimplexDecoderNodeEnabled != 0)
-        {
-            m_ehqSimplexDecoderNodeEnabled = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqSimplexDecoderNode, 0));
-        }
-    }
-
-    if(m_nRmCws_early > 0 && !disableAllNodes)
-    {
-        if (m_ehqRmDecoderNodeEnabled != 1) {
-            m_ehqRmDecoderNodeEnabled = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqRmDecoderNode, 1));
-        }
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqRmDecoderNode, &(m_rmDecoderLaunchCfg_early.kernelNodeParamsDriver)));
-    }
-    else
-    {
-        if(m_ehqRmDecoderNodeEnabled != 0)
-        {
-            m_ehqRmDecoderNodeEnabled = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqRmDecoderNode, 0));
-        }
-    }
-
-    if(m_nPolUciSegs_early > 0 && !disableAllNodes)
-    {
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqCompCwTreeTypesNode, &(m_compCwTreeTypesLaunchCfg_early.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqPolSegDeRmDeItlNode, &(m_polSegDeRmDeItlLaunchCfg_early.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqPolarDecoderNode, &(m_polarDecoderLaunchCfg_early.kernelNodeParamsDriver)));
-
-        if (m_ehqPolarNodeEnabled != 1)
-        {
-            m_ehqPolarNodeEnabled = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqCompCwTreeTypesNode, 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqPolSegDeRmDeItlNode, 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqPolarDecoderNode, 1));
-        }
-    }
-    else
-    {
-        if (m_ehqPolarNodeEnabled != 0)
-        {
-            m_ehqPolarNodeEnabled = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqCompCwTreeTypesNode, 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqPolSegDeRmDeItlNode, 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqPolarDecoderNode, 0));
-        }
-    }
-
-    if (!disableAllNodes)
-    {
-        MemtraceDisableScope md;
-        CU_CHECK_EXCEPTION(cuGraphUpload(m_ehqGraphExec, phase1Stream));
-    }
-} // update72eEarlyHarqGraph
-
-void PuschRx::update72eEarlyHarqOffloadingGraph(bool disableAllNodes /*=false*/)
-{
-    int nCfgs{};
-    nCfgs = disableAllNodes? 0 : m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].nCfgs;
-    if(m_kernelSelOption == PUSCH_NO_SD_DERATE_MATCHING_FEC)
-    {
-        nCfgs = 0;
-    }
-    cuphy_utils::setHetCfgNodeStatus(nCfgs, CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS, m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs, m_ehqChEqSoftDemapNodesEnabled, m_ehqChEqSoftDemapNodes, m_ehqGraphExec);
-
-
-    if(m_chEstSettings.enableSinrMeasurement)
-    {
-        nCfgs = 0;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs,
-                            CUPHY_PUSCH_RX_RSRP_N_MAX_HET_CFGS,
-                            m_rsrpLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs,
-                            m_ehqRsrpNodesEnabled,
-                            m_ehqRsrpNodes,
-                            m_ehqGraphExec);
-    }
-
-    if(m_chEstSettings.enableRssiMeasurement)
-    {
-        nCfgs = 0;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs,
-                            CUPHY_PUSCH_RX_RSSI_N_MAX_HET_CFGS,
-                            m_rssiLaunchCfgs[CUPHY_PUSCH_SUB_SLOT_PATH].cfgs,
-                            m_ehqRssiNodesEnabled,
-                            m_ehqRssiNodes,
-                            m_ehqGraphExec);
-    }
-
-    if(m_nUciUes > 0 && !disableAllNodes && m_uciKernelSelOption != PUSCH_UCI_NO_UCI)
-    {
-        if(m_ehqUciSegLLRs0NodeEnabled != 1)
-        {
-            m_ehqUciSegLLRs0NodeEnabled = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqUciSegLLRs0Node, 1));
-        }
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqUciSegLLRs0Node, &(m_uciOnPuschSegLLRs0LaunchCfg.kernelNodeParamsDriver)));
-    }
-    else
-    {
-        if(m_ehqUciSegLLRs0NodeEnabled != 0)
-        {
-            m_ehqUciSegLLRs0NodeEnabled = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqUciSegLLRs0Node, 0));
-        }
-    }
-
-    if(m_nSpxCws_early > 0 && !disableAllNodes && m_uciKernelSelOption != PUSCH_UCI_NO_UCI && m_uciKernelSelOption != PUSCH_UCI_NO_UCI_WITH_SEG)
-    {
-        if (m_ehqSimplexDecoderNodeEnabled != 1) {
-            m_ehqSimplexDecoderNodeEnabled = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqSimplexDecoderNode, 1));
-        }
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqSimplexDecoderNode, &(m_simplexDecoderLaunchCfg_early.kernelNodeParamsDriver)));
-    }
-    else
-    {
-        if (m_ehqSimplexDecoderNodeEnabled != 0)
-        {
-            m_ehqSimplexDecoderNodeEnabled = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqSimplexDecoderNode, 0));
-        }
-    }
-
-    if(m_nRmCws_early > 0 && !disableAllNodes && m_uciKernelSelOption != PUSCH_UCI_NO_UCI && m_uciKernelSelOption != PUSCH_UCI_NO_UCI_WITH_SEG)
-    {
-        if (m_ehqRmDecoderNodeEnabled != 1) {
-            m_ehqRmDecoderNodeEnabled = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqRmDecoderNode, 1));
-        }
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqRmDecoderNode, &(m_rmDecoderLaunchCfg_early.kernelNodeParamsDriver)));
-    }
-    else
-    {
-        if(m_ehqRmDecoderNodeEnabled != 0)
-        {
-            m_ehqRmDecoderNodeEnabled = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqRmDecoderNode, 0));
-        }
-    }
-
-    if(m_nPolUciSegs_early > 0 && !disableAllNodes && m_uciKernelSelOption != PUSCH_UCI_NO_UCI && m_uciKernelSelOption != PUSCH_UCI_NO_UCI_WITH_SEG)
-    {
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqCompCwTreeTypesNode, &(m_compCwTreeTypesLaunchCfg_early.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqPolSegDeRmDeItlNode, &(m_polSegDeRmDeItlLaunchCfg_early.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_ehqPolarDecoderNode, &(m_polarDecoderLaunchCfg_early.kernelNodeParamsDriver)));
-
-        if (m_ehqPolarNodeEnabled != 1)
-        {
-            m_ehqPolarNodeEnabled = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqCompCwTreeTypesNode, 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqPolSegDeRmDeItlNode, 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqPolarDecoderNode, 1));
-        }
-    }
-    else
-    {
-        if (m_ehqPolarNodeEnabled != 0)
-        {
-            m_ehqPolarNodeEnabled = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqCompCwTreeTypesNode, 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqPolSegDeRmDeItlNode, 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_ehqPolarDecoderNode, 0));
-        }
-    }
-    
-    if(!disableAllNodes)
-    {
-        if((m_subSlotDelayUs!=0) && (m_uciKernelSelOption == PUSCH_UCI_NO_UCI || m_uciKernelSelOption == PUSCH_UCI_NO_UCI_WITH_SEG))
-        {
-            CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(m_ehqGraphExec, m_subSlotDelayNode, &m_subSlotDelayKernelParamsDriver));
-            if(m_subSlotDelayNodeEnabled != 1)
-            {
-                m_subSlotDelayNodeEnabled = 1;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_subSlotDelayNode, 1));
-            }
-        }
-    }
-    else
-    {
-        if((m_subSlotDelayUs!=0) && (m_uciKernelSelOption == PUSCH_UCI_NO_UCI || m_uciKernelSelOption == PUSCH_UCI_NO_UCI_WITH_SEG))
-        {
-            if (m_subSlotDelayNodeEnabled != 0)
-            {
-                m_subSlotDelayNodeEnabled = 0;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(m_ehqGraphExec, m_subSlotDelayNode, 0));
-            }
-        }
-    }
-
-    if (!disableAllNodes)
-    {
-        MemtraceDisableScope md;
-        CU_CHECK_EXCEPTION(cuGraphUpload(m_ehqGraphExec, phase1Stream));
-    }
-} // update72eEarlyHarqOffloadingGraph
-
 void PuschRx::updateFrontLoadedDmrsGraph(bool disableAllNodes /*=false*/)
 {
     m_chest->frontDmrsGraph().setNodeStatus(ch_est::ChestCudaUtils::toDisableAllNodes(disableAllNodes),
@@ -6618,10 +5894,8 @@ void PuschRx::updateFullSlotGraph(bool disableAllNodes, cuphyPuschFullSlotProcMo
     // disable that first kernel here to avoid accumulating contributions of the first
     // DMRS symbol to the delay mean estimation twice.
 
-    if(fullSlotProcMode == PUSCH_LEGACY_FULL_SLOT_PROC)
+    if(m_graphBlueprint.buildsFrontEndStage(fullSlotProcMode))
     {
-        // disable channel estimation kernel nodes for instance index 0
-        m_chest->chestGraph().disableNodes0Slot(graph_exec[0]);
         m_chest->chestGraph().setNodeStatus(ch_est::ChestCudaUtils::toDisableAllNodes(disableAllNodes),
                                                 graph_exec[0]);
 
@@ -6931,7 +6205,12 @@ void PuschRx::updateFullSlotGraph(bool disableAllNodes, cuphyPuschFullSlotProcMo
     }
     if(m_chEstSettings.enableRssiMeasurement)
     {
-        nCfgs = disableAllNodes? 0 : (((!m_earlyHarqModeEnabled)||(!m_subSlotProcessingFrontLoadedDmrsEnabled))? m_rssiLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs : 0);
+        // ULPIA has no front-end measurements: keep RSSI nodes disabled (matches former updateULPIA*).
+        nCfgs = (disableAllNodes || !m_graphBlueprint.frontEndMeasurementsEnabled())
+                    ? 0
+                    : (((!m_earlyHarqModeEnabled)||(!m_subSlotProcessingFrontLoadedDmrsEnabled))
+                           ? m_rssiLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs
+                           : 0);
         cuphy_utils::setHetCfgNodeStatus(nCfgs,
                             CUPHY_PUSCH_RX_RSSI_N_MAX_HET_CFGS,
                             m_rssiLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
@@ -6942,7 +6221,12 @@ void PuschRx::updateFullSlotGraph(bool disableAllNodes, cuphyPuschFullSlotProcMo
 
     if(m_chEstSettings.enableSinrMeasurement)
     {
-        nCfgs = disableAllNodes? 0 : (((!m_earlyHarqModeEnabled)||(!m_subSlotProcessingFrontLoadedDmrsEnabled))? m_rsrpLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs : 0);
+        // ULPIA has no front-end measurements: keep RSRP nodes disabled (matches former updateULPIA*).
+        nCfgs = (disableAllNodes || !m_graphBlueprint.frontEndMeasurementsEnabled())
+                    ? 0
+                    : (((!m_earlyHarqModeEnabled)||(!m_subSlotProcessingFrontLoadedDmrsEnabled))
+                           ? m_rsrpLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs
+                           : 0);
         cuphy_utils::setHetCfgNodeStatus(nCfgs,
                             CUPHY_PUSCH_RX_RSRP_N_MAX_HET_CFGS,
                             m_rsrpLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
@@ -6990,10 +6274,8 @@ void PuschRx::updateFullSlotOffloadingGraph(bool disableAllNodes, cuphyPuschFull
     // disable that first kernel here to avoid accumulating contributions of the first
     // DMRS symbol to the delay mean estimation twice.
 
-    if(fullSlotProcMode == PUSCH_LEGACY_FULL_SLOT_PROC)
+    if(m_graphBlueprint.buildsFrontEndStage(fullSlotProcMode))
     {
-        // disable channel estimation kernel nodes for instance index 0
-        m_chest->chestGraph().disableNodes0Slot(graph_exec[0]);
         m_chest->chestGraph().setNodeStatus(ch_est::ChestCudaUtils::toDisableAllNodes(disableAllNodes),
                                                 graph_exec[0]);
 
@@ -7024,6 +6306,11 @@ void PuschRx::updateFullSlotOffloadingGraph(bool disableAllNodes, cuphyPuschFull
     }
     ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     int nCfgs = disableAllNodes? 0 : m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs;
+    // Former updateULPIAFullSlotOffloadingGraph always disabled soft-demap when NO_SD mode.
+    if(m_graphBlueprint.forceDisableSoftDemap())
+    {
+        nCfgs = 0;
+    }
     cuphy_utils::setHetCfgNodeStatus(nCfgs,
                         CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS,
                         m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
@@ -7336,7 +6623,12 @@ void PuschRx::updateFullSlotOffloadingGraph(bool disableAllNodes, cuphyPuschFull
     }
     if(m_chEstSettings.enableRssiMeasurement)
     {
-        nCfgs = disableAllNodes? 0 : (((!m_earlyHarqModeEnabled)||(!m_subSlotProcessingFrontLoadedDmrsEnabled))? m_rssiLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs : 0);
+        // ULPIA has no front-end measurements: keep RSSI nodes disabled (matches former updateULPIA*).
+        nCfgs = (disableAllNodes || !m_graphBlueprint.frontEndMeasurementsEnabled())
+                    ? 0
+                    : (((!m_earlyHarqModeEnabled)||(!m_subSlotProcessingFrontLoadedDmrsEnabled))
+                           ? m_rssiLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs
+                           : 0);
         cuphy_utils::setHetCfgNodeStatus(nCfgs,
                             CUPHY_PUSCH_RX_RSSI_N_MAX_HET_CFGS,
                             m_rssiLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
@@ -7347,7 +6639,12 @@ void PuschRx::updateFullSlotOffloadingGraph(bool disableAllNodes, cuphyPuschFull
 
     if(m_chEstSettings.enableSinrMeasurement)
     {
-        nCfgs = disableAllNodes? 0 : (((!m_earlyHarqModeEnabled)||(!m_subSlotProcessingFrontLoadedDmrsEnabled))? m_rsrpLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs : 0);
+        // ULPIA has no front-end measurements: keep RSRP nodes disabled (matches former updateULPIA*).
+        nCfgs = (disableAllNodes || !m_graphBlueprint.frontEndMeasurementsEnabled())
+                    ? 0
+                    : (((!m_earlyHarqModeEnabled)||(!m_subSlotProcessingFrontLoadedDmrsEnabled))
+                           ? m_rsrpLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs
+                           : 0);
         cuphy_utils::setHetCfgNodeStatus(nCfgs,
                             CUPHY_PUSCH_RX_RSRP_N_MAX_HET_CFGS,
                             m_rsrpLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
@@ -7360,23 +6657,27 @@ void PuschRx::updateFullSlotOffloadingGraph(bool disableAllNodes, cuphyPuschFull
     {
         if((m_delayUs!=0) && (m_kernelSelOption != PUSCH_ALL))
         {
-            CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_fullSlotDelayNode, &m_fullSlotDelayKernelParamsDriver));
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index)
+            CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_fullSlotDelayNode[fullSlotProcMode], &m_fullSlotDelayKernelParamsDriver));
             if(m_fullSlotDelayNodeEnabled[fullSlotProcMode] != 1)
             {
                 m_fullSlotDelayNodeEnabled[fullSlotProcMode] = 1;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_fullSlotDelayNode, 1));
+                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_fullSlotDelayNode[fullSlotProcMode], 1));
             }
+            // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index)
         }
     }
     else
     {
         if((m_delayUs!=0) && (m_kernelSelOption != PUSCH_ALL))
         {
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index)
             if (m_fullSlotDelayNodeEnabled[fullSlotProcMode] != 0)
             {
                 m_fullSlotDelayNodeEnabled[fullSlotProcMode] = 0;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_fullSlotDelayNode, 0));
+                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_fullSlotDelayNode[fullSlotProcMode], 0));
             }
+            // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index)
         }
     }
 
@@ -7405,725 +6706,6 @@ void PuschRx::updateFullSlotOffloadingGraph(bool disableAllNodes, cuphyPuschFull
         }
     }
 } // updateFullSlotOffloadingGraph
-
-void PuschRx::update72eFullSlotGraph(bool disableAllNodes,  cuphyPuschFullSlotProcMode_t fullSlotProcMode, CUgraphExec graphExec, condGraphInfo& condInfo)
-{
-    bool use_work_cancel_device_graphs = (m_workCancelMode == PUSCH_DEVICE_GRAPHS);
-    CUgraphExec graph_exec[3] = { use_work_cancel_device_graphs ? condInfo.m_graphExec[0] : graphExec,
-                                  use_work_cancel_device_graphs ? condInfo.m_graphExec[1] : graphExec,
-                                  use_work_cancel_device_graphs ? condInfo.m_graphExec[2] : graphExec};
-                                  
-
-    ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-    int nCfgs = disableAllNodes ? 0 : m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs;
-    cuphy_utils::setHetCfgNodeStatus(nCfgs,
-                        CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS,
-                        m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
-                        m_chEqSoftDemapNodesEnabled[fullSlotProcMode],
-                        m_chEqSoftDemapNodes[fullSlotProcMode],
-                        graph_exec[0]);
-
-    if(m_chEstSettings.enableDftSOfdm==1)
-    {
-        nCfgs = disableAllNodes ? 0 : m_chEqSoftDemapIdftLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs,
-                            CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS,
-                            m_chEqSoftDemapIdftLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
-                            m_chEqSoftDemapIdftNodesEnabled[fullSlotProcMode],
-                            m_chEqSoftDemapIdftNodes[fullSlotProcMode],
-                            graph_exec[0]);
-
-        nCfgs = disableAllNodes ? 0 : m_chEqSoftDemapAfterDftLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs,
-                            CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS,
-                            m_chEqSoftDemapAfterDftLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
-                            m_chEqSoftDemapAfterDftNodesEnabled[fullSlotProcMode],
-                            m_chEqSoftDemapAfterDftNodes[fullSlotProcMode],
-                            graph_exec[0]);
-    }
-
-    if(m_nUciUes > 0 && !disableAllNodes)
-    {
-        if(m_uciSegLLRs0NodeEnabled[fullSlotProcMode] != 1)
-        {
-            m_uciSegLLRs0NodeEnabled[fullSlotProcMode] = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_uciSegLLRs0Node[fullSlotProcMode], 1));
-        }
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[1], m_uciSegLLRs0Node[fullSlotProcMode], &(m_uciOnPuschSegLLRs0LaunchCfg.kernelNodeParamsDriver)));
-    }
-    else
-    {
-        if(m_uciSegLLRs0NodeEnabled[fullSlotProcMode] != 0)
-        {
-            m_uciSegLLRs0NodeEnabled[fullSlotProcMode] = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_uciSegLLRs0Node[fullSlotProcMode], 0));
-        }
-    }
-
-    if(m_nSpxCws > 0 && !disableAllNodes)
-    {
-        if (m_simplexDecoderNodeEnabled[fullSlotProcMode] != 1) {
-            m_simplexDecoderNodeEnabled[fullSlotProcMode] = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_simplexDecoderNode[fullSlotProcMode], 1));
-        }
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[1], m_simplexDecoderNode[fullSlotProcMode], &(m_simplexDecoderLaunchCfg.kernelNodeParamsDriver)));
-    }
-    else
-    {
-        if (m_simplexDecoderNodeEnabled[fullSlotProcMode] != 0)
-        {
-            m_simplexDecoderNodeEnabled[fullSlotProcMode] = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_simplexDecoderNode[fullSlotProcMode], 0));
-        }
-    }
-
-    if(m_nRmCws > 0 && !disableAllNodes)
-    {
-        if (m_rmDecoderNodeEnabled[fullSlotProcMode] != 1) {
-            m_rmDecoderNodeEnabled[fullSlotProcMode] = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_rmDecoderNode[fullSlotProcMode], 1));
-        }
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[1], m_rmDecoderNode[fullSlotProcMode], &(m_rmDecoderLaunchCfg.kernelNodeParamsDriver)));
-    }
-    else
-    {
-        if(m_rmDecoderNodeEnabled[fullSlotProcMode] != 0)
-        {
-            m_rmDecoderNodeEnabled[fullSlotProcMode] = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_rmDecoderNode[fullSlotProcMode], 0));
-        }
-    }
-
-    if(m_nPolUciSegs > 0 && !disableAllNodes)
-    {
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[1], m_compCwTreeTypesNode[fullSlotProcMode], &(m_compCwTreeTypesLaunchCfg.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[1], m_polSegDeRmDeItlNode[fullSlotProcMode], &(m_polSegDeRmDeItlLaunchCfg.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[1], m_polarDecoderNode[fullSlotProcMode], &(m_polarDecoderLaunchCfg.kernelNodeParamsDriver)));
-
-        if (m_polarNodeEnabled[fullSlotProcMode] != 1)
-        {
-            m_polarNodeEnabled[fullSlotProcMode] = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_compCwTreeTypesNode[fullSlotProcMode], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_polSegDeRmDeItlNode[fullSlotProcMode], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_polarDecoderNode[fullSlotProcMode], 1));
-        }
-    }
-    else
-    {
-        if (m_polarNodeEnabled[fullSlotProcMode] != 0)
-        {
-            m_polarNodeEnabled[fullSlotProcMode] = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_compCwTreeTypesNode[fullSlotProcMode], 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_polSegDeRmDeItlNode[fullSlotProcMode], 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_polarDecoderNode[fullSlotProcMode], 0));
-        }
-    }
-
-    if(m_nCsi2Ues > 0 && !disableAllNodes)
-    {
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_uciOnPuschCsi2CtrlNode[fullSlotProcMode], &(m_uciOnPuschCsi2CtrlLaunchCfg.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_uciOnPuschCsi2SegLLRs2Node[fullSlotProcMode], &(m_uciOnPuschSegLLRs2LaunchCfg.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_uciOnPuschCsi2rmDecoderNode[fullSlotProcMode], &(m_rmDecoderLaunchCfg_csi2.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_uciOnPuschCsi2simplexDecoderNode[fullSlotProcMode], &(m_simplexDecoderLaunchCfg_csi2.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_uciOnPuschCsi2CompCwTreeTypesNode[fullSlotProcMode], &(m_compCwTreeTypesLaunchCfg_csi2.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_uciOnPuschCsi2PolSegDeRmDeItlNode[fullSlotProcMode], &(m_polSegDeRmDeItlLaunchCfg_csi2.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_uciOnPuschCsi2PolarDecoderNode[fullSlotProcMode], &(m_polarDecoderLaunchCfg_csi2.kernelNodeParamsDriver)));
-            
-        if (m_csi2NodeEnabled[fullSlotProcMode] != 1)
-        {
-            m_csi2NodeEnabled[fullSlotProcMode] = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2CtrlNode[fullSlotProcMode], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2SegLLRs2Node[fullSlotProcMode], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2rmDecoderNode[fullSlotProcMode], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2simplexDecoderNode[fullSlotProcMode], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2CompCwTreeTypesNode[fullSlotProcMode], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2PolSegDeRmDeItlNode[fullSlotProcMode], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2PolarDecoderNode[fullSlotProcMode], 1));
-        }
-    }
-    else
-    {
-        if (m_csi2NodeEnabled[fullSlotProcMode] != 0)
-        {
-            m_csi2NodeEnabled[fullSlotProcMode] = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2CtrlNode[fullSlotProcMode], 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2SegLLRs2Node[fullSlotProcMode], 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2rmDecoderNode[fullSlotProcMode]         , 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2simplexDecoderNode[fullSlotProcMode], 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2CompCwTreeTypesNode[fullSlotProcMode], 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2PolSegDeRmDeItlNode[fullSlotProcMode], 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2PolarDecoderNode[fullSlotProcMode], 0));
-        }
-    }
-
-    const bool hasSchData = (m_nSchUes > 0) && !disableAllNodes;
-    if(hasSchData)
-    {
-        const bool hasFullSlotSchDecode =
-            needsFullSlotSchDecode(m_useCbLdpc, m_nFullSlotRemainingSchCbs);
-        if(hasFullSlotSchDecode)
-        {
-            // reset, clamp and the main rate match nodes are always enabled/disabled together
-            CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_resetRateMatchNode[fullSlotProcMode], &(m_rateMatchLaunchCfg.resetKernelNodeParamsDriver)));
-            CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_rateMatchNode[fullSlotProcMode], &(m_rateMatchLaunchCfg.kernelNodeParamsDriver)));
-            CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_clampRateMatchNode[fullSlotProcMode], &(m_rateMatchLaunchCfg.clampKernelNodeParamsDriver)));
-            if (m_rateMatchNodeEnabled[fullSlotProcMode] != 1)
-            {
-                m_rateMatchNodeEnabled[fullSlotProcMode] = 1;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_resetRateMatchNode[fullSlotProcMode], 1));
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_rateMatchNode[fullSlotProcMode], 1));
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_clampRateMatchNode[fullSlotProcMode], 1));
-            }
-        }
-        else
-        {
-            if (m_rateMatchNodeEnabled[fullSlotProcMode] != 0)
-            {
-                m_rateMatchNodeEnabled[fullSlotProcMode] = 0;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_resetRateMatchNode[fullSlotProcMode], 0));
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_rateMatchNode[fullSlotProcMode], 0));
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_clampRateMatchNode[fullSlotProcMode], 0));
-            }
-        }
-
-        if(m_useCbLdpc)
-        {
-            auto& cb = std::get<CbLdpcState>(m_ldpcState);
-            updateCbLdpcNodes(graph_exec[2],
-                              cb.full_nodes[fullSlotProcMode],
-                              cb.full_batch.node_params,
-                              cb.full_batch.configs.size(),
-                              m_cbLdpcNodesEnabled[fullSlotProcMode],
-                              hasFullSlotSchDecode);
-        }
-        else
-        {
-            //ToDo due to different signatures of LDPC kernels, it is not straightforward to avoid dyn mem allocation in graph api call
-            // as a temporary workaround disable memtrace for TB LDPC graph node parameter updates
-            // The MemtraceDisableScope is only needed for the cuGraphExecKernelNodeSetParams API call and not the cuGraphNodeSetEnabled calls, but leaving it outside the loop for now.
-            MemtraceDisableScope md;
-            auto& tb = std::get<TbLdpcState>(m_ldpcState);
-            for(int i = 0; i < tb.decode_desc_set.count(); ++i)
-            {
-                CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], tb.decoder_nodes[fullSlotProcMode][i], &tb.launch_configs[i].kernel_node_params_driver));
-                if(tb.decoder_nodes_enabled[fullSlotProcMode][i] != 1)
-                {
-                    tb.decoder_nodes_enabled[fullSlotProcMode][i] = 1;
-                    CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], tb.decoder_nodes[fullSlotProcMode][i], 1));
-                }
-            }
-            for(int i = tb.decode_desc_set.count(); i < m_chEstSettings.nMaxLdpcHetConfigs; ++i)
-            {
-                if(tb.decoder_nodes_enabled[fullSlotProcMode][i] != 0)
-                {
-                    tb.decoder_nodes_enabled[fullSlotProcMode][i] = 0;
-                    CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], tb.decoder_nodes[fullSlotProcMode][i], 0));
-                }
-            }
-        }
-
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_crcNodes[fullSlotProcMode][0], &(m_crcLaunchCfgs[0].kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_crcNodes[fullSlotProcMode][1], &(m_crcLaunchCfgs[1].kernelNodeParamsDriver)));
-        if (m_crcNodesEnabled[fullSlotProcMode] != 1)
-        {
-            m_crcNodesEnabled[fullSlotProcMode] = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_crcNodes[fullSlotProcMode][0], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_crcNodes[fullSlotProcMode][1], 1));
-        }
-    }
-    else
-    {
-        if(m_kernelSelOption != PUSCH_NO_DERATE_MATCHING_FEC)
-        {
-            if(m_rateMatchNodeEnabled[fullSlotProcMode] != 0)
-            {
-                m_rateMatchNodeEnabled[fullSlotProcMode] = 0;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_resetRateMatchNode[fullSlotProcMode], 0));
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_rateMatchNode[fullSlotProcMode], 0));
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_clampRateMatchNode[fullSlotProcMode], 0));
-            }
-        }
-
-        if(m_kernelSelOption == PUSCH_ALL)
-        {
-            if(m_useCbLdpc)
-            {
-                auto& cb = std::get<CbLdpcState>(m_ldpcState);
-                updateCbLdpcNodes(graph_exec[2],
-                                  cb.full_nodes[fullSlotProcMode],
-                                  cb.full_batch.node_params,
-                                  cb.full_batch.configs.size(),
-                                  m_cbLdpcNodesEnabled[fullSlotProcMode],
-                                  false);
-            }
-            else
-            {
-                auto& tb = std::get<TbLdpcState>(m_ldpcState);
-                for(int i = 0; i < m_chEstSettings.nMaxLdpcHetConfigs; ++i)
-                {
-                    if(tb.decoder_nodes_enabled[fullSlotProcMode][i] != 0)
-                    {
-                        tb.decoder_nodes_enabled[fullSlotProcMode][i] = 0;
-                        CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], tb.decoder_nodes[fullSlotProcMode][i], 0));
-                    }
-                }
-            }
-
-            if(m_crcNodesEnabled[fullSlotProcMode] != 0)
-            {
-                m_crcNodesEnabled[fullSlotProcMode] = 0;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_crcNodes[fullSlotProcMode][0], 0));
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_crcNodes[fullSlotProcMode][1], 0));
-            }
-        }
-    }
-    
-    if(m_chEstSettings.enableRssiMeasurement)
-    {
-        nCfgs = 0;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs,
-                            CUPHY_PUSCH_RX_RSSI_N_MAX_HET_CFGS,
-                            m_rssiLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
-                            m_rssiNodesEnabled[fullSlotProcMode],
-                            m_rssiNodes[fullSlotProcMode],
-                            graph_exec[1]);
-    }
-
-    if(m_chEstSettings.enableSinrMeasurement)
-    {
-        nCfgs = 0;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs,
-                            CUPHY_PUSCH_RX_RSRP_N_MAX_HET_CFGS,
-                            m_rsrpLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
-                            m_rsrpNodesEnabled[fullSlotProcMode],
-                            m_rsrpNodes[fullSlotProcMode],
-                            ((fullSlotProcMode == PUSCH_LEGACY_FULL_SLOT_PROC)&&(m_chEstSettings.enableWeightedAverageCfo==1)) ? graph_exec[0] : graph_exec[1]);
-    }
-
-    if (m_workCancelMode == PUSCH_DEVICE_GRAPHS)
-    {
-        if (!disableAllNodes)
-        {
-            // Ensure device graphs are uploaded before the main graph is uploaded or run
-            //printf("uploading device graphs in updateFullSlotGraph\n");
-
-            MemtraceDisableScope md; // Disable dynamic memory allocation check temporarily
-            CU_CHECK_EXCEPTION(cuGraphUpload(graph_exec[2], phase1Stream));
-            CU_CHECK_EXCEPTION(cuGraphUpload(graph_exec[1], phase1Stream));
-            CU_CHECK_EXCEPTION(cuGraphUpload(graph_exec[0], phase1Stream));
-
-            // Upload the host graph that has a single kernel node to launch the first device graph
-            CU_CHECK_EXCEPTION(cuGraphUpload(graphExec, phase1Stream));
-        }
-    }
-    else
-    {
-        if (!disableAllNodes)
-        {
-            MemtraceDisableScope md; // Disable dynamic memory allocation check temporarily
-            CU_CHECK_EXCEPTION(cuGraphUpload(graphExec, phase1Stream));
-        }
-    }
-} // update72eFullSlotGraph
-
-void PuschRx::update72eFullSlotOffloadingGraph(bool disableAllNodes,  cuphyPuschFullSlotProcMode_t fullSlotProcMode, CUgraphExec graphExec, condGraphInfo& condInfo)
-{
-    bool use_work_cancel_device_graphs = (m_workCancelMode == PUSCH_DEVICE_GRAPHS);
-    CUgraphExec graph_exec[3] = { use_work_cancel_device_graphs ? condInfo.m_graphExec[0] : graphExec,
-                                  use_work_cancel_device_graphs ? condInfo.m_graphExec[1] : graphExec,
-                                  use_work_cancel_device_graphs ? condInfo.m_graphExec[2] : graphExec};
-                                  
-
-    ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-    int nCfgs = disableAllNodes ? 0 : m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs;
-    if(m_kernelSelOption == PUSCH_NO_SD_DERATE_MATCHING_FEC)
-    {
-        nCfgs = 0;
-    }
-    cuphy_utils::setHetCfgNodeStatus(nCfgs,
-                        CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS,
-                        m_chEqSoftDemapLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
-                        m_chEqSoftDemapNodesEnabled[fullSlotProcMode],
-                        m_chEqSoftDemapNodes[fullSlotProcMode],
-                        graph_exec[0]);
-
-    if(m_chEstSettings.enableDftSOfdm==1)
-    {
-        nCfgs = disableAllNodes ? 0 : m_chEqSoftDemapIdftLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs,
-                            CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS,
-                            m_chEqSoftDemapIdftLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
-                            m_chEqSoftDemapIdftNodesEnabled[fullSlotProcMode],
-                            m_chEqSoftDemapIdftNodes[fullSlotProcMode],
-                            graph_exec[0]);
-
-        nCfgs = disableAllNodes ? 0 : m_chEqSoftDemapAfterDftLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].nCfgs;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs,
-                            CUPHY_PUSCH_RX_CH_EQ_N_MAX_HET_CFGS,
-                            m_chEqSoftDemapAfterDftLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
-                            m_chEqSoftDemapAfterDftNodesEnabled[fullSlotProcMode],
-                            m_chEqSoftDemapAfterDftNodes[fullSlotProcMode],
-                            graph_exec[0]);
-    }
-
-    if(m_nUciUes > 0 && !disableAllNodes && m_uciKernelSelOption != PUSCH_UCI_NO_UCI)
-    {
-        if(m_uciSegLLRs0NodeEnabled[fullSlotProcMode] != 1)
-        {
-            m_uciSegLLRs0NodeEnabled[fullSlotProcMode] = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_uciSegLLRs0Node[fullSlotProcMode], 1));
-        }
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[1], m_uciSegLLRs0Node[fullSlotProcMode], &(m_uciOnPuschSegLLRs0LaunchCfg.kernelNodeParamsDriver)));
-    }
-    else
-    {
-        if(m_uciSegLLRs0NodeEnabled[fullSlotProcMode] != 0)
-        {
-            m_uciSegLLRs0NodeEnabled[fullSlotProcMode] = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_uciSegLLRs0Node[fullSlotProcMode], 0));
-        }
-    }
-
-    if(m_nSpxCws > 0 && !disableAllNodes && m_uciKernelSelOption != PUSCH_UCI_NO_UCI && m_uciKernelSelOption != PUSCH_UCI_NO_UCI_WITH_SEG)
-    {
-        if (m_simplexDecoderNodeEnabled[fullSlotProcMode] != 1) {
-            m_simplexDecoderNodeEnabled[fullSlotProcMode] = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_simplexDecoderNode[fullSlotProcMode], 1));
-        }
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[1], m_simplexDecoderNode[fullSlotProcMode], &(m_simplexDecoderLaunchCfg.kernelNodeParamsDriver)));
-    }
-    else
-    {
-        if (m_simplexDecoderNodeEnabled[fullSlotProcMode] != 0)
-        {
-            m_simplexDecoderNodeEnabled[fullSlotProcMode] = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_simplexDecoderNode[fullSlotProcMode], 0));
-        }
-    }
-
-    if(m_nRmCws > 0 && !disableAllNodes && m_uciKernelSelOption != PUSCH_UCI_NO_UCI && m_uciKernelSelOption != PUSCH_UCI_NO_UCI_WITH_SEG)
-    {
-        if (m_rmDecoderNodeEnabled[fullSlotProcMode] != 1) {
-            m_rmDecoderNodeEnabled[fullSlotProcMode] = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_rmDecoderNode[fullSlotProcMode], 1));
-        }
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[1], m_rmDecoderNode[fullSlotProcMode], &(m_rmDecoderLaunchCfg.kernelNodeParamsDriver)));
-    }
-    else
-    {
-        if(m_rmDecoderNodeEnabled[fullSlotProcMode] != 0)
-        {
-            m_rmDecoderNodeEnabled[fullSlotProcMode] = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_rmDecoderNode[fullSlotProcMode], 0));
-        }
-    }
-
-    if(m_nPolUciSegs > 0 && !disableAllNodes && m_uciKernelSelOption != PUSCH_UCI_NO_UCI && m_uciKernelSelOption != PUSCH_UCI_NO_UCI_WITH_SEG)
-    {
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[1], m_compCwTreeTypesNode[fullSlotProcMode], &(m_compCwTreeTypesLaunchCfg.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[1], m_polSegDeRmDeItlNode[fullSlotProcMode], &(m_polSegDeRmDeItlLaunchCfg.kernelNodeParamsDriver)));
-        if(m_uciKernelSelOption == PUSCH_UCI_ALL)
-        {
-            CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[1], m_polarDecoderNode[fullSlotProcMode], &(m_polarDecoderLaunchCfg.kernelNodeParamsDriver)));
-        }
-
-        if (m_polarNodeEnabled[fullSlotProcMode] != 1)
-        {
-            m_polarNodeEnabled[fullSlotProcMode] = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_compCwTreeTypesNode[fullSlotProcMode], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_polSegDeRmDeItlNode[fullSlotProcMode], 1));
-            if(m_uciKernelSelOption == PUSCH_UCI_ALL)
-            {
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_polarDecoderNode[fullSlotProcMode], 1));
-            }
-            else
-            {
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_polarDecoderNode[fullSlotProcMode], 0));
-            }
-        }
-    }
-    else
-    {
-        if (m_polarNodeEnabled[fullSlotProcMode] != 0)
-        {
-            m_polarNodeEnabled[fullSlotProcMode] = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_compCwTreeTypesNode[fullSlotProcMode], 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_polSegDeRmDeItlNode[fullSlotProcMode], 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[1], m_polarDecoderNode[fullSlotProcMode], 0));
-        }
-    }
-
-    if(m_nCsi2Ues > 0 && !disableAllNodes && m_uciKernelSelOption != PUSCH_UCI_NO_UCI && m_uciKernelSelOption != PUSCH_UCI_NO_UCI_WITH_SEG)
-    {
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_uciOnPuschCsi2CtrlNode[fullSlotProcMode], &(m_uciOnPuschCsi2CtrlLaunchCfg.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_uciOnPuschCsi2SegLLRs2Node[fullSlotProcMode], &(m_uciOnPuschSegLLRs2LaunchCfg.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_uciOnPuschCsi2rmDecoderNode[fullSlotProcMode], &(m_rmDecoderLaunchCfg_csi2.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_uciOnPuschCsi2simplexDecoderNode[fullSlotProcMode], &(m_simplexDecoderLaunchCfg_csi2.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_uciOnPuschCsi2CompCwTreeTypesNode[fullSlotProcMode], &(m_compCwTreeTypesLaunchCfg_csi2.kernelNodeParamsDriver)));
-        CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_uciOnPuschCsi2PolSegDeRmDeItlNode[fullSlotProcMode], &(m_polSegDeRmDeItlLaunchCfg_csi2.kernelNodeParamsDriver)));
-        if(m_uciKernelSelOption == PUSCH_UCI_ALL)
-        {
-            CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_uciOnPuschCsi2PolarDecoderNode[fullSlotProcMode], &(m_polarDecoderLaunchCfg_csi2.kernelNodeParamsDriver)));
-        }
-
-        if (m_csi2NodeEnabled[fullSlotProcMode] != 1)
-        {
-            m_csi2NodeEnabled[fullSlotProcMode] = 1;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2CtrlNode[fullSlotProcMode], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2SegLLRs2Node[fullSlotProcMode], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2rmDecoderNode[fullSlotProcMode], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2simplexDecoderNode[fullSlotProcMode], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2CompCwTreeTypesNode[fullSlotProcMode], 1));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2PolSegDeRmDeItlNode[fullSlotProcMode], 1));
-            if(m_uciKernelSelOption == PUSCH_UCI_ALL)
-            {
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2PolarDecoderNode[fullSlotProcMode], 1));
-            }
-            else
-            {
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2PolarDecoderNode[fullSlotProcMode], 0));
-            }
-        }
-    }
-    else
-    {
-        if (m_csi2NodeEnabled[fullSlotProcMode] != 0)
-        {
-            m_csi2NodeEnabled[fullSlotProcMode] = 0;
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2CtrlNode[fullSlotProcMode], 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2SegLLRs2Node[fullSlotProcMode], 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2rmDecoderNode[fullSlotProcMode]         , 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2simplexDecoderNode[fullSlotProcMode], 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2CompCwTreeTypesNode[fullSlotProcMode], 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2PolSegDeRmDeItlNode[fullSlotProcMode], 0));
-            CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_uciOnPuschCsi2PolarDecoderNode[fullSlotProcMode], 0));
-        }
-    }
-
-    const bool hasSchData = (m_nSchUes > 0) && !disableAllNodes;
-    if(hasSchData)
-    {
-        const bool hasFullSlotSchDecode =
-            needsFullSlotSchDecode(m_useCbLdpc, m_nFullSlotRemainingSchCbs);
-        if(hasFullSlotSchDecode &&
-           (m_kernelSelOption != PUSCH_NO_DERATE_MATCHING_FEC) &&
-           (m_kernelSelOption != PUSCH_NO_SD_DERATE_MATCHING_FEC))
-        {
-          // reset, clamp and the main rate match nodes are always enabled/disabled together
-          CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_resetRateMatchNode[fullSlotProcMode], &(m_rateMatchLaunchCfg.resetKernelNodeParamsDriver)));
-          CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_rateMatchNode[fullSlotProcMode], &(m_rateMatchLaunchCfg.kernelNodeParamsDriver)));
-          CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_clampRateMatchNode[fullSlotProcMode], &(m_rateMatchLaunchCfg.clampKernelNodeParamsDriver)));
-          if (m_rateMatchNodeEnabled[fullSlotProcMode] != 1)
-          {
-              m_rateMatchNodeEnabled[fullSlotProcMode] = 1;
-              CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_resetRateMatchNode[fullSlotProcMode], 1));
-              CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_rateMatchNode[fullSlotProcMode], 1));
-              CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_clampRateMatchNode[fullSlotProcMode], 1));
-          }
-        }
-        else
-        {
-            if (m_rateMatchNodeEnabled[fullSlotProcMode] != 0)
-            {
-                m_rateMatchNodeEnabled[fullSlotProcMode] = 0;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_resetRateMatchNode[fullSlotProcMode], 0));
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_rateMatchNode[fullSlotProcMode], 0));
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_clampRateMatchNode[fullSlotProcMode], 0));
-            }
-        }
-        
-        if(m_kernelSelOption == PUSCH_ALL)
-        {
-            if(m_useCbLdpc)
-            {
-                auto& cb = std::get<CbLdpcState>(m_ldpcState);
-                updateCbLdpcNodes(graph_exec[2],
-                                  cb.full_nodes[fullSlotProcMode],
-                                  cb.full_batch.node_params,
-                                  cb.full_batch.configs.size(),
-                                  m_cbLdpcNodesEnabled[fullSlotProcMode],
-                                  hasFullSlotSchDecode);
-            }
-            else
-            {
-                // Different TB LDPC kernel signatures require graph-node parameter updates.
-                MemtraceDisableScope md;
-                auto& tb = std::get<TbLdpcState>(m_ldpcState);
-                for(int i = 0; i < tb.decode_desc_set.count(); ++i)
-                {
-                    CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], tb.decoder_nodes[fullSlotProcMode][i], &tb.launch_configs[i].kernel_node_params_driver));
-                    if(tb.decoder_nodes_enabled[fullSlotProcMode][i] != 1)
-                    {
-                        tb.decoder_nodes_enabled[fullSlotProcMode][i] = 1;
-                        CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], tb.decoder_nodes[fullSlotProcMode][i], 1));
-                    }
-                }
-                for(int i = tb.decode_desc_set.count(); i < m_chEstSettings.nMaxLdpcHetConfigs; ++i)
-                {
-                    if(tb.decoder_nodes_enabled[fullSlotProcMode][i] != 0)
-                    {
-                        tb.decoder_nodes_enabled[fullSlotProcMode][i] = 0;
-                        CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], tb.decoder_nodes[fullSlotProcMode][i], 0));
-                    }
-                }
-            }
-
-            CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_crcNodes[fullSlotProcMode][0], &(m_crcLaunchCfgs[0].kernelNodeParamsDriver)));
-            CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_crcNodes[fullSlotProcMode][1], &(m_crcLaunchCfgs[1].kernelNodeParamsDriver)));
-            if (m_crcNodesEnabled[fullSlotProcMode] != 1)
-            {
-                m_crcNodesEnabled[fullSlotProcMode] = 1;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_crcNodes[fullSlotProcMode][0], 1));
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_crcNodes[fullSlotProcMode][1], 1));
-            }
-        }
-        else
-        {
-            if(m_useCbLdpc)
-            {
-                auto& cb = std::get<CbLdpcState>(m_ldpcState);
-                updateCbLdpcNodes(graph_exec[2],
-                                  cb.full_nodes[fullSlotProcMode],
-                                  cb.full_batch.node_params,
-                                  cb.full_batch.configs.size(),
-                                  m_cbLdpcNodesEnabled[fullSlotProcMode],
-                                  false);
-            }
-            else
-            {
-                auto& tb = std::get<TbLdpcState>(m_ldpcState);
-                for(int i = 0; i < m_chEstSettings.nMaxLdpcHetConfigs; ++i)
-                {
-                    if(tb.decoder_nodes_enabled[fullSlotProcMode][i] != 0)
-                    {
-                        tb.decoder_nodes_enabled[fullSlotProcMode][i] = 0;
-                        CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], tb.decoder_nodes[fullSlotProcMode][i], 0));
-                    }
-                }
-            }
-
-            if (m_crcNodesEnabled[fullSlotProcMode] != 0)
-            {
-                m_crcNodesEnabled[fullSlotProcMode] = 0;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_crcNodes[fullSlotProcMode][0], 0));
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_crcNodes[fullSlotProcMode][1], 0));
-            }
-        }
-    }
-    else
-    {
-        //if((m_kernelSelOption != PUSCH_NO_DERATE_MATCHING_FEC) && (m_kernelSelOption != PUSCH_NO_SD_DERATE_MATCHING_FEC))
-        {
-            if (m_rateMatchNodeEnabled[fullSlotProcMode] != 0)
-            {
-                m_rateMatchNodeEnabled[fullSlotProcMode] = 0;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_resetRateMatchNode[fullSlotProcMode], 0));
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_rateMatchNode[fullSlotProcMode], 0));
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_clampRateMatchNode[fullSlotProcMode], 0));
-            }
-        }
-      
-        if(m_useCbLdpc)
-        {
-            auto& cb = std::get<CbLdpcState>(m_ldpcState);
-            updateCbLdpcNodes(graph_exec[2],
-                              cb.full_nodes[fullSlotProcMode],
-                              cb.full_batch.node_params,
-                              cb.full_batch.configs.size(),
-                              m_cbLdpcNodesEnabled[fullSlotProcMode],
-                              false);
-        }
-        else
-        {
-            auto& tb = std::get<TbLdpcState>(m_ldpcState);
-            for(int i = 0; i < m_chEstSettings.nMaxLdpcHetConfigs; ++i)
-            {
-                if(tb.decoder_nodes_enabled[fullSlotProcMode][i] != 0)
-                {
-                    tb.decoder_nodes_enabled[fullSlotProcMode][i] = 0;
-                    CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], tb.decoder_nodes[fullSlotProcMode][i], 0));
-                }
-            }
-        }
-            if (m_crcNodesEnabled[fullSlotProcMode] != 0)
-            {
-                m_crcNodesEnabled[fullSlotProcMode] = 0;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_crcNodes[fullSlotProcMode][0], 0));
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_crcNodes[fullSlotProcMode][1], 0));
-            }
-    }
-    
-    if(m_chEstSettings.enableRssiMeasurement)
-    {
-        nCfgs = 0;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs,
-                            CUPHY_PUSCH_RX_RSSI_N_MAX_HET_CFGS,
-                            m_rssiLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
-                            m_rssiNodesEnabled[fullSlotProcMode],
-                            m_rssiNodes[fullSlotProcMode],
-                            graph_exec[1]);
-    }
-
-    if(m_chEstSettings.enableSinrMeasurement)
-    {
-        nCfgs = 0;
-        cuphy_utils::setHetCfgNodeStatus(nCfgs,
-                            CUPHY_PUSCH_RX_RSRP_N_MAX_HET_CFGS,
-                            m_rsrpLaunchCfgs[CUPHY_PUSCH_FULL_SLOT_PATH].cfgs,
-                            m_rsrpNodesEnabled[fullSlotProcMode],
-                            m_rsrpNodes[fullSlotProcMode],
-                            ((fullSlotProcMode == PUSCH_LEGACY_FULL_SLOT_PROC)&&(m_chEstSettings.enableWeightedAverageCfo==1)) ? graph_exec[0] : graph_exec[1]);
-    }
-    
-    if(!disableAllNodes)
-    {
-        if((m_delayUs!=0) && (m_kernelSelOption != PUSCH_ALL))
-        {
-            CU_CHECK_EXCEPTION(cuGraphExecKernelNodeSetParams(graph_exec[2], m_fullSlotDelayNode, &m_fullSlotDelayKernelParamsDriver));
-            if(m_fullSlotDelayNodeEnabled[fullSlotProcMode] != 1)
-            {
-                m_fullSlotDelayNodeEnabled[fullSlotProcMode] = 1;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_fullSlotDelayNode, 1));
-            }
-        }
-    }
-    else
-    {
-        if((m_delayUs!=0) && (m_kernelSelOption != PUSCH_ALL))
-        {
-            if (m_fullSlotDelayNodeEnabled[fullSlotProcMode] != 0)
-            {
-                m_fullSlotDelayNodeEnabled[fullSlotProcMode] = 0;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph_exec[2], m_fullSlotDelayNode, 0));
-            }
-        }
-    }
-
-    if (m_workCancelMode == PUSCH_DEVICE_GRAPHS)
-    {
-        if (!disableAllNodes)
-        {
-            // Ensure device graphs are uploaded before the main graph is uploaded or run
-            //printf("uploading device graphs in updateFullSlotGraph\n");
-
-            MemtraceDisableScope md; // Disable dynamic memory allocation check temporarily
-            CU_CHECK_EXCEPTION(cuGraphUpload(graph_exec[2], phase1Stream));
-            CU_CHECK_EXCEPTION(cuGraphUpload(graph_exec[1], phase1Stream));
-            CU_CHECK_EXCEPTION(cuGraphUpload(graph_exec[0], phase1Stream));
-
-            // Upload the host graph that has a single kernel node to launch the first device graph
-            CU_CHECK_EXCEPTION(cuGraphUpload(graphExec, phase1Stream));
-        }
-    }
-    else
-    {
-        if (!disableAllNodes)
-        {
-            MemtraceDisableScope md; // Disable dynamic memory allocation check temporarily
-            CU_CHECK_EXCEPTION(cuGraphUpload(graphExec, phase1Stream));
-        }
-    }
-} // update72eFullSlotOffloadingGraph
 
 cuphyStatus_t PuschRx::setup(cuphyPuschDynPrms_t* pDynPrm)
 {
@@ -8198,7 +6780,115 @@ cuphyStatus_t PuschRx::setup(cuphyPuschDynPrms_t* pDynPrm)
         POP_RANGE
         return status;
     }
-    bool m_isStandardKernelMode = (m_kernelSelOption == PUSCH_ALL) && (m_uciKernelSelOption == PUSCH_UCI_ALL);
+    //----------------------------------------------------------------------------------
+    // setupComponents() has finished writing the pinned input and descriptor
+    // buffers. Submit the memory copies of those buffers before CPU graph
+    // updates so transfer and graph preparation can overlap if possible.
+    // Graph updates must not mutate these buffers.
+    // Subsequent run work remains ordered after the copies on phase1Stream.
+
+    // ULPIA has no front end: channel-estimation descriptors are unused there, and the strided
+    // copy stalls ULPI-A U-plane reception on GH200. Keep the single full descriptor copy.
+    const bool conventionalMmse = m_graphBlueprint.includeFrontEnd() &&
+        (m_chEstSettings.chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_LEGACY_MMSE ||
+         m_chEstSettings.chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST) &&
+        (!m_chEstSettings.puschrxChestFactorySettingsFilename ||
+         m_chEstSettings.puschrxChestFactorySettingsFilename->empty());
+
+    auto abortSetupCopy = [&](cuphyStatus_t copyStatus) -> cuphyStatus_t {
+#ifdef CUPHY_MEMTRACE
+        memtrace_set_config(0);
+#endif
+        POP_RANGE
+        return copyStatus;
+    };
+
+    const int batched_copy_config = batchedMemcpyHelperTarget::H2D_SETUP;
+    if(m_batchedMemcpyHelper[batched_copy_config].useBatchedMemcpy())
+    {
+        m_batchedMemcpyHelper[batched_copy_config].reset(); // reset for upcoming batch of updateMemcpy calls
+        m_batchedMemcpyHelper[batched_copy_config].updateMemcpy(m_h2dBuffer.gpuPtr(), m_h2dBuffer.cpuPtr(), m_h2dBuffer.getSizeBytes(), cudaMemcpyHostToDevice, phase1Stream);
+        if(!enableCpuToGpuDescrAsyncCpy) {
+            if(conventionalMmse)
+            {
+                cuphyStatus_t const stridedStatus =
+                    submitConventionalMmseChestDescrH2d(m_kernelDynDescr.cpuPtr(),
+                                                        m_kernelDynDescr.gpuPtr(),
+                                                        phase1Stream);
+                if(stridedStatus != CUPHY_STATUS_SUCCESS)
+                {
+                    return abortSetupCopy(stridedStatus);
+                }
+                constexpr size_t chestBytes = conventionalMmseChestDescrBytes();
+                m_batchedMemcpyHelper[batched_copy_config].updateMemcpy(
+                    m_kernelDynDescr.gpuPtr() + chestBytes,
+                    m_kernelDynDescr.cpuPtr() + chestBytes,
+                    m_kernelDynDescr.getSizeBytes() - chestBytes,
+                    cudaMemcpyHostToDevice, phase1Stream);
+            }
+            else
+            {
+                m_batchedMemcpyHelper[batched_copy_config].updateMemcpy(m_kernelDynDescr.gpuPtr(), m_kernelDynDescr.cpuPtr(), m_kernelDynDescr.getSizeBytes(), cudaMemcpyHostToDevice, phase1Stream);
+            }
+         }
+         cuphyStatus_t batched_memcpy_status = m_batchedMemcpyHelper[batched_copy_config].launchBatchedMemcpy(phase1Stream);
+         if(batched_memcpy_status != CUPHY_STATUS_SUCCESS)
+         {
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "Launching batched memcpy for PUSCH returned an error");
+            return abortSetupCopy(batched_memcpy_status);
+         }
+    }
+    else
+    {
+        // Copies m_h2dBuffer.getSizeBytes(), which can be smaller than m_h2dBuffer.byteCount()
+        // if m_h2dBuffer.update() had been called, as is the case with updateInputBuf().
+        // updateInputBuf() packs the live parameters; byteCount() is allocation
+        // capacity and includes the unused tail of the original maximum layout.
+        m_h2dBuffer.asyncCpuToGpuCpy(phase1Stream);
+
+        if(!enableCpuToGpuDescrAsyncCpy)
+        {
+            if(conventionalMmse)
+            {
+                cuphyStatus_t const stridedStatus =
+                    submitConventionalMmseChestDescrH2d(m_kernelDynDescr.cpuPtr(),
+                                                        m_kernelDynDescr.gpuPtr(),
+                                                        phase1Stream);
+                if(stridedStatus != CUPHY_STATUS_SUCCESS)
+                {
+                    return abortSetupCopy(stridedStatus);
+                }
+                constexpr size_t chestBytes = conventionalMmseChestDescrBytes();
+                size_t const tailBytes = m_kernelDynDescr.getSizeBytes() - chestBytes;
+                if(tailBytes != 0)
+                {
+                    CUresult const tailCopy = cuMemcpyHtoDAsync(
+                        reinterpret_cast<CUdeviceptr>(m_kernelDynDescr.gpuPtr() + chestBytes),
+                        m_kernelDynDescr.cpuPtr() + chestBytes,
+                        tailBytes,
+                        phase1Stream);
+                    if(tailCopy != CUDA_SUCCESS)
+                    {
+                        const char* pErrStr = nullptr;
+                        cuGetErrorString(tailCopy, &pErrStr);
+                        NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                                   "[{}:{}] CUDA driver error {}",
+                                   __FILE__,
+                                   __LINE__,
+                                   pErrStr);
+                        return abortSetupCopy(CUPHY_STATUS_MEMCPY_ERROR);
+                    }
+                }
+            }
+            else
+            {
+                m_kernelDynDescr.asyncCpuToGpuCpy(phase1Stream);
+            }
+        }
+    }
+
+
+    bool const isStandardUciBackend = m_graphBlueprint.usesStandardUciBackend();
     if(m_cudaGraphModeEnabled)
     {
         if (m_earlyHarqModeEnabled || m_subSlotProcessingFrontLoadedDmrsEnabled)
@@ -8207,50 +6897,50 @@ cuphyStatus_t PuschRx::setup(cuphyPuschDynPrms_t* pDynPrm)
             updateLaunchGraph(m_preFullSlotGraphExec, m_postSubSlotWaitNode, m_postSubSlotDglNode, m_postSubSlotWaitCfgs, m_postSubSlotDglCfgs, m_deviceGraphLaunchEnabled);
             if((m_earlyHarqModeEnabled) && (m_subSlotProcessingFrontLoadedDmrsEnabled))
             {
-                if(m_isStandardKernelMode)
+                // EH graph selection is independent of full-slot backend (same rule as
+                // the EH-without-front-loaded branch below).
+                if(m_graphBlueprint.useStandardEarlyHarqGraph())
                 {
                     updateEarlyHarqGraph();
-                    updateFullSlotGraph(false, PUSCH_FRONT_LOADED_DMRS_FULL_SLOT_PROC, m_frontLoadedDmrsFullSlotGraphExec, m_frontLoadedDmrsFullSlotGraphCondInfo);
                 }
                 else
                 {
                     updateEarlyHarqOffloadingGraph();
-                    updateFullSlotOffloadingGraph(false, PUSCH_FRONT_LOADED_DMRS_FULL_SLOT_PROC, m_frontLoadedDmrsFullSlotGraphExec, m_frontLoadedDmrsFullSlotGraphCondInfo);
-                }   
-            }
-            else if((m_earlyHarqModeEnabled) && (!m_subSlotProcessingFrontLoadedDmrsEnabled))
-            {
-                if(m_openRanFunctionalSplitOption==PUSCH_7_2_A)
+                }
+                if(isStandardUciBackend)
                 {
-                    if(m_isStandardKernelMode)
-                    {
-                        updateEarlyHarqGraph();
-                        updateFullSlotGraph(false, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);
-                    }
-                    else
-                    {
-                        updateEarlyHarqOffloadingGraph();
-                        updateFullSlotOffloadingGraph(false, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);
-                    }
+                    updateFullSlotGraph(false, PUSCH_FRONT_LOADED_DMRS_FULL_SLOT_PROC, m_frontLoadedDmrsFullSlotGraphExec, m_frontLoadedDmrsFullSlotGraphCondInfo);
                 }
                 else
                 {
-                    if(m_isStandardKernelMode)
-                    {
-                        update72eEarlyHarqGraph();
-                        update72eFullSlotGraph(false, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);
-                    }
-                    else
-                    {
-                        update72eEarlyHarqOffloadingGraph();
-                        update72eFullSlotOffloadingGraph(false, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);
-                    }
+                    updateFullSlotOffloadingGraph(false, PUSCH_FRONT_LOADED_DMRS_FULL_SLOT_PROC, m_frontLoadedDmrsFullSlotGraphExec, m_frontLoadedDmrsFullSlotGraphCondInfo);
+                }
+            }
+            else if((m_earlyHarqModeEnabled) && (!m_subSlotProcessingFrontLoadedDmrsEnabled))
+            {
+                // EH graph selection is independent of full-slot backend: ULPIA + UCI
+                // must use the standard EH graph (see useStandardEarlyHarqGraph).
+                if(m_graphBlueprint.useStandardEarlyHarqGraph())
+                {
+                    updateEarlyHarqGraph();
+                }
+                else
+                {
+                    updateEarlyHarqOffloadingGraph();
+                }
+                if(isStandardUciBackend)
+                {
+                    updateFullSlotGraph(false, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);
+                }
+                else
+                {
+                    updateFullSlotOffloadingGraph(false, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);
                 }
             }
             else if((!m_earlyHarqModeEnabled) && (m_subSlotProcessingFrontLoadedDmrsEnabled))
             {
                 updateFrontLoadedDmrsGraph();
-                if(m_isStandardKernelMode)
+                if(isStandardUciBackend)
                 {
                     updateFullSlotGraph(false, PUSCH_FRONT_LOADED_DMRS_FULL_SLOT_PROC, m_frontLoadedDmrsFullSlotGraphExec, m_frontLoadedDmrsFullSlotGraphCondInfo);
                 }
@@ -8261,60 +6951,15 @@ cuphyStatus_t PuschRx::setup(cuphyPuschDynPrms_t* pDynPrm)
             }
         }
         else
-        {   
-            if(m_openRanFunctionalSplitOption==PUSCH_7_2_A)
+        {
+            if(m_graphBlueprint.usesStandardUciBackend())
             {
-                if(m_isStandardKernelMode)
-                {
-                    updateFullSlotGraph(false, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);
-                }
-                else
-                {
-                    updateFullSlotOffloadingGraph(false, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);
-                }
+                updateFullSlotGraph(false, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);
             }
             else
-            {   if(m_isStandardKernelMode)
-                {    
-                    update72eFullSlotGraph(false, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);
-                }
-                else
-                {
-                    update72eFullSlotOffloadingGraph(false, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);
-                }
+            {
+                updateFullSlotOffloadingGraph(false, PUSCH_LEGACY_FULL_SLOT_PROC, m_fullSlotGraphExec, m_fullSlotGraphCondInfo);
             }
-        }
-    }
-
-    //----------------------------------------------------------------------------------
-    // Move data from CPU to GPU
-
-    const int batched_copy_config = batchedMemcpyHelperTarget::H2D_SETUP;
-    if(m_batchedMemcpyHelper[batched_copy_config].useBatchedMemcpy())
-    {
-        m_batchedMemcpyHelper[batched_copy_config].reset(); // reset for upcoming batch of updateMemcpy calls
-        m_batchedMemcpyHelper[batched_copy_config].updateMemcpy(m_h2dBuffer.gpuPtr(), m_h2dBuffer.cpuPtr(), m_h2dBuffer.byteCount(), cudaMemcpyHostToDevice, phase1Stream);
-        if(!enableCpuToGpuDescrAsyncCpy) {
-            m_batchedMemcpyHelper[batched_copy_config].updateMemcpy(m_kernelDynDescr.gpuPtr(), m_kernelDynDescr.cpuPtr(), m_kernelDynDescr.byteCount(), cudaMemcpyHostToDevice, phase1Stream);
-         }
-         cuphyStatus_t batched_memcpy_status = m_batchedMemcpyHelper[batched_copy_config].launchBatchedMemcpy(phase1Stream);
-         if(batched_memcpy_status != CUPHY_STATUS_SUCCESS)
-         {
-            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "Launching batched memcpy for PUSCH returned an error");
-#ifdef CUPHY_MEMTRACE
-            memtrace_set_config(0);
-#endif
-            POP_RANGE
-            return batched_memcpy_status;
-         }
-    }
-    else
-    {
-        m_h2dBuffer.asyncCpuToGpuCpy(phase1Stream);
-
-        if(!enableCpuToGpuDescrAsyncCpy)
-        {
-            m_kernelDynDescr.asyncCpuToGpuCpy(phase1Stream);
         }
     }
 
@@ -8329,18 +6974,25 @@ PuschRx::~PuschRx()
 {
     try
     {
-        CUDA_CHECK_NO_THROW(cudaGraphDestroy(m_ehqGraph));
-        CUDA_CHECK_NO_THROW(cudaGraphExecDestroy(m_ehqGraphExec));
-        CUDA_CHECK_NO_THROW(cudaGraphDestroy(m_frontLoadedDmrsGraph));
-        CUDA_CHECK_NO_THROW(cudaGraphExecDestroy(m_frontLoadedDmrsGraphExec));
-        CUDA_CHECK_NO_THROW(cudaGraphDestroy(m_fullSlotGraph));
-        CUDA_CHECK_NO_THROW(cudaGraphExecDestroy(m_fullSlotGraphExec));
-        CUDA_CHECK_NO_THROW(cudaGraphDestroy(m_frontLoadedDmrsFullSlotGraph));
-        CUDA_CHECK_NO_THROW(cudaGraphExecDestroy(m_frontLoadedDmrsFullSlotGraphExec));
-        CUDA_CHECK_NO_THROW(cudaGraphDestroy(m_preFullSlotGraph));
-        CUDA_CHECK_NO_THROW(cudaGraphExecDestroy(m_preFullSlotGraphExec));
-        CUDA_CHECK_NO_THROW(cudaGraphDestroy(m_preSubSlotGraph));
-        CUDA_CHECK_NO_THROW(cudaGraphExecDestroy(m_preSubSlotGraphExec));
+        // Members are CUgraph / CUgraphExec; use driver destroy to match create/update paths.
+        CU_CHECK(cuGraphDestroy(m_ehqGraph));
+        CU_CHECK(cuGraphExecDestroy(m_ehqGraphExec));
+        if(m_graphBlueprint.includeFrontLoadedDmrs())
+        {
+            CU_CHECK(cuGraphDestroy(m_frontLoadedDmrsGraph));
+            CU_CHECK(cuGraphExecDestroy(m_frontLoadedDmrsGraphExec));
+        }
+        CU_CHECK(cuGraphDestroy(m_fullSlotGraph));
+        CU_CHECK(cuGraphExecDestroy(m_fullSlotGraphExec));
+        if(m_graphBlueprint.includeFrontLoadedDmrs())
+        {
+            CU_CHECK(cuGraphDestroy(m_frontLoadedDmrsFullSlotGraph));
+            CU_CHECK(cuGraphExecDestroy(m_frontLoadedDmrsFullSlotGraphExec));
+        }
+        CU_CHECK(cuGraphDestroy(m_preFullSlotGraph));
+        CU_CHECK(cuGraphExecDestroy(m_preFullSlotGraphExec));
+        CU_CHECK(cuGraphDestroy(m_preSubSlotGraph));
+        CU_CHECK(cuGraphExecDestroy(m_preSubSlotGraphExec));
         destroyComponents();
     }
     catch(...)
@@ -8379,7 +7031,7 @@ cuphyStatus_t PuschRx::copyEarlyHarqOutputToCPU(cudaStream_t cuStrm)
         }
     }
     
-    if(m_openRanFunctionalSplitOption==PUSCH_7_2_A)
+    if(m_graphBlueprint.copySinrPrePostEq())
     {
         if(m_chEstSettings.enableSinrMeasurement)
         {
@@ -8476,6 +7128,7 @@ cuphyStatus_t PuschRx::copyOutputToCPU(cudaStream_t cuStrm)
     const int batched_copy_config = batchedMemcpyHelperTarget::NON_EH; // since not early harq
     m_batchedMemcpyHelper[batched_copy_config].reset(); // reset for upcoming batch of updateMemcpy calls
     bool copy_found = false;
+    // When configured (see the ctor), the NON_EH helper paces this whole batch itself.
 
     if(m_kernelSelOption == PUSCH_ALL)
     {
@@ -8489,7 +7142,64 @@ cuphyStatus_t PuschRx::copyOutputToCPU(cudaStream_t cuStrm)
             m_batchedMemcpyHelper[batched_copy_config].updateMemcpy(m_outputPrms.pTbCrcsHost, m_outputPrms.pTbCrcsDevice, sizeof(uint32_t) * m_outputPrms.totNumTbs, cudaMemcpyDeviceToHost, cuStrm);
             copy_found = true;
         }
-        if(m_outputPrms.nPerCellTbDests > 0)
+        if(m_outputPrms.packTbPayloadsToFapi && m_outputPrms.pStartOffsetsTbPayload &&
+           m_outputPrms.pTbPayloadsDevice && (m_nSchUes > 0))
+        {
+            // Payload-only D2H into FAPI-tight host layout. Device still stores
+            // [payload|CRC|pad] per UE; dest skips CRC/pad so send_rx_data_indication
+            // does not memmove when all CRCs in the cell pass.
+            uint32_t tightOff[MAX_CELLS_PER_SLOT]{};
+            const bool perCell = (m_outputPrms.nPerCellTbDests > 0);
+            cuphyPuschUePrm_t* pUePrms = m_cuphyPuschCellGrpDynPrm.pUePrms;
+            const uint16_t nUes = m_cuphyPuschCellGrpDynPrm.nUes;
+
+            // Walk every UE (not SCH-only) so a cell with no ULSCH still
+            // consumes a dest slot. Same contract as map_pack_d2h_dests().
+            const bool destWalkOk = pusch_tb_fapi_pack::for_each_pack_d2h_ue(
+                nUes,
+                [pUePrms](uint16_t u) { return pUePrms[u].pUeGrpPrm->pCellPrm->cellPrmDynIdx; },
+                [pUePrms](uint16_t u) { return pUePrms[u].pduBitmap; },
+                perCell,
+                m_outputPrms.nPerCellTbDests,
+                [&](uint16_t ueIdx, uint32_t destIdx)
+                {
+                    const uint32_t payloadBytes =
+                        pusch_tb_fapi_pack::payload_bytes(m_pTbPrmsCpu[ueIdx].tbSize);
+                    if(payloadBytes == 0)
+                    {
+                        return;
+                    }
+
+                    uint8_t* dstBase = m_outputPrms.pTbPayloadsHost;
+                    uint32_t* pTight = &tightOff[0];
+                    if(perCell)
+                    {
+                        dstBase = m_outputPrms.pPerCellTbPayloadsHost[destIdx];
+                        pTight  = &tightOff[destIdx];
+                    }
+                    if(dstBase == nullptr)
+                    {
+                        return;
+                    }
+
+                    auto const copy = pusch_tb_fapi_pack::take_copy(
+                        *pTight, m_outputPrms.pStartOffsetsTbPayload[ueIdx], payloadBytes);
+                    m_batchedMemcpyHelper[batched_copy_config].updateMemcpy(
+                        dstBase + copy.dst_off,
+                        m_outputPrms.pTbPayloadsDevice + copy.src_off,
+                        copy.nbytes,
+                        cudaMemcpyDeviceToHost, cuStrm);
+                    copy_found = true;
+                });
+            if(!destWalkOk)
+            {
+                NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                           "{}: FAPI-tight TB D2H dest exceeded nPerCellTbDests {}",
+                           __func__, m_outputPrms.nPerCellTbDests);
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
+        }
+        else if(m_outputPrms.nPerCellTbDests > 0)
         {
             for(uint32_t c = 0; c < m_outputPrms.nPerCellTbDests; c++)
             {
@@ -8500,6 +7210,7 @@ cuphyStatus_t PuschRx::copyOutputToCPU(cudaStream_t cuStrm)
                         m_outputPrms.pTbPayloadsDevice + m_outputPrms.perCellTbPayloadOffset[c],
                         m_outputPrms.perCellTbPayloadSize[c],
                         cudaMemcpyDeviceToHost, cuStrm);
+                    copy_found = true;
                 }
             }
         }
@@ -8510,7 +7221,7 @@ cuphyStatus_t PuschRx::copyOutputToCPU(cudaStream_t cuStrm)
         }
     }
     
-    if(m_openRanFunctionalSplitOption == PUSCH_7_2_A)
+    if(m_graphBlueprint.copyTaEstimates())
     {
         if(m_chEstSettings.enableToEstimation && m_outputPrms.pTaEstsHost)
         {
@@ -9141,19 +7852,23 @@ void PuschRx::writeDbgBufSynch(cudaStream_t cuStream)
 
         if(m_nPolUciSegs > 0)
         {   // first CW tree and CW LLR
-            cuphyPolarUciSegPrm_t& uciSegPrms    = m_pUciSegPrmsCpu[0];
-            uint16_t               N_cw          = uciSegPrms.N_cw;
+            auto const uciSegPrms =
+                gsl_lite::span{m_pUciSegPrmsCpu, static_cast<std::size_t>(m_nPolUciSegs)};
+            cuphyPolarUciSegPrm_t const& uciSeg = uciSegPrms.front();
+            uint16_t const               nCw    = uciSeg.N_cw;
             // only the tree-types region is dumped, not the operation lists
-            uint16_t               nBytes_cwTree = static_cast<uint16_t>(cuphy::polar::PolarCwTreeLayout::treeTypesBytes(N_cw));
-            uint16_t               nCbEstWords   = div_round_up(static_cast<uint16_t>(uciSegPrms.K_cw - uciSegPrms.nCrcBits), static_cast<uint16_t>(32));
+            auto const nBytesCwTree =
+                static_cast<uint16_t>(cuphy::polar::PolarCwTreeLayout::treeTypesBytes(nCw));
+            auto const nCbEstWords =
+                div_round_up(static_cast<uint16_t>(uciSeg.K_cw - uciSeg.nCrcBits), static_cast<uint16_t>(32));
 
             cuphy::tensor_ref tCwTree;
-            tCwTree.desc().set(CUPHY_R_8U, nBytes_cwTree, cuphy::tensor_flags::align_tight);
+            tCwTree.desc().set(CUPHY_R_8U, nBytesCwTree, cuphy::tensor_flags::align_tight);
             tCwTree.set_addr(static_cast<void*>(m_cwTreeTypesAddrVec[0]));
             cuphy::write_HDF5_dataset(m_outputPrms.outHdf5File, tCwTree, tCwTree.desc(), "cwTreeTypes", cuStream);
 
             cuphy::tensor_ref tCwLLRs;
-            tCwLLRs.desc().set(CUPHY_R_16F, N_cw, cuphy::tensor_flags::align_tight);
+            tCwLLRs.desc().set(CUPHY_R_16F, nCw, cuphy::tensor_flags::align_tight);
             tCwLLRs.set_addr(static_cast<void*>(m_cwLLRsAddrVec[0]));
             cuphy::write_HDF5_dataset(m_outputPrms.outHdf5File, tCwLLRs, tCwLLRs.desc(), "cwLLRs", cuStream);
 
@@ -9661,7 +8376,11 @@ void PuschRx::fullSlotKernelLaunch()
             {
                 if(m_LDPCkernelLaunchMode & PUSCH_RX_LDPC_STREAM_SEQUENTIAL)
                 {
-                    launchLDPCStreamsTensor(phase1Stream); // Note: using tensor interface for sequential for now
+                    auto& tb = std::get<TbLdpcState>(m_ldpcState);
+                    for(size_t i = 0; i < tb.decode_desc_set.count(); ++i)
+                    {
+                        tb.decoder->decode(tb.decode_desc_set[i], phase1Stream);
+                    }
                 }
                 else //PUSCH_RX_LDPC_STREAM_POOL or PUSCH_RX_ENABLE_LDPC_DEC_SINGLE_STREAM_OPT
                 {
@@ -9758,15 +8477,19 @@ cuphyStatus_t PuschRx::run(cuphyPuschRunPhase_t runPhase)
     memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE|MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
 #endif
 
-    bool notLaunchFlag = (m_openRanFunctionalSplitOption == PUSCH_7_2_E) && (m_kernelSelOption == PUSCH_NO_SD_DERATE_MATCHING_FEC) && (m_uciKernelSelOption == PUSCH_UCI_NO_UCI) && (m_delayUs ==0);
-    if(notLaunchFlag)
+    bool const skipAllGraphLaunches = m_graphBlueprint.skipGraphLaunch();
+    if(skipAllGraphLaunches)
     {
         CUDA_CHECK_EXCEPTION(cudaEventRecord(m_cuphyPuschStatPrms.subSlotCompletedEvent, phase1Stream));
         if(m_cuphyPuschStatPrms.uciOnPuschCompletedEvent)
         {
             CUDA_CHECK_EXCEPTION(cudaEventRecord(m_cuphyPuschStatPrms.uciOnPuschCompletedEvent, phase1Stream));
         }
-        NVLOGD_FMT(NVLOG_PUSCH, "No graph launched for PUSCH 7.2e split");
+        NVLOGD_FMT(NVLOG_PUSCH, "No graph launched for PUSCH ULPIA split");
+#ifdef CUPHY_MEMTRACE
+        memtrace_set_config(0);
+#endif
+        POP_RANGE
         return status;
     }
 
@@ -9777,7 +8500,7 @@ cuphyStatus_t PuschRx::run(cuphyPuschRunPhase_t runPhase)
             if(m_cudaGraphModeEnabled)
             {
                 MemtraceDisableScope md; //FixMe do we need to disable here?
-
+#if CUDA_VERSION < 13040
                 // Move wait kernel and event record outside of the graph in green context mode
                 if(m_useGreenContext)
                 {
@@ -9785,16 +8508,16 @@ cuphyStatus_t PuschRx::run(cuphyPuschRunPhase_t runPhase)
                     // notify cuPHY-CP of the start of sub-slot processing
                     CUDA_CHECK_EXCEPTION(cudaEventRecord(m_cuphyPuschStatPrms.waitCompletedSubSlotEvent, phase1Stream));
                 }
-
+#endif
                 if (m_deviceGraphLaunchEnabled)
                 {
                     // m_preSubSlotGraphExec does 3 things: 1) waits until sub-slot symbols are received, 2) records waitCompletedSubSlotEvent, 3) proceeds to launch sub-slot device graph
-                    // Only (3) occurs if m_useGreenContext is set.
+                    // Only (3) occurs if m_useGreenContext is set and CUDA < 13.4
                     CUDA_CHECK_EXCEPTION(cudaGraphLaunch(m_preSubSlotGraphExec, phase1Stream));
                 }
                 else
                 {
-                    // m_preSubSlotGraphExec will launch the kernel that only waits until sub-slot symbols are received, if m_useGreenContext is not set
+                    // m_preSubSlotGraphExec will launch the kernel that only waits until sub-slot symbols are received, if m_useGreenContext is not set (or CUDA >= 13.4)
                     CUDA_CHECK_EXCEPTION(cudaGraphLaunch(m_preSubSlotGraphExec, phase1Stream));
                     // launch sub-slot graph from host
                     CUgraphExec& ssgx = m_earlyHarqModeEnabled? m_ehqGraphExec : m_frontLoadedDmrsGraphExec;
@@ -9843,6 +8566,7 @@ cuphyStatus_t PuschRx::run(cuphyPuschRunPhase_t runPhase)
             {
                 if (m_earlyHarqModeEnabled || m_subSlotProcessingFrontLoadedDmrsEnabled)
                 {
+#if CUDA_VERSION < 13040
                     if(m_useGreenContext)
                     {
                         //launch wait kernel to wait until all OFDM symbols are ready
@@ -9850,8 +8574,9 @@ cuphyStatus_t PuschRx::run(cuphyPuschRunPhase_t runPhase)
                         // notify cuPHY-CP of the start of full-slot processing
                         CUDA_CHECK_EXCEPTION(cudaEventRecord(m_cuphyPuschStatPrms.waitCompletedFullSlotEvent, phase1Stream));
                     }
+#endif
                     // m_preFullSlotGraphExec does 3 things: 1) waits until all symbols for the full-slot are received, 2) records waitCompletedFullSlotEvent, 3) proceed to launch full-slot device graph
-                    // Only (3) occurs if m_useGreenContext is set.
+                    // Only (3) occurs if m_useGreenContext is set and CUDA < 13.4
                     CUDA_CHECK_EXCEPTION(cudaGraphLaunch(m_preFullSlotGraphExec, phase1Stream));
                 } else
                 {
@@ -9864,6 +8589,7 @@ cuphyStatus_t PuschRx::run(cuphyPuschRunPhase_t runPhase)
             {
                 if((m_earlyHarqModeEnabled) || (m_subSlotProcessingFrontLoadedDmrsEnabled))
                 {
+#if CUDA_VERSION < 13040
                     if(m_useGreenContext)
                     {
                         //launch wait kernel to wait until all OFDM symbols are ready
@@ -9871,7 +8597,8 @@ cuphyStatus_t PuschRx::run(cuphyPuschRunPhase_t runPhase)
                         // record event to notify cuPHY-CP of the start of full-slot processing
                         CUDA_CHECK_EXCEPTION(cudaEventRecord(m_cuphyPuschStatPrms.waitCompletedFullSlotEvent, phase1Stream));
                     }
-                    // If m_useGreenContext is not set, the following graph will run a kernel to wait until all OFDM symbols for the full-slot are ready, and record waitCompletedFullSlotEvent
+#endif
+                    // If m_useGreenContext is not set (or CUDA >= 13.4), the following graph will run a kernel to wait until all OFDM symbols for the full-slot are ready, and record waitCompletedFullSlotEvent
                     CUDA_CHECK_EXCEPTION(cudaGraphLaunch(m_preFullSlotGraphExec, phase1Stream));
                     // launch full-slot graph from host
                     CUgraphExec& fsgx =m_subSlotProcessingFrontLoadedDmrsEnabled? m_frontLoadedDmrsFullSlotGraphExec : m_fullSlotGraphExec;
@@ -9969,80 +8696,6 @@ cuphyStatus_t PuschRx::run(cuphyPuschRunPhase_t runPhase)
 }
 
 ////////////////////////////////////////////////////////////////////////
-// PuschRx::launchLDPCStreamsTensor()
-void PuschRx::launchLDPCStreamsTensor(cudaStream_t strm)
-{
-    auto& tb = std::get<TbLdpcState>(m_ldpcState);
-    uint32_t oBytes = 0;
-    uint32_t cs     = 0;
-
-    uint32_t f = SPLIT_LDPC ? SPLIT_LDPC : 1;
-
-    uint32_t nTb   = m_nSchUes;
-    uint32_t curTb = 0;
-    for(int i = 0; i < nTb * f; i++)
-    {
-        uint16_t ueIdx = m_schUserIdxsVec[i % nTb];
-        int      dims[2];
-        int      strides[2];
-        uint32_t ncbs = m_pTbPrmsCpu[ueIdx].num_CBs / f;
-        if(i == nTb * f - 1)
-            ncbs += m_pTbPrmsCpu[ueIdx].num_CBs % f;
-        dims[0]    = m_pTbPrmsCpu[ueIdx].Ncb_padded;
-        dims[1]    = ncbs;
-        strides[0] = 1;
-        strides[1] = m_pTbPrmsCpu[ueIdx].Ncb_padded;
-
-        cuphy::tensor_layout tlTB(2, dims, strides);
-        cuphy::tensor_info   tiTB(m_ldpcPrms.useHalf ? CUPHY_R_16F : CUPHY_R_32F, tlTB);
-        cuphy::tensor_desc   tdTB(tiTB);
-
-        dims[0]    = MAX_DECODED_CODE_BLOCK_BIT_SIZE;
-        dims[1]    = ncbs;
-        strides[0] = 1;
-        strides[1] = MAX_DECODED_CODE_BLOCK_BIT_SIZE;
-
-        cuphy::tensor_layout otlTB(2, dims, strides);
-        cuphy::tensor_info   otiTB(CUPHY_BIT, otlTB);
-        cuphy::tensor_desc   otdTB(otiTB);
-
-        cuphy::LDPC_decode_config dec_config(m_ldpcPrms.useHalf ? CUPHY_R_16F : CUPHY_R_32F, // LLR type
-                                             m_ldpcPrms.parityNodesArray[ueIdx],             // num parity nodes
-                                             m_pTbPrmsCpu[ueIdx].Zc,                         // lifting size
-                                             m_ldpcPrms.fixedMaxNumItrs,                     // max iterations,
-                                             m_cuphyPuschStatPrms.ldpcClampValue,
-                                             m_ldpcPrms.KbArray[ueIdx],                      // num info nodes (Kb)
-                                             0.8125f,                                        // normalization
-                                             m_ldpcPrms.flags,                               // flags,
-                                             m_pTbPrmsCpu[ueIdx].bg,                         // base graph
-                                             m_ldpcPrms.algoIndex,                           // algorithm index
-                                             nullptr);                                       // workspace
-
-        cuphy::LDPC_decode_tensor_params dec_params(dec_config,
-                                                    otdTB.handle(),                             // output descriptor
-                                                    static_cast<char*>(d_pLDPCOut) + oBytes,    // output address
-                                                    tdTB.handle(),                              // LLR descriptor
-                                                    static_cast<char*>(m_pHarqBuffers[ueIdx])); // LLR address
-
-        tb.decoder->decode(dec_params, strm);
-
-        oBytes += otdTB.get_size_in_bytes();
-        cs += m_pTbPrmsCpu[i % nTb].num_CBs;
-
-        if((i % f) == (f - 1))
-        {
-            curTb++;
-        }
-
-        //m_ldpcStreamPool.advance();
-    }
-
-    // Subsequent kernel submissions to strm must wait for all of
-    // the LDPC kernels to complete
-    //m_ldpcStreamPool.join(strm);
-}
-
-////////////////////////////////////////////////////////////////////////
 // PuschRx::computeLdpcMaxIters()
 uint16_t PuschRx::computeLdpcMaxIters(uint16_t ueIdx) const
 {
@@ -10118,6 +8771,7 @@ void PuschRx::prepareLDPCStreamsTB()
         }
         //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
         // Set up input and output addresses
+        desc.tb_config[desc.num_tbs] = {static_cast<uint16_t>(NUM_PARITY), static_cast<uint16_t>(Z)};
         cuphyTransportBlockLLRDesc_t& llr_input = desc.llr_input[desc.num_tbs];
         llr_input.addr                          = static_cast<char*>(m_pHarqBuffers[ueIdx]);
         llr_input.stride_elements               = m_pTbPrmsCpu[ueIdx].Ncb_padded;
@@ -10699,12 +9353,15 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
         m_outputPrms.pSinrPostEqDevice = static_cast<float*>(m_tRefSinrPostEq.addr());
     }
 
+    m_tRefDmrsAccum.desc().set(CUPHY_C_32F,
+                               m_cuphyPuschCellGrpDynPrm.nUeGrps,
+                               cuphy::tensor_flags::align_tight);
+    m_LinearAlloc.alloc(m_tRefDmrsAccum);
+    auto* pDmrsAccum = static_cast<data_type_traits<CUPHY_C_32F>::type*>(m_tRefDmrsAccum.addr());
     for(int i = 0; i < m_cuphyPuschCellGrpDynPrm.nUeGrps; i++)
     {
-        // The accumulation buffers are double-buffered such that we have active and inactive buffers
-        m_tRefDmrsAccumVec[i].desc().set(CUPHY_C_32F, 2, cuphy::tensor_flags::align_tight);
-        m_LinearAlloc.alloc(m_tRefDmrsAccumVec[i]);
-        copyTensorRef2Info(m_tRefDmrsAccumVec[i], m_drvdUeGrpPrmsCpu[i].tInfoDmrsAccum);
+        copyTensorRef2Info(m_tRefDmrsAccum, m_drvdUeGrpPrmsCpu[i].tInfoDmrsAccum);
+        m_drvdUeGrpPrmsCpu[i].tInfoDmrsAccum.pAddr = pDmrsAccum + i;
     }
 
     // mark the final offset and memset
@@ -10714,9 +9371,16 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
     // Per UE group tensor allocations
     int NUM_ANTENNAS, NUM_LAYERS, NF, NUM_DMRS_SYMS, NUM_DATA_SYMS, NH, NUM_PRBS;
 
-    cuphyTensorPrm_t* pTDataRx      = pDynPrm->pDataIn->pTDataRx;
-    cuphyTensorPrm_t* pTX_72e       = (m_openRanFunctionalSplitOption==PUSCH_7_2_E) ? pDynPrm->pDataIn->pTX_72e      : nullptr;
-    cuphyTensorPrm_t* pTReeInv_72e  = (m_openRanFunctionalSplitOption==PUSCH_7_2_E) ? pDynPrm->pDataIn->pTReeInv_72e : nullptr;
+    cuphyTensorPrm_t* p_t_data_rx    = pDynPrm->pDataIn->pTDataRx;
+    cuphyTensorPrm_t* p_tx_ULPIA       = m_graphBlueprint.equalizerInputIsExternal() ? pDynPrm->pDataIn->pTX_ULPIA      : nullptr;
+    cuphyTensorPrm_t* p_ree_inv_ULPIA  = m_graphBlueprint.equalizerInputIsExternal() ? pDynPrm->pDataIn->pTReeInv_ULPIA : nullptr;
+    // ULPIA: the noise estimate that sets noiseVarForDtx does not run, so the caller can supply the
+    // UCI DTX noise per UE group. Without it the decoders keep reading the internal value.
+    float* const p_dtx_noise_var_ULPIA = m_graphBlueprint.equalizerInputIsExternal() ? pDynPrm->pDataIn->pNoiseVarForDtx_ULPIA : nullptr;
+    const auto dtxNoiseVarAddr = [this, p_dtx_noise_var_ULPIA](const uint16_t ueGrpIdx) -> float* {
+        return (p_dtx_noise_var_ULPIA != nullptr) ? (p_dtx_noise_var_ULPIA + ueGrpIdx)
+                                                : &(m_drvdUeGrpPrmsGpu[ueGrpIdx].noiseVarForDtx);
+    };
 
     for(int i = 0; i < m_cuphyPuschCellGrpDynPrm.nUeGrps; i++)
     {
@@ -10744,7 +9408,7 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
         //////////////////const uint32_t MAX_DMRS_AUTO_CORR_PRB_BLOCKS = div_round_up<uint32_t>(MAX_N_PRBS_SUPPORTED, CUPHY_PUSCH_RX_CH_EST_DELAY_EST_PRB_CLUSTER_SIZE);
 
         // Slot buffer buffer allocated by L1 control
-        copyTensorPrm2Info(pTDataRx[cellPrmDynIdx],
+        copyTensorPrm2Info(p_t_data_rx[cellPrmDynIdx],
                            drvdUeGrpPrmsCpu.tInfoDataRx);
 
         // Construct Channel Estimation tensor dimensions and linear memory allocation
@@ -10795,7 +9459,7 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
         m_LinearAlloc.alloc(m_tRefCoefVec[i]);
         copyTensorRef2Info(m_tRefCoefVec[i], drvdUeGrpPrmsCpu.tInfoEqCoef);
 
-        if(m_openRanFunctionalSplitOption!=PUSCH_7_2_E)
+        if(m_graphBlueprint.allocateReeDiagInv())
         {
             // Construct ReeDiagInv (inverse of equalizer output error variance) tensor dimensions and linear memory allocation
             uint32_t nTimeChEq = m_cuphyPuschStatPrms.enablePuschTdi ? CUPHY_PUSCH_RX_MAX_N_TIME_CH_EQ : 1;
@@ -10803,11 +9467,11 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
             m_LinearAlloc.alloc(m_tRefReeDiagInvVec[i]);
             copyTensorRef2Info(m_tRefReeDiagInvVec[i], drvdUeGrpPrmsCpu.tInfoReeDiagInv);
         }
-        else
+        else if(m_graphBlueprint.equalizerInputIsExternal())
         {
-            copyTensorPrm2Info(pTReeInv_72e[cellPrmDynIdx], drvdUeGrpPrmsCpu.tInfoReeDiagInv);
+            copyTensorPrm2Info(p_ree_inv_ULPIA[cellPrmDynIdx], drvdUeGrpPrmsCpu.tInfoReeDiagInv);
             
-            // 7.2e + DFT-s-OFDM: tInfoReeDiagInv is the cell-global pTReeInv_72e tensor,
+            // ULPIA + DFT-s-OFDM: tInfoReeDiagInv is the cell-global pTReeInv_ULPIA tensor,
             // but the AfterDft kernel indexes with local 0-based PRB. Pre-offset the base
             // pointer by startPrb so the kernel reads the correct noise estimates.
             // Safe because the first soft-demap kernel skips tReeDiagInv when enableTfPrcd==1.
@@ -10827,16 +9491,16 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
             copyTensorRef2Info(m_tRefEqDbgVec[i], drvdUeGrpPrmsCpu.tInfoChEqDbg);
         }
         
-        if((m_cuphyPuschStatPrms.enableDebugEqOutput || m_kernelSelOption==PUSCH_NO_SD_DERATE_MATCHING_FEC)&&(m_openRanFunctionalSplitOption==PUSCH_7_2_A))
+        if((m_cuphyPuschStatPrms.enableDebugEqOutput || m_kernelSelOption==PUSCH_NO_SD_DERATE_MATCHING_FEC) && m_graphBlueprint.includeFrontEnd())
         {
             // Construct estimated data (i.e. transmitted qams) tensor dimensions and linear memory allocation
             m_tRefDataEqVec[i].desc().set(CUPHY_C_16F, NUM_LAYERS, NF, NUM_DATA_SYMS, cuphy::tensor_flags::align_tight);
             m_LinearAlloc.alloc(m_tRefDataEqVec[i]);
             copyTensorRef2Info(m_tRefDataEqVec[i], drvdUeGrpPrmsCpu.tInfoDataEq);
         }
-        else if(m_openRanFunctionalSplitOption==PUSCH_7_2_E)
+        else if(m_graphBlueprint.equalizerInputIsExternal())
         {
-            copyTensorPrm2Info(pTX_72e[cellPrmDynIdx], drvdUeGrpPrmsCpu.tInfoDataEq);
+            copyTensorPrm2Info(p_tx_ULPIA[cellPrmDynIdx], drvdUeGrpPrmsCpu.tInfoDataEq);
         }
 
         if(m_chEstSettings.enableDftSOfdm==1)
@@ -11040,7 +9704,7 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
                     if(nBitsHarq <= CUPHY_N_MAX_UCI_BITS_SIMPLEX)
                     {
                         m_pSpxCwPrmsCpu_early[spxCwIdx_early].d_LLRs                                  = static_cast<__half*>(pHarqLLRs);
-                        m_pSpxCwPrmsCpu_early[spxCwIdx_early].d_noiseVar                              = &(m_drvdUeGrpPrmsGpu[pUePrms[tbIdx].ueGrpIdx].noiseVarForDtx);//pUePrms[tbIdx].ueGrpIdx;
+                        m_pSpxCwPrmsCpu_early[spxCwIdx_early].d_noiseVar                              = dtxNoiseVarAddr(pUePrms[tbIdx].ueGrpIdx);//pUePrms[tbIdx].ueGrpIdx;
                         m_outputPrms.pUciOnPuschOutOffsets[tbIdx].harqPayloadByteOffset = currentUciWordOffset * sizeof(uint32_t);
                         m_pSpxCwPrmsCpu_early[spxCwIdx_early].d_cbEst                                 = static_cast<uint32_t*>(uciPayloadsAddrVoid) + currentUciWordOffset;
                         //m_pSpxCwPrmsCpu[spxCwIdx].d_DTXEst                                = static_cast<uint8_t*>(uciDTXsAddrVoid) + (cuphyUciDtxTypes_t::N_UCI_DTX*uciUeIdx + cuphyUciDtxTypes_t::UCI_HARQ_DTX);
@@ -11051,7 +9715,7 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
                     else if(nBitsHarq <= CUPHY_N_MAX_UCI_BITS_RM)
                     {
                         m_pRmCwPrmsCpu_early[rmCwIdx_early].d_LLRs                                   = static_cast<__half*>(pHarqLLRs);
-                        m_pRmCwPrmsCpu_early[rmCwIdx_early].d_noiseVar                               = &(m_drvdUeGrpPrmsGpu[pUePrms[tbIdx].ueGrpIdx].noiseVarForDtx);//pUePrms[tbIdx].ueGrpIdx;
+                        m_pRmCwPrmsCpu_early[rmCwIdx_early].d_noiseVar                               = dtxNoiseVarAddr(pUePrms[tbIdx].ueGrpIdx);//pUePrms[tbIdx].ueGrpIdx;
                         m_pRmCwPrmsCpu_early[rmCwIdx_early].Qm                                       = m_pTbPrmsCpu[tbIdx].Qm;
                         m_outputPrms.pUciOnPuschOutOffsets[tbIdx].harqPayloadByteOffset = currentUciWordOffset * sizeof(uint32_t);
                         m_pRmCwPrmsCpu_early[rmCwIdx_early].d_cbEst                                  = static_cast<uint32_t*>(uciPayloadsAddrVoid) + currentUciWordOffset;
@@ -11090,7 +9754,7 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
                     if(nBitsHarq <= CUPHY_N_MAX_UCI_BITS_SIMPLEX)
                     {
                         m_pSpxCwPrmsCpu[spxCwIdx].d_LLRs                                  = static_cast<__half*>(pHarqLLRs);
-                        m_pSpxCwPrmsCpu[spxCwIdx].d_noiseVar                              = &(m_drvdUeGrpPrmsGpu[pUePrms[tbIdx].ueGrpIdx].noiseVarForDtx);//pUePrms[tbIdx].ueGrpIdx;
+                        m_pSpxCwPrmsCpu[spxCwIdx].d_noiseVar                              = dtxNoiseVarAddr(pUePrms[tbIdx].ueGrpIdx);//pUePrms[tbIdx].ueGrpIdx;
                         m_outputPrms.pUciOnPuschOutOffsets[tbIdx].harqPayloadByteOffset = currentUciWordOffset * sizeof(uint32_t);
                         m_pSpxCwPrmsCpu[spxCwIdx].d_cbEst                                 = static_cast<uint32_t*>(uciPayloadsAddrVoid) + currentUciWordOffset;
                         //m_pSpxCwPrmsCpu[spxCwIdx].d_DTXEst                                = static_cast<uint8_t*>(uciDTXsAddrVoid) + (cuphyUciDtxTypes_t::N_UCI_DTX*uciUeIdx + cuphyUciDtxTypes_t::UCI_HARQ_DTX);
@@ -11101,7 +9765,7 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
                     else if(nBitsHarq <= CUPHY_N_MAX_UCI_BITS_RM)
                     {
                         m_pRmCwPrmsCpu[rmCwIdx].d_LLRs                                   = static_cast<__half*>(pHarqLLRs);
-                        m_pRmCwPrmsCpu[rmCwIdx].d_noiseVar                               = &(m_drvdUeGrpPrmsGpu[pUePrms[tbIdx].ueGrpIdx].noiseVarForDtx);//pUePrms[tbIdx].ueGrpIdx;
+                        m_pRmCwPrmsCpu[rmCwIdx].d_noiseVar                               = dtxNoiseVarAddr(pUePrms[tbIdx].ueGrpIdx);//pUePrms[tbIdx].ueGrpIdx;
                         m_pRmCwPrmsCpu[rmCwIdx].Qm                                       = m_pTbPrmsCpu[tbIdx].Qm;
                         m_outputPrms.pUciOnPuschOutOffsets[tbIdx].harqPayloadByteOffset = currentUciWordOffset * sizeof(uint32_t);
                         m_pRmCwPrmsCpu[rmCwIdx].d_cbEst                                  = static_cast<uint32_t*>(uciPayloadsAddrVoid) + currentUciWordOffset;
@@ -11153,7 +9817,7 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
                 if(nBitsCsi1 <= CUPHY_N_MAX_UCI_BITS_SIMPLEX)
                 {
                     m_pSpxCwPrmsCpu[spxCwIdx].d_LLRs                                  = static_cast<__half*>(pCsi1LLRs);
-                    m_pSpxCwPrmsCpu[spxCwIdx].d_noiseVar                              = &(m_drvdUeGrpPrmsGpu[pUePrms[tbIdx].ueGrpIdx].noiseVarForDtx);//pUePrms[tbIdx].ueGrpIdx;
+                    m_pSpxCwPrmsCpu[spxCwIdx].d_noiseVar                              = dtxNoiseVarAddr(pUePrms[tbIdx].ueGrpIdx);//pUePrms[tbIdx].ueGrpIdx;
                     m_outputPrms.pUciOnPuschOutOffsets[tbIdx].csi1PayloadByteOffset = currentUciWordOffset * sizeof(uint32_t);
                     m_pSpxCwPrmsCpu[spxCwIdx].d_cbEst                                 = static_cast<uint32_t*>(uciPayloadsAddrVoid) + currentUciWordOffset;
                     //m_pSpxCwPrmsCpu[spxCwIdx].d_DTXEst                                = static_cast<uint8_t*>(uciDTXsAddrVoid) + (cuphyUciDtxTypes_t::N_UCI_DTX*uciUeIdx + cuphyUciDtxTypes_t::UCI_CSI1_DTX);
@@ -11164,7 +9828,7 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
                 else if(nBitsCsi1 <= CUPHY_N_MAX_UCI_BITS_RM)
                 {
                     m_pRmCwPrmsCpu[rmCwIdx].d_LLRs                                   = static_cast<__half*>(pCsi1LLRs);
-                    m_pRmCwPrmsCpu[rmCwIdx].d_noiseVar                               = &(m_drvdUeGrpPrmsGpu[pUePrms[tbIdx].ueGrpIdx].noiseVarForDtx);//pUePrms[tbIdx].ueGrpIdx;
+                    m_pRmCwPrmsCpu[rmCwIdx].d_noiseVar                               = dtxNoiseVarAddr(pUePrms[tbIdx].ueGrpIdx);//pUePrms[tbIdx].ueGrpIdx;
                     m_pRmCwPrmsCpu[rmCwIdx].Qm                                       = m_pTbPrmsCpu[tbIdx].Qm;
                     m_outputPrms.pUciOnPuschOutOffsets[tbIdx].csi1PayloadByteOffset = currentUciWordOffset * sizeof(uint32_t);
                     m_pRmCwPrmsCpu[rmCwIdx].d_cbEst                                  = static_cast<uint32_t*>(uciPayloadsAddrVoid) + currentUciWordOffset;
@@ -11224,7 +9888,7 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
                 m_outputPrms.pUciOnPuschOutOffsets[tbIdx].csi2PayloadByteOffset = currentUciWordOffset * sizeof(uint32_t);
                 m_outputPrms.pUciOnPuschOutOffsets[tbIdx].numCsi2BitsOffset     = csi2Idx;
 
-                m_pRmCwPrmsCpu_csi2[csi2Idx].d_noiseVar   = &(m_drvdUeGrpPrmsGpu[pUePrms[tbIdx].ueGrpIdx].noiseVarForDtx);//pUePrms[tbIdx].ueGrpIdx;
+                m_pRmCwPrmsCpu_csi2[csi2Idx].d_noiseVar   = dtxNoiseVarAddr(pUePrms[tbIdx].ueGrpIdx);//pUePrms[tbIdx].ueGrpIdx;
                 m_pRmCwPrmsCpu_csi2[csi2Idx].Qm           = m_pTbPrmsCpu[tbIdx].Qm;
 
                 m_pSpxCwPrmsCpu_csi2[csi2Idx].d_cbEst      = static_cast<uint32_t*>(uciPayloadsAddrVoid) + currentUciWordOffset;
@@ -11232,7 +9896,7 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
                 //m_pSpxCwPrmsCpu_csi2[csi2Idx].d_DTXEst     = static_cast<uint8_t*>(uciDTXsAddrVoid) + (cuphyUciDtxTypes_t::N_UCI_DTX*uciUeIdx + cuphyUciDtxTypes_t::UCI_CSI2_DTX);
                 //m_pRmCwPrmsCpu_csi2[csi2Idx].d_DTXEst     = static_cast<uint8_t*>(uciDTXsAddrVoid) + (cuphyUciDtxTypes_t::N_UCI_DTX*uciUeIdx + cuphyUciDtxTypes_t::UCI_CSI2_DTX);
                 m_pSpxCwPrmsCpu_csi2[csi2Idx].d_DTXStatus  = d_CsiP2DetStatus;
-                m_pSpxCwPrmsCpu_csi2[csi2Idx].d_noiseVar   = &(m_drvdUeGrpPrmsGpu[pUePrms[tbIdx].ueGrpIdx].noiseVarForDtx);
+                m_pSpxCwPrmsCpu_csi2[csi2Idx].d_noiseVar   = dtxNoiseVarAddr(pUePrms[tbIdx].ueGrpIdx);
                 m_pRmCwPrmsCpu_csi2[csi2Idx].d_DTXStatus  = d_CsiP2DetStatus;
                 m_pSpxCwPrmsCpu_csi2[csi2Idx].en_DTXest = CUPHY_DTX_EN + CUPHY_DET_EN;
                 m_pRmCwPrmsCpu_csi2[csi2Idx].en_DTXest = CUPHY_DTX_EN + CUPHY_DET_EN;
@@ -11251,17 +9915,21 @@ void PuschRx::allocateDeviceMemory(cuphyPuschDynPrms_t* pDynPrm)
                 // still carry the worst case, because polarDecoder::setup() reads N_cw on the
                 // host to size the decoder's dynamic shared memory. Matches the worst-case
                 // N_cw/K_cw assigned to m_pUciSegPrmsCpu_csi2 above.
-                m_pUciCwPrmsCpu_csi2[2*csi2Idx].N_cw              = CUPHY_POLAR_DECODER_MAX_BITS;
-                m_pUciCwPrmsCpu_csi2[2*csi2Idx].cbIdxWithinUciSeg = 0;
-                m_pUciCwPrmsCpu_csi2[2*csi2Idx].pCrcStatus        = d_CsiP2DetStatus; //fix it only support 1Cb per Tb
-                m_pUciCwPrmsCpu_csi2[2*csi2Idx].en_CrcStatus      = CUPHY_DET_EN;
-                m_pUciCwPrmsCpu_csi2[2*csi2Idx].exitFlag          = 1;
+                gsl_lite::span<cuphyPolarCwPrm_t> const uciCwPrmsCsi2(
+                    m_pUciCwPrmsCpu_csi2, static_cast<std::size_t>(m_nCsi2Ues) * 2u);
+                cuphyPolarCwPrm_t& cw0 = uciCwPrmsCsi2[2 * csi2Idx];
+                cuphyPolarCwPrm_t& cw1 = uciCwPrmsCsi2[2 * csi2Idx + 1];
+                cw0.N_cw              = CUPHY_POLAR_DECODER_MAX_BITS;
+                cw0.cbIdxWithinUciSeg = 0;
+                cw0.pCrcStatus        = d_CsiP2DetStatus; // fix it only support 1Cb per Tb
+                cw0.en_CrcStatus      = CUPHY_DET_EN;
+                cw0.exitFlag          = 1;
 
-                m_pUciCwPrmsCpu_csi2[2*csi2Idx + 1].N_cw              = CUPHY_POLAR_DECODER_MAX_BITS;
-                m_pUciCwPrmsCpu_csi2[2*csi2Idx + 1].cbIdxWithinUciSeg = 1;
-                m_pUciCwPrmsCpu_csi2[2*csi2Idx + 1].pCrcStatus        = d_CsiP2DetStatus;
-                m_pUciCwPrmsCpu_csi2[2*csi2Idx + 1].en_CrcStatus      = CUPHY_DET_EN;
-                m_pUciCwPrmsCpu_csi2[2*csi2Idx + 1].exitFlag          = 1;
+                cw1.N_cw              = CUPHY_POLAR_DECODER_MAX_BITS;
+                cw1.cbIdxWithinUciSeg = 1;
+                cw1.pCrcStatus        = d_CsiP2DetStatus;
+                cw1.en_CrcStatus      = CUPHY_DET_EN;
+                cw1.exitFlag          = 1;
 
                 uint32_t* pUciSegCsi2Est = static_cast<uint32_t*>(uciPayloadsAddrVoid) + currentUciWordOffset;
                 void*     pUciSegCsi2LLRs = NULL; // pointer will be populated during CSI2 control kernel
@@ -11357,8 +10025,8 @@ cuphyStatus_t CUPHYWINAPI cuphyCreatePuschRx(cuphyPuschRxHndl_t* pPuschRxHndl, c
         if (pStatPrms->pDbg->enableApiLogging) {
             PuschRx::printStaticApiPrms(pStatPrms);
         }
-        PuschRx* p    = new PuschRx(pStatPrms, cuStream);
-        *pPuschRxHndl = static_cast<cuphyPuschRxHndl_t>(p);
+        auto puschRx  = std::make_unique<PuschRx>(pStatPrms, cuStream, PuschGraphBlueprint::from(*pStatPrms));
+        *pPuschRxHndl = static_cast<cuphyPuschRxHndl_t>(puschRx.release());
     });
 }
 
@@ -11518,8 +10186,8 @@ size_t PuschRx::getBufferSize(cuphyPuschStatPrms_t const* pStatPrms)
     uint32_t maxBytesChEst = N_BYTES_C32 * N_RX * N_RX * NF * CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST;
     // m_tRefDmrsDelayMeanVec
     maxBytesChEst += N_BYTES_R32 * CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST;
-    // m_tRefDmrsAccumVec
-    maxBytesChEst += N_BYTES_C32 * 2;
+    // m_tRefDmrsAccum
+    maxBytesChEst += N_BYTES_C32 * MAX_N_USER_GROUPS_SUPPORTED;
     // m_tRefDmrsLSEstVec
     maxBytesChEst += N_BYTES_C32 * (NF/2) * MAX_NUM_DMRS_LAYERS * N_RX * CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST;
     nBytesBuffer += maxBytesChEst + EXTRA_PADDING;
@@ -11660,9 +10328,12 @@ size_t PuschRx::getBufferSize(cuphyPuschStatPrms_t const* pStatPrms)
     uint32_t cwPrmsMaxBytes = nCtrlChannels * CUPHY_MAX_N_UCI_ON_PUSCH * (sizeof(cuphySimplexCwPrm_t) + sizeof(cuphyRmCwPrm_t) + sizeof(cuphyPolarUciSegPrm_t) + 2 * sizeof(cuphyPolarCwPrm_t));
     nBytesBuffer += cwPrmsMaxBytes + 8 * EXTRA_PADDING; // 8 = 4 x 2
 
-    // uci on pusch output:
-    uint32_t uciOutMaxBytes = nCtrlChannels * CUPHY_MAX_N_UCI_ON_PUSCH * sizeof(uint32_t);
-    nBytesBuffer += uciOutMaxBytes + EXTRA_PADDING;
+    // HARQ and CSI-P1 can each contain two polar code blocks, while CSI-P2
+    // reserves its maximum decoded payload.
+    const uint32_t max_polar_uci_payload_bytes = 2 * CUPHY_POLAR_DECODER_MAX_BITS / CHAR_BIT;
+    const uint32_t uci_out_max_bytes = CUPHY_MAX_N_UCI_ON_PUSCH *
+                                       (2 * max_polar_uci_payload_bytes + CUPHY_MAX_N_CSI2_WORDS * sizeof(uint32_t));
+    nBytesBuffer += uci_out_max_bytes + EXTRA_PADDING;
 
     // polar cwTree (tree types + both operation lists per segment):
     const uint32_t maxN   = CUPHY_POLAR_DECODER_MAX_BITS;
@@ -11719,14 +10390,16 @@ size_t PuschRx::getBufferSize(cuphyPuschStatPrms_t const* pStatPrms)
     return nBytesBuffer;
 }
 
-uint32_t PuschRx::expandFrontEndParameters(cuphyPuschDynPrms_t* pDynPrm,
+cuphyStatus_t PuschRx::expandFrontEndParameters(cuphyPuschDynPrms_t* pDynPrm,
                                            cuphyPuschStatPrms_t* pStatPrm,
                                            cuphyPuschRxUeGrpPrms_t* pDrvdUeGrpPrms,
                                            bool& subSlotProcessingFrontLoadedDmrsEnabled,
                                            uint8_t& maxDmrsMaxLen,
                                            const uint8_t enableRssiMeasurement,
-                                           const uint32_t maxNPrbAlloc)
+                                           const uint32_t maxNPrbAlloc,
+                                           uint32_t& nMaxPrbOut)
 {
+    nMaxPrbOut = 0;
     uint32_t                  nMaxPrb       = 0;
     cuphyPuschCellGrpDynPrm_t cellGrpDynPrm = *(pDynPrm->pCellGrpDynPrm);
     cuphyCellStatPrm_t*       pCellStatPrm  = pStatPrm->pCellStatPrms;
@@ -11765,15 +10438,45 @@ uint32_t PuschRx::expandFrontEndParameters(cuphyPuschDynPrms_t* pDynPrm,
             pDynPrm->pStatusOut->ueIdx = MAX_UINT16;
             pDynPrm->pStatusOut->cellPrmStatIdx = MAX_UINT16;
             NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "{}: Number of Prbs in cell is {} but current max. specified for PUSCH is {}", __FUNCTION__, nMaxPrb, maxNPrbAlloc);
-            return 0xFFFFFFFF;
+            return CUPHY_STATUS_VALUE_OUT_OF_RANGE;
         }
 
         // time allocation
+        const uint32_t startSymbol = ueGrpPrms->puschStartSym;
+        const uint32_t symbolCount = ueGrpPrms->nPuschSym;
+        if(symbolCount == 0 || startSymbol + symbolCount > OFDM_SYMBOLS_PER_SLOT)
+        {
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                       "{}: UE group {} has invalid PUSCH symbol span: start {}, count {}, slot length {}",
+                       __FUNCTION__, iterator, startSymbol, symbolCount, OFDM_SYMBOLS_PER_SLOT);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
         pDrvdUeGrpPrms[iterator].puschStartSym = ueGrpPrms->puschStartSym;
         pDrvdUeGrpPrms[iterator].nPuschSym     = ueGrpPrms->nPuschSym;
 
         cuphyPuschDmrsPrm_t* dmrsPrm      = ueGrpPrms->pDmrsDynPrm;
-        uint32_t             nDmrsSymbols = static_cast<uint32_t>((1 + dmrsPrm->dmrsAddlnPos) * dmrsPrm->dmrsMaxLen);
+        if(dmrsPrm == nullptr)
+        {
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                       "{}: UE group {} has null DMRS parameters", __FUNCTION__, iterator);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
+        const uint32_t nDmrsSymbols = (1U + dmrsPrm->dmrsAddlnPos) * dmrsPrm->dmrsMaxLen;
+        const uint32_t nTotalDmrsSyms = __builtin_popcount(ueGrpPrms->dmrsSymLocBmsk);
+        const uint32_t scheduledSymbols = ((1U << symbolCount) - 1U) << startSymbol;
+        // Keep both the array population and the subtraction below within bounds.
+        if(nDmrsSymbols == 0 || nDmrsSymbols > N_MAX_DMRS_SYMS || nDmrsSymbols > symbolCount ||
+           nTotalDmrsSyms != nDmrsSymbols || (ueGrpPrms->dmrsSymLocBmsk & ~scheduledSymbols) != 0)
+        {
+            const uint32_t dmrsMaxLen = dmrsPrm->dmrsMaxLen;
+            const uint32_t dmrsAddlnPos = dmrsPrm->dmrsAddlnPos;
+            const uint32_t dmrsSymbolMask = ueGrpPrms->dmrsSymLocBmsk;
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                       "{}: UE group {} has unsafe DMRS symbols: derived count {}, maximum {}, dmrsMaxLen {}, dmrsAddlnPos {}, bitmap {:#x} ({} symbols), scheduled bitmap {:#x} ({} symbols)",
+                       __FUNCTION__, iterator, nDmrsSymbols, N_MAX_DMRS_SYMS, dmrsMaxLen, dmrsAddlnPos,
+                       dmrsSymbolMask, nTotalDmrsSyms, scheduledSymbols, symbolCount);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
         //pDrvdUeGrpPrms[iterator].nDmrsSyms = static_cast<uint32_t>(dmrsPrm->dmrsMaxLen); //does not include additional DMRS
         pDrvdUeGrpPrms[iterator].nDmrsSyms  = nDmrsSymbols;
         pDrvdUeGrpPrms[iterator].dmrsScrmId = dmrsPrm->dmrsScrmId;
@@ -11784,8 +10487,6 @@ uint32_t PuschRx::expandFrontEndParameters(cuphyPuschDynPrms_t* pDynPrm,
             subSlotProcessingFrontLoadedDmrsEnabled = false;
         }
 
-        if(0 == ueGrpPrms->dmrsSymLocBmsk) CUPHY_CHECK(CUPHY_STATUS_NOT_SUPPORTED);
-        uint32_t nTotalDmrsSyms                 = __builtin_popcount(ueGrpPrms->dmrsSymLocBmsk);
         pDrvdUeGrpPrms[iterator].dmrsSymLocBmsk = ueGrpPrms->dmrsSymLocBmsk;
 
         pDrvdUeGrpPrms[iterator].prgSize = ueGrpPrms->prgSize;
@@ -11799,10 +10500,20 @@ uint32_t PuschRx::expandFrontEndParameters(cuphyPuschDynPrms_t* pDynPrm,
         }
 
         // initialization/constants
+        if(ueGrpPrms->nUes > CUPHY_PUSCH_RX_MAX_N_UE_PER_UE_GROUP ||
+           (ueGrpPrms->nUes != 0 && ueGrpPrms->pUePrmIdxs == nullptr))
+        {
+            const uint32_t nUes = ueGrpPrms->nUes;
+            const bool hasUeIndices = ueGrpPrms->pUePrmIdxs != nullptr;
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                       "{}: UE group {} has unsafe UE membership: count {}, maximum {}, UE index array present {}",
+                       __FUNCTION__, iterator, nUes, CUPHY_PUSCH_RX_MAX_N_UE_PER_UE_GROUP, hasUeIndices);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
         pDrvdUeGrpPrms[iterator].nLayers            = 0;
         pDrvdUeGrpPrms[iterator].nUes               = ueGrpPrms->nUes;
         uint16_t                  groupDmrsPortBmsk = 0;
-        static constexpr uint16_t GRP_DMRS_PORT_MSK = (1U << 12) - 1; // DMRS port info in bit 0 to bit 11
+        static constexpr uint16_t SUPPORTED_DMRS_PORT_MSK = (1U << MAX_N_LAYERS_PUSCH) - 1;
 
         pDrvdUeGrpPrms[iterator].enableWeightedAverageCfo = pStatPrm->enableCfoCorrection ? pStatPrm->enableWeightedAverageCfo : 0;
 
@@ -11812,6 +10523,24 @@ uint32_t PuschRx::expandFrontEndParameters(cuphyPuschDynPrms_t* pDynPrm,
         for(int i = 0; i < ueGrpPrms->nUes; ++i)
         {
             uint16_t ueIdx                     = ueGrpPrms->pUePrmIdxs[i];
+            if(ueIdx >= cellGrpDynPrm.nUes)
+            {
+                const uint32_t nUes = cellGrpDynPrm.nUes;
+                NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                           "{}: UE group {} entry {} references UE index {}, but the cell group has {} UEs",
+                           __FUNCTION__, iterator, i, ueIdx, nUes);
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
+            const uint32_t nUeLayers = uePrmsArray[ueIdx].nUeLayers;
+            if(nUeLayers == 0 || nUeLayers > MAX_N_LAYERS_PUSCH ||
+               pDrvdUeGrpPrms[iterator].nLayers + nUeLayers > MAX_N_LAYERS_PUSCH)
+            {
+                const uint32_t groupLayers = pDrvdUeGrpPrms[iterator].nLayers;
+                NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                           "{}: UE group {} has unsafe layer count for UE {}: nUeLayers {}, accumulated group layers {}, maximum {}",
+                           __FUNCTION__, iterator, ueIdx, nUeLayers, groupLayers, MAX_N_LAYERS_PUSCH);
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
             pDrvdUeGrpPrms[iterator].ueIdxs[i] = ueIdx;
 
             if(pDrvdUeGrpPrms[iterator].enableWeightedAverageCfo==1)
@@ -11822,17 +10551,41 @@ uint32_t PuschRx::expandFrontEndParameters(cuphyPuschDynPrms_t* pDynPrm,
             }
             // number of layers
             pDrvdUeGrpPrms[iterator].nUeLayers[i] = uePrmsArray[ueIdx].nUeLayers;
-            pDrvdUeGrpPrms[iterator].nLayers += static_cast<uint32_t>(uePrmsArray[ueIdx].nUeLayers);
+            pDrvdUeGrpPrms[iterator].nLayers += nUeLayers;
 
             // derive active dmrs grids
-            uint16_t DmrsPortBmsk = uePrmsArray[ueIdx].dmrsPortBmsk & GRP_DMRS_PORT_MSK;
+            const uint16_t DmrsPortBmsk = uePrmsArray[ueIdx].dmrsPortBmsk;
+            if((DmrsPortBmsk & ~SUPPORTED_DMRS_PORT_MSK) != 0)
+            {
+                NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                           "{}: UE group {} UE {} has unsupported DMRS ports in mask {:#x}",
+                           __FUNCTION__, iterator, ueIdx, DmrsPortBmsk);
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
+            // Match each UE to the ports expanded below before appending them
+            // to the group, so surplus ports cannot shift the next UE's layers.
+            const uint32_t nDmrsPorts = static_cast<uint32_t>(__builtin_popcount(DmrsPortBmsk & SUPPORTED_DMRS_PORT_MSK));
+            if(nDmrsPorts != nUeLayers)
+            {
+                NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                           "{}: UE group {} UE {} has {} supported DMRS ports but {} layers",
+                           __FUNCTION__, iterator, ueIdx, nDmrsPorts, nUeLayers);
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
 
             groupDmrsPortBmsk = groupDmrsPortBmsk | DmrsPortBmsk;
 
-            for(uint16_t k = 0; k < 8; k++)
+            for(uint16_t k = 0; k < MAX_N_LAYERS_PUSCH; k++)
             {
                 if((DmrsPortBmsk >> k) & 0x1)
                 {
+                    if(layerIdx >= MAX_N_LAYERS_PUSCH)
+                    {
+                        NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                                   "{}: UE group {} cannot append DMRS port {} for UE {}: {} port entries already populated, capacity {}",
+                                   __FUNCTION__, iterator, k, ueIdx, layerIdx, MAX_N_LAYERS_PUSCH);
+                        return CUPHY_STATUS_INVALID_ARGUMENT;
+                    }
                     arrDmrsPorts[layerIdx][0]                       = k;
                     arrDmrsPorts[layerIdx][1]                       = k & 0x2;
                     pDrvdUeGrpPrms[iterator].dmrsPortIdxs[layerIdx] = k;
@@ -11878,14 +10631,22 @@ uint32_t PuschRx::expandFrontEndParameters(cuphyPuschDynPrms_t* pDynPrm,
 
         // printf("nMaxCells %d nMaxCellsPerSlot %d nCells %d cellDynIdx[%d]: phyCellId %d nPrbUlBwp %d nRxAnt %d \n", m_cuphyPuschStatPrms.nMaxCells, m_cuphyPuschStatPrms.nMaxCellsPerSlot, m_cuphyPuschCellGrpDynPrm.nCells, cellDynPrm->cellPrmDynIdx, m_cuphyCellStatPrmVecCpu[cellDynPrm->cellPrmStatIdx].phyCellId, m_cuphyCellStatPrmVecCpu[cellDynPrm->cellPrmStatIdx].nPrbUlBwp, m_cuphyCellStatPrmVecCpu[cellDynPrm->cellPrmStatIdx].nRxAnt);
 
+        // OCC derivation must only consume entries populated by the port loop.
+        if(layerIdx < pDrvdUeGrpPrms[iterator].nLayers)
+        {
+            const uint32_t groupLayers = pDrvdUeGrpPrms[iterator].nLayers;
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                       "{}: UE group {} has {} layers but only {} initialized DMRS port entries",
+                       __FUNCTION__, iterator, groupLayers, layerIdx);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
+
         // finish derivation of active dmrs grids
         uint32_t gridBmsk0 = static_cast<uint32_t>(((0x33 & groupDmrsPortBmsk) != 0) ? 1 : 0);
         uint32_t gridBmsk1 = static_cast<uint32_t>(((0xCC & groupDmrsPortBmsk) != 0) ? 1 : 0);
 
         pDrvdUeGrpPrms[iterator].nDmrsGridsPerPrb   = 2;
         pDrvdUeGrpPrms[iterator].activeDMRSGridBmsk = gridBmsk0 | (gridBmsk1 << 1);
-        pDrvdUeGrpPrms[iterator].dmrsActiveAccumBuf = 1;
-
         // derive active TOCCs and FOCCs
 
         uint32_t ToccBmsk0_0 = static_cast<uint32_t>(((0x03 & groupDmrsPortBmsk) != 0) ? 1 : 0);
@@ -11966,7 +10727,7 @@ uint32_t PuschRx::expandFrontEndParameters(cuphyPuschDynPrms_t* pDynPrm,
         uint8_t dataCnt = 0;
         uint8_t dmrsCnt = 0;
         bool frontLoadedDmrsFlag = true;
-        for(uint8_t i = ueGrpPrms->puschStartSym; i < (ueGrpPrms->puschStartSym + ueGrpPrms->nPuschSym); ++i)
+        for(uint32_t i = startSymbol; i < startSymbol + symbolCount; ++i)
         {
             if(1 & (ueGrpPrms->dmrsSymLocBmsk >> i))
             {
@@ -12005,7 +10766,8 @@ uint32_t PuschRx::expandFrontEndParameters(cuphyPuschDynPrms_t* pDynPrm,
         static constexpr uint16_t SLOT_SYMB_BMSK = (static_cast<decltype(ueGrpPrms->rssiSymLocBmsk)>(1) << MAX_ND_SUPPORTED) - 1;
         pDrvdUeGrpPrms[iterator].rssiSymPosBmsk  = enableRssiMeasurement ? (ueGrpPrms->rssiSymLocBmsk & SLOT_SYMB_BMSK) : 0;
     }
-    return nMaxPrb;
+    nMaxPrbOut = nMaxPrb;
+    return CUPHY_STATUS_SUCCESS;
 }
 
 cuphyStatus_t PuschRx::expandBackEndParameters(cuphyPuschDynPrms_t* pDynPrm,
@@ -12043,10 +10805,35 @@ cuphyStatus_t PuschRx::expandBackEndParameters(cuphyPuschDynPrms_t* pDynPrm,
     uint32_t totNCBs = 0;
     for(int i = 0; i < cellGrpDynPrm.nUes; i++)
     {
+        const uint16_t ueGrpIdx = uePrmsArray[i].ueGrpIdx;
+        if(ueGrpIdx >= cellGrpDynPrm.nUeGrps || ueGrpIdx >= MAX_N_USER_GROUPS_SUPPORTED)
+        {
+            const uint32_t nUeGrps = cellGrpDynPrm.nUeGrps;
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                       "{}: UE {} has invalid ueGrpIdx {}: active group count {}, group capacity {}",
+                       __FUNCTION__, i, ueGrpIdx, nUeGrps, MAX_N_USER_GROUPS_SUPPORTED);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
+        const uint32_t nUeLayers = uePrmsArray[i].nUeLayers;
+        if(nUeLayers == 0 || nUeLayers > MAX_N_LAYERS_PUSCH)
+        {
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                       "{}: UE {} has nUeLayers {}, expected a value in [1, {}]",
+                       __FUNCTION__, i, nUeLayers, MAX_N_LAYERS_PUSCH);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
         cuphyPuschUeGrpPrm_t*    pUeGrpPrm     = uePrmsArray[i].pUeGrpPrm;
         cuphyPuschCellDynPrm_t*  pCellDynPrm   = pUeGrpPrm->pCellPrm;
-        uint16_t                 ueGrpIdx      = uePrmsArray[i].ueGrpIdx;
         cuphyPuschRxUeGrpPrms_t* drvdUeGrpPrms = &pDrvdUeGrpPrms[ueGrpIdx];
+        if(drvdUeGrpPrms->nLayers > MAX_N_LAYERS_PUSCH ||
+           layerCount[ueGrpIdx] + nUeLayers > drvdUeGrpPrms->nLayers)
+        {
+            const uint32_t groupLayers = drvdUeGrpPrms->nLayers;
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                       "{}: UE {} in group {} has unsafe layer mapping: nUeLayers {}, assigned group layers {}, derived group layers {}, maximum {}",
+                       __FUNCTION__, i, ueGrpIdx, nUeLayers, layerCount[ueGrpIdx], groupLayers, MAX_N_LAYERS_PUSCH);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
 
         //DFT-s-OFDM
         pPerTbPrms[i].enableTfPrcd             = uePrmsArray[i].enableTfPrcd;
@@ -12068,7 +10855,6 @@ cuphyStatus_t PuschRx::expandBackEndParameters(cuphyPuschDynPrms_t* pDynPrm,
         // Derive TB size and number of code blocks C(from derive_TB_size.m)
 
         // Compute number of REs
-        uint32_t nUeLayers        = static_cast<uint32_t>(uePrmsArray[i].nUeLayers);
         uint32_t nPrb             = static_cast<uint32_t>(uePrmsArray[i].pUeGrpPrm->nPrb);
         uint32_t nDataSymbols     = drvdUeGrpPrms->nDataSym;
         uint32_t Ndata            = CUPHY_N_TONES_PER_PRB * nPrb * nDataSymbols;
@@ -12086,9 +10872,33 @@ cuphyStatus_t PuschRx::expandBackEndParameters(cuphyPuschDynPrms_t* pDynPrm,
             uint8_t  mcsTableIndex = uePrmsArray[i].mcsTableIndex;
             uint8_t  mcsIndex      = uePrmsArray[i].mcsIndex;
 
-            bool enableTbSizeCheckCondition0 = ((mcsTableIndex==1)||(mcsTableIndex==3)||(mcsTableIndex==4))&&(mcsIndex<28);
-            bool enableTbSizeCheckCondition1 = ((mcsTableIndex==0)||(mcsTableIndex==2))&&(mcsIndex<29);
-            bool enableTbSizeCheckCondition2 = uePrmsArray[i].pduBitmap & 1;  //TODO further investigation why enableTbSizeCheckCondition2 is needed for cuBB test.
+            static constexpr uint8_t kMcsTable5_1_3_1_1 = 0; // TS 38.214 Table 5.1.3.1-1
+            static constexpr uint8_t kMcsTable5_1_3_1_2 = 1; // TS 38.214 Table 5.1.3.1-2
+            static constexpr uint8_t kMcsTable5_1_3_1_3 = 2; // TS 38.214 Table 5.1.3.1-3
+            static constexpr uint8_t kMcsTable6_1_4_1_1 = 4; // TS 38.214 Table 6.1.4.1-1
+            static constexpr uint8_t kMcsTable6_1_4_1_2 = 5; // TS 38.214 Table 6.1.4.1-2
+            static constexpr uint8_t kMcsIndexTbsLimit28  = 28;
+            static constexpr uint8_t kMcsIndexTbsLimit29  = 29;
+
+            const bool isSupportedPuschMcsTable =
+                (mcsTableIndex == kMcsTable5_1_3_1_1) || (mcsTableIndex == kMcsTable5_1_3_1_2) ||
+                (mcsTableIndex == kMcsTable5_1_3_1_3) || (mcsTableIndex == kMcsTable6_1_4_1_1) ||
+                (mcsTableIndex == kMcsTable6_1_4_1_2);
+            if(!isSupportedPuschMcsTable)
+            {
+                NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                           "{}: unsupported PUSCH mcsTableIndex {} for UE {}",
+                           __FUNCTION__, static_cast<int>(mcsTableIndex), i);
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
+
+            const bool enableTbSizeCheckCondition0 =
+                ((mcsTableIndex == kMcsTable5_1_3_1_2) || (mcsTableIndex == kMcsTable6_1_4_1_1) ||
+                 (mcsTableIndex == kMcsTable6_1_4_1_2)) &&
+                (mcsIndex < kMcsIndexTbsLimit28);
+            const bool enableTbSizeCheckCondition1 = ((mcsTableIndex==kMcsTable5_1_3_1_1)||(mcsTableIndex==kMcsTable5_1_3_1_3))&&(mcsIndex<kMcsIndexTbsLimit29);
+            // Bit 0 of pduBitmap means SCH data is present; skip TB-size check for UCI-only PDUs.
+            const bool enableTbSizeCheckCondition2 = uePrmsArray[i].pduBitmap & 1;
 
             if(enableTbSizeCheckCondition2 && (enableTbSizeCheckCondition0 || enableTbSizeCheckCondition1))
             {
@@ -12380,6 +11190,21 @@ cuphyStatus_t PuschRx::expandBackEndParameters(cuphyPuschDynPrms_t* pDynPrm,
         pPerTbPrms[i].nDataBytes = decodedTbSize;
 
         totBitSize += decodedTbSize * 8;
+        if((uePrmsArray[i].pduBitmap & 2U) != 0 && uePrmsArray[i].pUciPrms == nullptr)
+        {
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                       "{}: UE {} has UCI enabled but its UCI parameters are null", __FUNCTION__, i);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
+        if((uePrmsArray[i].pduBitmap & 2U) != 0 &&
+           uePrmsArray[i].pUciPrms->betaOffsetCsi2 >= CUPHY_BETA_OFFSET_CSI_TABLE_SIZE)
+        {
+            const uint32_t betaOffsetCsi2 = uePrmsArray[i].pUciPrms->betaOffsetCsi2;
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                       "{}: UE {} has betaOffsetCsi2 {}, but the CSI beta-offset table has {} entries",
+                       __FUNCTION__, i, betaOffsetCsi2, CUPHY_BETA_OFFSET_CSI_TABLE_SIZE);
+            return CUPHY_STATUS_INVALID_ARGUMENT;
+        }
         rate_match_seq_len(pPerTbPrms[i], uePrmsArray[i], *pCellDynPrm, *pUeGrpPrm, codeRateArray[i], drvdUeGrpPrms->dataCnt, drvdUeGrpPrms->dataSymLoc, drvdUeGrpPrms->dmrsCnt, drvdUeGrpPrms->dmrsSymLoc, drvdUeGrpPrms->nDmrsCdmGrpsNoData, enableCsiP2Fapiv3);
 
         pPerTbPrms[i].ldpcEarlyTerminationPerUe = uePrmsArray[i].ldpcEarlyTerminationPerUe;
@@ -12391,12 +11216,47 @@ cuphyStatus_t PuschRx::expandBackEndParameters(cuphyPuschDynPrms_t* pDynPrm,
         // copy FAPIv3 paramaters for computing CSI-P2
         if((pPerTbPrms[i].uciOnPuschFlag == 1) && (enableCsiP2Fapiv3 == 1))
         {
-            cuphyCalcCsi2SizePrm_t* pCalcCsi2SizePrms_inputApi = uePrmsArray[i].pUciPrms->pCalcCsi2SizePrms;
-            cuphyCalcCsi2SizePrm_t* pCalcCsi2SizePrms_tbPars   = pPerTbPrms[i].calcCsi2SizePrms;
+            const auto* pUciPrms = uePrmsArray[i].pUciPrms;
+            // These bounds protect the fixed descriptor arrays even when the
+            // caller bypasses cuPHY-CP or disables FAPI validation.
+            if(pUciPrms == nullptr || pUciPrms->nCsi2Reports > CUPHY_MAX_N_CSI2_REPORTS_PER_UE ||
+               (pUciPrms->nCsi2Reports != 0 && pUciPrms->pCalcCsi2SizePrms == nullptr))
+            {
+                NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                           "{}: Invalid CSI-P2 report count or parameter pointer for UE {}", __FUNCTION__, i);
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
 
-            pPerTbPrms[i].nCsi2Reports = uePrmsArray[i].pUciPrms->nCsi2Reports;
+            const cuphyCalcCsi2SizePrm_t* pCalcCsi2SizePrms_inputApi = pUciPrms->pCalcCsi2SizePrms;
+            cuphyCalcCsi2SizePrm_t* pCalcCsi2SizePrms_tbPars   = pPerTbPrms[i].calcCsi2SizePrms;
+            const auto* cellStat = pStatPrm->pCellStatPrms == nullptr ? nullptr :
+                pStatPrm->pCellStatPrms[pCellDynPrm->cellPrmStatIdx].pPuschCellStatPrms;
+            if(pUciPrms->nCsi2Reports != 0 &&
+               (cellStat == nullptr || cellStat->nCsi2Maps > CUPHY_MAX_NUM_CSI2_SIZE_MAPS_PER_CELL ||
+                cellStat->pCsi2MapPrm == nullptr || cellStat->pCsi2MapBuffer == nullptr))
+            {
+                const uint32_t nCsi2Maps = cellStat == nullptr ? 0 : cellStat->nCsi2Maps;
+                const bool hasCellStat = cellStat != nullptr;
+                const bool hasMapParameters = hasCellStat && cellStat->pCsi2MapPrm != nullptr;
+                const bool hasMapBuffer = hasCellStat && cellStat->pCsi2MapBuffer != nullptr;
+                NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                           "{}: UE {} has unsafe CSI-P2 map configuration: cell parameters present {}, map count {}, maximum {}, map parameters present {}, map buffer present {}",
+                           __FUNCTION__, i, hasCellStat, nCsi2Maps, CUPHY_MAX_NUM_CSI2_SIZE_MAPS_PER_CELL,
+                           hasMapParameters, hasMapBuffer);
+                return CUPHY_STATUS_INVALID_ARGUMENT;
+            }
+
+            pPerTbPrms[i].nCsi2Reports = pUciPrms->nCsi2Reports;
             for(int csi2ReportIdx = 0; csi2ReportIdx < pPerTbPrms[i].nCsi2Reports; ++csi2ReportIdx)
             {
+                if(!cuphy::validCsi2Report(pCalcCsi2SizePrms_inputApi[csi2ReportIdx],
+                                          pUciPrms->nBitsCsi1, cellStat->nCsi2Maps))
+                {
+                    NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                               "{}: Unsafe CSI-P2 report {} metadata for UE {}",
+                               __FUNCTION__, csi2ReportIdx, i);
+                    return CUPHY_STATUS_INVALID_ARGUMENT;
+                }
 
                 pCalcCsi2SizePrms_tbPars[csi2ReportIdx].nPart1Prms     = pCalcCsi2SizePrms_inputApi[csi2ReportIdx].nPart1Prms;
                 pCalcCsi2SizePrms_tbPars[csi2ReportIdx].csi2sizeMapIdx = pCalcCsi2SizePrms_inputApi[csi2ReportIdx].csi2sizeMapIdx;

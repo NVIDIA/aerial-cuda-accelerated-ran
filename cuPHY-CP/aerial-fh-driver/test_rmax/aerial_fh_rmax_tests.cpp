@@ -29,6 +29,12 @@ static FlowHandle      cplane_flow{};
 static FlowHandle      uplane_flow{};
 static FlowHandle      uplane_flow_rx_mode_rmax{};
 
+// Empty eAxC ID lists used by unit tests that exercise add_peer without real RU eAxC assignments.
+static const std::vector<uint16_t> s_test_eaxc_ul{};
+static const std::vector<uint16_t> s_test_eaxc_srs{};
+static const std::vector<uint16_t> s_test_eaxc_ulpia{};
+static const std::vector<uint16_t> s_test_eaxc_dl{};
+
 
 static void user_cb(void* addr, void* opaque) {}
 
@@ -62,7 +68,7 @@ TEST(RmaxTest, AddPeerError)
         true,
     };
     
-    EXPECT_NE(0, add_peer(nic, &peer_info, &peer_rx_rmax_err));
+    EXPECT_NE(0, add_peer(nic, &peer_info, &peer_rx_rmax_err, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
 }
 
 
@@ -90,13 +96,13 @@ TEST(RmaxTest, AddPeer)
 
     for(int i = 0; i < 20; i++)
     {
-        EXPECT_EQ(0, add_peer(nic, &peer_info_1, &peer_rx_rmax_1));
-        EXPECT_EQ(0, add_peer(nic, &peer_info_2, &peer_rx_rmax_2));
+        EXPECT_EQ(0, add_peer(nic, &peer_info_1, &peer_rx_rmax_1, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
+        EXPECT_EQ(0, add_peer(nic, &peer_info_2, &peer_rx_rmax_2, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
         EXPECT_EQ(0, remove_peer(peer_rx_rmax_1));
         EXPECT_EQ(0, remove_peer(peer_rx_rmax_2));
     }
-    EXPECT_EQ(0, add_peer(nic, &peer_info_1, &peer_rx_rmax_1));
-    EXPECT_EQ(0, add_peer(nic, &peer_info_2, &peer_rx_rmax_2));
+    EXPECT_EQ(0, add_peer(nic, &peer_info_1, &peer_rx_rmax_1, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
+    EXPECT_EQ(0, add_peer(nic, &peer_info_2, &peer_rx_rmax_2, s_test_eaxc_ul, s_test_eaxc_srs, s_test_eaxc_ulpia, s_test_eaxc_dl));
 }
 
 TEST(RmaxTest, AddStream)

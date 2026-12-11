@@ -43,8 +43,8 @@ using namespace descrambling; // for gold32
 #define DMRS_CDM_GRPS_NO_DATA_NOT_1_FLAG 0xFFFF //used in place of the 16-bit dmrs symbol location mask to indicate dmrsGrpsNoData != 1
 
 // pdsch tx RM: keep the 4TR SU-MIMO fast path occupancy separate from the generic path.
-constexpr uint32_t NUM_FUSED_DL_RM_FAST_THREADS = 128;
-constexpr uint32_t NUM_FUSED_DL_RM_FAST_THREAD_BLOCKS_PER_SM = 8;
+constexpr uint32_t NUM_FUSED_DL_RM_FAST_THREADS = 96;
+constexpr uint32_t NUM_FUSED_DL_RM_FAST_THREAD_BLOCKS_PER_SM = 10;
 constexpr uint32_t NUM_FUSED_DL_RM_GENERIC_THREADS = 288;
 constexpr uint32_t NUM_FUSED_DL_RM_GENERIC_THREAD_BLOCKS_PER_SM = 4;
 
@@ -90,6 +90,42 @@ __device__ __constant__ float rev_qam_256[16] = {
     -1.150447483
 };
 
+/* Indexed as {bit 8, bit 6, bit 4, bit 2, bit 0}. */
+__device__ __constant__ float rev_qam_1024[32] = {
+    0.421211769587,
+    -0.421211769587,
+    0.804131560121,
+    -0.804131560121,
+    0.191459895267,
+    -0.191459895267,
+    1.033883434441,
+    -1.033883434441,
+    0.497795727694,
+    -0.497795727694,
+    0.727547602014,
+    -0.727547602014,
+    0.114875937160,
+    -0.114875937160,
+    1.110467392548,
+    -1.110467392548,
+    0.344627811480,
+    -0.344627811480,
+    0.880715518228,
+    -0.880715518228,
+    0.268043853374,
+    -0.268043853374,
+    0.957299476334,
+    -0.957299476334,
+    0.574379685801,
+    -0.574379685801,
+    0.650963643907,
+    -0.650963643907,
+    0.038291979053,
+    -0.038291979053,
+    1.187051350655,
+    -1.187051350655
+};
+
 __device__ __inline__ uint32_t map_index_8bits(uint32_t index) {
 #if 0
     uint32_t masked_index = (index & 0x1) | ((index & 0x4) >> 1) |
@@ -100,6 +136,23 @@ __device__ __inline__ uint32_t map_index_8bits(uint32_t index) {
     uint32_t tmp = (masked_index | (masked_index >> 1));
     return (tmp & 0x3) | ((tmp & 0x30) >> 2);
 #endif
+}
+
+[[nodiscard]] __device__ __inline__ uint32_t map_index_10bits(uint32_t index) {
+    return (index & 0x1U) | ((index & 0x4U) >> 1) | ((index & 0x10U) >> 2) |
+           ((index & 0x40U) >> 3) | ((index & 0x100U) >> 4);
+}
+
+__device__ __forceinline__ uint32_t extract_packed_10bits(const uint32_t* __restrict__ packed, uint32_t bit_offset)
+{
+    const uint32_t word_idx = bit_offset >> 5;
+    const uint32_t shift    = bit_offset & 31U;
+    uint32_t       qam      = packed[word_idx] >> shift;
+    if(shift > 22U)
+    {
+        qam |= packed[word_idx + 1] << (32U - shift);
+    }
+    return qam & 0x3FFU;
 }
 
 
@@ -125,6 +178,11 @@ __device__ __inline__ __half2 mult_half2(__half2 a, __half2 b) {
 
 //========== For fast path rate matching ==========/
 constexpr bool device_debug_print_output_index = false;
+
+// When true (and every TB has Kd and F nibble-aligned, checked host-side), the launch selects
+// fused_dl_rm_and_modulation_fast_direct, which drops compact_filler_bits() and gathers straight
+// from the staged encoder output. Otherwise fused_dl_rm_and_modulation_fast compacts first.
+constexpr bool dl_rm_fast_allow_direct = true;
 
 //========== For fast path rate matching (Ends)==========/
 
@@ -153,7 +211,8 @@ cuphyStatus_t cuphySetTBParams(PdschPerTbParams * tb_params_struct, uint32_t cfg
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
 
-    if ((cfg_Qm != CUPHY_QAM_4) && (cfg_Qm != CUPHY_QAM_16) && (cfg_Qm != CUPHY_QAM_64) && (cfg_Qm != CUPHY_QAM_256)) {
+    if ((cfg_Qm != CUPHY_QAM_4) && (cfg_Qm != CUPHY_QAM_16) && (cfg_Qm != CUPHY_QAM_64) &&
+        (cfg_Qm != CUPHY_QAM_256) && (cfg_Qm != CUPHY_QAM_1024)) {
         NVLOGE_FMT(NVLOG_PDSCH, AERIAL_CUPHY_EVENT, "{}: cfg_Qm {} is invalid", __FUNCTION__, cfg_Qm);
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
@@ -1345,6 +1404,84 @@ __device__ void pdsch_mod_precode_256qam_4layer_4port(
     __syncthreads();
 }
 
+template<bool SU_MIMO>
+__device__ void pdsch_mod_precode_1024qam_4layer_4port(
+    const uint32_t* __restrict__ intlv_out,
+    const __half2* __restrict__ W,
+    const uint16_t* __restrict__ d_xtf_re_map,
+    const uint32_t* __restrict__ cumulative_skipped_REs,
+    const PdschDmrsParams* __restrict__ dmrs_params,
+    const uint32_t CB_start_qam_per_layer,
+    const int      EdivQm_bits,
+    __half2* __restrict__ modulation_output)
+{
+    constexpr int NUM_LAYERS = 4;
+    constexpr int NUM_PORTS  = 4;
+    constexpr int Qm         = CUPHY_QAM_1024;
+
+    int               REs_per_OFDM_symbol = dmrs_params->num_Rbs * CUPHY_N_TONES_PER_PRB;
+    int               all_Rbs_symbols     = dmrs_params->num_BWP_PRBs * CUPHY_N_TONES_PER_PRB;
+    int               start_Rb            = dmrs_params->start_Rb;
+    uint64_t          data_symbol_loc     = dmrs_params->data_sym_loc;
+    const uint32_t    port_stride         = all_Rbs_symbols * OFDM_SYMBOLS_PER_SLOT;
+    const int         num_RE              = EdivQm_bits / NUM_LAYERS;
+    const bool        has_csirs           = (cumulative_skipped_REs[dmrs_params->num_data_symbols - 1] > 0);
+    __shared__ __half shmem_qam_1024[32];
+    if(threadIdx.x < 32)
+    {
+        shmem_qam_1024[threadIdx.x] = static_cast<__half>(rev_qam_1024[threadIdx.x] * dmrs_params->beta_qam);
+    }
+    __syncthreads();
+
+    for(int i = threadIdx.x; i < num_RE; i += blockDim.x)
+    {
+        u128_half2x4 local_qam_output;
+        local_qam_output.u128 = 0;
+        const uint32_t bit_base = static_cast<uint32_t>(i) * static_cast<uint32_t>(NUM_LAYERS * Qm);
+        for(int layer = 0; layer < NUM_LAYERS; layer++)
+        {
+            const uint32_t qam_value = extract_packed_10bits(intlv_out, bit_base + static_cast<uint32_t>(layer * Qm));
+            const int      x_index   = map_index_10bits(qam_value);
+            const int      y_index   = map_index_10bits(qam_value >> 1);
+            __half2        tmp_val   = make_complex<__half2>::create(shmem_qam_1024[x_index], shmem_qam_1024[y_index]);
+            for(int port = 0; port < NUM_PORTS; port++)
+            {
+                __half2 matCoeff          = W[layer * NUM_PORTS + port];
+                local_qam_output.h2[port] = __hcmadd(tmp_val, matCoeff, local_qam_output.h2[port]);
+            }
+        }
+
+        uint32_t output_index{};
+        if(has_csirs == false)
+        {
+            output_index = calc_output_index_no_CSIRS_no_DmrsDataMux(CB_start_qam_per_layer + i, start_Rb, all_Rbs_symbols, REs_per_OFDM_symbol, data_symbol_loc);
+        }
+        else
+        {
+            output_index = calc_output_index_no_DmrsDataMux(
+                d_xtf_re_map,
+                cumulative_skipped_REs,
+                data_symbol_loc,
+                CB_start_qam_per_layer + i,
+                start_Rb,
+                all_Rbs_symbols,
+                REs_per_OFDM_symbol);
+        }
+
+        if constexpr(SU_MIMO) {
+            for(int port = 0; port < NUM_PORTS; port++) {
+                modulation_output[output_index + port_stride * port] = local_qam_output.h2[port];
+            }
+        }
+        else {
+            for(int port = 0; port < NUM_PORTS; port++) {
+                atomicAdd(&modulation_output[output_index + port_stride * port], local_qam_output.h2[port]);
+            }
+        }
+    }
+    __syncthreads();
+}
+
 // Scatter-read, contiguous-write. Inputs are placed in shared memory to avoid cache impact to other channels. 
 __device__ void bit_interleave_256qam_rv0(
     const uint32_t* __restrict__ CB_ldpc_encoder_output,
@@ -1402,6 +1539,279 @@ __device__ void bit_interleave_256qam_rv0(
     __syncthreads();
 }
 
+// Pack up to 32 consecutive 10-bit symbols with warp shuffles instead of atomicOr.
+// A full batch is 320 bits = 10 uint32 words and is word-aligned (batch * 320 % 32 == 0).
+// num_symbols < 32 (leftover) writes only ceil(num_symbols * 10 / 32) words; inactive
+// lanes contribute zero so the last word is correctly padded.
+__device__ void pack_warp_qam1024_symbols(uint32_t* dl_rm_shmem,
+                                          uint32_t  batch_sym_base,
+                                          uint16_t  ten_bits,
+                                          uint32_t  num_symbols)
+{
+    constexpr uint32_t FULL_MASK = 0xFFFFFFFFu;
+    const uint32_t     lane_id   = threadIdx.x & 31U;
+    const uint32_t     my_bits   = (lane_id < num_symbols) ? (static_cast<uint32_t>(ten_bits) & 0x3FFu) : 0u;
+    const uint32_t     num_out_words = (num_symbols * CUPHY_QAM_1024 + 31u) >> 5;
+    const uint32_t     dst_base      = (batch_sym_base * CUPHY_QAM_1024) >> 5;
+
+    const int start      = static_cast<int>(lane_id * 32u);
+    const int first_lane = start / static_cast<int>(CUPHY_QAM_1024);
+    uint32_t  word       = 0u;
+#pragma unroll
+    for(int L = 0; L < 4; ++L)
+    {
+        int src_lane = first_lane + L;
+        src_lane     = (src_lane < 0) ? 0 : ((src_lane > 31) ? 31 : src_lane);
+        const uint32_t bits    = __shfl_sync(FULL_MASK, my_bits, src_lane);
+        const int      src_use = first_lane + L;
+        if(src_use >= 0 && src_use < 32)
+        {
+            const int bit_off = src_use * static_cast<int>(CUPHY_QAM_1024) - start;
+            word |= (bit_off >= 0) ? (bits << bit_off) : (bits >> (-bit_off));
+        }
+    }
+    if(lane_id < num_out_words)
+    {
+        dl_rm_shmem[dst_base + lane_id] = word;
+    }
+}
+
+__device__ uint16_t interleave_one_1024qam_symbol(const uint32_t* __restrict__ CB_ldpc_encoder_output,
+                                                  int                          src_bit_idx,
+                                                  const int                    Kd,
+                                                  const uint32_t               F_val,
+                                                  const uint32_t               src_bit_stride)
+{
+    uint16_t b{};
+#pragma unroll 10
+    for(uint32_t q = 0; q < CUPHY_QAM_1024; ++q)
+    {
+        const uint32_t read_bit_idx  = static_cast<uint32_t>(src_bit_idx) + ((src_bit_idx >= Kd) ? F_val : 0u);
+        const uint32_t word_idx      = read_bit_idx / 32u;
+        const uint32_t bit_idx       = read_bit_idx % 32u;
+        const uint16_t extracted_bit = static_cast<uint16_t>((CB_ldpc_encoder_output[word_idx] >> bit_idx) & 1u);
+        b |= static_cast<uint16_t>(extracted_bit << q);
+        src_bit_idx += static_cast<int>(src_bit_stride);
+    }
+    return b;
+}
+
+__device__ void bit_interleave_1024qam_rv0(
+    const uint32_t* __restrict__ CB_ldpc_encoder_output,
+    const int      Kd,
+    const uint32_t F_val,
+    const int      CB_Er,
+    const int      num_QAM,
+    uint32_t*      dl_rm_shmem)
+{
+    constexpr uint32_t Qm               = CUPHY_QAM_1024;
+    const uint32_t     num_batches      = static_cast<uint32_t>(num_QAM) / 32u;
+    const uint32_t     num_QAM_leftover = static_cast<uint32_t>(num_QAM) % 32u;
+    const uint32_t     warp_id          = threadIdx.x / 32u;
+    const uint32_t     lane_id          = threadIdx.x % 32u;
+    const uint32_t     num_warps        = blockDim.x / 32u;
+    const uint32_t     src_bit_stride   = static_cast<uint32_t>(CB_Er) / Qm;
+    for(uint32_t batch = warp_id; batch < num_batches; batch += num_warps)
+    {
+        const int      src_bit_idx = static_cast<int>(batch * 32u + lane_id);
+        const uint16_t b           = interleave_one_1024qam_symbol(
+            CB_ldpc_encoder_output, src_bit_idx, Kd, F_val, src_bit_stride);
+        pack_warp_qam1024_symbols(dl_rm_shmem, batch * 32u, b, 32u);
+    }
+    if(num_QAM_leftover != 0u && warp_id == 0u)
+    {
+        uint16_t b{};
+        if(lane_id < num_QAM_leftover)
+        {
+            const int src_bit_idx = static_cast<int>(num_batches * 32u + lane_id);
+            b                     = interleave_one_1024qam_symbol(
+                CB_ldpc_encoder_output, src_bit_idx, Kd, F_val, src_bit_stride);
+        }
+        pack_warp_qam1024_symbols(dl_rm_shmem, num_batches * 32u, b, num_QAM_leftover);
+    }
+    __syncthreads();
+}
+
+// Reads the 32 bits starting at absolute bit position bit_pos out of a packed uint32_t bitstream
+// (LSB-first within each word). May touch word (bit_pos >> 5) + 1, so the caller must stage one
+// guard word beyond the last bit it asks for.
+[[nodiscard]] __device__ __inline__ uint32_t read32_bits(const uint32_t* __restrict__ src, const uint32_t bit_pos)
+{
+    const uint32_t word_idx = bit_pos >> 5;
+    const uint32_t r        = bit_pos & 31U;
+    return (r == 0) ? src[word_idx] : __funnelshift_r(src[word_idx], src[word_idx + 1], r);
+}
+
+// Deletes the F_val LDPC filler bits living at [Kd, Kd + F_val) from the staged encoder output,
+// producing a contiguous rate-matching input in dst. Doing this once per CB (~1 word per thread)
+// replaces the per-bit "src_bit_idx >= Kd ? F_val : 0" test that bit_interleave_256qam_rv0 pays
+// on every one of the 8 bits of every QAM symbol.
+// rv0 fast path only: the interleaver reads exactly bits [0, CB_Er) of the compacted stream.
+__device__ void compact_filler_bits(const uint32_t* __restrict__ src, // staged encoder output, fillers present
+                                    uint32_t* __restrict__       dst, // compacted, needs (CB_Er + 31)/32 words
+                                    const int                    Kd,
+                                    const int                    F_val,
+                                    const int                    CB_Er)
+{
+    const int num_words = (CB_Er + 31) / 32;
+    // Word-aligned fast path. F % 32 == 0 implies Kd % 32 == 0 for BG1 Zc=384 (Kd = K - 2*Zc - F
+    // and K - 2*Zc = 7680 is a multiple of 32). This is the most common case in practice, covering
+    // ~42% of the (TB, CB) configurations across the PDSCH TVs in this tree. With both aligned no
+    // word can straddle the boundary and no funnel shift is needed, so the pass collapses to a
+    // copy with a constant word offset above Kd. The test is block-uniform, hoisted out of the
+    // loop instead of being re-evaluated per word inside read32_bits.
+    if((((F_val | Kd) & 31) == 0))
+    {
+        const int kd_word = Kd >> 5;
+        const int f_words = F_val >> 5;
+        for(int j = threadIdx.x; j < num_words; j += blockDim.x)
+        {
+            dst[j] = (j < kd_word) ? src[j] : src[j + f_words];
+        }
+    }
+    else
+    {
+        for(int j = threadIdx.x; j < num_words; j += blockDim.x)
+        {
+            const int p = j * 32; // first output bit carried by this word
+            uint32_t  w;
+            if(p + 32 <= Kd) // wholly below the filler region: copy through
+            {
+                w = src[j];
+            }
+            else if(p >= Kd) // wholly above: the source is shifted up by F_val bits
+            {
+                w = read32_bits(src, static_cast<uint32_t>(p + F_val));
+            }
+            else // straddles Kd: low n bits come from below the fillers, the rest from above
+            {
+                const int n = Kd - p; // 0 < n < 32 here
+                w           = (src[j] & ((1U << n) - 1U)) | (read32_bits(src, static_cast<uint32_t>(Kd + F_val)) << n);
+            }
+            dst[j] = w;
+        }
+    }
+    __syncthreads();
+}
+
+// Nibble-granularity interleaver: same gather direction as the original (each output symbol
+// collects one bit from each of the 8 taps), but coarsened from 1 bit to 4 bits per extraction.
+//
+// Each thread builds one 32-bit OUTPUT WORD = 4 consecutive QAM symbols 4W..4W+3. For tap q the
+// 4 bits feeding those symbols are input bits [q*S + 4W, +4), and since S = CB_Er/8 is a multiple
+// of 4 (CB_Er is a multiple of Nl*Qm = 32) this field is nibble-aligned and never straddles a
+// word: one shift+mask extracts all 4 bits. The multiply-spread
+//
+//     (nib * 0x00204081) & 0x01010101        [0x00204081 = 1 + 2^7 + 2^14 + 2^21]
+//
+// moves nibble bit i to bit 8*i, i.e. tap q's bits land at bit q of the 4 output bytes after
+// << q. The per-bit extract/insert of the original interleaver (2+2 ALU per bit) is thereby
+// amortized over 4 symbols, and the spread multiply issues on the FMA pipe, which has headroom
+// (the kernel is ALU-issue-bound). No cross-lane traffic, no carried state, and no leftover
+// block: num_QAM is always a multiple of 4 here, so output words cover the CB exactly. The last
+// read touches input bit CB_Er - 4 at most, so no guard word is needed.
+//
+// The per-word gold-sequence XOR is applied before the store rather than in a separate pass: the
+// word is already in a register, so the fused XOR replaces a full read/xor/write pass over the
+// interleaved stream.
+__device__ void bit_interleave_256qam_rv0_nibble(
+    const uint32_t* __restrict__ CB_rm_input, // filler-compacted
+    const int      CB_Er,
+    const int      num_QAM,
+    uint32_t*      dl_rm_shmem,
+    const uint32_t* __restrict__ CB_scrambling_vals,
+    const uint32_t CB_remainder)
+{
+    const uint32_t S             = static_cast<uint32_t>(CB_Er) / 8; // == num_QAM
+    const int      num_out_words = num_QAM / 4;
+    for(int W = threadIdx.x; W < num_out_words; W += blockDim.x)
+    {
+        uint32_t out    = 0;
+        uint32_t bitpos = 4U * static_cast<uint32_t>(W);
+#pragma unroll
+        for(int q = 0; q < 8; ++q)
+        {
+            const uint32_t nib = (CB_rm_input[bitpos >> 5] >> (bitpos & 31U)) & 0xFU;
+            out |= ((nib * 0x00204081U) & 0x01010101U) << q;
+            bitpos += S;
+        }
+        out ^= (CB_remainder == 0) ? CB_scrambling_vals[W]
+                                   : ((CB_scrambling_vals[W] >> CB_remainder) |
+                                      (CB_scrambling_vals[W + 1] << (32 - CB_remainder)));
+        dl_rm_shmem[W] = out;
+    }
+    __syncthreads();
+}
+
+// Direct-gather twin of bit_interleave_256qam_rv0_nibble: reads the RAW staged encoder output
+// (fillers still present) and applies the filler skip inline, so compact_filler_bits() and its
+// destination buffer disappear entirely.
+//
+// Valid only when Kd and F_val are both multiples of 4 ("aligned"), which the host verifies for
+// every TB before selecting this path. If valid, a 4-bit field starting at a multiple of 4 can
+// never straddle the filler boundary, so one warp-uniform-free compare per tap suffices: 8 tests
+// per output word (4 QAM symbols) instead of the 32 the original per-bit loop paid.
+//
+// The alignment follows from Zc being EVEN, and only from that. K' (payload + CB-CRC bits per CB)
+// is always a multiple of 8, since TBS quantisation makes B = TBS + 24 divisible by 8*C. With
+// K = 22*Zc (BG1) or 10*Zc (BG2), K, 2*Zc, F = K - K' and Kd = K - 2*Zc - F are all multiples of 4
+// when Zc is even.
+//
+// So it is NOT universal: the odd lifting sizes Zc in {3, 5, 7, 9, 11, 13, 15} give K % 4 == 2
+// (e.g. Zc = 3 -> K = 66), leaving Kd and F odd multiples of 2, and the host gate then selects the
+// compaction fallback instead. They are rare, since these are the smallest lifting sizes, but
+// they are legal and reachable, so do not delete the fallback. Measured: a PUSCH sweep of 124488 cases ({1,2} layers
+// x 14 sym x 1..273 PRB x 1..2 DMRS x 1..2 cdmNoData) found 17 with F % 4 != 0, exactly the 17
+// with odd Zc (0.014%).
+__device__ void bit_interleave_256qam_rv0_nibble_direct_aligned(
+    const uint32_t* __restrict__ CB_ldpc_encoder_output, // fillers present
+    const int      Kd,
+    const int      F_val,
+    const int      CB_Er,
+    const int      num_QAM,
+    uint32_t*      dl_rm_shmem,
+    const uint32_t* __restrict__ CB_scrambling_vals,
+    const uint32_t CB_remainder)
+{
+    const uint32_t S             = static_cast<uint32_t>(CB_Er) / 8; // == num_QAM
+    const int      num_out_words = num_QAM / 4;
+    const uint32_t Kd_u          = static_cast<uint32_t>(Kd);
+    const uint32_t F_u           = static_cast<uint32_t>(F_val);
+
+    for(int W = threadIdx.x; W < num_out_words; W += blockDim.x)
+    {
+        uint32_t out    = 0;
+        uint32_t bitpos = 4U * static_cast<uint32_t>(W);
+#pragma unroll
+        for(int q = 0; q < 8; ++q)
+        {
+            const uint32_t src_bitpos = bitpos + ((bitpos >= Kd_u) ? F_u : 0U);
+            const uint32_t nib        = (CB_ldpc_encoder_output[src_bitpos >> 5] >> (src_bitpos & 31U)) & 0xFU;
+            out |= ((nib * 0x00204081U) & 0x01010101U) << q;
+            bitpos += S;
+        }
+        out ^= (CB_remainder == 0) ? CB_scrambling_vals[W]
+                                   : ((CB_scrambling_vals[W] >> CB_remainder) |
+                                      (CB_scrambling_vals[W + 1] << (32 - CB_remainder)));
+        dl_rm_shmem[W] = out;
+    }
+    __syncthreads();
+}
+
+/* ---------------------------------------------------------------------------------------------
+   Pre-optimisation reference implementation, retained deliberately.
+
+   dl_rm_and_mod_precode_256qam_4layer_4port() below is the fast path as it stood before the
+   nibble-interleaver work, kept as a correctness reference to diff behaviour against. It is NOT
+   wired into any kernel and never executes.
+
+   IMPORTANT if you ever re-wire it: it assumes the OLD shared-memory carve-up
+       [interleaver out: rounded_Er_elements * MAX_DL_LAYERS_PER_TB][scrambling: +1]
+   i.e. 5*rounded_emax + 1 words, whereas cuphySetupDlRateMatching now sizes the fast path as
+       [staged encoder out][output][scrambling]  ~= 3*rounded_emax + max_filler + 2 words.
+   Calling it under the current sizing would read and write out of bounds. Restore the old
+   host-side sizing branch along with it.
+   --------------------------------------------------------------------------------------------- */
 __device__ void compute_pdsch_scrambling_seq(uint32_t  cinit_val,
                                              uint32_t  gold32_CB_start_output,
                                              int       rounded_Er_elements,
@@ -1411,6 +1821,11 @@ __device__ void compute_pdsch_scrambling_seq(uint32_t  cinit_val,
         CB_scrambling_vals[i] = gold32(cinit_val, gold32_CB_start_output + (i << ELEMENT_BITS));
     }
 }
+
+__device__ void compute_pdsch_scrambling_seq_incremental(uint32_t  cinit_val,
+                                                         uint32_t  gold32_CB_start_output,
+                                                         int       rounded_Er_elements,
+                                                         uint32_t* CB_scrambling_vals);
 
 // RM fast path: 256qam, 4layer, 4port, rv0, no dmrs/data mux, no PTRS (phase-tracking reference symbols).
 __device__ void dl_rm_and_mod_precode_256qam_4layer_4port(dlRateMatchingDescr_t* p_desc)
@@ -1528,6 +1943,161 @@ __device__ void dl_rm_and_mod_precode_256qam_4layer_4port(dlRateMatchingDescr_t*
                                                      CB_start_qam_per_layer,
                                                      EdivQm,
                                                      modulation_output);
+    }
+}
+
+// RM fast path: 1024qam, 4layer, 4port, rv0, no dmrs/data mux, no PTRS.
+__device__ void dl_rm_and_mod_precode_1024qam_4layer_4port(dlRateMatchingDescr_t* p_desc)
+{
+    constexpr uint32_t QM_VAL      = CUPHY_QAM_1024;
+    constexpr uint32_t NUM_LAYERS  = 4;
+    constexpr uint32_t NUM_DL_PORTS = 4;
+
+    dlRateMatchingDescr_t& desc                        = *p_desc;
+    const PdschPerTbParams* __restrict__ cfg_workspace = desc.cfg_workspace;
+    const uint32_t          TB_id                      = blockIdx.y;
+    const uint32_t          CB_id                      = blockIdx.x;
+    const PdschPerTbParams* TB_params                  = &cfg_workspace[TB_id];
+    if(CB_id >= TB_params->num_CBs)
+    {
+        return;
+    }
+
+    const uint32_t emax                                 = desc.emax;
+    const int      ELEMENT_SIZE                         = 32;
+    const int      ELEMENT_BITS                         = 5;
+    const uint32_t TB_start                             = desc.d_TB_start_offset_array[TB_id];
+    uint32_t       rounded_N                            = round_up_to_next((int)TB_params->N, ELEMENT_SIZE);
+    uint32_t       CB_start_input                       = (TB_start + CB_id * rounded_N) >> ELEMENT_BITS;
+    const uint32_t* __restrict__ CB_ldpc_encoder_output = desc.d_rate_matching_input + CB_start_input;
+    const int packed_Er_words                           = (static_cast<int>(emax) + ELEMENT_SIZE - 1) >> ELEMENT_BITS;
+
+    constexpr int   NlQm          = (int)NUM_LAYERS * CUPHY_QAM_1024;
+    const int       ue_grp_idx_e  = desc.d_params[TB_id].ueGrp_idx;
+    const int       num_data_syms = (int)desc.d_params[TB_id].num_data_symbols;
+    const int       num_CSIRS_REs = (int)desc.d_ue_grp_params[ue_grp_idx_e].cumulative_skipped_REs[num_data_syms - 1];
+    const int       C             = (int)TB_params->num_CBs;
+    const int       num_REs       = (int)TB_params->max_REs - num_CSIRS_REs;
+    const int       q             = num_REs / C;
+    const int       m             = num_REs - q * C;
+    const int       num_small_CBs = C - m;
+    const int       E_small       = q * NlQm;
+    const int       E_big         = (C == 1) ? E_small : (q + 1) * NlQm;
+    const bool small_CB               = (CB_id < num_small_CBs);
+    const int  CB_Er                  = small_CB ? E_small : E_big;
+    const int  EdivQm                 = CB_Er / CUPHY_QAM_1024;
+    const int  F_val                  = TB_params->F;
+    const int  Kd                     = TB_params->K - 2 * TB_params->Zc - F_val;
+    const int  CB_start_qam           = CB_id * EdivQm - (small_CB ? 0 : num_small_CBs * NUM_LAYERS);
+    const int  gold32_CB_start_output = CB_start_qam * QM_VAL;
+
+    extern __shared__ uint32_t intlv_out[];
+    uint32_t*                  CB_scrambling_vals = &intlv_out[packed_Er_words * NUM_LAYERS];
+    __shared__ __half2         W[NUM_LAYERS * NUM_DL_PORTS];
+
+    uint32_t* const enc_out_shmem = intlv_out + packed_Er_words;
+    for(int i = threadIdx.x; i < (CB_Er + F_val + 31) / 32; i += blockDim.x)
+    {
+        __pipeline_memcpy_async(enc_out_shmem + i, CB_ldpc_encoder_output + i, sizeof(uint32_t));
+    }
+    const int num_ports   = desc.d_params[TB_id].Np;
+    const int num_W_elems = (int)NUM_LAYERS * num_ports;
+    for(int i = threadIdx.x; i < num_W_elems; i += blockDim.x)
+    {
+        __half2* src_ptr = (desc.d_params[TB_id].pmW);
+        __pipeline_memcpy_async(W + i, src_ptr + i, sizeof(__half2));
+    }
+    __pipeline_commit();
+
+    compute_pdsch_scrambling_seq_incremental(TB_params->cinit, gold32_CB_start_output, packed_Er_words, CB_scrambling_vals);
+    for(int i = threadIdx.x; i < packed_Er_words; i += blockDim.x)
+    {
+        intlv_out[i] = 0;
+    }
+    __syncthreads();
+
+    __pipeline_wait_prior(0);
+    __syncthreads();
+    bit_interleave_1024qam_rv0(enc_out_shmem, Kd, F_val, CB_Er, EdivQm, intlv_out);
+
+    __syncthreads();
+    uint32_t CB_remainder = gold32_CB_start_output & 31;
+    if(CB_remainder == 0)
+    {
+        for(int i = threadIdx.x; i < packed_Er_words; i += blockDim.x)
+        {
+            intlv_out[i] = intlv_out[i] ^ CB_scrambling_vals[i];
+        }
+    }
+    else
+    {
+        for(int i = threadIdx.x; i < packed_Er_words; i += blockDim.x)
+        {
+            intlv_out[i] = intlv_out[i] ^ ((CB_scrambling_vals[i] >> CB_remainder) | (CB_scrambling_vals[i + 1] << (32 - CB_remainder)));
+        }
+    }
+
+    const int       ue_grp_idx             = desc.d_params[TB_id].ueGrp_idx;
+    __half2*        modulation_output      = (__half2*)desc.d_params[TB_id].cell_output_tensor_addr;
+    const uint32_t  CB_start_qam_per_layer = CB_start_qam / NUM_LAYERS;
+    const uint16_t* cell_xtf_re_map        = (uint16_t*)desc.temp_xtf_re_map + desc.d_params[TB_id].cell_index_in_cell_group * (desc.max_PRB_BWP * OFDM_SYMBOLS_PER_SLOT * CUPHY_N_TONES_PER_PRB + OFDM_SYMBOLS_PER_SLOT);
+
+    const bool su_mimo = desc.d_params[TB_id].su_mimo;
+    if(su_mimo) {
+        pdsch_mod_precode_1024qam_4layer_4port<true>(intlv_out, W,
+                                                     cell_xtf_re_map,
+                                                     desc.d_ue_grp_params[ue_grp_idx].cumulative_skipped_REs,
+                                                     &desc.d_params[TB_id],
+                                                     CB_start_qam_per_layer,
+                                                     EdivQm,
+                                                     modulation_output);
+    } else {
+        pdsch_mod_precode_1024qam_4layer_4port<false>(intlv_out, W,
+                                                      cell_xtf_re_map,
+                                                      desc.d_ue_grp_params[ue_grp_idx].cumulative_skipped_REs,
+                                                      &desc.d_params[TB_id],
+                                                      CB_start_qam_per_layer,
+                                                      EdivQm,
+                                                      modulation_output);
+    }
+}
+
+// Generates the per-CB PDSCH scrambling sequence.
+//
+// A strided one-word-per-thread loop would pay a full gold32() polynomial jump for EVERY word.
+// Here a small, fixed set of threads each own a CONTIGUOUS chunk, so each pays one jump at its
+// chunk head and then advances both Gold LFSRs 32 bits per word. For the 4T4R fast geometry that
+// turns ~272 jumps per CB into 32 jumps plus ~240 cheap advances.
+//
+// Fewer threads participate, but this runs in the shadow of the encoder-output async copy
+// (between __pipeline_commit() and __pipeline_wait_prior()), so the idle threads are waiting on
+// memory anyway.
+__device__ void compute_pdsch_scrambling_seq_incremental(uint32_t  cinit_val,
+                                                         uint32_t  gold32_CB_start_output,
+                                                         int       rounded_Er_elements,
+                                                         uint32_t* CB_scrambling_vals) {
+    constexpr int ELEMENT_BITS           = 5;
+    constexpr int SCRAMBLING_SEQ_THREADS = 32;
+    static_assert(NUM_FUSED_DL_RM_FAST_THREADS >= SCRAMBLING_SEQ_THREADS,
+                  "compute_pdsch_scrambling_seq_incremental only has threadIdx.x < "
+                  "SCRAMBLING_SEQ_THREADS participate; if the launching block ever has fewer "
+                  "threads, CB_scrambling_vals' tail is left uninitialized");
+    const int     num_words              = rounded_Er_elements + 1;
+    const int     chunk_words            = (num_words + SCRAMBLING_SEQ_THREADS - 1) / SCRAMBLING_SEQ_THREADS;
+    const int     begin                  = static_cast<int>(threadIdx.x) * chunk_words;
+
+    if(threadIdx.x < SCRAMBLING_SEQ_THREADS && begin < num_words)
+    {
+        const int      end        = ((begin + chunk_words) < num_words) ? (begin + chunk_words) : num_words;
+        const uint32_t base_word  = gold32_CB_start_output >> ELEMENT_BITS;
+        const uint32_t seed_state = gold32_seed2_state(cinit_val);
+        uint32_t       state1;
+        uint32_t       state2;
+        gold32_init_word_states(seed_state, base_word + static_cast<uint32_t>(begin), state1, state2);
+        for(int i = begin; i < end; ++i)
+        {
+            CB_scrambling_vals[i] = gold32_advance_word(state1, state2);
+        }
     }
 }
 
@@ -1820,10 +2390,333 @@ __device__ void QAM256_work_Nl_3(uint32_t CB_start_qam_per_layer, int EdivQm_bit
     }
 }
 
+template<uint8_t Tnl, bool csi_rs, bool precoding>
+__device__ void QAM1024_work(uint32_t CB_start_qam_per_layer, int EdivQm_bits,
+                             const PdschDmrsParams* __restrict__ dmrs_params,
+                             const PdschUeGrpParams* __restrict__ ue_grp_params,
+                             __half2* __restrict__ modulation_output,
+                             uint16_t* __restrict__ d_xtf_re_map,
+                             const __half2* __restrict__ precoding_matrix) {
+    extern __shared__ uint32_t dl_rm_shmem[];
+
+    __shared__ __half shmem_qam_1024[32];
+    if (threadIdx.x < 32) {
+        shmem_qam_1024[threadIdx.x] =
+            static_cast<__half>(rev_qam_1024[threadIdx.x] * dmrs_params->beta_qam);
+    }
+
+    __pipeline_wait_prior(0);
+    __syncthreads();
+
+    const int REs_per_OFDM_symbol = dmrs_params->num_Rbs * CUPHY_N_TONES_PER_PRB;
+    const int all_Rbs_symbols = dmrs_params->num_BWP_PRBs * CUPHY_N_TONES_PER_PRB;
+    const int start_Rb = dmrs_params->start_Rb;
+    const int num_antenna_ports = dmrs_params->Np;
+    const uint64_t data_symbol_loc = dmrs_params->data_sym_loc;
+    const uint16_t modified_dmrs_sym_loc =
+        dmrs_params->dmrsCdmGrpsNoData1 ? dmrs_params->dmrs_sym_loc : DMRS_CDM_GRPS_NO_DATA_NOT_1_FLAG;
+
+    if (dmrs_params->enablePrcdBf == 0 || num_antenna_ports != 4) {
+    for (int symbol_idx = threadIdx.x; symbol_idx < EdivQm_bits; symbol_idx += blockDim.x) {
+        const uint32_t bit_offset = static_cast<uint32_t>(symbol_idx) * CUPHY_QAM_1024;
+        const uint32_t qam_value  = extract_packed_10bits(dl_rm_shmem, bit_offset);
+
+        const int tmp_layer_id = symbol_idx % Tnl;
+        const int qams_offset = symbol_idx / Tnl;
+        const int qam_in_num_qams_per_layer_per_TB =
+            static_cast<int>(CB_start_qam_per_layer) + qams_offset;
+        const int x_index = map_index_10bits(qam_value);
+        const int y_index = map_index_10bits(qam_value >> 1);
+        const __half2 tmp_val = make_complex<__half2>::create(shmem_qam_1024[x_index],
+                                                              shmem_qam_1024[y_index]);
+
+        if (dmrs_params->enablePrcdBf == 0) {
+            const int layer_id = calculate_layer_id(dmrs_params->port_ids[tmp_layer_id],
+                                                    dmrs_params->n_scid,
+                                                    dmrs_params->nlAbove16);
+            const uint32_t output_index =
+                output_index_no_precoding<csi_rs>(start_Rb,
+                                                  qam_in_num_qams_per_layer_per_TB,
+                                                  REs_per_OFDM_symbol,
+                                                  dmrs_params,
+                                                  ue_grp_params,
+                                                  data_symbol_loc,
+                                                  all_Rbs_symbols,
+                                                  d_xtf_re_map,
+                                                  layer_id,
+                                                  modified_dmrs_sym_loc);
+            if constexpr(precoding) {
+                atomicAdd(&modulation_output[output_index], tmp_val);
+            } else {
+                modulation_output[output_index] = tmp_val;
+            }
+        } else {
+            const uint32_t output_index =
+                partial_output_index<csi_rs>(start_Rb,
+                                             qam_in_num_qams_per_layer_per_TB,
+                                             REs_per_OFDM_symbol,
+                                             dmrs_params,
+                                             ue_grp_params,
+                                             data_symbol_loc,
+                                             all_Rbs_symbols,
+                                             d_xtf_re_map,
+                                             modified_dmrs_sym_loc);
+            #pragma unroll 1
+            for (int antenna_port = 0; antenna_port < num_antenna_ports; antenna_port++) {
+                const __half2 matCoeff =
+                    precoding_matrix[tmp_layer_id * num_antenna_ports + antenna_port];
+                const __half2 precoded_val = mult_half2(tmp_val, matCoeff);
+                const uint32_t output_index_port_offset =
+                    all_Rbs_symbols * antenna_port * OFDM_SYMBOLS_PER_SLOT;
+                atomicAdd(&modulation_output[output_index + output_index_port_offset], precoded_val);
+            }
+        }
+    }
+    }
+
+    if (dmrs_params->enablePrcdBf != 0 && num_antenna_ports == 4) {
+        const int num_RE = EdivQm_bits / static_cast<int>(Tnl);
+        for (int re = static_cast<int>(threadIdx.x); re < num_RE; re += static_cast<int>(blockDim.x)) {
+            u128_half2x4 local_qam_output;
+            local_qam_output.u128 = 0;
+            for (int tmp_layer_id = 0; tmp_layer_id < static_cast<int>(Tnl); tmp_layer_id++) {
+                const int      symbol_idx = re * static_cast<int>(Tnl) + tmp_layer_id;
+                const uint32_t bit_offset = static_cast<uint32_t>(symbol_idx) * CUPHY_QAM_1024;
+                const uint32_t qam_value  = extract_packed_10bits(dl_rm_shmem, bit_offset);
+                const int      x_index    = map_index_10bits(qam_value);
+                const int      y_index    = map_index_10bits(qam_value >> 1);
+                const __half2  tmp_val    = make_complex<__half2>::create(shmem_qam_1024[x_index],
+                                                                         shmem_qam_1024[y_index]);
+#pragma unroll
+                for (int port = 0; port < 4; port++) {
+                    const __half2 matCoeff = precoding_matrix[tmp_layer_id * 4 + port];
+                    local_qam_output.h2[port] = __hcmadd(tmp_val, matCoeff, local_qam_output.h2[port]);
+                }
+            }
+            const int qam_in_num_qams_per_layer_per_TB =
+                static_cast<int>(CB_start_qam_per_layer) + re;
+            const uint32_t output_index =
+                partial_output_index<csi_rs>(start_Rb,
+                                             qam_in_num_qams_per_layer_per_TB,
+                                             REs_per_OFDM_symbol,
+                                             dmrs_params,
+                                             ue_grp_params,
+                                             data_symbol_loc,
+                                             all_Rbs_symbols,
+                                             d_xtf_re_map,
+                                             modified_dmrs_sym_loc);
+#pragma unroll
+            for (int port = 0; port < 4; port++) {
+                atomicAdd(&modulation_output[output_index + all_Rbs_symbols * OFDM_SYMBOLS_PER_SLOT * port],
+                          local_qam_output.h2[port]);
+            }
+        }
+    }
+}
+
+template<uint8_t Tnl, bool csi_rs=false, bool precoding=false>
+__device__ void QAM1024_work_all_Nl_but_3(uint32_t CB_start_qam_per_layer, int EdivQm_bits,
+                                          const PdschDmrsParams* __restrict__ dmrs_params,
+                                          const PdschUeGrpParams* __restrict__ ue_grp_params,
+                                          int,
+                                          __half2* __restrict__ modulation_output,
+                                          uint16_t* __restrict__ d_xtf_re_map,
+                                          __half2* shmem_matrix) {
+    QAM1024_work<Tnl, csi_rs, precoding>(CB_start_qam_per_layer,
+                                        EdivQm_bits,
+                                        dmrs_params,
+                                        ue_grp_params,
+                                        modulation_output,
+                                        d_xtf_re_map,
+                                        shmem_matrix);
+}
+
+template<bool csi_rs=false, bool precoding=false>
+__device__ void QAM1024_work_Nl_3(uint32_t CB_start_qam_per_layer, int EdivQm_bits,
+                                  const PdschDmrsParams* __restrict__ dmrs_params,
+                                  const PdschUeGrpParams* __restrict__ ue_grp_params,
+                                  int,
+                                  __half2* __restrict__ modulation_output,
+                                  uint16_t* __restrict__ d_xtf_re_map) {
+    QAM1024_work<3, csi_rs, precoding>(CB_start_qam_per_layer,
+                                      EdivQm_bits,
+                                      dmrs_params,
+                                      ue_grp_params,
+                                      modulation_output,
+                                      d_xtf_re_map,
+                                      dmrs_params->pmW);
+}
+
+// RM fast path: 256qam, 4layer, 4port, rv0, no dmrs/data mux, no PTRS.
+//
+// The interleaver gathers at nibble granularity and folds the scrambling XOR into the same pass,
+// and the Gold sequence is generated incrementally (one polynomial jump per contiguous chunk
+// instead of one per word).
+//
+// DIRECT_GATHER selects how the LDPC filler bits are skipped:
+//   true:  gather straight from the staged encoder output, applying the skip inline. Requires
+//          Kd and F nibble-aligned, which the host verifies per TB before selecting this kernel.
+//   false: strip the fillers once into a separate shared buffer (compact_filler_bits) and
+//          gather from that buffer. The fallback when the alignment precondition does not hold.
+template<bool DIRECT_GATHER>
+__device__ void dl_rm_and_mod_precode_256qam_4layer_4port_v2(dlRateMatchingDescr_t* p_desc)
+{
+    [[maybe_unused]] constexpr bool enable_scrambling    = true;
+    [[maybe_unused]] constexpr bool enable_layer_mapping = true;
+    constexpr uint32_t              QM_VAL               = CUPHY_QAM_256;
+    constexpr uint32_t              NUM_LAYERS           = 4;
+    constexpr uint32_t              NUM_DL_PORTS         = 4;
+
+    dlRateMatchingDescr_t& desc                        = *p_desc;
+    const PdschPerTbParams* __restrict__ cfg_workspace = desc.cfg_workspace;
+    const uint32_t          TB_id                      = blockIdx.y;
+    const uint32_t          CB_id                      = blockIdx.x;
+    const PdschPerTbParams* TB_params                  = &cfg_workspace[TB_id];
+    if(CB_id >= TB_params->num_CBs)
+    {
+        return;
+    }
+
+    const uint32_t emax                                 = desc.emax;
+    const int      ELEMENT_SIZE                         = 32;                                                // element = uint32_t
+    const int      ELEMENT_BITS                         = 5;                                                 // log2(ELEMENT_SIZE)
+    const uint32_t TB_start                             = desc.d_TB_start_offset_array[TB_id];               //w.r.t ldpc_encoder_output
+    uint32_t       rounded_N                            = round_up_to_next((int)TB_params->N, ELEMENT_SIZE); // N should be divisible by 32 for LDPC encoder's output.
+    uint32_t       CB_start_input                       = (TB_start + CB_id * rounded_N) >> ELEMENT_BITS;
+    const uint32_t* __restrict__ CB_ldpc_encoder_output = desc.d_rate_matching_input + CB_start_input;
+    const int rounded_Er_elements                       = emax >> ELEMENT_BITS;
+
+    constexpr int   NlQm          = (int)NUM_LAYERS * 8; // 256QAM 4-layer
+    const int       ue_grp_idx_e  = desc.d_params[TB_id].ueGrp_idx;
+    const int       num_data_syms = (int)desc.d_params[TB_id].num_data_symbols;
+    const int       num_CSIRS_REs = (int)desc.d_ue_grp_params[ue_grp_idx_e].cumulative_skipped_REs[num_data_syms - 1];
+    const int       C             = (int)TB_params->num_CBs;
+    const int       num_REs       = (int)TB_params->max_REs - num_CSIRS_REs;
+    const int       q             = num_REs / C;
+    const int       m             = num_REs - q * C;
+    const int       num_small_CBs = C - m;
+    const int       E_small       = q * NlQm;
+    const int       E_big         = (C == 1) ? E_small : (q + 1) * NlQm;
+    const bool small_CB               = (CB_id < num_small_CBs);
+    const int  CB_Er                  = small_CB ? E_small : E_big;
+    const int  EdivQm                 = CB_Er / 8;
+    const int  F_val                  = TB_params->F;
+    const int  Kd                     = TB_params->K - 2 * TB_params->Zc - F_val;
+    const int  CB_start_qam           = CB_id * EdivQm - (small_CB ? 0 : num_small_CBs * NUM_LAYERS);
+    const int  gold32_CB_start_output = CB_start_qam * QM_VAL;
+
+    /* Shared-memory map, sized exactly by the host (see cuphySetupDlRateMatching).
+       E is a multiple of NlQm = 32, so (CB_Er + 31)/32 <= rounded_Er_elements.
+
+         [0, num_enc_words)                     staged encoder output (fillers present). Under
+                                                compaction it is dead after compact_filler_bits and
+                                                the interleaver output reuses it; under DIRECT the
+                                                staged bits stay live and are gathered in place.
+         [num_enc_words, +rounded_Er_elements)  filler-compacted RM input, or (under DIRECT) the
+                                                interleaver output
+         [.., ..)                               scrambling sequence (+guard word)
+
+       Replaces the earlier fixed 4*rounded_Er_elements carve-up, whose implicit
+       "ceil(F/32) + 4 <= rounded_Er_elements" invariant was undocumented. */
+    extern __shared__ uint32_t intlv_out[];
+    // The compaction path needs one word beyond the last bit it reads, because compact_filler_bits'
+    // read32_bits() splices src[w] with src[w+1]. The direct gather never does: its highest read is
+    // input bit CB_Er - 4 + F, i.e. word (CB_Er + F - 4) >> 5, which is already inside
+    // ceil((CB_Er + F)/32). Staging that extra word under DIRECT would read one word further than
+    // the pre-optimisation kernel ever did, for a word that is then never used.
+    const int                  num_enc_words      = (CB_Er + F_val + 31) / 32 + (DIRECT_GATHER ? 0 : 1);
+    uint32_t* const            enc_out_shmem      = intlv_out;
+    uint32_t* const            compacted_rm_input = intlv_out + num_enc_words;
+    uint32_t*                  CB_scrambling_vals = compacted_rm_input + rounded_Er_elements;
+    __shared__ __half2         W[NUM_LAYERS * NUM_DL_PORTS]; //W(port, layer), where port is 1st storage dim
+
+    // asyncopy: devMem => sharedMem (1) encoder out (2) precoding matrix W(port, layer), where port is 1st storage dim
+    for(int i = threadIdx.x; i < num_enc_words; i += blockDim.x)
+    {
+        __pipeline_memcpy_async(enc_out_shmem + i, CB_ldpc_encoder_output + i, sizeof(uint32_t));
+    }
+    const int num_ports   = desc.d_params[TB_id].Np;
+    const int num_W_elems = (int)NUM_LAYERS * num_ports;
+    for(int i = threadIdx.x; i < num_W_elems; i += blockDim.x)
+    {
+        __half2* src_ptr = (desc.d_params[TB_id].pmW);
+        __pipeline_memcpy_async(W + i, src_ptr + i, sizeof(__half2));
+    }
+    __pipeline_commit();
+
+    // do something while waiting for data from device memory
+    compute_pdsch_scrambling_seq_incremental(TB_params->cinit, gold32_CB_start_output, rounded_Er_elements, CB_scrambling_vals);
+    __syncthreads();
+
+    __pipeline_wait_prior(0);
+    __syncthreads();
+    const uint32_t CB_remainder = gold32_CB_start_output & 31;
+    if constexpr(DIRECT_GATHER)
+    {
+        // No compaction pass: the gather reads the staged encoder output in place. Its output
+        // therefore cannot land on top of that buffer, so it goes to compacted_rm_input (which
+        // holds no compacted stream in this mode) and the modulator reads from there.
+        bit_interleave_256qam_rv0_nibble_direct_aligned(
+            enc_out_shmem, Kd, F_val, CB_Er, EdivQm, compacted_rm_input, CB_scrambling_vals, CB_remainder);
+    }
+    else
+    {
+        compact_filler_bits(enc_out_shmem, compacted_rm_input, Kd, F_val, CB_Er);
+        bit_interleave_256qam_rv0_nibble(compacted_rm_input, CB_Er, EdivQm, intlv_out, CB_scrambling_vals, CB_remainder);
+    }
+
+    const int       ue_grp_idx             = desc.d_params[TB_id].ueGrp_idx;
+    __half2*        modulation_output      = (__half2*)desc.d_params[TB_id].cell_output_tensor_addr;
+    const uint32_t  CB_start_qam_per_layer = CB_start_qam / NUM_LAYERS;
+    const uint16_t* cell_xtf_re_map        = (uint16_t*)desc.temp_xtf_re_map + desc.d_params[TB_id].cell_index_in_cell_group * (desc.max_PRB_BWP * OFDM_SYMBOLS_PER_SLOT * CUPHY_N_TONES_PER_PRB + OFDM_SYMBOLS_PER_SLOT);
+
+    const uint32_t* const mod_src = DIRECT_GATHER ? compacted_rm_input : intlv_out;
+    const bool su_mimo = desc.d_params[TB_id].su_mimo;
+    if(su_mimo) {
+        pdsch_mod_precode_256qam_4layer_4port<true>(mod_src, W,
+                                                    cell_xtf_re_map,                                         // for csirs RM (prepared by 3 csirsPrep kernels)
+                                                    desc.d_ue_grp_params[ue_grp_idx].cumulative_skipped_REs, // for csirs RM (prepared by 3 csirsPrep kernels)
+                                                    &desc.d_params[TB_id],
+                                                    CB_start_qam_per_layer,
+                                                    EdivQm,
+                                                    modulation_output);
+    } else {
+        pdsch_mod_precode_256qam_4layer_4port<false>(mod_src, W,
+                                                     cell_xtf_re_map,
+                                                     desc.d_ue_grp_params[ue_grp_idx].cumulative_skipped_REs,
+                                                     &desc.d_params[TB_id],
+                                                     CB_start_qam_per_layer,
+                                                     EdivQm,
+                                                     modulation_output);
+    }
+}
+
+// Compaction fallback, selected when any TB has Kd/F not nibble-aligned, i.e. an odd Zc.
+//
+// BEFORE DELETING THIS AS DEAD CODE: it is probably never taken, and that is deliberate. Odd Zc
+// needs a very small K' (Zc = 15 with Kb = 8 caps it near 120 bits), while 256QAM only appears
+// at high MCS where R >= ~0.65, so even a 1-PRB single-data-symbol 4-layer 256QAM allocation lands
+// near 250 bits and picks an even Zc. A 124488-case PUSCH sweep found 17 configurations with
+// F % 4 != 0, all of them QPSK at 1-2 layers and 1-2 PRB, the opposite corner of the parameter
+// space from this kernel's geometry. No test vector in the tree reaches this path.
+//
+// It is kept because that reasoning is a bound, not a proof, and the costs are asymmetric: the host
+// gate is a few instructions per slot, being wrong here costs one slower slot, whereas assuming the
+// precondition and being wrong corrupts the output silently. See
+// bit_interleave_256qam_rv0_nibble_direct_aligned for why alignment follows from Zc being even.
 __global__ void
 __launch_bounds__(NUM_FUSED_DL_RM_FAST_THREADS, NUM_FUSED_DL_RM_FAST_THREAD_BLOCKS_PER_SM)
 fused_dl_rm_and_modulation_fast(dlRateMatchingDescr_t* p_desc) {
-    dl_rm_and_mod_precode_256qam_4layer_4port(p_desc);
+    // Fast path for 4-layer / 4-port SU-MIMO RV0: 256-QAM or 1024-QAM.
+    const uint32_t Qm_val = p_desc->cfg_workspace[blockIdx.y].Qm;
+    if(Qm_val == CUPHY_QAM_1024)
+    {
+        dl_rm_and_mod_precode_1024qam_4layer_4port(p_desc);
+    }
+    else
+    {
+        dl_rm_and_mod_precode_256qam_4layer_4port_v2<false>(p_desc);
+    }
 }
 
 // RM fast path for PDSCH_POST_FEC_RM_SCRAMBLING_PROCESSING code: 256qam, 4layer, 4port, rv0, no dmrs/data mux, no PTRS (phase-tracking reference symbols).
@@ -1917,6 +2810,13 @@ fused_post_rm_scrambling_fast(dlRateMatchingDescr_t* p_desc) {
 }
 
 
+// Direct-gather specialization: selected by the host when every TB has Kd and F nibble-aligned.
+__global__ void
+__launch_bounds__(NUM_FUSED_DL_RM_FAST_THREADS, NUM_FUSED_DL_RM_FAST_THREAD_BLOCKS_PER_SM)
+fused_dl_rm_and_modulation_fast_direct(dlRateMatchingDescr_t* p_desc) {
+    dl_rm_and_mod_precode_256qam_4layer_4port_v2<true>(p_desc);
+}
+
 template<bool precoding>
 __global__ void
 __launch_bounds__(NUM_FUSED_DL_RM_GENERIC_THREADS, NUM_FUSED_DL_RM_GENERIC_THREAD_BLOCKS_PER_SM)
@@ -1981,8 +2881,9 @@ fused_dl_rm_and_modulation(dlRateMatchingDescr_t* p_desc) {
     int modulo_C = (test_model == 0) ? (per_UE_REs - quotient_C * num_CBs) : 0; //split, if any, at C - modulo_C CB
     int CB_split_id = num_CBs - modulo_C;
     int after_CB_split_point = (CB_id >= CB_split_id) ? 1 : 0;
+    const int tm_full_cb_bits = CUPHY_TM_ENCODED_CB_BIT_SIZE(static_cast<int>(Qm_val));
     //const int CB_Er = (test_model == 0) ? ((quotient_C + after_CB_split_point) * num_layers * Qm_val): ((CB_id == num_CBs-1) ? (tbSize*8 - CB_id *rounded_N) : TB_params->N);
-    const int CB_Er = (test_model == 0) ? ((quotient_C + after_CB_split_point) * num_layers * Qm_val): ((CB_id == num_CBs-1) ? (G - CB_id*MAX_ENCODED_CODE_BLOCK_BIT_SIZE) : MAX_ENCODED_CODE_BLOCK_BIT_SIZE);
+    const int CB_Er = (test_model == 0) ? ((quotient_C + after_CB_split_point) * num_layers * Qm_val): ((CB_id == num_CBs-1) ? (G - CB_id * tm_full_cb_bits) : tm_full_cb_bits);
     const int rounded_CB_Er_elements = (CB_Er + 31) >> ELEMENT_BITS;  // ceil(CB_Er/32)
 #endif
     // don't care for Kd if I bypass selection/interleaving
@@ -1994,7 +2895,8 @@ fused_dl_rm_and_modulation(dlRateMatchingDescr_t* p_desc) {
     const int rounded_Er_elements = emax >> ELEMENT_BITS;
     int EdivQm_bits = 0;
     int maxNdivQm_bits = 0;
-    // For TBs in cells in testing mode, CB_Er will be MAX_ENCODED_CODE_BLOCK_BIT_SIZE=25344 for TB_id in [0, num_CBs-2] and G - (num_CBs-1)*25344 for TB_id=num_CBs-1.
+    // For TBs in cells in testing mode, CB_Er will be CUPHY_TM_ENCODED_CB_BIT_SIZE(Qm) for TB_id in [0, num_CBs-2]
+    // and G - (num_CBs-1)*that size for TB_id=num_CBs-1. That size is Qm-aligned (25340 for 1024QAM).
     // For those TBs, no bit selection/ interleaving shall take place. This is currently achieved by enforcing EdivQm_bits == CB_Er, i.e., as if Qm_val was 1.
     if (Qm_val == CUPHY_QAM_4) {
         EdivQm_bits = CB_Er >> 1;
@@ -2008,6 +2910,9 @@ fused_dl_rm_and_modulation(dlRateMatchingDescr_t* p_desc) {
     } else if (Qm_val ==  CUPHY_QAM_256) {
         EdivQm_bits = CB_Er >> 3;
         maxNdivQm_bits = MAX_ENCODED_CODE_BLOCK_BIT_SIZE >> 3;
+    } else if (Qm_val == CUPHY_QAM_1024) {
+        EdivQm_bits = CB_Er / CUPHY_QAM_1024;
+        maxNdivQm_bits = tm_full_cb_bits / CUPHY_QAM_1024;
     }
     int orig_EdivQm_bits = EdivQm_bits;
 
@@ -2049,12 +2954,12 @@ fused_dl_rm_and_modulation(dlRateMatchingDescr_t* p_desc) {
     uint32_t CB_start_qam = 0;
     if (after_CB_split_point == 0) {
         // For TBs in cells in testing mode, all CBs will be before the split point.
-        // Cannot use CB_Er, as it will have a different value than 25344 for last CB. Instead of using rounded_N, use 25344 directly
+        // Cannot use CB_Er, as it will have a different value than tm_full_cb_bits for last CB.
         if (test_model == 0) {
             gold32_CB_start_output = CB_id * CB_Er;
             CB_start_qam = CB_id * orig_EdivQm_bits; //using EdivQm_bits is ok too
         } else {
-            gold32_CB_start_output = CB_id * MAX_ENCODED_CODE_BLOCK_BIT_SIZE;
+            gold32_CB_start_output = CB_id * tm_full_cb_bits;
             CB_start_qam = CB_id * maxNdivQm_bits;
         }
     } else { // after the split
@@ -2110,8 +3015,12 @@ fused_dl_rm_and_modulation(dlRateMatchingDescr_t* p_desc) {
 
         const bool use_256qam_rv0_interleaver =
             (Qm_val == CUPHY_QAM_256) && (TB_params->rv == 0) && only_first_pass && (k0 == 0);
+        const bool use_1024qam_rv0_interleaver =
+            (Qm_val == CUPHY_QAM_1024) && (TB_params->rv == 0) && only_first_pass && (k0 == 0);
         if (use_256qam_rv0_interleaver) {
             bit_interleave_256qam_rv0(CB_ldpc_encoder_output, Kd, F_val, CB_Er, EdivQm_bits, dl_rm_shmem);
+        } else if (use_1024qam_rv0_interleaver) {
+            bit_interleave_1024qam_rv0(CB_ldpc_encoder_output, Kd, F_val, CB_Er, EdivQm_bits, dl_rm_shmem);
         } else {
             // Each thread block is working on a CB. Each thread on Er/(32 * blkDimX) distinct elements
             for (int i = threadIdx.x; i < rounded_CB_Er_elements; i += blockDim.x) {
@@ -2307,6 +3216,14 @@ if (threadIdx.x == 0) {
                 QAM256_work_all_Nl_but_3<1, false, precoding>(CB_start_qam_per_layer, orig_EdivQm_bits,
                                                    &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
             }
+        } else if (Qm_val == CUPHY_QAM_1024) {
+            if (csi_rs) {
+                QAM1024_work_all_Nl_but_3<1, true, precoding>(CB_start_qam_per_layer, EdivQm_bits,
+                                                   &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
+            } else {
+                QAM1024_work_all_Nl_but_3<1, false, precoding>(CB_start_qam_per_layer, orig_EdivQm_bits,
+                                                    &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
+            }
         }
     } else if (num_layers == 2) {
         CB_start_qam_per_layer = CB_start_qam >> 1;
@@ -2341,6 +3258,14 @@ if (threadIdx.x == 0) {
             } else {
                 QAM256_work_all_Nl_but_3<2, false, precoding>(CB_start_qam_per_layer, orig_EdivQm_bits,
                                                    &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx],  rounded_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
+            }
+        } else if (Qm_val == CUPHY_QAM_1024) {
+            if (csi_rs) {
+                QAM1024_work_all_Nl_but_3<2, true, precoding>(CB_start_qam_per_layer, EdivQm_bits,
+                                                   &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
+            } else {
+                QAM1024_work_all_Nl_but_3<2, false, precoding>(CB_start_qam_per_layer, orig_EdivQm_bits,
+                                                    &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
             }
         }
     } else if (num_layers == 3) {
@@ -2377,6 +3302,14 @@ if (threadIdx.x == 0) {
                 QAM256_work_Nl_3<false, precoding>(CB_start_qam_per_layer, EdivQm_bits,
                                      &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_Er_elements, modulation_output, cell_xtf_re_map);
             }
+        } else if (Qm_val == CUPHY_QAM_1024) {
+            if (csi_rs) {
+                QAM1024_work_Nl_3<true, precoding>(CB_start_qam_per_layer, EdivQm_bits,
+                                      &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_Er_elements, modulation_output, cell_xtf_re_map);
+            } else {
+                QAM1024_work_Nl_3<false, precoding>(CB_start_qam_per_layer, EdivQm_bits,
+                                       &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_Er_elements, modulation_output, cell_xtf_re_map);
+            }
         }
     } else if (num_layers == 4) {
         CB_start_qam_per_layer = CB_start_qam >> 2;
@@ -2411,6 +3344,14 @@ if (threadIdx.x == 0) {
             } else {
                 QAM256_work_all_Nl_but_3<4, false, precoding>(CB_start_qam_per_layer, EdivQm_bits,
                                      &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
+            }
+        } else if (Qm_val == CUPHY_QAM_1024) {
+            if (csi_rs) {
+                QAM1024_work_all_Nl_but_3<4, true, precoding>(CB_start_qam_per_layer, EdivQm_bits,
+                                      &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
+            } else {
+                QAM1024_work_all_Nl_but_3<4, false, precoding>(CB_start_qam_per_layer, EdivQm_bits,
+                                       &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
             }
         }
     }
@@ -2455,11 +3396,13 @@ fused_post_rm_scrambling(dlRateMatchingDescr_t* p_desc) {
     int modulo_C = (test_model == 0) ? (per_UE_REs - quotient_C * num_CBs) : 0; //split, if any, at C - modulo_C CB
     int CB_split_id = num_CBs - modulo_C;
     int after_CB_split_point = (CB_id >= CB_split_id) ? 1 : 0;
-    const int CB_Er = (test_model == 0) ? ((quotient_C + after_CB_split_point) * num_layers * Qm_val): ((CB_id == num_CBs-1) ? (G - CB_id*MAX_ENCODED_CODE_BLOCK_BIT_SIZE) : MAX_ENCODED_CODE_BLOCK_BIT_SIZE);
+    const int tm_full_cb_bits = CUPHY_TM_ENCODED_CB_BIT_SIZE(static_cast<int>(Qm_val));
+    const int CB_Er = (test_model == 0) ? ((quotient_C + after_CB_split_point) * num_layers * Qm_val): ((CB_id == num_CBs-1) ? (G - CB_id * tm_full_cb_bits) : tm_full_cb_bits);
 
     int EdivQm_bits = 0;
     int maxNdivQm_bits = 0;
-    // For TBs in cells in testing mode, CB_Er will be MAX_ENCODED_CODE_BLOCK_BIT_SIZE=25344 for TB_id in [0, num_CBs-2] and G - (num_CBs-1)*25344 for TB_id=num_CBs-1.
+    // For TBs in cells in testing mode, CB_Er will be CUPHY_TM_ENCODED_CB_BIT_SIZE(Qm) for TB_id in [0, num_CBs-2]
+    // and G - (num_CBs-1)*that size for TB_id=num_CBs-1. That size is Qm-aligned (25340 for 1024QAM).
     // For those TBs, no bit selection/ interleaving shall take place. This is currently achieved by enforcing EdivQm_bits == CB_Er, i.e., as if Qm_val was 1.
     if (Qm_val == CUPHY_QAM_4) {
         EdivQm_bits = CB_Er >> 1;
@@ -2473,6 +3416,9 @@ fused_post_rm_scrambling(dlRateMatchingDescr_t* p_desc) {
     } else if (Qm_val ==  CUPHY_QAM_256) {
         EdivQm_bits = CB_Er >> 3;
         maxNdivQm_bits = MAX_ENCODED_CODE_BLOCK_BIT_SIZE >> 3;
+    } else if (Qm_val == CUPHY_QAM_1024) {
+        EdivQm_bits = CB_Er / CUPHY_QAM_1024;
+        maxNdivQm_bits = tm_full_cb_bits / CUPHY_QAM_1024;
     }
     int orig_EdivQm_bits = EdivQm_bits;
 
@@ -2569,6 +3515,14 @@ fused_post_rm_scrambling(dlRateMatchingDescr_t* p_desc) {
                 QAM256_work_all_Nl_but_3<1, false, precoding>(CB_start_qam_per_layer, orig_EdivQm_bits,
                                                    &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_CB_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
             }
+        } else if (Qm_val == CUPHY_QAM_1024) {
+            if (csi_rs) {
+                QAM1024_work_all_Nl_but_3<1, true, precoding>(CB_start_qam_per_layer, EdivQm_bits,
+                                                   &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_CB_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
+            } else {
+                QAM1024_work_all_Nl_but_3<1, false, precoding>(CB_start_qam_per_layer, orig_EdivQm_bits,
+                                                    &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_CB_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
+            }
         }
     } else if (num_layers == 2) {
         CB_start_qam_per_layer = CB_start_qam >> 1;
@@ -2603,6 +3557,14 @@ fused_post_rm_scrambling(dlRateMatchingDescr_t* p_desc) {
             } else {
                 QAM256_work_all_Nl_but_3<2, false, precoding>(CB_start_qam_per_layer, orig_EdivQm_bits,
                                                    &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx],  rounded_CB_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
+            }
+        } else if (Qm_val == CUPHY_QAM_1024) {
+            if (csi_rs) {
+                QAM1024_work_all_Nl_but_3<2, true, precoding>(CB_start_qam_per_layer, EdivQm_bits,
+                                                   &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_CB_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
+            } else {
+                QAM1024_work_all_Nl_but_3<2, false, precoding>(CB_start_qam_per_layer, orig_EdivQm_bits,
+                                                    &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_CB_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
             }
         }
     } else if (num_layers == 3) {
@@ -2639,6 +3601,14 @@ fused_post_rm_scrambling(dlRateMatchingDescr_t* p_desc) {
                 QAM256_work_Nl_3<false, precoding>(CB_start_qam_per_layer, EdivQm_bits,
                                      &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_CB_Er_elements, modulation_output, cell_xtf_re_map);
             }
+        } else if (Qm_val == CUPHY_QAM_1024) {
+            if (csi_rs) {
+                QAM1024_work_Nl_3<true, precoding>(CB_start_qam_per_layer, EdivQm_bits,
+                                      &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_CB_Er_elements, modulation_output, cell_xtf_re_map);
+            } else {
+                QAM1024_work_Nl_3<false, precoding>(CB_start_qam_per_layer, EdivQm_bits,
+                                       &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_CB_Er_elements, modulation_output, cell_xtf_re_map);
+            }
         }
     } else if (num_layers == 4) {
         CB_start_qam_per_layer = CB_start_qam >> 2;
@@ -2673,6 +3643,14 @@ fused_post_rm_scrambling(dlRateMatchingDescr_t* p_desc) {
             } else {
                 QAM256_work_all_Nl_but_3<4, false, precoding>(CB_start_qam_per_layer, EdivQm_bits,
                                      &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_CB_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
+            }
+        } else if (Qm_val == CUPHY_QAM_1024) {
+            if (csi_rs) {
+                QAM1024_work_all_Nl_but_3<4, true, precoding>(CB_start_qam_per_layer, EdivQm_bits,
+                                      &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_CB_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
+            } else {
+                QAM1024_work_all_Nl_but_3<4, false, precoding>(CB_start_qam_per_layer, EdivQm_bits,
+                                       &desc.d_params[TB_id], &desc.d_ue_grp_params[ue_grp_idx], rounded_CB_Er_elements, modulation_output, cell_xtf_re_map, shmem_matrix);
             }
         }
     }
@@ -2739,9 +3717,11 @@ __global__ void dl_rate_matching(dlRateMatchingDescr_t* p_desc) {
         EdivQm_bits = Er / 6;
     } else if (Qm_val ==  CUPHY_QAM_256) {
         EdivQm_bits = Er >> 3;
+    } else if (Qm_val == CUPHY_QAM_1024) {
+        EdivQm_bits = Er / CUPHY_QAM_1024;
     }
 
-    if (test_model != 0) EdivQm_bits = (CB_id == num_CBs-1) ? TB_params->G - CB_id*rounded_N: Er;
+    if (test_model != 0) EdivQm_bits = (CB_id == num_CBs-1) ? TB_params->G - CB_id * static_cast<int>(TB_params->N): Er;
     int tmp_Er = (test_model != 0) ? EdivQm_bits : Er;
     //if ((blockIdx.x == 0) && (threadIdx.x == 0)) printf("TB %d, emax %d, cmax %d, TB_start %d, rounded_N %d, Er %d, emax_uints %d, EdivQm_bits %d \n", TB_id, emax,  cmax, TB_start, rounded_N, Er, emax_uints, EdivQm_bits);
 
@@ -3258,6 +4238,42 @@ cuphyStatus_t CUPHYWINAPI cuphySetupDlRateMatching(cuphyDlRateMatchingLaunchConf
                 return params.fast_path;
             });
         //printf("precoding %d, fast fused launch %d, post_fec_rm_scrambling_processing %d\n", precoding, use_fast_fused_launch, post_fec_rm_scrambling_processing);
+
+        // Direct gather (Its nibble interleaver is tied to Qm=8).
+        // - 1024QAM TBs still take the fast path via fused_dl_rm_and_modulation_fast.
+        //
+        // Direct gather needs every TB's Kd and F nibble-aligned so a 4-bit field can never straddle the filler boundary.
+        // - This holds when Zc is even (derivation at bit_interleave_256qam_rv0_nibble_direct_aligned).
+        // - The odd lifting sizes Zc in {3, 5, 7, 9, 11, 13, 15} fall back to the compaction kernel below (rare).
+        const bool use_fast_direct_fused_launch =
+            dl_rm_fast_allow_direct && use_fast_fused_launch &&
+            std::all_of(h_params, h_params + num_TBs, [](const PdschPerTbParams& params) {
+                if(params.Qm != CUPHY_QAM_256) {
+                    return false;
+                }
+                const int Kd = static_cast<int>(params.K) - 2 * static_cast<int>(params.Zc) - static_cast<int>(params.F);
+                return ((Kd | static_cast<int>(params.F)) & 3) == 0;
+            });
+
+        // fused_post_rm_scrambling_fast is 256QAM-only with no Qm dispatch, unlike fused_dl_rm_and_modulation_fast.
+        // So require all-256QAM before taking the fast post-FEC launch; otherwise fall back to the generic fused_post_rm_scrambling<true> below.
+        const bool all_TBs_256qam =
+            std::all_of(h_params, h_params + num_TBs, [](const PdschPerTbParams& params) {
+                return params.Qm == CUPHY_QAM_256;
+            });
+        const bool post_fec_scrambling_permits_fast_launch = !post_fec_rm_scrambling_processing || all_TBs_256qam;
+        const bool use_fast_post_fec_scrambling_launch = use_fast_fused_launch && post_fec_scrambling_permits_fast_launch;
+
+        // Kernel selected below when precoding != 0 and use_fast_fused_launch holds (all TBs
+        // fast_path-eligible), as a function of the two Qm-sensitive dispatch decisions:
+        // (4x4 means 4 layers and 4 ports)
+        //
+        // POST_FEC_RM_SCRAMBLING | QAM (4x4) | Kernel selected
+        // -----------------------|-----------|--------------------------------------------
+        //         off            |  256QAM   | fused_dl_rm_and_modulation_fast_direct/_fast
+        //         off            | 1024QAM   | fused_dl_rm_and_modulation_fast (per-TB Qm dispatch)
+        //         on             |  256QAM   | fused_post_rm_scrambling_fast
+        //         on             | 1024QAM   | fused_post_rm_scrambling<true> (generic, per-TB Qm-correct)
         if (precoding == 0) {
             {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&device_function, (post_fec_rm_scrambling_processing) ? reinterpret_cast<void*>(fused_post_rm_scrambling<false>) : reinterpret_cast<void*>(fused_dl_rm_and_modulation<false>)));}
             // In some cases, shmem_size may exceed 48KB, which requires an explicit opt-in.
@@ -3274,10 +4290,12 @@ cuphyStatus_t CUPHYWINAPI cuphySetupDlRateMatching(cuphyDlRateMatchingLaunchConf
 			CUDA_CHECK(cudaFuncSetAttribute(fused_dl_rm_and_modulation<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size));
             }*/
 #endif
-        } else if (use_fast_fused_launch) {
-            //TODO determine if we want to enable the special case for fused_post_rm_scrambling case too
-            {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&device_function, (post_fec_rm_scrambling_processing) ? reinterpret_cast<void*>(fused_post_rm_scrambling_fast) : reinterpret_cast<void*>(fused_dl_rm_and_modulation_fast)));}
-            //{MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&device_function, (post_fec_rm_scrambling_processing) ? reinterpret_cast<void*>(fused_post_rm_scrambling<true>) : reinterpret_cast<void*>(fused_dl_rm_and_modulation_fast)));}
+        } else if (use_fast_post_fec_scrambling_launch) {
+            // The direct-gather specialization only covers the non-post-FEC-scrambling path.
+            void* fast_fn = use_fast_direct_fused_launch
+                                ? reinterpret_cast<void*>(fused_dl_rm_and_modulation_fast_direct)
+                                : reinterpret_cast<void*>(fused_dl_rm_and_modulation_fast);
+            {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&device_function, (post_fec_rm_scrambling_processing) ? reinterpret_cast<void*>(fused_post_rm_scrambling_fast) : fast_fn));}
         } else {
             {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&device_function, (post_fec_rm_scrambling_processing) ? reinterpret_cast<void*>(fused_post_rm_scrambling<true>) : reinterpret_cast<void*>(fused_dl_rm_and_modulation<true>)));}
             // In some cases, shmem_size may exceed 48KB, which requires an explicit opt-in. See earlier comment too. See cuFuncSetAttribute call below
@@ -3286,13 +4304,40 @@ cuphyStatus_t CUPHYWINAPI cuphySetupDlRateMatching(cuphyDlRateMatchingLaunchConf
 
         // calculate the size of shared memory
         size_t shmem_size = 0;
-        if (!use_fast_fused_launch) 
+        if (!use_fast_post_fec_scrambling_launch)
         {
             size_t rm_shmem_elements = rounded_emax;  // scale = 1, no layer mapping in shmem
             shmem_size = (scrambling_shmem_elements + rm_shmem_elements) * sizeof(uint32_t);
         } else {
-            size_t layer_mapping_shmem_elements = (enable_layer_mapping) ? rounded_emax * MAX_DL_LAYERS_PER_TB : rounded_emax;
-            shmem_size = (scrambling_shmem_elements + layer_mapping_shmem_elements) * sizeof(uint32_t);
+            // Of the 3 fast kernels:
+            // - fused_post_rm_scrambling_fast (POST_FEC_RM_SCRAMBLING variant):256QAM-only
+            // - fused_dl_rm_and_modulation_fast_direct: 256QAM-only. Direct-gather optimization in interleaver.
+            // - fused_dl_rm_and_modulation_fast can dispatch to 1024qam_4layer_4port
+            const bool may_dispatch_1024qam_fast_path =
+                !post_fec_rm_scrambling_processing && !use_fast_direct_fused_launch &&
+                std::any_of(h_params, h_params + num_TBs, [](const PdschPerTbParams& params) {
+                    return params.Qm == CUPHY_QAM_1024;
+                });
+
+            if (may_dispatch_1024qam_fast_path) {
+                // dl_rm_and_mod_precode_1024qam_4layer_4port keeps its own layout
+                // (rounded_emax * MAX_DL_LAYERS_PER_TB + scrambling), unlike the compact layout below.
+                const size_t layer_mapping_shmem_elements = rounded_emax * MAX_DL_LAYERS_PER_TB;
+                shmem_size = (scrambling_shmem_elements + layer_mapping_shmem_elements) * sizeof(uint32_t);
+            } else {
+                /* Fast path layout: [staged encoder out][compacted or direct output][scrambling].
+                   Sized exactly, replacing the fixed 4*rounded_emax carve-up whose implicit
+                   "ceil(F/32) + 4 <= rounded_emax" invariant was undocumented.
+                   This also covers fused_post_rm_scrambling_fast, which needs only rounded_emax. */
+                size_t max_filler_words = 0;
+                for(int t = 0; t < num_TBs; ++t) {
+                    max_filler_words = std::max(max_filler_words, static_cast<size_t>((h_params[t].F + 31U) / 32U));
+                }
+                const size_t enc_words   = rounded_emax + max_filler_words + 1;
+                const size_t out_words   = rounded_emax;
+                const size_t scram_words = rounded_emax + 1;
+                shmem_size = (enc_words + out_words + scram_words) * sizeof(uint32_t);
+            }
         }
 
 #if CUDA_VERSION < 13020
@@ -3310,7 +4355,7 @@ cuphyStatus_t CUPHYWINAPI cuphySetupDlRateMatching(cuphyDlRateMatchingLaunchConf
 
         // Fused rate-matching + modulation kernel.
         dlRateMatchingLaunchConfig->m_kernelNodeParams[0].blockDimX =
-            use_fast_fused_launch ? NUM_FUSED_DL_RM_FAST_THREADS : NUM_FUSED_DL_RM_GENERIC_THREADS;
+            use_fast_post_fec_scrambling_launch ? NUM_FUSED_DL_RM_FAST_THREADS : NUM_FUSED_DL_RM_GENERIC_THREADS;
         dlRateMatchingLaunchConfig->m_kernelNodeParams[0].blockDimY = 1;
         dlRateMatchingLaunchConfig->m_kernelNodeParams[0].blockDimZ = 1;
         dlRateMatchingLaunchConfig->m_kernelNodeParams[0].gridDimX  = desc.cmax;

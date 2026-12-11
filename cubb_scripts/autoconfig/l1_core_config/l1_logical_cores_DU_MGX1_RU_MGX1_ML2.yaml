@@ -52,7 +52,7 @@ fh_stats_dump_thread: -1 #Note: set to -1 to disable
 h2d_copy_thread: 1
 ul_worker_threads: [2,3]
 dl_worker_threads: [4,5,6]
-l2a_timer_thread: 4
+l2a_timer_thread: 7
 l2a_message_processing_thread: 7
 dl_debug_thread: 8 #Note: set to -1 to disable
 l2a_pcap_capture_thread: 9

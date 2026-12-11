@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -93,10 +93,13 @@ public:
      * Invokes registered L2 DL callback to notify upper layers of PDSCH processing completion.
      * Updates per-cell metrics (TB count, bytes, UEs, processing time) when AERIAL_METRICS enabled.
      *
-     * @param si Slot indication (SFN, slot) for the completed transmission
+     * Does not release TX_DATA: the L2 adapter owns those NVIPC buffers and returns
+     * them itself when the slot's FAPI ring entry is reused.
+     *
+     * @param[in] si  Slot indication (SFN, slot) for the completed transmission
      * @return 0 on success, error code otherwise
      */
-    int          callback(struct slot_command_api::slot_indication si);
+    int          callback(slot_command_api::slot_indication si);
     
     /**
      * @brief Cleanup after PDSCH processing completes.
@@ -159,6 +162,9 @@ public:
      *
      * Calculates the elapsed time between the H2D copy start and completion CUDA events
      * for the specified slot. Returns 0 if preponed H2D copy is not enabled.
+     * STORE_REPLAY: also returns 0 when this PDSCH has no TB pointer (no successful
+     * submit+merge), so a prior occupant's events are not reported. L2StagedGpuData
+     * never calls @c l1_submit_tb_h2d, so the prepone latch stays false.
      *
      * @param[in] slot Slot number to get the H2D copy time for
      * @return H2D copy duration in microseconds, or 0 if preponed H2D copy is disabled

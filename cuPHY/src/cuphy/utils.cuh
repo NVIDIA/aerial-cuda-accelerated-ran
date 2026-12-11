@@ -230,7 +230,8 @@ inline __host__ bool pdsch_dl_rm_mod_fast_path_enabled(const PdschPerTbParams& t
                                                        const bool              dmrs_carry_data,
                                                        const bool              su_mimo)
 {
-    bool ok = (tb_params.Qm == CUPHY_QAM_256) && (tb_params.Nl == 4) && (num_ports == 4);
+    bool ok = ((tb_params.Qm == CUPHY_QAM_256) || (tb_params.Qm == CUPHY_QAM_1024)) &&
+              (tb_params.Nl == 4) && (num_ports == 4);
     ok      = ok && su_mimo;
     ok      = ok && (tb_params.testModel == 0);
     ok      = ok && (resource_alloc == 1);
@@ -277,7 +278,8 @@ inline cuphyStatus_t cuphySetTBParamsFromStructs(PdschPerTbParams * tb_params_st
         tb_params_struct[TB_id].Qm = cw->qamModOrder;
 
         if ((tb_params_struct[TB_id].Qm != CUPHY_QAM_4) && (tb_params_struct[TB_id].Qm != CUPHY_QAM_16) &&
-            (tb_params_struct[TB_id].Qm != CUPHY_QAM_64) && (tb_params_struct[TB_id].Qm != CUPHY_QAM_256)) {
+            (tb_params_struct[TB_id].Qm != CUPHY_QAM_64) && (tb_params_struct[TB_id].Qm != CUPHY_QAM_256) &&
+            (tb_params_struct[TB_id].Qm != CUPHY_QAM_1024)) {
             NVLOGE_FMT(TAG_UTILS, AERIAL_CUPHY_EVENT, "tb_pars Qm {} is invalid!", tb_params_struct[TB_id].Qm);
             return CUPHY_STATUS_INVALID_ARGUMENT;
         }
@@ -310,8 +312,11 @@ inline cuphyStatus_t cuphySetTBParamsFromStructs(PdschPerTbParams * tb_params_st
         uint32_t transport_block_size = 0;
         uint32_t num_CBs = 0;
 
-        // Reminder: For MCS table 0 and 2, MCS indices <= 28 are OK, while for MCS table 1 it's indices < 28.
-        bool recompute_and_check_TB_size = check_TB_size && ((cw->mcsIndex < 28) || ((cw->mcsIndex == 28) && cw->mcsTableIndex != 1));
+        // Table 0/2 (64-QAM): MCS 0-28. Table 1 (256-QAM): MCS 0-27.
+        // Table 3 (1024-QAM, TS 38.214 Table 5.1.3.1-4): MCS 0-26.
+        const bool mcs_has_defined_tbs = (cw->mcsTableIndex == 3) ? (cw->mcsIndex <= 26) :
+            (cw->mcsTableIndex == 1) ? (cw->mcsIndex < 28) : (cw->mcsIndex <= 28);
+        bool recompute_and_check_TB_size = check_TB_size && mcs_has_defined_tbs;
 
         uint32_t K_prime = 0;
         if (recompute_and_check_TB_size) {
@@ -341,8 +346,8 @@ inline cuphyStatus_t cuphySetTBParamsFromStructs(PdschPerTbParams * tb_params_st
             NVLOGE_FMT(TAG_UTILS, AERIAL_CUPHY_EVENT, "maxLayers {} is invalid! Should be in [1, 4].", cw->maxLayers);
             return CUPHY_STATUS_INVALID_ARGUMENT;
         }
-        if ((cw->maxQm != CUPHY_QAM_64) && (cw->maxQm != CUPHY_QAM_256)){
-            NVLOGE_FMT(TAG_UTILS, AERIAL_CUPHY_EVENT, "max Qm {} is invalid! Should be 6 or 8.", cw->maxQm);
+        if ((cw->maxQm != CUPHY_QAM_64) && (cw->maxQm != CUPHY_QAM_256) && (cw->maxQm != CUPHY_QAM_1024)){
+            NVLOGE_FMT(TAG_UTILS, AERIAL_CUPHY_EVENT, "max Qm {} is invalid! Should be 6, 8 or 10.", cw->maxQm);
             return CUPHY_STATUS_INVALID_ARGUMENT;
         }
 
@@ -397,12 +402,13 @@ inline cuphyStatus_t cuphySetTBParamsFromStructs(PdschPerTbParams * tb_params_st
                 return CUPHY_STATUS_INVALID_ARGUMENT;
             }
 
-            if (expected_tb_size_in_bits <= MAX_ENCODED_CODE_BLOCK_BIT_SIZE) { // <= 25344
+            const int tm_full_cb_bits = CUPHY_TM_ENCODED_CB_BIT_SIZE(tb_params_struct[TB_id].Qm);
+            if (expected_tb_size_in_bits <= tm_full_cb_bits) {
                 tb_params_struct[TB_id].num_CBs = 1;
                 tb_params_struct[TB_id].N = expected_tb_size_in_bits;
             } else {
-                tb_params_struct[TB_id].num_CBs = (expected_tb_size_in_bits + MAX_ENCODED_CODE_BLOCK_BIT_SIZE -1) / MAX_ENCODED_CODE_BLOCK_BIT_SIZE;
-                tb_params_struct[TB_id].N = MAX_ENCODED_CODE_BLOCK_BIT_SIZE; //the last CB would have fewer bits; this should be considered in the rm block
+                tb_params_struct[TB_id].num_CBs = (expected_tb_size_in_bits + tm_full_cb_bits - 1) / tm_full_cb_bits;
+                tb_params_struct[TB_id].N = tm_full_cb_bits; // the last CB would have fewer bits; this should be considered in the rm block
             }
             /*int last_CB_N = ((tb_params_struct[TB_id].testModel != 0) && (tb_params_struct[TB_id].num_CBs != 1)) ? \
                             (expected_tb_size_in_bits % tb_params_struct[TB_id].N) : tb_params_struct[TB_id].N;
@@ -570,7 +576,7 @@ static cuphyDeviceArchInfo get_cuda_device_arch() {
             archInfo.cuPHYSupported = true;
             break;
         case 12:
-            archInfo.cuPHYSupported = (minor == 1);
+            archInfo.cuPHYSupported = (minor == 0 || minor == 1);
             break;
         default:
             archInfo.cuPHYSupported = false;

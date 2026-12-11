@@ -54,6 +54,10 @@ struct OrderKernelFunctions final {
     CUfunction pingpong_no_trace_srs                      = nullptr;  // <false, 0, 1, 1024, 1>
     CUfunction pingpong_no_trace_srs_pusch                = nullptr;  // <false, 0, 3, 1024, 1>
     CUfunction pingpong_no_trace_no_srs                   = nullptr;  // <false, 0, 0, 320,  2>
+
+    // ULPI-A kernel instantiations: <ok_tb_enable, pkt_trace, threads, ctas>
+    CUfunction ulpia                                      = nullptr;  // <false, 320, 2>  production
+    CUfunction tb_ulpia                                   = nullptr;  // <true,  320, 2>  TB replay
 };
 
 /**
@@ -90,6 +94,7 @@ struct OrderKernelTbFunctions final {
     CUfunction tb_pingpong_srs{};     // <true, 0, 1, SRS_THREADS, 1>
     CUfunction tb_pingpong_no_srs{};  // <true, 0, 0, NUM_THREADS, 2>
     CUfunction recv_process{};        // receive_process_kernel_for_test_bench (dual CTA)
+    // tb_ulpia_* lives in OrderKernelFunctions (used in production TB mode, not standalone TB binary)
 };
 
 /**

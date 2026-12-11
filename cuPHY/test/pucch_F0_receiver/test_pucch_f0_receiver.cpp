@@ -24,6 +24,10 @@
 #include <cuda_fp16.h>
 #include <vector>
 #include <array>
+#include <algorithm>
+#include <iterator>
+#include <set>
+#include <tuple>
 #include <cmath>
 
 
@@ -138,29 +142,47 @@ protected:
         for(uint16_t i = 0; i < cfg.nUcis; ++i)
         {
             const auto& o = out[i];
-
+            // Per-UCI trace so a failure points at the exact index and field
+            // (antenna count and hopping mode are in cfg), rather than being
+            // hidden behind a single aggregate bool.
+            SCOPED_TRACE("uciIdx=" + std::to_string(i) +
+                            " nAnt=" + std::to_string(cfg.nRxAnt) +
+                            " hop=" + std::to_string(static_cast<int>(cfg.freqHopFlag)));
             // NumHarq must be feasible for requested HARQ length
             if(cfg.bitLenHarq == 0)
             {
                 ok &= (o.NumHarq == 0);
+                EXPECT_EQ(o.NumHarq, 0u) << "bitLenHarq=0";
             }
             else
             {
                 ok &= (o.NumHarq <= cfg.bitLenHarq);
+                EXPECT_LE(o.NumHarq, static_cast<uint16_t>(cfg.bitLenHarq));
             }
 
             // Confidence and SR flags are booleans in practice
             ok &= (o.SRconfidenceLevel == 0 || o.SRconfidenceLevel == 1);
+            EXPECT_TRUE(o.SRconfidenceLevel == 0 || o.SRconfidenceLevel == 1);
             ok &= (o.HarqconfidenceLevel == 0 || o.HarqconfidenceLevel == 1);
+            EXPECT_TRUE(o.HarqconfidenceLevel == 0 || o.HarqconfidenceLevel == 1);
             ok &= (o.SRindication == 0 || o.SRindication == 1);
+            EXPECT_TRUE(o.SRindication == 0 || o.SRindication == 1);
 
-            // Payload bounds sanity: values are small integers
-            // Allow up to 3 to cover 2-bit payloads; tolerant for internal representations
-            ok &= (o.HarqValues[0] <= 3 && o.HarqValues[1] <= 3);
+            // Payload bounds sanity: values are small integers.
+            // The F0 kernel does not write HarqValues for DTX when bitLenHarq
+            // == 0, so only validate them when a HARQ payload is expected.
+            if(cfg.bitLenHarq != 0)
+            {
+                ok &= (o.HarqValues[0] <= 3 && o.HarqValues[1] <= 3);
+                EXPECT_LE(o.HarqValues[0], 3);
+                EXPECT_LE(o.HarqValues[1], 3);
+            }
 
             // Power metrics should be finite
             ok &= std::isfinite(o.RSSI);
+            EXPECT_TRUE(std::isfinite(o.RSSI));
             ok &= std::isfinite(o.RSRP);
+            EXPECT_TRUE(std::isfinite(o.RSRP));
         }
         return ok;
     }
@@ -186,9 +208,31 @@ protected:
             buildCellPrmVector(cellPrms, cfg, 0, 0);
 
             cuphy::buffer<cuphyPucchF0F1UciOut_t, cuphy::device_alloc> outGpu(cfg.nUcis);
+            // Deterministic init: the F0 kernel does not write every field
+            // for DTX (e.g. HarqValues when bitLenHarq == 0), so zero the output
+            // before launch to avoid validating uninitialized memory.
+            cudaError_t initErr = cudaMemsetAsync(outGpu.addr(), 0,
+                sizeof(cuphyPucchF0F1UciOut_t) * cfg.nUcis, cuStrmMain.handle());
+            EXPECT_EQ(initErr, cudaSuccess);
+            if(initErr != cudaSuccess)
+            {
+                return false;
+            }
+            cudaStreamSynchronize(cuStrmMain.handle());
 
+            // F0 capacity is UCI GROUPS, not UCIs. Derive the distinct group
+            // count from the scenario by the same grouping rule as the
+            // receiver (startPrb+BWPStart, startSym, cellPrmDynIdx) rather
+            // than using the UCI count or a per-cell heuristic.
+            std::set<std::tuple<uint16_t, uint8_t, uint16_t>> distinctGrps;
+            std::transform(uciVec.begin(), uciVec.end(),
+                std::inserter(distinctGrps, distinctGrps.end()), [](const auto& u) {
+                    return std::tuple{static_cast<uint16_t>(u.startPrb + u.bwpStart),
+                                      u.startSym, u.cellPrmDynIdx};
+                });
+            const uint16_t nMaxGrps = static_cast<uint16_t>(distinctGrps.size());
             size_t        dynDescrSizeBytes = 0, dynDescrAlignBytes = 0;
-            cuphyStatus_t s = cuphyPucchF0RxGetDescrInfo(&dynDescrSizeBytes, &dynDescrAlignBytes);
+            cuphyStatus_t s = cuphyPucchF0RxGetDescrInfo(nMaxGrps, &dynDescrSizeBytes, &dynDescrAlignBytes);
             EXPECT_EQ(s, CUPHY_STATUS_SUCCESS);
             if(CUPHY_STATUS_SUCCESS != s) return false;
             dynDescrSizeBytes += cfg.nCells * sizeof(cuphyPucchCellPrm_t);
@@ -197,7 +241,7 @@ protected:
             cuphy::buffer<uint8_t, cuphy::device_alloc> descrGpu(dynDescrSizeBytes);
 
             cuphyPucchF0RxHndl_t hndl{};
-            s = cuphyCreatePucchF0Rx(&hndl, cuStrmMain.handle());
+            s = cuphyCreatePucchF0Rx(&hndl, nMaxGrps, cuStrmMain.handle());
             EXPECT_EQ(s, CUPHY_STATUS_SUCCESS);
             if(CUPHY_STATUS_SUCCESS != s) return false;
 
@@ -401,8 +445,9 @@ TEST_F(PucchF0ReceiverTest, TooManyUcisInOneGroup_DropsAdditionalUcis)
     cudaError_t err = cudaMemsetAsync(outGpu.addr(), 0, sizeof(cuphyPucchF0F1UciOut_t) * cfg.nUcis, cuStrmMain.handle());
     ASSERT_EQ(err, cudaSuccess) << "cudaMemsetAsync outGpu failed: " << cudaGetErrorString(err);
 
+    const uint16_t nMaxGrps = cfg.nUcis;
     size_t        dynDescrSizeBytes = 0, dynDescrAlignBytes = 0;
-    cuphyStatus_t s = cuphyPucchF0RxGetDescrInfo(&dynDescrSizeBytes, &dynDescrAlignBytes);
+    cuphyStatus_t s = cuphyPucchF0RxGetDescrInfo(nMaxGrps, &dynDescrSizeBytes, &dynDescrAlignBytes);
     ASSERT_EQ(s, CUPHY_STATUS_SUCCESS);
     dynDescrSizeBytes += cfg.nCells * sizeof(cuphyPucchCellPrm_t);
 
@@ -410,7 +455,7 @@ TEST_F(PucchF0ReceiverTest, TooManyUcisInOneGroup_DropsAdditionalUcis)
     cuphy::buffer<uint8_t, cuphy::device_alloc> descrGpu(dynDescrSizeBytes);
 
     cuphyPucchF0RxHndl_t hndl{};
-    s = cuphyCreatePucchF0Rx(&hndl, cuStrmMain.handle());
+    s = cuphyCreatePucchF0Rx(&hndl, nMaxGrps, cuStrmMain.handle());
     ASSERT_EQ(s, CUPHY_STATUS_SUCCESS);
 
     cuphyPucchF0RxLaunchCfg_t launchCfg{};
@@ -479,10 +524,12 @@ TEST_F(PucchF0ReceiverTest, TooManyUcisInOneGroup_DropsAdditionalUcis)
 }
 
 // Cover the host-side overflow guard when too many distinct groups are created.
-// This targets the `if(CUPHY_PUCCH_F0_MAX_GRPS <= nUciGrps) { ... continue; }` path in setup().
+// This targets the `if(m_nMaxGrps <= nUciGrps) { ... continue; }` path in setup(),
+// using a small configured runtime capacity (kMaxGrps) so the test is fast while
+// still exercising the runtime guard rather than the compile-time upper bound.
 TEST_F(PucchF0ReceiverTest, TooManyUciGroups_DropsAdditionalGroups)
 {
-    constexpr uint16_t kMaxGrps = CUPHY_PUCCH_F0_MAX_GRPS;
+    constexpr uint16_t kMaxGrps = 4;
     PucchF0Config      cfg{1, static_cast<uint16_t>(kMaxGrps + 1), 2, 0, 2, 1, 0, 0, 1, 0, 0.01f};
 
     const int nSc  = 12;
@@ -520,7 +567,7 @@ TEST_F(PucchF0ReceiverTest, TooManyUciGroups_DropsAdditionalGroups)
     ASSERT_EQ(err, cudaSuccess) << "cudaMemsetAsync outGpu failed: " << cudaGetErrorString(err);
 
     size_t        dynDescrSizeBytes = 0, dynDescrAlignBytes = 0;
-    cuphyStatus_t s = cuphyPucchF0RxGetDescrInfo(&dynDescrSizeBytes, &dynDescrAlignBytes);
+    cuphyStatus_t s = cuphyPucchF0RxGetDescrInfo(kMaxGrps, &dynDescrSizeBytes, &dynDescrAlignBytes);
     ASSERT_EQ(s, CUPHY_STATUS_SUCCESS);
     dynDescrSizeBytes += cfg.nCells * sizeof(cuphyPucchCellPrm_t);
 
@@ -528,7 +575,7 @@ TEST_F(PucchF0ReceiverTest, TooManyUciGroups_DropsAdditionalGroups)
     cuphy::buffer<uint8_t, cuphy::device_alloc> descrGpu(dynDescrSizeBytes);
 
     cuphyPucchF0RxHndl_t hndl{};
-    s = cuphyCreatePucchF0Rx(&hndl, cuStrmMain.handle());
+    s = cuphyCreatePucchF0Rx(&hndl, kMaxGrps, cuStrmMain.handle());
     ASSERT_EQ(s, CUPHY_STATUS_SUCCESS);
 
     cuphyPucchF0RxLaunchCfg_t launchCfg{};
@@ -635,15 +682,16 @@ TEST_F(PucchF0ReceiverTest, BoundsCheck_ExtraCTA_ReturnPath)
 
     cuphy::buffer<cuphyPucchF0F1UciOut_t, cuphy::device_alloc> outGpu(cfg.nUcis);
 
+    const uint16_t nMaxGrps = cfg.nUcis;
     size_t        dynDescrSizeBytes = 0, dynDescrAlignBytes = 0;
-    cuphyStatus_t s = cuphyPucchF0RxGetDescrInfo(&dynDescrSizeBytes, &dynDescrAlignBytes);
+    cuphyStatus_t s = cuphyPucchF0RxGetDescrInfo(nMaxGrps, &dynDescrSizeBytes, &dynDescrAlignBytes);
     ASSERT_EQ(s, CUPHY_STATUS_SUCCESS);
     dynDescrSizeBytes += cfg.nCells * sizeof(cuphyPucchCellPrm_t);
     cuphy::buffer<uint8_t, cuphy::pinned_alloc> descrCpu(dynDescrSizeBytes);
     cuphy::buffer<uint8_t, cuphy::device_alloc> descrGpu(dynDescrSizeBytes);
 
     cuphyPucchF0RxHndl_t hndl{};
-    s = cuphyCreatePucchF0Rx(&hndl, cuStrmMain.handle());
+    s = cuphyCreatePucchF0Rx(&hndl, nMaxGrps, cuStrmMain.handle());
     ASSERT_EQ(s, CUPHY_STATUS_SUCCESS);
 
     cuphyPucchF0RxLaunchCfg_t launchCfg{};
@@ -754,15 +802,16 @@ TEST_F(PucchF0ReceiverTest, InvalidNumRxAnt_DefaultReturn_FirstSymbol)
 
     cuphy::buffer<cuphyPucchF0F1UciOut_t, cuphy::device_alloc> outGpu(cfg.nUcis);
 
+    const uint16_t nMaxGrps = cfg.nUcis;
     size_t        dynDescrSizeBytes = 0, dynDescrAlignBytes = 0;
-    cuphyStatus_t s = cuphyPucchF0RxGetDescrInfo(&dynDescrSizeBytes, &dynDescrAlignBytes);
+    cuphyStatus_t s = cuphyPucchF0RxGetDescrInfo(nMaxGrps, &dynDescrSizeBytes, &dynDescrAlignBytes);
     ASSERT_EQ(s, CUPHY_STATUS_SUCCESS);
     dynDescrSizeBytes += cfg.nCells * sizeof(cuphyPucchCellPrm_t);
     cuphy::buffer<uint8_t, cuphy::pinned_alloc> descrCpu(dynDescrSizeBytes);
     cuphy::buffer<uint8_t, cuphy::device_alloc> descrGpu(dynDescrSizeBytes);
 
     cuphyPucchF0RxHndl_t hndl{};
-    s = cuphyCreatePucchF0Rx(&hndl, cuStrmMain.handle());
+    s = cuphyCreatePucchF0Rx(&hndl, nMaxGrps, cuStrmMain.handle());
     ASSERT_EQ(s, CUPHY_STATUS_SUCCESS);
 
     cuphyPucchF0RxLaunchCfg_t launchCfg{};
@@ -812,6 +861,121 @@ TEST_F(PucchF0ReceiverTest, InvalidNumRxAnt_DefaultReturn_FirstSymbol)
     ASSERT_EQ(err, cudaSuccess);
 
     (void)cuphyDestroyPucchF0Rx(hndl);
+}
+
+// Cover the configured-capacity boundary: exactly kMaxGrps distinct groups fit
+// (none dropped), and the descriptor sized via GetDescrInfo(kMaxGrps,...) is
+// large enough to hold them. Complements TooManyUciGroups_DropsAdditionalGroups,
+// which checks the >capacity path.
+TEST_F(PucchF0ReceiverTest, ConfiguredCapacity_ExactBoundary_AllGroupsAccepted)
+{
+    constexpr uint16_t kMaxGrps = 4;
+    PucchF0Config      cfg{1, kMaxGrps, 2, 0, 2, 1, 0, 0, 1, 0, 0.01f};
+
+    const int nSc  = 12;
+    const int nSym = 1;
+    const int nAnt = 2;
+
+    cuphy::tensor_device tDataRx(CUPHY_C_16F, nSc, nSym, nAnt, cuphy::tensor_flags::align_tight);
+    fillTensorConstant(tDataRx, __half2{__float2half(0.03125f), __float2half(0.0f)}, cuStrmMain.handle());
+
+    std::vector<cuphyTensorPrm_t> tPrmDataRxVec(cfg.nCells);
+    tPrmDataRxVec[0] = makeTensorPrm(tDataRx);
+
+    std::vector<cuphyPucchUciPrm_t> uciVec;
+    buildUciPrmVector(uciVec, cfg);
+
+    // Make each UCI fall into a distinct group by varying (startPrb, startSym).
+    for(uint16_t i = 0; i < cfg.nUcis; ++i)
+    {
+        auto& u        = uciVec[i];
+        u.bwpStart    = 0;
+        u.startPrb    = static_cast<uint16_t>(i / 14);
+        u.startSym    = static_cast<uint8_t>(i % 14);
+        u.nSym        = 1;
+        u.freqHopFlag = 0;
+        u.groupHopFlag = 0;
+        u.secondHopPrb = u.startPrb;
+    }
+
+    std::vector<cuphyPucchCellPrm_t> cellPrms;
+    buildCellPrmVector(cellPrms, cfg, 0, 0);
+
+    cuphy::buffer<cuphyPucchF0F1UciOut_t, cuphy::device_alloc> outGpu(cfg.nUcis);
+    cudaError_t err = cudaMemsetAsync(outGpu.addr(), 0, sizeof(cuphyPucchF0F1UciOut_t) * cfg.nUcis, cuStrmMain.handle());
+    ASSERT_EQ(err, cudaSuccess) << "cudaMemsetAsync outGpu failed: " << cudaGetErrorString(err);
+
+    size_t        dynDescrSizeBytes = 0, dynDescrAlignBytes = 0;
+    cuphyStatus_t s = cuphyPucchF0RxGetDescrInfo(kMaxGrps, &dynDescrSizeBytes, &dynDescrAlignBytes);
+    ASSERT_EQ(s, CUPHY_STATUS_SUCCESS);
+    dynDescrSizeBytes += cfg.nCells * sizeof(cuphyPucchCellPrm_t);
+
+    cuphy::buffer<uint8_t, cuphy::pinned_alloc> descrCpu(dynDescrSizeBytes);
+    cuphy::buffer<uint8_t, cuphy::device_alloc> descrGpu(dynDescrSizeBytes);
+
+    cuphyPucchF0RxHndl_t hndl{};
+    s = cuphyCreatePucchF0Rx(&hndl, kMaxGrps, cuStrmMain.handle());
+    ASSERT_EQ(s, CUPHY_STATUS_SUCCESS);
+
+    cuphyPucchF0RxLaunchCfg_t launchCfg{};
+    const bool                enableCpuToGpuDescrAsyncCpy = false;
+    s                                                     = cuphySetupPucchF0Rx(hndl,
+                                tPrmDataRxVec.data(),
+                                outGpu.addr(),
+                                cfg.nCells,
+                                cfg.nUcis,
+                                cfg.enableUlRxBf,
+                                uciVec.data(),
+                                cellPrms.data(),
+                                enableCpuToGpuDescrAsyncCpy,
+                                descrCpu.addr(),
+                                descrGpu.addr(),
+                                &launchCfg,
+                                cuStrmMain.handle());
+    ASSERT_EQ(s, CUPHY_STATUS_SUCCESS);
+
+    // Patch cellPrms pointers inside descriptor, then H2D copy (mirrors runScenario()).
+    const size_t cellsBytes  = static_cast<size_t>(cfg.nCells) * sizeof(cuphyPucchCellPrm_t);
+    const size_t cellsOffset = dynDescrSizeBytes - cellsBytes;
+    uint8_t*     cpuBase     = descrCpu.addr();
+    uint8_t*     gpuBase     = descrGpu.addr();
+    std::memcpy(cpuBase + cellsOffset, cellPrms.data(), cellsBytes);
+    void**       hdrPtrs     = reinterpret_cast<void**>(cpuBase);
+    const size_t numPtrSlots = cellsOffset / sizeof(void*);
+    void*        cpuCellPtr  = reinterpret_cast<void*>(cellPrms.data());
+    void*        gpuCellPtr  = reinterpret_cast<void*>(gpuBase + cellsOffset);
+    for(size_t i = 0; i < numPtrSlots; ++i)
+    {
+        if(hdrPtrs[i] == cpuCellPtr)
+        {
+            hdrPtrs[i] = gpuCellPtr;
+            break;
+        }
+    }
+
+    err = cudaMemcpyAsync(descrGpu.addr(), descrCpu.addr(), dynDescrSizeBytes, cudaMemcpyHostToDevice, cuStrmMain.handle());
+    ASSERT_EQ(err, cudaSuccess) << "Descriptor H2D failed: " << cudaGetErrorString(err);
+    err = cudaStreamSynchronize(cuStrmMain.handle());
+    ASSERT_EQ(err, cudaSuccess);
+
+    const CUDA_KERNEL_NODE_PARAMS& k = launchCfg.kernelNodeParamsDriver;
+    CUresult                       e = cuLaunchKernel(k.func, k.gridDimX, k.gridDimY, k.gridDimZ, k.blockDimX, k.blockDimY, k.blockDimZ, k.sharedMemBytes, static_cast<CUstream>(cuStrmMain.handle()), k.kernelParams, k.extra);
+    ASSERT_EQ(e, CUDA_SUCCESS);
+    err = cudaStreamSynchronize(cuStrmMain.handle());
+    ASSERT_EQ(err, cudaSuccess);
+
+    std::vector<cuphyPucchF0F1UciOut_t> out(cfg.nUcis);
+    err = cudaMemcpyAsync(out.data(), outGpu.addr(), sizeof(cuphyPucchF0F1UciOut_t) * cfg.nUcis, cudaMemcpyDeviceToHost, cuStrmMain.handle());
+    ASSERT_EQ(err, cudaSuccess);
+    err = cudaStreamSynchronize(cuStrmMain.handle());
+    ASSERT_EQ(err, cudaSuccess);
+
+    (void)cuphyDestroyPucchF0Rx(hndl);
+
+    // All kMaxGrps groups fit within the configured capacity: setup() accepted them
+    // (launchCfg gridDimX reflects nUciGrps==kMaxGrps), so no group was dropped.
+    const uint32_t launchedGrps = k.gridDimX;
+    ASSERT_EQ(launchedGrps, kMaxGrps);
 }
 
 //-----------------------------------------------------------------------------

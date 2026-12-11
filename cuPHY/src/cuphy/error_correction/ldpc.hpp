@@ -21,6 +21,7 @@
 #include <vector>
 #include "tensor_desc.hpp"
 #include "cuphy_context.hpp"
+#include "cuphy_internal.h"
 
 typedef tensor_ref_contig_2D<CUPHY_R_32U> LDPC_output_t;
 
@@ -38,6 +39,24 @@ namespace ldpc
 {
 
 class decoder;
+
+// Configure a kernel's dynamic shared-memory limit during decoder creation.
+inline void set_max_dynamic_shmem(const void* kernel, int bytes)
+{
+    cudaFunction_t function = nullptr;
+    cudaError_t e = cudaGetFuncBySymbol(&function, kernel);
+    if(cudaSuccess != e)
+    {
+        throw cuphy_i::cuda_exception(e);
+    }
+    CUresult result = cuFuncSetAttribute(static_cast<CUfunction>(function),
+                                        CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                        bytes);
+    if(CUDA_SUCCESS != result)
+    {
+        throw cuphy_i::cu_exception(result);
+    }
+}
     
 ////////////////////////////////////////////////////////////////////////
 // ldpc::decode_algo
@@ -48,16 +67,6 @@ public:
     //------------------------------------------------------------------
     // destructor
     virtual ~decode_algo() = default;
-    //------------------------------------------------------------------
-    // decode()
-    // Decode the input codewords ("legacy" tensor interface)
-    [[nodiscard]]
-    virtual cuphyStatus_t decode(decoder&                           dec,
-                                 LDPC_output_t&                     tDst,
-                                 const_tensor_pair&                 tLLR,
-                                 const cuphy_optional<tensor_pair>& optSoftOutputs,
-                                 const cuphyLDPCDecodeConfigDesc_t& config,
-                                 cudaStream_t                       strm) = 0;
     //------------------------------------------------------------------
     // decode_tb()
     // Decode the input codewords (transport block interface)
@@ -88,9 +97,8 @@ public:
     //------------------------------------------------------------------
     // supported_config_desc()
     // Requirements that are NOT fields of cuphyLDPCDecodeConfigDesc_t, and
-    // so cannot be discovered by probing can_decode_config(): which decode
-    // interface the algorithm implements, whether it needs punctured input,
-    // and so on. Used only to explain a refusal.
+    // so cannot be discovered by probing can_decode_config(): whether it
+    // needs punctured input, and so on. Used only to explain a refusal.
     //
     // Do NOT restate parity-node counts, lifting sizes or anything else the
     // configuration carries -- those are derived from can_decode_config()
@@ -104,9 +112,9 @@ public:
     // requirements()
     // The machine-readable form of supported_config_desc(): preconditions a
     // CALLER must satisfy that the configuration descriptor cannot express,
-    // so can_decode_config() has no way to check them. Currently punctured
-    // input (cuphyLDPCDecodeConfigDesc_t carries no puncturing indicator) and
-    // transport-block-only support.
+    // so can_decode_config() has no way to check them. Currently only
+    // punctured input (cuphyLDPCDecodeConfigDesc_t carries no puncturing
+    // indicator).
     //
     // Declared here so a caller can ask instead of keeping its own table of
     // which algorithms need what -- such a table is a second source of truth
@@ -131,15 +139,6 @@ public:
     // decoder()
     explicit decoder(const cuphy_i::context& ctx);
     //------------------------------------------------------------------
-    // decode()
-    // LDPC decode using the tensor descriptor interface
-    [[nodiscard]]
-    cuphyStatus_t decode(const tensor_pair&                 tDst,
-                         const_tensor_pair&                 tLLR,
-                         const cuphy_optional<tensor_pair>& optSoftOutputs,
-                         const cuphyLDPCDecodeConfigDesc_t& config,
-                         cudaStream_t                       strm);
-    //------------------------------------------------------------------
     // decode_tb()
     // LDPC decode using the transport block interface
     [[nodiscard]]
@@ -154,6 +153,11 @@ public:
     // choose_algo()
     [[nodiscard]]
     int choose_algo(const cuphyLDPCDecodeConfigDesc_t& config) const;
+    //------------------------------------------------------------------
+    // choose_algo_tb()
+    // choose_algo() with the band-specialized decoders considered first.
+    [[nodiscard]]
+    int choose_algo_tb(const cuphyLDPCDecodeConfigDesc_t& config) const;
     //------------------------------------------------------------------
     // device index
     [[nodiscard]]
@@ -234,6 +238,11 @@ private:
     [[nodiscard]] int choose_algo_sm90(const cuphyLDPCDecodeConfigDesc_t& config) const;
     [[nodiscard]] int choose_algo_sm100(const cuphyLDPCDecodeConfigDesc_t& config) const;
     [[nodiscard]] int choose_algo_sm120(const cuphyLDPCDecodeConfigDesc_t& config) const;
+    //------------------------------------------------------------------
+    // choose_band_algo_tb()
+    // Band-specialized decoders, considered ahead of the generic choosers on
+    // the transport block path. Returns -1 to fall through to choose_algo().
+    [[nodiscard]] int choose_band_algo_tb(const cuphyLDPCDecodeConfigDesc_t& config) const;
 
     typedef std::unique_ptr<decode_algo> decode_algo_ptr_t;
     //------------------------------------------------------------------

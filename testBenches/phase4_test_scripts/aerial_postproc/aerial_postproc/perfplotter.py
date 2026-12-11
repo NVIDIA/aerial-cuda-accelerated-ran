@@ -32,7 +32,7 @@ Main functionality:
 import pandas as pd
 import numpy as np
 from bokeh.models import DataTable, TableColumn, ColumnDataSource, NumberFormatter
-from bokeh.models.widgets import TextInput
+from bokeh.models import TextInput
 from bokeh.layouts import column, row
 from bokeh.models.callbacks import CustomJS
 from aerial_postproc.logplot import ccdf_comparison, whisker_comparison

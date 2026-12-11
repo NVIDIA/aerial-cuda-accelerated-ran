@@ -20,6 +20,7 @@
 
 #include "cuphy_context.hpp"
 #include "ldpc.hpp"
+#include "ldpc2_desc.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -313,11 +314,20 @@ cuphyStatus_t build_synthetic_launch_config(const cuphyLdpcCbKernelChooserConfig
 cuphyStatus_t normalize_explicit_algo_status(const cuphyLdpcCbSubgroupKey_t& key,
                                              const cuphyStatus_t             status)
 {
-    if (key.algo != 0 && status == CUPHY_STATUS_INTERNAL_ERROR)
+    if (key.algo != 0 && (status == CUPHY_STATUS_INTERNAL_ERROR || status == CUPHY_STATUS_INVALID_ARGUMENT))
     {
         return CUPHY_STATUS_UNSUPPORTED_CONFIG;
     }
     return status;
+}
+
+bool supports_cb_arguments(const cuphyLDPCDecodeLaunchConfig_t& launch_config)
+{
+    // The CB payload repacks a decode descriptor and a process-lifetime
+    // base graph descriptor. It does not carry decoder-owned scratch.
+    return launch_config.kernel_args[0] == &launch_config.decode_desc &&
+           launch_config.kernel_args[1] != nullptr &&
+           launch_config.kernel_args[2] == nullptr;
 }
 
 cuphyStatus_t infer_codewords_per_cta(cuphyLdpcCbKernelChooser_s&       chooser,
@@ -498,6 +508,39 @@ cuphyStatus_t cuphyLdpcCbChooseKernel(cuphyLdpcCbKernelChooser_t      chooser,
             return normalize_explicit_algo_status(*key, status);
         }
 
+        if (!supports_cb_arguments(launch_config))
+        {
+            if (key->algo != 0)
+            {
+                return CUPHY_STATUS_UNSUPPORTED_CONFIG;
+            }
+
+            // Automatic TB dispatch may choose a band kernel whose argument
+            // layout the CB adapter cannot pack. Rebuild the probe because
+            // the first kernel may have changed the descriptor.
+            status = build_synthetic_launch_config(chooser->config, *key, 1, launch_config);
+            if (status != CUPHY_STATUS_SUCCESS)
+            {
+                return status;
+            }
+            auto& decode_config = launch_config.decode_desc.config;
+            const int fallback_algo = chooser->decoder->choose_algo(decode_config);
+            if (fallback_algo <= 0)
+            {
+                return CUPHY_STATUS_UNSUPPORTED_CONFIG;
+            }
+            decode_config.algo = static_cast<int16_t>(fallback_algo);
+            status = chooser->decoder->get_launch_config(launch_config);
+            if (status != CUPHY_STATUS_SUCCESS)
+            {
+                return status;
+            }
+            if (!supports_cb_arguments(launch_config))
+            {
+                return CUPHY_STATUS_UNSUPPORTED_CONFIG;
+            }
+        }
+
         uint8_t codewords_per_cta = 1;
         status = infer_codewords_per_cta(*chooser,
                                          *key,
@@ -520,6 +563,8 @@ cuphyStatus_t cuphyLdpcCbChooseKernel(cuphyLdpcCbKernelChooser_t      chooser,
         choice->traits.llr_base_alignment_bytes          = 16;
         choice->traits.bits_base_alignment_bytes         = alignof(uint32_t);
         choice->effective_algo                           = static_cast<uint8_t>(launch_config.decode_desc.config.algo);
+        choice->traits.requires_host_group_index         = choice->effective_algo == 201 ||
+                                                           choice->effective_algo == 211 || choice->effective_algo == 212;
         choice->compatibility_class_id                   = compatibility_class_id(chooser->config, *key, choice->effective_algo);
         choice->supports_heterogeneous_batch             = 0;
         choice->max_subgroups                            = 1;
@@ -675,6 +720,14 @@ cuphyStatus_t cuphyLdpcCbBuildKernelNodeParams(const cuphyLdpcCbKernelLaunchBatc
         return CUPHY_STATUS_NOT_SUPPORTED;
     }
 
+    const bool write_soft_outputs =
+        (choice.decode_config.flags & CUPHY_LDPC_DECODE_WRITE_SOFT_OUTPUTS) != 0;
+    const bool uses_group_index = choice.traits.requires_host_group_index != 0;
+    if (uses_group_index && write_soft_outputs)
+    {
+        return CUPHY_STATUS_UNSUPPORTED_CONFIG;
+    }
+
     std::memset(node_params, 0, sizeof(*node_params));
     auto* launch_config_ptr = new (node_params->payload) cuphyLDPCDecodeLaunchConfig_t{};
     auto& launch_config = *launch_config_ptr;
@@ -684,8 +737,6 @@ cuphyStatus_t cuphyLdpcCbBuildKernelNodeParams(const cuphyLdpcCbKernelLaunchBatc
 
     const uint32_t default_llrs_per_cb  = llrs_per_codeblock(subgroup.key);
     const uint32_t default_bits_words   = bits_words_per_codeblock(subgroup.key);
-    const bool write_soft_outputs =
-        (choice.decode_config.flags & CUPHY_LDPC_DECODE_WRITE_SOFT_OUTPUTS) != 0;
 
     for (uint16_t span_idx = 0; span_idx < subgroup.num_spans; ++span_idx)
     {
@@ -758,10 +809,18 @@ cuphyStatus_t cuphyLdpcCbBuildKernelNodeParams(const cuphyLdpcCbKernelLaunchBatc
 
     const uint8_t codewords_per_cta = choice.traits.codewords_per_cta;
     uint32_t grid_dim_x = 0;
-    const auto grid_status = compute_grid_dim_x(batch_desc, codewords_per_cta, grid_dim_x);
-    if (grid_status != CUPHY_STATUS_SUCCESS)
+    if (uses_group_index)
     {
-        return grid_status;
+        prepare_ldpc_tb_group_index(decode_desc, codewords_per_cta);
+        grid_dim_x = decode_desc.llr_output[decode_desc.num_tbs - 1].num_codewords;
+    }
+    else
+    {
+        const auto grid_status = compute_grid_dim_x(batch_desc, codewords_per_cta, grid_dim_x);
+        if (grid_status != CUPHY_STATUS_SUCCESS)
+        {
+            return grid_status;
+        }
     }
 
     node_params->kernel_arg_count = choice.traits.kernel_arg_count;

@@ -1,0 +1,147 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Follow the typography, navigation and card layout used by Aerial LLS. */
+@import url("https://fonts.googleapis.com/css2?family=Roboto+Mono:wght@400;500;600&display=swap");
+
+/* Brand typography is loaded from NVIDIA's public font endpoint. */
+@font-face {
+  font-family: "NVIDIA";
+  src: url("https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/nvidia-sans/GLOBAL/var/NVIDIASansVF_W_Wght.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+/* Original refinements following the AODT documentation's visual hierarchy. */
+body { font-family: "NVIDIA", Arial, sans-serif; }
+h1, h2, h3, h4 { font-family: "NVIDIA", Arial, sans-serif; letter-spacing: -0.015em; }
+h1 { font-weight: 700; line-height: 1.16; }
+#fern-search-button { border-radius: 999px; background: transparent; }
+/* Indent the entries once below each plain top-level heading. Fern supplies
+   the deeper chapter indentation itself. */
+.fern-sidebar-heading.fern-sidebar-level-0 + .fern-sidebar-group {
+  padding-inline-start: 10px;
+}
+.fern-sidebar-link { border-radius: 6px; }
+.fern-sidebar-link .svg-inline--fa { opacity: 0.65; }
+.fern-sidebar-link[data-state="active"] .svg-inline--fa { color: var(--accent); opacity: 1; }
+.fern-docs-badge { border-radius: 999px; }
+.fern-card {
+  border-radius: 12px;
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+.fern-card:hover { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.fern-card .card-icon { background: transparent; color: var(--accent); }
+.fern-card svg.card-icon, .fern-card .card-icon svg { width: 28px; height: 28px; }
+.fern-card-title { font-weight: 700; }
+.fern-mdx-link { text-underline-offset: 3px; }
+@media (prefers-reduced-motion: reduce) { .fern-card { transition: none; } }
+
+.fern-header-logo-container .font-heading {
+  font-family: "NVIDIA", Arial, sans-serif;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--grayscale-a12);
+}
+pre, code, kbd, .fern-code-block { font-family: "Roboto Mono", monospace; }
+
+.fern-logo-text {
+  padding-left: 16px;
+  margin-left: 16px;
+  border-left: 1px solid var(--border);
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--grayscale-a12);
+}
+@media (max-width: 640px) {
+  [data-fern-logo] img { height: 20px !important; }
+  .fern-header-logo-container .fern-logo-text {
+    padding-left: 10px;
+    margin-left: 10px;
+    font-size: 14px;
+    white-space: nowrap;
+  }
+}
+
+/* Compact overview entry points; keep the complete description visible. */
+.overview-starting-points .fern-card { padding: 20px; border-radius: 10px; }
+.overview-starting-points .fern-card-icon-row {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 12px;
+}
+.overview-starting-points .fern-card-icon-row > * { margin-block: 0; }
+.overview-starting-points .fern-card-icon-row > div { min-width: 0; flex: 1; }
+.overview-starting-points .card-icon {
+  width: 24px !important;
+  height: 24px !important;
+  flex: 0 0 24px;
+}
+.overview-starting-points .card-icon svg { width: 24px; height: 24px; }
+.overview-starting-points .fern-card p {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.5;
+}
+/* Match the LLS toolbar's four inline page actions. */
+.fern-toolbar a > svg,
+.fern-toolbar button > svg { width: 16px; height: 16px; flex: 0 0 16px; }
+.fern-toolbar button[data-gpu3gppchan-overflow-replaced] { display: none; }
+
+/* Give API reference tables room without changing prose pages. */
+body:has(.fern-main[data-fern-active-slugs^="api-reference"]) {
+  --content-width: 1120px;
+  --page-width: 1720px;
+}
+
+/* Function / Purpose / Inputs / Outputs / Notes tables only. */
+.fern-main[data-fern-active-slugs^="api-reference"]
+.fern-table:has(> thead > tr > th:nth-child(5):last-child) {
+  table-layout: fixed;
+  width: 100%;
+}
+.fern-main[data-fern-active-slugs^="api-reference"]
+.fern-table:has(> thead > tr > th:nth-child(5):last-child) :is(th, td) {
+  min-width: 0;
+  vertical-align: top;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+.fern-main[data-fern-active-slugs^="api-reference"]
+.fern-table:has(> thead > tr > th:nth-child(5):last-child) :is(th, td):nth-child(1) { width: 20%; }
+.fern-main[data-fern-active-slugs^="api-reference"]
+.fern-table:has(> thead > tr > th:nth-child(5):last-child) :is(th, td):nth-child(2) { width: 13%; }
+.fern-main[data-fern-active-slugs^="api-reference"]
+.fern-table:has(> thead > tr > th:nth-child(5):last-child) :is(th, td):nth-child(3) { width: 31%; }
+.fern-main[data-fern-active-slugs^="api-reference"]
+.fern-table:has(> thead > tr > th:nth-child(5):last-child) :is(th, td):nth-child(4) { width: 24%; }
+.fern-main[data-fern-active-slugs^="api-reference"]
+.fern-table:has(> thead > tr > th:nth-child(5):last-child) :is(th, td):nth-child(5) { width: 12%; }
+.fern-main[data-fern-active-slugs^="api-reference"]
+.fern-table:has(> thead > tr > th:nth-child(5):last-child) code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+/* Preserve a usable reading width on phones; only the table scrolls. */
+@media (max-width: 767px) {
+  .fern-main[data-fern-active-slugs^="api-reference"]
+  .fern-table:has(> thead > tr > th:nth-child(5):last-child) { min-width: 720px; }
+}

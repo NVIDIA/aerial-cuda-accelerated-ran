@@ -32,6 +32,7 @@ find_package(benchmark REQUIRED)
 target_link_libraries(test_cuphycp
         # scf_5g_fapi and nvphy have circular static-archive refs; rescan resolves both.
         "$<LINK_GROUP:RESCAN,scf_5g_fapi,nvphy>"
+        slot_command_test_support
         nvlog_static nvipc cuphy_cpp_header_only cuphy_hdf5
         yaml GTest::gmock GTest::gtest benchmark::benchmark aerial_sdk_version)
 

@@ -162,7 +162,7 @@ struct Phase2StoreReplayModel {
             return false;
         }
 
-        if (!slot_storage.has_slot() || slot_storage.tracked_slot() != ss_curr.u32)
+        if (!slot_storage.is_current_tracked_slot(ss_curr.u32))
         {
             slot_storage.reset_for_slot(ss_curr.u32);
         }
@@ -855,6 +855,39 @@ TEST(FapiSlotMessageStorage, AllSixLanesStoreAndCountIndependently)
     EXPECT_EQ(storage.ul_bfw_count(),  1u);
 }
 
+// A second payload for the same cell and type is recognized. A different cell,
+// or the same cell with a different type, is not.
+TEST(FapiSlotMessageStorage, StoredDuplicateNameMatchesCellAndType)
+{
+    nv::FapiSlotMessageStorage storage(4);
+    const struct
+    {
+        uint8_t msg_id;
+        const char* name;
+    } lanes[] = {
+        {SCF_FAPI_DL_TTI_REQUEST, "DL_TTI.req"},
+        {SCF_FAPI_UL_TTI_REQUEST, "UL_TTI.req"},
+        {SCF_FAPI_UL_DCI_REQUEST, "UL_DCI.req"},
+        {SCF_FAPI_TX_DATA_REQUEST, "TX_DATA.req"},
+        {SCF_FAPI_DL_BFW_CVI_REQUEST, "DL_BFW_CVI.req"},
+        {SCF_FAPI_UL_BFW_CVI_REQUEST, "UL_BFW_CVI.req"},
+    };
+
+    for (const auto& lane : lanes)
+    {
+        EXPECT_EQ(storage.stored_duplicate_name(lane.msg_id, 1), nullptr);
+        ASSERT_EQ(storage.store_message(make_msg(lane.msg_id, 1)), nv::StoreResult::Stored);
+        EXPECT_STREQ(storage.stored_duplicate_name(lane.msg_id, 1), lane.name);
+        EXPECT_EQ(storage.stored_duplicate_name(lane.msg_id, 2), nullptr);
+    }
+
+    EXPECT_EQ(storage.stored_duplicate_name(0xFF, 1), nullptr);
+
+    ASSERT_EQ(storage.store_message(make_msg(SCF_FAPI_DL_TTI_REQUEST, 1)), nv::StoreResult::Stored);
+    EXPECT_EQ(storage.dl_tti_count(), 2u);
+    EXPECT_STREQ(storage.stored_duplicate_name(SCF_FAPI_DL_TTI_REQUEST, 1), "DL_TTI.req");
+}
+
 // 5. Payload fields are preserved byte-for-byte after store.
 TEST(FapiSlotMessageStorage, PreservesPayloadFieldsOnStore)
 {
@@ -911,6 +944,20 @@ TEST(FapiSlotMessageStorage, ResetForSlotBindsSlotAndClearsCounts)
     EXPECT_EQ(storage.tracked_slot(), kSlot);
     EXPECT_EQ(storage.dl_tti_count(), 0u);
     EXPECT_FALSE(storage.ready());
+}
+
+TEST(FapiSlotMessageStorage, IsCurrentTrackedSlotRequiresMatchingBinding)
+{
+    nv::FapiSlotMessageStorage storage(4);
+    constexpr uint32_t SLOT_U32 = 42U;
+
+    EXPECT_FALSE(storage.is_current_tracked_slot(SLOT_U32));
+    storage.reset_for_slot(SLOT_U32);
+    EXPECT_TRUE(storage.is_current_tracked_slot(SLOT_U32));
+    EXPECT_FALSE(storage.is_current_tracked_slot(SLOT_U32 + 1U));
+
+    storage.unbind();
+    EXPECT_FALSE(storage.is_current_tracked_slot(SLOT_U32));
 }
 
 // bind_to_slot() drives the three-way BindOutcome contract that bind_ring_slot()
@@ -1176,9 +1223,10 @@ namespace {
 
 constexpr uint32_t kSpfMu1 = 20U;  // 20 slots/frame (numerology µ=1)
 
-constexpr uint32_t make_slot_u32(uint16_t sfn, uint16_t slot)
+// Packed as sfn_slot_t does on little-endian: sfn low half, slot high half.
+constexpr uint32_t make_slot_u32(const uint16_t sfn, const uint16_t slot)
 {
-    return (static_cast<uint32_t>(sfn) << 16U) | static_cast<uint32_t>(slot);
+    return (static_cast<uint32_t>(slot) << 16U) | static_cast<uint32_t>(sfn);
 }
 
 constexpr sfn_slot_t ss(uint16_t sfn, uint16_t slot)
@@ -1230,10 +1278,10 @@ struct StorePathTelemetrySim final {
     static constexpr uint32_t DEPTH = nv::SLOT_STORAGE_DEPTH;
 
     explicit StorePathTelemetrySim(std::size_t cells)
-        : storages{nv::FapiSlotMessageStorage{cells},
-                   nv::FapiSlotMessageStorage{cells},
-                   nv::FapiSlotMessageStorage{cells}}
-    {}
+    {
+        // Per-entry so the sim tracks SLOT_STORAGE_DEPTH on a depth change.
+        for (auto& storage : storages) { storage.reserve_per_type(cells); }
+    }
 
     [[nodiscard]] static uint32_t ring_idx(uint32_t slot_u32)
     {
@@ -1281,8 +1329,8 @@ struct StorePathTelemetrySim final {
 
 TEST(StoreTelemetry, MultiSlotIngestionStampsPerRingFields)
 {
-    // 5 slots S/D/U/CSIRS-D/S, partly interleaved. Slot N+3 reuses ring(N)
-    // and slot N+4 reuses ring(N+1), exercising the rebind-resets-snapshot
+    // 5 slots S/D/U/CSIRS-D/S, partly interleaved. Slot N+4 reuses ring(N)
+    // and slot N+5 reuses ring(N+1), exercising the rebind-resets-snapshot
     // path. Cross-ring isolation, CSI-RS detection, UL_DCI is_dl flip,
     // TX_DATA gate-skip, and first-msg gate are all covered.
 
@@ -1295,8 +1343,8 @@ TEST(StoreTelemetry, MultiSlotIngestionStampsPerRingFields)
     const ns t_n_first(1000), t_n_dlc(1001), t_n_tx(1002), t_n_ul(1003), t_n_resp(1100);
     const ns t_n1_dl(2000), t_n1_dci(2001), t_n1_tx(2002), t_n1_resp(2100);
     const ns t_n2_ul(3000), t_n2_resp(3100);
-    const ns t_n3_dl(4000), t_n3_dci(4001), t_n3_resp(4100);
-    const ns t_n4_dl(5000), t_n4_dci(5001), t_n4_tx(5002), t_n4_ul(5003), t_n4_resp(5100);
+    const ns t_n4_dl(4000), t_n4_dci(4001), t_n4_resp(4100);
+    const ns t_n5_dl(5000), t_n5_dci(5001), t_n5_tx(5002), t_n5_ul(5003), t_n5_resp(5100);
 
     // --- Slot N (ring 0) — interleaved with N+1's start ---
     sim.payload(no_csirs.desc(/*cell=*/0), ss(0, 0), t_n_first);  // first DL_TTI for N
@@ -1315,39 +1363,39 @@ TEST(StoreTelemetry, MultiSlotIngestionStampsPerRingFields)
     sim.payload(make_msg(SCF_FAPI_UL_TTI_REQUEST, 2), ss(0, 2), t_n2_ul);
     sim.slot_resp(ss(0, 2), t_n2_resp);
 
-    // --- Slot N+3 (ring 0 again — rebind) — DL with CSI-RS ---
-    sim.payload(with_csirs.desc(/*cell=*/0), ss(0, 3), t_n3_dl);
-    sim.payload(make_msg(SCF_FAPI_UL_DCI_REQUEST, 0), ss(0, 3), t_n3_dci);
-    sim.slot_resp(ss(0, 3), t_n3_resp);
-
-    // --- Slot N+4 (ring 1 again — rebind) — full S pattern ---
-    sim.payload(no_csirs.desc(/*cell=*/1), ss(0, 4), t_n4_dl);
-    sim.payload(make_msg(SCF_FAPI_UL_DCI_REQUEST, 1), ss(0, 4), t_n4_dci);
-    sim.payload(make_msg(SCF_FAPI_TX_DATA_REQUEST, 1), ss(0, 4), t_n4_tx);
-    sim.payload(make_msg(SCF_FAPI_UL_TTI_REQUEST, 1), ss(0, 4), t_n4_ul);
+    // --- Slot N+4 (ring 0 again — rebind) — DL with CSI-RS ---
+    sim.payload(with_csirs.desc(/*cell=*/0), ss(0, 4), t_n4_dl);
+    sim.payload(make_msg(SCF_FAPI_UL_DCI_REQUEST, 0), ss(0, 4), t_n4_dci);
     sim.slot_resp(ss(0, 4), t_n4_resp);
 
-    // Ring 0 → slot N+3 (DL + CSI-RS + UL_DCI). N's stamps must have been
+    // --- Slot N+5 (ring 1 again — rebind) — full S pattern ---
+    sim.payload(no_csirs.desc(/*cell=*/1), ss(0, 5), t_n5_dl);
+    sim.payload(make_msg(SCF_FAPI_UL_DCI_REQUEST, 1), ss(0, 5), t_n5_dci);
+    sim.payload(make_msg(SCF_FAPI_TX_DATA_REQUEST, 1), ss(0, 5), t_n5_tx);
+    sim.payload(make_msg(SCF_FAPI_UL_TTI_REQUEST, 1), ss(0, 5), t_n5_ul);
+    sim.slot_resp(ss(0, 5), t_n5_resp);
+
+    // Ring 0 → slot N+4 (DL + CSI-RS + UL_DCI). N's stamps must have been
     // wiped by the rebind.
     {
-        SCOPED_TRACE("ring 0 — final occupant: slot N+3 (DL with CSI-RS, UL_DCI)");
-        const auto& r0 = sim.snaps[StorePathTelemetrySim::ring_idx(make_slot_u32(0, 3))];
-        EXPECT_EQ(r0.l2a_start_tick.count(), t_n3_dl.count())
+        SCOPED_TRACE("ring 0 — final occupant: slot N+4 (DL with CSI-RS, UL_DCI)");
+        const auto& r0 = sim.snaps[StorePathTelemetrySim::ring_idx(make_slot_u32(0, 4))];
+        EXPECT_EQ(r0.l2a_start_tick.count(), t_n4_dl.count())
             << "gate must fire on first slot-typed msg (DL_TTI), not re-stamp on later ones";
-        EXPECT_EQ(r0.last_fapi_msg_tick.count(), t_n3_resp.count())
+        EXPECT_EQ(r0.last_fapi_msg_tick.count(), t_n4_resp.count())
             << "SLOT.RESP per-ring stamp updates last_fapi_msg_tick";
         EXPECT_TRUE(r0.is_dl_slot)  << "DL_TTI sets is_dl_slot";
-        EXPECT_FALSE(r0.is_ul_slot) << "no UL msgs in slot N+3";
+        EXPECT_FALSE(r0.is_ul_slot) << "no UL msgs in slot N+4";
         EXPECT_TRUE(r0.is_csirs_slot) << "DL_TTI CSI-RS count must set is_csirs_slot";
     }
 
-    // Ring 1 → slot N+4 (full S pattern). The earlier slot N+1 stamps in this
+    // Ring 1 → slot N+5 (full S pattern). The earlier slot N+1 stamps in this
     // ring must have been wiped by the rebind.
     {
-        SCOPED_TRACE("ring 1 — final occupant: slot N+4 (S pattern)");
-        const auto& r1 = sim.snaps[StorePathTelemetrySim::ring_idx(make_slot_u32(0, 4))];
-        EXPECT_EQ(r1.l2a_start_tick.count(), t_n4_dl.count());
-        EXPECT_EQ(r1.last_fapi_msg_tick.count(), t_n4_resp.count());
+        SCOPED_TRACE("ring 1 — final occupant: slot N+5 (S pattern)");
+        const auto& r1 = sim.snaps[StorePathTelemetrySim::ring_idx(make_slot_u32(0, 5))];
+        EXPECT_EQ(r1.l2a_start_tick.count(), t_n5_dl.count());
+        EXPECT_EQ(r1.last_fapi_msg_tick.count(), t_n5_resp.count());
         EXPECT_TRUE(r1.is_dl_slot)  << "DL_TTI and UL_DCI both flip is_dl_slot";
         EXPECT_TRUE(r1.is_ul_slot)  << "UL_TTI flips is_ul_slot";
         EXPECT_FALSE(r1.is_csirs_slot) << "DL_TTI without CSI-RS keeps is_csirs_slot=false";
@@ -1428,12 +1476,13 @@ TEST(StoreTelemetry, ErrorIndDoesNotWipeSnapshotRebindDoes)
         EXPECT_TRUE(r0.is_ul_slot);
     }
 
-    // Slot N+3 (ring 0 rebind) wipes the snapshot.
-    sim.payload(make_msg(SCF_FAPI_UL_DCI_REQUEST, 0), ss(0, 3), ns{2000});
+    // Slot N+SLOT_STORAGE_DEPTH (ring 0 rebind) wipes the snapshot.
+    sim.payload(make_msg(SCF_FAPI_UL_DCI_REQUEST, 0),
+                ss(0, static_cast<uint16_t>(nv::SLOT_STORAGE_DEPTH)), ns{2000});
     {
-        SCOPED_TRACE("post-rebind: ring(0) shows only slot N+3's data");
+        SCOPED_TRACE("post-rebind: ring(0) shows only the new slot's data");
         const auto& r0 = sim.snaps[0];
-        EXPECT_EQ(r0.l2a_start_tick.count(), 2000) << "fresh gate for N+3";
+        EXPECT_EQ(r0.l2a_start_tick.count(), 2000) << "fresh gate for the rebound slot";
         EXPECT_TRUE(r0.is_dl_slot)  << "UL_DCI flips is_dl_slot";
         EXPECT_FALSE(r0.is_ul_slot) << "N's is_ul_slot wiped on rebind";
     }

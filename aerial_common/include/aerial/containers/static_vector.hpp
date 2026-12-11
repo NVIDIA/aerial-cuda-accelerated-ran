@@ -42,6 +42,9 @@ namespace aerial {
  * @tparam T Element type. Active elements are constructed in embedded storage.
  * @tparam Capacity Maximum number of elements, fixed at compile time.
  */
+// NOLINTBEGIN(readability-identifier-naming) -- static_vector intentionally mirrors std::vector
+// naming (static_vector, value_type, size_type, capacity, ...); renaming would break callers and
+// defeat the STL-compatible API.
 template <typename T, std::size_t Capacity>
 class static_vector final
 {
@@ -57,7 +60,6 @@ public:
     using const_iterator = const_pointer;
     using reverse_iterator = std::reverse_iterator<iterator>;
     using const_reverse_iterator = std::reverse_iterator<const_iterator>;
-
     static_vector() noexcept = default;
 
     /**
@@ -129,7 +131,7 @@ public:
      *
      * This constructor is noexcept when value_type is nothrow move-constructible.
      */
-    static_vector(static_vector &&other) noexcept(std::is_nothrow_move_constructible_v<value_type>)
+    static_vector(static_vector &&other) noexcept(std::is_nothrow_move_constructible_v<value_type>) // NOLINT(bugprone-exception-escape) -- gsl_Expects may throw gsl_lite::fail_fast under the THROWS contract configuration; the conditional noexcept reflects value_type's move, not the contract guard
     {
         construct_with_cleanup([&]() {
             for (auto &value : other)
@@ -154,7 +156,7 @@ public:
         return *this;
     }
 
-    static_vector &operator=(static_vector &&other) noexcept(
+    static_vector &operator=(static_vector &&other) noexcept( // NOLINT(bugprone-exception-escape) -- same gsl_Expects-throws contract as the move constructor
             std::is_nothrow_move_constructible_v<value_type>)
     {
         if (this == &other)
@@ -463,7 +465,8 @@ public:
     }
 
 private:
-    static constexpr size_type storage_capacity = Capacity == 0U ? 1U : Capacity;
+    static constexpr size_type storage_capacity = // NOLINT(readability-identifier-naming) STL-mimicry
+        Capacity == 0U ? 1U : Capacity;
 
     template <std::invocable ConstructLoop>
     void construct_with_cleanup(ConstructLoop &&construct_loop)
@@ -479,13 +482,16 @@ private:
         }
     }
 
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-array-to-pointer-decay,hicpp-no-array-decay,cppcoreguidelines-avoid-c-arrays,hicpp-avoid-c-arrays,modernize-avoid-c-arrays,cppcoreguidelines-pro-type-reinterpret-cast) -- embedded raw byte storage and std::launder'd placement construction are the implementation core of a fixed-capacity container; pointer arithmetic over the byte buffer is deliberate and bounds-guarded by gsl_Expects.
     [[nodiscard]] pointer raw_ptr_at(const size_type index) noexcept
     {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay,cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast) intentional embedded-storage impl
         return reinterpret_cast<pointer>(storage_ + (index * sizeof(value_type)));
     }
 
     [[nodiscard]] const_pointer raw_ptr_at(const size_type index) const noexcept
     {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay,cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast) intentional embedded-storage impl
         return reinterpret_cast<const_pointer>(storage_ + (index * sizeof(value_type)));
     }
 
@@ -507,9 +513,13 @@ private:
         }
     }
 
+    // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays) embedded storage must be a raw byte array
     alignas(value_type) std::byte storage_[storage_capacity * sizeof(value_type)]{};
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-array-to-pointer-decay,hicpp-no-array-decay,cppcoreguidelines-avoid-c-arrays,hicpp-avoid-c-arrays,modernize-avoid-c-arrays,cppcoreguidelines-pro-type-reinterpret-cast)
     size_type size_{0U};
 };
+
+// NOLINTEND(readability-identifier-naming)
 
 } // namespace aerial
 

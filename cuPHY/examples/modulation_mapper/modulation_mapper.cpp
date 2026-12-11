@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -69,7 +69,7 @@ int main(int argc, char* argv[]) {
     // This example only processes the first TB (Transport Block) of the input HDF file.
     int num_TBs = 1;
     auto input_data = typed_tensor_from_dataset<CUPHY_R_8U, pinned_alloc>(input_file.open_dataset("tb0_layer_mapped"));
-    auto output_data = typed_tensor_from_dataset<CUPHY_C_64F, pinned_alloc>(input_file.open_dataset("tb0_qams"));
+    auto output_data = typed_tensor_from_dataset<CUPHY_C_16F, pinned_alloc>(input_file.open_dataset("tb0_qams"));
 
     const int rate_matched_bits = input_data.layout().dimensions()[0];
     const int qam_elements = output_data.layout().dimensions()[0];
@@ -187,7 +187,8 @@ int main(int argc, char* argv[]) {
 
     //Reference comparison
     uint32_t gpu_mismatch = 0;
-    const __half tolerance = __float2half(0.0001f); //update tolerance as needed.
+    // Match PdschTx::pdsch_comp_tol: ~1 fp16 ULP near unit-magnitude QAM.
+    const __half tolerance = __float2half(0.00098f);
     for (int symbol_id = 0; symbol_id < qam_elements; symbol_id += 1) {
         __half2 ref_symbol;
         ref_symbol.x = (half) output_data({symbol_id}).x;

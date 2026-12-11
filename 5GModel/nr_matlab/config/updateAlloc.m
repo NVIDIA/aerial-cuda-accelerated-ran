@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -128,6 +128,10 @@ if isfield(testAlloc, 'pusch')
         SysPar.SimCtrl.results.pusch{idx}.toEstMicroSec = []; 
         SysPar.SimCtrl.results.pusch{idx}.sinrdB = []; 
         SysPar.SimCtrl.results.pusch{idx}.postEqSinrdB = []; 
+        SysPar.SimCtrl.results.pusch{idx}.chEstErrorPower = [];
+        SysPar.SimCtrl.results.pusch{idx}.chEstReferencePower = [];
+        SysPar.SimCtrl.results.pusch{idx}.chEstNmseDb = [];
+        SysPar.SimCtrl.results.pusch{idx}.NMSE_ChestError_dB = [];
         SysPar.SimCtrl.results.pusch{idx}.LDPC_numItr = [];
         SysPar.SimCtrl.results.pusch{idx}.LDPC_badItrCnt = [];
         SysPar.SimCtrl.results.pusch{idx}.cbErr = [];

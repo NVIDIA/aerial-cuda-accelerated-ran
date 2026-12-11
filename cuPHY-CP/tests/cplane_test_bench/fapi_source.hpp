@@ -17,12 +17,28 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "scf_5g_fapi.h"
 
 namespace cplane_tb {
+
+/// One BFW CVI UE, in TV order. Identity is the BFW PDU's own RNTI and
+/// pduIndex, which can differ from the paired PDSCH/PUSCH PDU.
+inline constexpr std::size_t BFW_UE_LAYER_CAP = 32;
+
+struct BfwUeLayerEntry {
+    std::uint16_t rnti{};                                        //!< BFW CVI RNTI
+    std::uint16_t pdu_index{};                                   //!< BFW CVI pduIndex
+    std::uint16_t ue_order{};                                    //!< Order within the CVI group
+    std::uint16_t rb_start{};                                    //!< CVI group PRB start
+    std::uint16_t rb_size{};                                     //!< CVI group PRB count
+    std::uint8_t num_ue_ants{};                                  //!< CVI num_ue_ants
+    std::array<std::uint8_t, BFW_UE_LAYER_CAP> ue_layer_indices{}; //!< CVI ue_ant_idx
+};
 
 /// FAPI messages for a single slot (DL and/or UL).
 struct SlotFapiMessages {
@@ -38,6 +54,9 @@ struct SlotFapiMessages {
     // UL
     scf_fapi_ul_tti_req_t* ul_tti_req{nullptr};
     size_t ul_body_len{};
+
+    std::vector<BfwUeLayerEntry> dl_bfw_ue_layers; //!< DL BFW CVI UEs, TV order
+    std::vector<BfwUeLayerEntry> ul_bfw_ue_layers; //!< UL BFW CVI UEs, TV order
 
     bool has_dl{false};
     bool has_ul{false};

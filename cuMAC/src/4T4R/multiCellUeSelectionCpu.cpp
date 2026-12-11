@@ -48,7 +48,9 @@ void multiCellUeSelectionCpu::multiCellUeSelCpu()
 
                     float dataRate = 0.0f;
                     for (int j = 0; j < pCpuDynDesc->nUeAnt; j++) {
-                        dataRate += log2f(1.0f + pCpuDynDesc->wbSinr[uIdx*pCpuDynDesc->nUeAnt + j]);
+                        // log2 in double, rounded to float: CUDA and host log2f may differ by 1 ulp, which flips
+                        // near-tied UEs at the selection boundary; this keeps GPU and CPU reference bit-identical.
+                        dataRate += static_cast<float>(log2(static_cast<double>(1.0f + pCpuDynDesc->wbSinr[uIdx*pCpuDynDesc->nUeAnt + j])));
                     }
                     dataRate *= pCpuDynDesc->W;
                     pfTemp.first = powf(dataRate, pCpuDynDesc->betaCoeff) / fmaxf(pCpuDynDesc->avgRatesActUe[uIdx], kEps);
@@ -106,7 +108,9 @@ void multiCellUeSelectionCpu::multiCellUeSelCpu_hetero()
 
                     float dataRate = 0.0f;
                     for (int j = 0; j < pCpuDynDesc->nUeAnt; j++) {
-                        dataRate += log2f(1.0f + pCpuDynDesc->wbSinr[uIdx*pCpuDynDesc->nUeAnt + j]);
+                        // log2 in double, rounded to float: CUDA and host log2f may differ by 1 ulp, which flips
+                        // near-tied UEs at the selection boundary; this keeps GPU and CPU reference bit-identical.
+                        dataRate += static_cast<float>(log2(static_cast<double>(1.0f + pCpuDynDesc->wbSinr[uIdx*pCpuDynDesc->nUeAnt + j])));
                     }
                     dataRate *= pCpuDynDesc->W;
                     pfTemp.first = powf(dataRate, pCpuDynDesc->betaCoeff) / fmaxf(pCpuDynDesc->avgRatesActUe[uIdx], kEps);

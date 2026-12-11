@@ -1,0 +1,82 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+testAlloc: {dl: 0.0, ul: 1.0, ssb: 0.0, pdcch: 0.0, pdsch: 0.0, csirs: 0.0, prach: 0.0,
+  pucch: 0.0, pusch: 1.0, srs: 0.0, bfw: 0.0}
+pusch:
+- pduBitmap: 1.0
+  BWPSize: 273.0
+  BWPStart: 0.0
+  RNTI: 0.0
+  NrOfCodewords: 1.0
+  pi2BPSK: 0.0
+  targetCodeRate: 0.0
+  qamModOrder: 0.0
+  TBSize: 0.0
+  mcsIndex: 28.0
+  mcsTable: 0.0
+  rvIndex: 0.0
+  newDataIndicator: 1.0
+  harqProcessID: 1.0
+  TransformPrecoding: 1.0
+  dataScramblingId: 0.0
+  nrOfLayers: 1.0
+  portIdx: 0.0
+  DmrsSymbPos: [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+  DmrsMappingType: 0.0
+  dmrsConfigType: 0.0
+  DmrsScramblingId: 0.0
+  puschIdentity: 0.0
+  SCID: 0.0
+  numDmrsCdmGrpsNoData: 2.0
+  resourceAlloc: 1.0
+  rbStart: 0.0
+  rbSize: 8.0
+  VRBtoPRBMapping: 0.0
+  FrequencyHopping: 0.0
+  txDirectCurrentLocation: 0.0
+  uplinkFrequencyShift7p5khz: 0.0
+  StartSymbolIndex: 0.0
+  NrOfSymbols: 14.0
+  prcdBf: 0.0
+  I_LBRM: 0.0
+  maxLayers: 4.0
+  maxQm: 8.0
+  n_PRB_LBRM: 273.0
+  digBFInterfaces: 2.0
+  beamIdx: [1.0, 2.0]
+  seed: 7357.0
+  payload: []
+  idxUE: 0.0
+  idxUeg: 0.0
+  harqAckBitLength: 0.0
+  harqPayload: []
+  csiPart1BitLength: 0.0
+  csiPart1Payload: []
+  csiPart2Payload: []
+  alphaScaling: 3.0
+  betaOffsetHarqAck: 0.0
+  betaOffsetCsi1: 0.0
+  betaOffsetCsi2: 0.0
+  rank: 1.0
+  rankBitOffset: 0.0
+  rankBitSize: 2.0
+  DTXthreshold: 1.0
+  groupOrSequenceHopping: 0.0
+Chan:
+- {SNR: 8.0}
+SimCtrl:
+  genTV:
+    slotIdx: [3.0] 

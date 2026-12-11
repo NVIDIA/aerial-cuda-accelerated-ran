@@ -20,6 +20,10 @@
 
 #include <bit>
 #include <cstdint>
+#include <exception>
+#include <limits>
+#include <type_traits>
+#include <utility>
 
 #include <gsl-lite/gsl-lite.hpp>
 
@@ -131,63 +135,10 @@ private:
 
 // CellView concept is defined in scf_5g_fapi_slot_types.hpp (included above).
 
-/**
- * Concept for a view over PHY-module-derived PDSCH parameters.
- *
- * Requires slot-command accessors and a per-cell @ref CellView from @c cell_view.
- * Concrete implementation: @ref PhyModuleView.
- */
-template <typename T>
-concept ModuleView = requires(const T& view,
-                              uint32_t   cell_idx,
-                              uint8_t    slot_idx,
-                              uint32_t   cell_id,
-                              uint16_t   cell_id_u16,
-                              int        cell_id_int,
-                              const slot_command_api::slot_indication& slot_ind) {
-    // --- existing slot-command accessors ---
-    { view.cell_group() }                           -> std::convertible_to<bool>;
-    { view.group_command() }                        -> std::same_as<slot_command_api::cell_group_command*>;
-    { view.cell_sub_command(cell_idx) }             -> std::same_as<slot_command_api::cell_sub_command&>;
-    { view.pm_map() }                               -> std::same_as<pm_weight_map_t&>;
-    { view.pm_enabled() }                           -> std::convertible_to<bool>;
-    { view.bf_enabled() }                           -> std::convertible_to<bool>;
-    { view.bfw_coeff_mem_info(cell_idx, slot_idx) } -> std::same_as<bfw_coeff_mem_info_t*>;
-    { view.mmimo_enabled() }                        -> std::convertible_to<bool>;
-    { view.slot_command() }                         -> std::same_as<slot_command_api::slot_command&>;
-    requires CellView<typename module_view_traits<T>::cell_view_type>;
-    { view.cell_view(cell_id, slot_ind) }           -> std::same_as<typename module_view_traits<T>::cell_view_type>;
-    // --- DL channel processing ---
-    // config_options() used by PDCCH, SSB, CSI-RS, PUCCH slot-command paths.
-    { view.config_options() }                       -> std::same_as<nv::phy_config_option&>;
-    // staticPdcchSlotNum() used by PDCCH update_cell_command.
-    { view.staticPdcchSlotNum() }                   -> std::convertible_to<int>;
-    // staticPdschSlotNum() used by PDSCH update_cell_command (test/debug override).
-    { view.staticPdschSlotNum() }                   -> std::convertible_to<int>;
-    // cell_stat_prm_idx() returns the per-cell static parameter index assigned at cell creation.
-    { view.cell_stat_prm_idx(cell_idx) }            -> std::convertible_to<uint16_t>;
-    // carrier_id() returns the logical carrier index (populates pdsch_params::cell_index_list).
-    { view.carrier_id(cell_idx) }                   -> std::convertible_to<int32_t>;
-    // phy_cell_id() returns the physical cell ID (populates pdsch_params::phy_cell_index_list).
-    { view.phy_cell_id(cell_idx) }                  -> std::convertible_to<uint16_t>;
-    // get_cell_limit_errors() used by PDCCH to report per-cell L1 limit violations.
-    { view.get_cell_limit_errors(cell_id_u16) }     -> std::same_as<nv::slot_limit_cell_error_t&>;
-    // --- UL channel processing ---
-    // staticPuschSlotNum() used by PUSCH update_cell_command.
-    { view.staticPuschSlotNum() }                   -> std::convertible_to<int>;
-    // lbrm() used by PUSCH update_cell_command.
-    { view.lbrm() }                                 -> std::convertible_to<uint8_t>;
-    // dtx_thresholds() used by PUCCH update_cell_command (format 0/1 and 2/3/4).
-    { view.dtx_thresholds() }                       -> std::same_as<const nv::pucch_dtx_t_list&>;
-    // dtx_thresholds_pusch() used by PUSCH update_cell_command.
-    { view.dtx_thresholds_pusch() }                 -> std::same_as<const float&>;
-    // get_group_limit_errors() used by PUCCH L1 limit validation.
-    { view.get_group_limit_errors() }               -> std::same_as<nv::slot_limit_group_error_t&>;
-    // enable_weighted_avg_cfo() gates PUSCH weighted-average CFO / LDPC extension parsing.
-    { view.enable_weighted_avg_cfo() }              -> std::convertible_to<bool>;
-    // transport() used by SRS update_cell_command for IPC transport access.
-    { view.transport(cell_id_int) }                 -> std::same_as<nv::phy_mac_transport&>;
-};
+// The direction-specific DlModuleView / UlModuleView concepts (defined in
+// scf_5g_fapi_slot_concepts.hpp) are the constraints the DL/UL parsers actually
+// use. PhyModuleView is verified against both by the static_asserts at the end
+// of this file, so a separate catch-all ModuleView concept is unnecessary.
 
 /**
  * Non-owning view over a PHY_module plus @c phy for per-cell PRB and slot detail.
@@ -200,6 +151,8 @@ concept ModuleView = requires(const T& view,
 class PhyModuleView final {
 public:
     using OrderSymPrbInfoFn = slot_command_api::slot_info_t* (*)(void*, uint32_t) noexcept;
+    /// L1 limit counters owned by the channel task that creates this view.
+    using LimitErrors = nv::TaskLimitErrors<MAX_CELLS_PER_SLOT>;
 
     /**
      * @param[in] mod           PHY module instance (must outlive this object).
@@ -210,17 +163,22 @@ public:
      *                          Must match the index used when the slot command was set up;
      *                          do NOT pass the live @c current_slot_cmd_index (already
      *                          advanced to N+1 before worker tasks execute).
+     * @param[in] limit_errors  Zeroed L1 limit counters owned by the calling channel task
+     *                          (must outlive this object). Never share them across tasks.
      */
     explicit PhyModuleView(nv::PHY_module& mod,
                            bool mmimo_enabled,
                            bool srs_enabled,
                            uint32_t slot_cmd_idx,
+                           LimitErrors& limit_errors,
                            OrderSymPrbInfoFn order_sym_prb_info_fn = nullptr,
                            void* order_sym_prb_info_ctx = nullptr) noexcept
         : mod_{&mod}
+        , limit_errors_{&limit_errors}
         , mmimo_enabled_{mmimo_enabled}
         , srs_enabled_{srs_enabled}
         , enable_weighted_avg_cfo_{nv::PHYDriverProxy::getInstance().l1_get_enable_weighted_average_cfo() != 0u}
+        , fapi_config_check_mask_{mod.fapi_config_check_mask()}
         , slot_cmd_idx_{slot_cmd_idx}
         , order_sym_prb_info_fn_{order_sym_prb_info_fn}
         , order_sym_prb_info_ctx_{order_sym_prb_info_ctx}
@@ -389,12 +347,12 @@ public:
     }
 
     /**
-     * Per-cell L1 limit error state for PDCCH (e.g. DCI count overflow).
+     * Per-cell L1 limit counters (SSB/PBCH, SRS) owned by the calling channel task.
      * @param[in] cell_id  Logical cell id.
      */
-    [[nodiscard]] nv::slot_limit_cell_error_t& get_cell_limit_errors(uint16_t cell_id) const
+    [[nodiscard]] nv::task_cell_limit_error_t& get_cell_limit_errors(uint16_t cell_id) const
     {
-        return mod_->get_cell_limit_errors(cell_id);
+        return limit_errors_->cell(cell_id);
     }
 
     /**
@@ -478,7 +436,15 @@ public:
      */
     [[nodiscard]] nv::slot_limit_group_error_t& get_group_limit_errors() const noexcept
     {
-        return mod_->get_group_limit_errors();
+        return limit_errors_->group();
+    }
+
+    /** Current active cell count for this slot — used for per-run PUCCH L1
+     *  limit validation. Distinct from the persistent max capacity used to
+     *  size slot-command storage. */
+    [[nodiscard]] uint32_t active_cell_count() const noexcept
+    {
+        return mod_->get_active_cell_count();
     }
 
     /** PUCCH DTX thresholds (format 0/1 and 2/3/4). */
@@ -509,6 +475,60 @@ public:
     [[nodiscard]] bool enable_weighted_avg_cfo() const noexcept
     {
         return enable_weighted_avg_cfo_;
+    }
+
+    /**
+     * Whether FAPI field checks are enabled for one channel.
+     *
+     * The mask is read once in the constructor. The slot path tests a cached bit.
+     *
+     * @param[in] channel Channel whose mask bit is tested.
+     * @return True when that bit is set. The return value must be checked.
+     */
+    [[nodiscard]] bool fapi_channel_check_enabled(slot_command_api::channel_type channel) const noexcept
+    {
+        const auto shift = static_cast<uint32_t>(channel);
+        if (shift >= static_cast<uint32_t>(std::numeric_limits<uint64_t>::digits)) [[unlikely]]
+        {
+            NVLOGE_FMT(detail::k_tag, AERIAL_L2ADAPTER_EVENT,
+                       "fapi_channel_check_enabled: channel={} has no mask bit; check disabled",
+                       shift);
+            return false;
+        }
+        const auto bit = 1ULL << shift;
+        return (fapi_config_check_mask_ & bit) != 0u;
+    }
+
+    /**
+     * Per-cell ULPI-A base-ueId allocation inputs for the PUSCH parser (C14/C15).
+     *
+     * Reads `cell_mplane_info::{ulpi_flags, ulpi_profile}` via PHYDriverProxy.
+     * Missing M-plane, ULPI-off, or a flags/profile mismatch all return
+     * `{.enabled = false}` so the parser skips the ueId capacity check.
+     *
+     * @param[in] cell_id  Logical cell id used with @c getMPlaneConfig.
+     */
+    [[nodiscard]] PuschUlpiUeIdConfig pusch_ulpi_ueid_config(uint32_t cell_id) const noexcept
+    {
+        try {
+            const auto& mplane = nv::PHYDriverProxy::getInstance()
+                                     .getMPlaneConfig(static_cast<int>(cell_id));
+            if (mplane.ulpi_flags == ULPI_FLAGS_DISABLED || !mplane.ulpi_profile.has_value()) {
+                return PuschUlpiUeIdConfig{};
+            }
+            const auto& profile = *mplane.ulpi_profile;
+            return PuschUlpiUeIdConfig{
+                    .enabled     = true,
+                    .layer_bits  = profile.ueid_layer_bits_configured,
+                    .max_num_ues = profile.max_num_ues_supported,
+            };
+        } catch (const std::exception& ex) {
+            NVLOGW_FMT(detail::k_tag,
+                       "FapiMessageContext::pusch_ulpi_ueid_config: getMPlaneConfig(cell_id={}) "
+                       "failed — ULPI-A ueId disabled: {}",
+                       cell_id, ex.what());
+            return PuschUlpiUeIdConfig{};
+        }
     }
 
     /**
@@ -729,23 +749,32 @@ private:
     }
 
     gsl_lite::not_null<nv::PHY_module*> mod_;  //!< Non-owning pointer to the PHY module.
+    gsl_lite::not_null<LimitErrors*> limit_errors_;  //!< L1 limit counters owned by the calling channel task.
     bool            mmimo_enabled_{};  //!< MU-MIMO flag from PHYDriverProxy.
     bool            srs_enabled_{};    //!< SRS-enable flag from PHYDriverProxy; cached at slot boundary.
     bool            enable_weighted_avg_cfo_{};  //!< PUSCH weighted-avg-CFO / LDPC-extension gate; cached from PHYDriverProxy at slot boundary (constant within a slot, queried once per view).
+    uint64_t        fapi_config_check_mask_{};   //!< Cached once; written at CONFIG, shared-clean on the slot path.
     uint32_t        slot_cmd_idx_{};   //!< Slot-command ring index captured at EOM for this slot.
     OrderSymPrbInfoFn order_sym_prb_info_fn_{};
     void*             order_sym_prb_info_ctx_{};
 };
 
 static_assert(CellView<PhyCellView>);
-static_assert(ModuleView<PhyModuleView>);
+// Verify PhyModuleView against the two focused direction concepts (the ones the
+// DL/UL parsers actually constrain on) rather than a single catch-all concept.
+static_assert(DlModuleView<PhyModuleView>);
+static_assert(UlModuleView<PhyModuleView>);
 static_assert(PrachModuleView<PhyModuleView>,
               "PhyModuleView must satisfy PrachModuleView (GT-11843)");
 static_assert(PuschModuleView<PhyModuleView>,
               "PhyModuleView must satisfy PuschModuleView");
-static_assert(UlModuleView<PhyModuleView>);
 static_assert(std::is_same_v<typename module_view_traits<PhyModuleView>::cell_view_type, PhyCellView>);
 static_assert(std::is_same_v<typename cell_view_traits<PhyCellView>::module_view_type, PhyModuleView>);
+// Parsers must count into the channel task's own counters, not the module-wide ones
+// that the L2A thread resets at slot boundaries.
+static_assert(std::is_same_v<decltype(std::declval<const PhyModuleView&>().get_cell_limit_errors(0)),
+                             nv::task_cell_limit_error_t&>,
+              "PhyModuleView::get_cell_limit_errors() must return the task-owned counters");
 
 } // namespace scf_5g_fapi
 

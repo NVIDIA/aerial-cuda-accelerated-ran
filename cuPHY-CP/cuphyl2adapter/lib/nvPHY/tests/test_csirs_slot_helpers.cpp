@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,7 +19,9 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -32,6 +34,7 @@
 #include "nv_phy_config_option.hpp"
 #include "nv_fapi_pdu_utils.hpp"
 #include "slot_command/slot_command.hpp"
+#include "slot_command/slot_command_test_layout.hpp"
 
 namespace {
 
@@ -40,9 +43,30 @@ using slot_command_api::cell_sub_command;
 using slot_command_api::pdsch_params;
 using slot_command_api::slot_indication;
 
-[[nodiscard]] scf_fapi_csi_rsi_pdu_t makeMinimalNzpCsirsPdu(const uint16_t start_rb)
+/**
+ * View a raw PDU buffer as a CSI-RS PDU.
+ * @param[in] bytes Buffer holding the CSI-RS PDU and its trailing PM/beam words.
+ * @return Reference to the CSI-RS PDU at the start of @p bytes.
+ */
+[[nodiscard]] scf_fapi_csi_rsi_pdu_t& csirs_pdu(const std::unique_ptr<uint8_t[]>& bytes)
 {
-    scf_fapi_csi_rsi_pdu_t msg{};
+    return *aerial::casts::assume_cast<scf_fapi_csi_rsi_pdu_t>(bytes.get());
+}
+
+/**
+ * Build a minimal single-PRG NZP CSI-RS PDU for the helper tests.
+ * @param[in] start_rb First RB of the CSI-RS allocation.
+ * @return Owning buffer with the PDU followed by one zeroed PM/beam index word.
+ */
+[[nodiscard]] std::unique_ptr<uint8_t[]> makeMinimalNzpCsirsPdu(const uint16_t start_rb)
+{
+    // pm_idx_and_beam_idx is a flexible array. num_prgs == 1, so
+    // update_new_csirs_pm reads one uint16 immediately after the PDU.
+    // make_unique value-initializes that word to 0 and deletes the block
+    // when the unique_ptr leaves the test scope.
+    constexpr std::size_t kBytes = sizeof(scf_fapi_csi_rsi_pdu_t) + sizeof(uint16_t);
+    auto bytes = std::make_unique<uint8_t[]>(kBytes);
+    auto& msg = csirs_pdu(bytes);
     msg.bwp.bwp_start = 0;
     msg.bwp.bwp_size  = 273;
     msg.start_rb      = start_rb;
@@ -59,8 +83,7 @@ using slot_command_api::slot_indication;
     msg.pc_and_bf.num_prgs            = 1;
     msg.pc_and_bf.prg_size            = 1;
     msg.pc_and_bf.dig_bf_interfaces   = 0;
-    msg.pc_and_bf.pm_idx_and_beam_idx[0] = 0;
-    return msg;
+    return bytes;
 }
 
 /**
@@ -197,7 +220,8 @@ TEST(CsirsSlotHelpers, ForEachTtiMsgSkipsDlTtiWithoutCsirsPdus)
 
 TEST(CsirsSlotHelpers, FillCommonSetsFieldsAndStaticSlot)
 {
-    scf_fapi_csi_rsi_pdu_t msg = makeMinimalNzpCsirsPdu(42);
+    const auto owned = makeMinimalNzpCsirsPdu(42);
+    const scf_fapi_csi_rsi_pdu_t& msg = csirs_pdu(owned);
     cuphyCsirsRrcDynPrm_t dst{};
     slot_indication       slotinfo{0, 2, 0};
     scf_5g_fapi::fill_csirs_rrc_dyn_from_fapi(msg, dst, slotinfo, -1);
@@ -210,7 +234,8 @@ TEST(CsirsSlotHelpers, FillCommonSetsFieldsAndStaticSlot)
 
 TEST(CsirsSlotHelpers, PdschMirrorCallSiteAddsBwpStartOffset)
 {
-    scf_fapi_csi_rsi_pdu_t msg = makeMinimalNzpCsirsPdu(7);
+    auto owned = makeMinimalNzpCsirsPdu(7);
+    scf_fapi_csi_rsi_pdu_t& msg = csirs_pdu(owned);
     msg.bwp.bwp_start          = 3;
     cuphyCsirsRrcDynPrm_t dst{};
     slot_indication       slotinfo{1, 5, 0};
@@ -230,7 +255,7 @@ TEST(CsirsSlotHelpers, PdschMirrorCallSiteAddsBwpStartOffset)
 
 TEST(CsirsSlotHelpers, MultiCell_PdschMirror_UpdatesCorrectCellDynInfo)
 {
-    cell_group_command grp{};
+    cell_group_command grp{slot_command_api::make_test_slot_command_layout()};
     nv::phy_config_option cfg{};
     cfg.precoding_enabled = false;
     cfg.staticCsiRsSlotNum = -1;
@@ -246,7 +271,7 @@ TEST(CsirsSlotHelpers, MultiCell_PdschMirror_UpdatesCorrectCellDynInfo)
         cell_sub_command cell_cmd{};
         cell_cmd.cell = 501;
         const auto pdu = makeMinimalNzpCsirsPdu(11);
-        applyOneCsirsPdu(grp, cell_cmd, pdu, slotinfo, 1, cfg, pm_map, 0U, true, 1U);
+        applyOneCsirsPdu(grp, cell_cmd, csirs_pdu(pdu), slotinfo, 1, cfg, pm_map, 0U, true, 1U);
         const auto* pp = grp.get_pdsch_params();
         EXPECT_EQ(1u, pp->cell_dyn_info[1].nCsiRsPrms);
         EXPECT_EQ(0u, pp->cell_dyn_info[0].nCsiRsPrms);
@@ -262,7 +287,7 @@ TEST(CsirsSlotHelpers, MultiCell_PdschMirror_UpdatesCorrectCellDynInfo)
         cell_sub_command cell_cmd{};
         cell_cmd.cell = 500;
         const auto pdu = makeMinimalNzpCsirsPdu(20);
-        applyOneCsirsPdu(grp, cell_cmd, pdu, slotinfo, 0, cfg, pm_map, 3U, true, 0U);
+        applyOneCsirsPdu(grp, cell_cmd, csirs_pdu(pdu), slotinfo, 0, cfg, pm_map, 3U, true, 0U);
         const auto* pp = grp.get_pdsch_params();
         EXPECT_EQ(1u, pp->cell_dyn_info[0].nCsiRsPrms);
         EXPECT_EQ(3u, pp->cell_dyn_info[0].csiRsPrmsOffset);
@@ -287,7 +312,7 @@ TEST(CsirsSlotHelpers, MultiCell_PermutedOrder_RegistersEachCellOnce)
 
     for (const auto& order : permutations)
     {
-        cell_group_command grp{};
+        cell_group_command grp{slot_command_api::make_test_slot_command_layout()};
         grp.create_if(slot_command_api::channel_type::PDSCH);
         seedThreePdschCells(grp.get_pdsch_params());
 
@@ -297,8 +322,8 @@ TEST(CsirsSlotHelpers, MultiCell_PermutedOrder_RegistersEachCellOnce)
         {
             cell_sub_command cell_cmd{};
             cell_cmd.cell = static_cast<uint16_t>(500 + ci);
-            auto pdu      = makeMinimalNzpCsirsPdu(rb++);
-            applyOneCsirsPdu(grp, cell_cmd, pdu, slotinfo, ci, cfg, pm_map, 0U, true,
+            const auto pdu = makeMinimalNzpCsirsPdu(rb++);
+            applyOneCsirsPdu(grp, cell_cmd, csirs_pdu(pdu), slotinfo, ci, cfg, pm_map, 0U, true,
                              static_cast<uint32_t>(ci));
         }
 
@@ -332,7 +357,7 @@ TEST(CsirsSlotHelpers, MultiSlot_PermutedCellOrder_IndependentSlotState)
 
     for (const auto& sp : slots)
     {
-        cell_group_command grp{};
+        cell_group_command grp{slot_command_api::make_test_slot_command_layout()};
         grp.create_if(slot_command_api::channel_type::PDSCH);
         seedThreePdschCells(grp.get_pdsch_params());
 
@@ -342,8 +367,8 @@ TEST(CsirsSlotHelpers, MultiSlot_PermutedCellOrder_IndependentSlotState)
         {
             cell_sub_command cell_cmd{};
             cell_cmd.cell = static_cast<uint16_t>(500 + ci);
-            auto pdu      = makeMinimalNzpCsirsPdu(rb++);
-            applyOneCsirsPdu(grp, cell_cmd, pdu, slotinfo, ci, cfg, pm_map, 0U, true,
+            const auto pdu = makeMinimalNzpCsirsPdu(rb++);
+            applyOneCsirsPdu(grp, cell_cmd, csirs_pdu(pdu), slotinfo, ci, cfg, pm_map, 0U, true,
                              static_cast<uint32_t>(ci));
         }
 
@@ -357,12 +382,94 @@ TEST(CsirsSlotHelpers, MultiSlot_PermutedCellOrder_IndependentSlotState)
 }
 
 // ---------------------------------------------------------------------------
+// Full parameter lists: a CSI-RS PDU that does not fit is dropped whole
+// ---------------------------------------------------------------------------
+
+struct CsirsListFullCase
+{
+    const char*    name;
+    cuphyCsiType_t csi_type;
+    bool           has_pdsch;
+    bool           pdsch_list_full; //!< PDSCH-side CSI-RS list starts full.
+    bool           csirs_list_full; //!< CSI-RS parameter list starts full.
+    bool           applied;         //!< Expected: the PDU is added to every list it uses.
+};
+
+class CsirsListFullTest : public testing::TestWithParam<CsirsListFullCase> {};
+
+TEST_P(CsirsListFullTest, AddsThePduOrDropsItWhole)
+{
+    const CsirsListFullCase& c = GetParam();
+
+    cell_group_command    grp{slot_command_api::make_test_slot_command_layout()};
+    nv::phy_config_option cfg{};
+    cfg.precoding_enabled  = false;
+    cfg.staticCsiRsSlotNum = -1;
+    scf_5g_fapi::pm_weight_map_t pm_map{};
+
+    if (c.has_pdsch)
+    {
+        grp.create_if(slot_command_api::channel_type::PDSCH);
+        seedThreePdschCells(grp.get_pdsch_params());
+        if (c.pdsch_list_full)
+        {
+            auto* const pp     = grp.get_pdsch_params();
+            pp->num_csirs_info = static_cast<uint32_t>(std::size(pp->csirs_info));
+        }
+    }
+    if (c.csirs_list_full)
+    {
+        grp.create_if(slot_command_api::channel_type::CSI_RS);
+        grp.csirs->nCsirsRrcDynPrm = static_cast<uint16_t>(std::size(grp.csirs->csirsList));
+    }
+
+    cell_sub_command cell_cmd{};
+    cell_cmd.cell    = 501;
+    const auto owned = makeMinimalNzpCsirsPdu(11);
+    csirs_pdu(owned).csi_type = static_cast<uint8_t>(c.csi_type);
+    applyOneCsirsPdu(grp, cell_cmd, csirs_pdu(owned), slot_indication{0, 0, 0}, 1, cfg, pm_map, 0U, c.has_pdsch, 1U);
+
+    const std::size_t added = c.applied ? 1U : 0U;
+    if (c.has_pdsch)
+    {
+        const auto* const pp          = grp.get_pdsch_params();
+        const std::size_t list_before = c.pdsch_list_full ? std::size(pp->csirs_info) : 0U;
+        EXPECT_EQ(pp->num_csirs_info, list_before + added);
+        EXPECT_EQ(pp->cell_grp_info.nCsiRsPrms, added);
+        EXPECT_EQ(pp->cell_dyn_info[1].nCsiRsPrms, added);
+    }
+
+    const auto* const csirs = grp.csirs.get();
+    if (c.csirs_list_full)
+    {
+        ASSERT_NE(csirs, nullptr);
+        EXPECT_EQ(csirs->nCsirsRrcDynPrm, std::size(csirs->csirsList)) << "a full list never grows";
+        EXPECT_TRUE(csirs->cell_index_list.empty()) << "no cell is registered for a dropped PDU";
+    }
+    else
+    {
+        const std::size_t csirs_added = (c.applied && c.csi_type != cuphyCsiType_t::ZP_CSI_RS) ? 1U : 0U;
+        EXPECT_EQ((csirs == nullptr) ? std::size_t{0} : std::size_t{csirs->nCsirsRrcDynPrm}, csirs_added);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    CsirsSlotHelpers, CsirsListFullTest,
+    testing::Values(CsirsListFullCase{"NzpWithPdschFits", cuphyCsiType_t::NZP_CSI_RS, true, false, false, true},
+                    CsirsListFullCase{"NzpWithPdschListFull", cuphyCsiType_t::NZP_CSI_RS, true, true, false, false},
+                    CsirsListFullCase{"NzpWithCsirsListFull", cuphyCsiType_t::NZP_CSI_RS, true, false, true, false},
+                    CsirsListFullCase{"NzpWithoutPdschCsirsListFull", cuphyCsiType_t::NZP_CSI_RS, false, false, true, false},
+                    CsirsListFullCase{"ZpWithPdschListFull", cuphyCsiType_t::ZP_CSI_RS, true, true, false, false},
+                    CsirsListFullCase{"ZpIgnoresTheCsirsList", cuphyCsiType_t::ZP_CSI_RS, true, false, true, true}),
+    [](const testing::TestParamInfo<CsirsListFullCase>& param_info) { return std::string{param_info.param.name}; });
+
+// ---------------------------------------------------------------------------
 // Slot-command channel reads: EOM pre-registration coverage (GT-12586)
 // ---------------------------------------------------------------------------
 
 TEST(SlotCommandChannelReads, RegistersDlChannelsFromGetterReads)
 {
-    cell_group_command grp{};
+    cell_group_command grp{slot_command_api::make_test_slot_command_layout()};
 
     const auto* pdcch_dl = grp.get_pdcch_params(slot_command_api::PDCCH_DL);
     const auto* pdcch_ul = grp.get_pdcch_params(slot_command_api::PDCCH_UL);
@@ -382,7 +489,7 @@ TEST(SlotCommandChannelReads, RegistersDlChannelsFromGetterReads)
 
 TEST(SlotCommandChannelReads, RegistersUlChannelsFromGetterReads)
 {
-    cell_group_command grp{};
+    cell_group_command grp{slot_command_api::make_test_slot_command_layout()};
 
     std::ignore = grp.get_pusch_params();
     std::ignore = grp.get_prach_params();
@@ -401,7 +508,7 @@ TEST(SlotCommandChannelReads, RegistersUlChannelsFromGetterReads)
 // on_msg path; the no-arg convenience API remains DL-only.
 TEST(SlotCommandChannelReads, DefaultPdcchOverloadRegistersDlOnly)
 {
-    cell_group_command grp{};
+    cell_group_command grp{slot_command_api::make_test_slot_command_layout()};
 
     std::ignore = grp.get_pdcch_params(); // no-arg form
 
@@ -410,12 +517,12 @@ TEST(SlotCommandChannelReads, DefaultPdcchOverloadRegistersDlOnly)
     EXPECT_FALSE(hasRegisteredGroupChannel(grp, slot_command_api::PDCCH_UL));
 }
 
-// The typed PDCCH_UL getter remains available for callers that truly own a
-// PDCCH_UL aggregate path. Store/replay UL_DCI does not use this on develop
-// because PHY_PDCCH_UL_AGGR_X_CTX is intentionally zero there.
+// The typed PDCCH_UL getter still accepts the type, which is what this test
+// covers. Nothing registers PDCCH_UL any more: UL_DCI registers the shared PDCCH
+// params as PDCCH_DL, and there is no PDCCH_UL aggregate pool for it to drive.
 TEST(SlotCommandChannelReads, PdcchUlOnlyRegistersUlNotDl)
 {
-    cell_group_command grp{};
+    cell_group_command grp{slot_command_api::make_test_slot_command_layout()};
 
     std::ignore = grp.get_pdcch_params(slot_command_api::PDCCH_UL);
 
@@ -424,10 +531,27 @@ TEST(SlotCommandChannelReads, PdcchUlOnlyRegistersUlNotDl)
     EXPECT_FALSE(hasRegisteredGroupChannel(grp, slot_command_api::PDCCH_DL));
 }
 
+// had_ul_dci decides which FAPI message a slot-level error blames. These group
+// commands are recycled on a ring, so a flag that survived reset would make a
+// later slot report UL_DCI.request for an error that had nothing to do with one.
+TEST(SlotCommandChannelReads, PdcchGroupResetClearsHadUlDci)
+{
+    cell_group_command grp{slot_command_api::make_test_slot_command_layout()};
+
+    auto* pdcch = grp.get_pdcch_params();
+    ASSERT_NE(nullptr, pdcch);
+    EXPECT_FALSE(pdcch->had_ul_dci);
+
+    pdcch->had_ul_dci = true;
+    grp.reset();
+
+    EXPECT_FALSE(grp.get_pdcch_params()->had_ul_dci);
+}
+
 // All three PDCCH call-paths return the same backing pdcch_group_params object.
 TEST(SlotCommandChannelReads, AllPdcchOverloadsReturnSameParams)
 {
-    cell_group_command grp{};
+    cell_group_command grp{slot_command_api::make_test_slot_command_layout()};
 
     const auto* ptr_no_arg = grp.get_pdcch_params();
     const auto* ptr_dl     = grp.get_pdcch_params(slot_command_api::PDCCH_DL);
@@ -441,7 +565,7 @@ TEST(SlotCommandChannelReads, AllPdcchOverloadsReturnSameParams)
 // channel_idx entries for channels that were never gotten must remain NONE.
 TEST(SlotCommandChannelReads, UnregisteredChannelsRetainNoneIndex)
 {
-    cell_group_command grp{};
+    cell_group_command grp{slot_command_api::make_test_slot_command_layout()};
 
     std::ignore = grp.get_pdsch_params(); // register only PDSCH
 
@@ -465,14 +589,14 @@ TEST(SlotCommandChannelReads, TwoSlotsWithMixedDlUlChannelsMaintainIndependentCh
     constexpr auto kNone = static_cast<uint32_t>(slot_command_api::channel_type::NONE);
 
     // Slot A: DL PDCCH + PDSCH; UL PUSCH + PUCCH.
-    cell_group_command grp_a{};
+    cell_group_command grp_a{slot_command_api::make_test_slot_command_layout()};
     std::ignore = grp_a.get_pdcch_params(slot_command_api::PDCCH_DL);
     std::ignore = grp_a.get_pdsch_params();
     std::ignore = grp_a.get_pusch_params();
     std::ignore = grp_a.get_pucch_params();
 
     // Slot B: DL PDCCH(UL-DCI) + CSI_RS; UL PRACH + SRS.
-    cell_group_command grp_b{};
+    cell_group_command grp_b{slot_command_api::make_test_slot_command_layout()};
     std::ignore = grp_b.get_pdcch_params(slot_command_api::PDCCH_UL);
     std::ignore = grp_b.get_csirs_params();
     std::ignore = grp_b.get_prach_params();
@@ -529,7 +653,7 @@ TEST(SlotCommandChannelReads, TwoSlotsWithMixedDlUlChannelsMaintainIndependentCh
 // Each channel must occupy a distinct, non-NONE slot in channel_idx[].
 TEST(SlotCommandChannelReads, TwoFapiMessagesContributingDlAndUlChannelsGetDistinctChannelIdxEntries)
 {
-    cell_group_command grp{};
+    cell_group_command grp{slot_command_api::make_test_slot_command_layout()};
 
     // DL_TTI.req contribution: PDCCH_DL + PDSCH.
     std::ignore = grp.get_pdcch_params(slot_command_api::PDCCH_DL);
@@ -570,7 +694,7 @@ TEST(SlotCommandChannelReads, TwoFapiMessagesContributingDlAndUlChannelsGetDisti
 
 TEST(SlotCommandChannelReads, GetterReadsAreIdempotent)
 {
-    cell_group_command grp{};
+    cell_group_command grp{slot_command_api::make_test_slot_command_layout()};
 
     std::ignore = grp.get_pdcch_params(slot_command_api::PDCCH_DL);
     std::ignore = grp.get_pdcch_params(slot_command_api::PDCCH_UL);

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,6 +17,7 @@
 
 #include "trtengine_chest.hpp"
 #include "ch_est_types.hpp"
+#include "ch_est_graph_mgr.hpp"
 #include "cuphy_utils.hpp"
 
 namespace {
@@ -124,8 +125,7 @@ namespace ch_est {
     }
 
     void TrtEngineChestStream::launchKernels(cudaStream_t stream) {
-        const uint32_t startChEstInstIdx = (m_earlyHarqModeEnabled && m_chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST) ? 1 : 0;
-        launchKernelsImpl(stream, m_chEstLaunchCfgs, startChEstInstIdx);
+        launchFullSlotKernelsImpl(stream, m_chEstLaunchCfgs, m_chEstAlgo, m_fullSlotPreLaunchIdx);
         if(m_chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST)
         {
             launchSecondaryKernels(stream);
@@ -145,7 +145,6 @@ namespace ch_est {
             chEstSettings), m_earlyHarqModeEnabled(earlyHarqModeEnabled) {}
 
     void TrtEnginePuschRxChEst::setEarlyHarqModeEnabled(const bool earlyHarqModeEnabled) {
-        m_chestGraphMgr->setEarlyHarqModeEnabled(earlyHarqModeEnabled);
         m_chestStream->setEarlyHarqModeEnabled(earlyHarqModeEnabled);
     }
 
@@ -167,10 +166,12 @@ namespace ch_est {
             currNodeDeps = nextNodeDeps;
             nextNodeDeps.clear();
 
+            // The pre/post tensor-conversion kernels take a single descriptor pointer.
+            CUDA_KERNEL_NODE_PARAMS conversionNodeParams = emptyKernelNodeParams<1>();
             addSecondaryKernelNodeToGraph(graph,
                                           currNodeDeps,
                                           nextNodeDeps,
-                                          nodeParams);
+                                          conversionNodeParams);
         }
     }
 
@@ -205,21 +206,27 @@ namespace ch_est {
                                   std::vector<CUgraphNode> &nextNodeDeps,
                                   CUDA_KERNEL_NODE_PARAMS &nodeParams)
     {
-        addChestKernelImpl(m_chEstNodes,
-                           m_nMaxChEstHetCfgs,
-                           graph,
-                           currNodeDeps,
-                           nextNodeDeps,
-                           nodeParams);
+        if(chEstPreUsesFusedWorkList(m_chEstAlgo))
+        {
+            addKernelImpl(m_chEstNodes[0], m_nMaxChEstHetCfgs, graph,
+                          currNodeDeps, nextNodeDeps, nodeParams);
+        }
+        else
+        {
+            addChestKernelImpl(m_chEstNodes, m_nMaxChEstHetCfgs, graph,
+                               currNodeDeps, nextNodeDeps, nodeParams);
+        }
 
         if(m_chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST)
         {
             currNodeDeps = nextNodeDeps;
             nextNodeDeps.clear();
+            // The pre/post tensor-conversion kernels take a single descriptor pointer.
+            CUDA_KERNEL_NODE_PARAMS conversionNodeParams = emptyKernelNodeParams<1>();
             addSecondaryKernelNodeToGraph(graph,
                                           currNodeDeps,
                                           nextNodeDeps,
-                                          nodeParams);
+                                          conversionNodeParams);
         }
     }
 
@@ -233,16 +240,31 @@ namespace ch_est {
 
     void TrtEngineChestNodeGraph::setNodeStatus(ch_est::ChestCudaUtils::DisableAllNodes disableAllNodes, CUgraphExec graphExec)
     {
-        const uint32_t startChEstInstIdx =
-        (m_earlyHarqModeEnabled && m_chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST) ?
-        1 : 0;
-        for (int32_t chEstTimeInstIdx = startChEstInstIdx;
-             chEstTimeInstIdx < CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST; ++chEstTimeInstIdx) {
-            const int nCfgs = disableAllNodes == ChestCudaUtils::DisableAllNodes::TRUE ? 0 : m_chEstLaunchCfgs[chEstTimeInstIdx].nCfgs;
-            cuphy_utils::setHetCfgNodeStatus(nCfgs, m_nMaxChEstHetCfgs, m_chEstLaunchCfgs[chEstTimeInstIdx].cfgs,
-                                             m_chEstNodesEnabled[chEstTimeInstIdx],
-                                             m_chEstNodes[chEstTimeInstIdx], graphExec);
-             }
+        if(chEstPreUsesFusedWorkList(m_chEstAlgo))
+        {
+            const bool disableNodes =
+                disableAllNodes == ChestCudaUtils::DisableAllNodes::TRUE;
+            gsl_Expects(disableNodes || chEstPreFullSlotLaunchIdxIsValid(m_fullSlotPreLaunchIdx));
+            const uint32_t preLaunchIdx = disableNodes ? 0u : m_fullSlotPreLaunchIdx;
+            const int nCfgs = disableAllNodes == ChestCudaUtils::DisableAllNodes::TRUE ?
+                                  0 : m_chEstLaunchCfgs[preLaunchIdx].nCfgs;
+            cuphy_utils::setHetCfgNodeStatus(nCfgs, m_nMaxChEstHetCfgs,
+                                             m_chEstLaunchCfgs[preLaunchIdx].cfgs,
+                                             m_chEstNodesEnabled[0], m_chEstNodes[0], graphExec);
+        }
+        else
+        {
+            for(uint32_t chEstTimeInstIdx = 0;
+                chEstTimeInstIdx < CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST; ++chEstTimeInstIdx)
+            {
+                const int nCfgs = disableAllNodes == ChestCudaUtils::DisableAllNodes::TRUE ?
+                                      0 : m_chEstLaunchCfgs[chEstTimeInstIdx].nCfgs;
+                cuphy_utils::setHetCfgNodeStatus(nCfgs, m_nMaxChEstHetCfgs,
+                                                 m_chEstLaunchCfgs[chEstTimeInstIdx].cfgs,
+                                                 m_chEstNodesEnabled[chEstTimeInstIdx],
+                                                 m_chEstNodes[chEstTimeInstIdx], graphExec);
+            }
+        }
         if(m_chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST)
         {
             setSecondaryNodeStatus(
@@ -254,27 +276,6 @@ namespace ch_est {
     void TrtEngineChestNodeGraph::setSecondaryNodeStatus(ChestCudaUtils::DisableAllNodes disableAllNodes, CUgraphExec graphExec)
     {
         setSecondaryNodeStatusImpl(disableAllNodes, graphExec, m_chEstSecondNodes, m_chEstSecondNodesEnabled, m_preConvertCfg, m_postConvertCfg);
-    }
-
-    void TrtEngineChestNodeGraph::disableNodes0Slot(CUgraphExec graph) {
-        const uint32_t startChEstInstIdx =
-            (m_earlyHarqModeEnabled && m_chEstAlgo==PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST) ?
-            1 : 0;
-
-        if (startChEstInstIdx != 1)
-        {
-            return;
-        }
-
-        // disable channel estimation kernel nodes for instance index 0
-        for(int hetCfgIdx = 0; hetCfgIdx < m_nMaxChEstHetCfgs; ++hetCfgIdx)
-        {
-            if (m_chEstNodesEnabled[0][hetCfgIdx] != 0)
-            {
-                m_chEstNodesEnabled[0][hetCfgIdx] = 0;
-                CU_CHECK_EXCEPTION(cuGraphNodeSetEnabled(graph, m_chEstNodes[0][hetCfgIdx], 0));
-            }
-        }
     }
 
     void TrtEnginePuschRxChEst::init(IKernelBuilder*     pKernelBuilder,
@@ -307,14 +308,19 @@ namespace ch_est {
             statDescrCpu.pSymbolRxStatus = m_chEstSettings.pSymbolRxStatus;
         }
         pKernelBuilder->init(ppStatDescrsCpu, ppStatDescrsGpu, enableCpuToGpuDescrAsyncCpy, strm);
-        CUPHY_CHECK(m_trtEngine->init(m_yamlLoader.getModelFilename().data()));
+        const auto initStatus = m_trtEngine->init(m_yamlLoader.getModelFilename().data());
+        if (initStatus != CUPHY_STATUS_SUCCESS)
+        {
+            throw ModuleInitializationError(initStatus);
+        }
         CUPHY_CHECK(m_trtEngine->warmup(strm));
         m_chestGraphMgr = std::make_unique<TrtEngineChestGraphMgr>(m_convertPrePost->getPreCfg(),
                                                                    m_convertPrePost->getPostCfg(),
                                                                    m_chEstSettings.chEstAlgo,
                                                                    m_chEstSettings.nMaxChEstHetCfgs,
                                                                    m_capturePrePost);
-        m_chestStream = std::make_unique<TrtEngineChestStream>(m_chestGraphMgr->getLaunchCfgs(), *m_earlyHarqModeEnabled, m_chEstSettings.chEstAlgo, m_trtEngine.get());
+        m_chestStream = std::make_unique<TrtEngineChestStream>(m_chestGraphMgr->getLaunchCfgs(), *m_earlyHarqModeEnabled, m_chEstSettings.chEstAlgo, m_trtEngine.get(),
+                                                               m_chestGraphMgr->fullSlotPreLaunchIdx());
         m_earlyHarqModeEnabled.reset();
     }
 
@@ -362,6 +368,7 @@ namespace ch_est {
                                                ppDynDescrsGpu,
                                                &m_startKernels,
                                                m_chestGraphMgr->getLaunchCfgs(),
+                                               m_chestGraphMgr->fullSlotPreLaunchIdx(),
                                                enableEarlyHarqProc,
                                                enableFrontLoadedDmrsProc,
                                                enableDeviceGraphLaunch,
@@ -376,7 +383,6 @@ namespace ch_est {
             NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "TrtEnginePuschRxChEst failed to run KernelBuilder::build");
             return ret;
         }
-
         // Assuming only supporting single UE for now.
         if (nUeGrps > 1) {
             NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,

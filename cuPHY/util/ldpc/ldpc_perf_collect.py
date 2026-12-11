@@ -55,6 +55,7 @@ import json
 # Command line arguments
 parser = argparse.ArgumentParser()
 parser.add_argument("-f", "--use_fp16",        action="store_true",                               help="Use fp16 input LLR values")
+parser.add_argument("--fptype", choices=["fp16", "fp32", "fp8e4m3", "fp8e5m2"], default=None, help="Input LLR and intermediate APP data type")
 parser.add_argument("-P", "--puncture",        action="store_true",                               help="Puncture first 2*Z generated values")
 parser.add_argument("-B", "--block_size",      type=int,                                          help="Input data block size")
 parser.add_argument("-N", "--mod_bits",        type=int,                                          help="Total number of modulated bits")
@@ -67,23 +68,26 @@ parser.add_argument("-n", "--num_iter",        type=int,   default=10,          
 parser.add_argument("-o", "--output_file",                                                        help="Output file name")
 parser.add_argument("-r", "--num_runs",        type=int,   default=100,                           help="Number of runs to time (latency mode only)")
 parser.add_argument("-w", "--num_words",       type=int,   default=1,                             help="Number of input codewords")
+parser.add_argument("--seed", type=int, help="Random seed for generated input (decoder default: 0)")
+parser.add_argument("--total_codeblocks", type=int,
+                    help="Total generated codeblocks per test point; must be a positive multiple of --num_words (test mode only)")
 parser.add_argument("-Z", "--lifting_size",    type=int,   default=384,                           help="Base graph lifting size")
 parser.add_argument("-a", "--algo",            type=int,   default=0,                             help="Algorithm to use")
-parser.add_argument("-b", "--transport_block", action="store_true",                               help="Use the transport block decoder interface")
+parser.add_argument("-b", "--transport_block", action="store_true",                               help="Deprecated; has no effect")
 parser.add_argument("-t", "--throughput",      action="store_true",                               help="Choose an implementation that favors throughput over latency when available")
 parser.add_argument("-x", "--early_termination", action="store_true",                            help="Enable LDPC CRC early termination")
 parser.add_argument("-y", "--write_iter_count", action="store_true",                            help="Write and report LDPC iteration counts when supported")
 parser.add_argument("--et_latency_debug", action="store_true",                                   help="Exercise LDPC ET checks while forcing max-iteration latency")
 parser.add_argument("--force_et_kernel", action="store_true",                                    help="Launch the accessory-capable LDPC kernel without enabling accessories")
 parser.add_argument("--crc", choices=["crc16", "crc24a", "crc24b", "none"], default=None,        help="CRC type to pass to cuphy_ex_ldpc")
-parser.add_argument("-d", "--tb_spread",       action="store_true",                               help="Spread codewords over multiple transport blocks when using the transport block interface")
+parser.add_argument("-d", "--tb_spread",       action="store_true",                               help="Spread codewords over multiple transport blocks")
 parser.add_argument("-c", "--compare_file",                default="",                            help="Comparison file (from previous run) ('latency' mode only)")
 parser.add_argument("--exe_dir",                           default="./cuPHY/examples/error_correction", help="Path to cuphy_ex_ldpc executable")
 parser.add_argument("--exe",                               default="cuphy_ex_ldpc",               help="Name of executable")
 parser.add_argument("--data_dir",                          default="../../cuPHY_data",            help="Path to input HDF5 files")
 parser.add_argument("--num_parity",            type=int,   default=4,                             help="Number of parity check nodes (ber mode only)")
-parser.add_argument("--min_num_parity",        type=int,   default=4,                             help="Minimum number of parity check nodes (latency mode only)")
-parser.add_argument("--max_num_parity",        type=int,   default=-1,                            help="Maximum number of parity check nodes (latency mode only, default uses max for BG)")
+parser.add_argument("--min_num_parity",        type=int,   default=4,                             help="Minimum parity-node count included in latency, test, and SNR modes")
+parser.add_argument("--max_num_parity",        type=int,   default=-1,                            help="Maximum parity-node count included in latency, test, and SNR modes (-1 uses the BG/input maximum)")
 parser.add_argument("--min_snr",               type=float,                                        help="Minimum SNR (ber mode only)")
 parser.add_argument("--max_snr",               type=float,                                        help="Maximum SNR (ber mode only)")
 parser.add_argument("--snr_step",              type=float, default=0.1,                           help="SNR step size (ber mode only)")
@@ -93,6 +97,26 @@ parser.add_argument("--min_block_errors",      type=int,                        
 parser.add_argument("--BER",                   type=float,                                        help="Target BER in SNR search mode. (BER or BLER must be provided.")
 parser.add_argument("--BLER",                  type=float,                                        help="Target BLER in SNR search mode. (BER or BLER must be provided.")
 args = parser.parse_args()
+
+if args.use_fp16 and args.fptype not in (None, "fp16"):
+    parser.error("--use_fp16 cannot be combined with --fptype %s" % args.fptype)
+if args.use_fp16:
+    args.fptype = "fp16"
+if args.min_num_parity < 0:
+    parser.error("--min_num_parity must be >= 0")
+if args.max_num_parity < -1:
+    parser.error("--max_num_parity must be -1 or >= 0")
+if args.max_num_parity >= 0 and args.max_num_parity < args.min_num_parity:
+    parser.error("--max_num_parity must be >= --min_num_parity when it is not -1")
+if args.seed is not None and not 0 <= args.seed < 2**64:
+    parser.error("--seed must be an unsigned 64-bit integer")
+if args.total_codeblocks is not None:
+    if args.mode != "test":
+        parser.error("--total_codeblocks requires --mode test")
+    if args.min_block_errors is not None:
+        parser.error("--total_codeblocks cannot be combined with --min_block_errors")
+    if not 0 < args.total_codeblocks < 2**31 or args.num_words <= 0 or args.total_codeblocks % args.num_words:
+        parser.error("--total_codeblocks must be a positive multiple of --num_words and fit in a signed 32-bit integer")
 
 db_name = 'ldpc_perf_database.json'
 
@@ -210,8 +234,8 @@ def gen_cmd(param_dict):
     if param_dict.get('normalization'):
         cmd += ['-m', '%f' % param_dict['normalization']]
     cmd += ['-g', str(param_dict['BG'])]
-    if param_dict.get('use_fp16'):
-        cmd += ['-f', 'fp16']
+    if param_dict.get('fptype'):
+        cmd += ['-f', param_dict['fptype']]
     if 'num_words' in param_dict and param_dict.get('num_words') is not None:
         cmd += ['-w', str(param_dict['num_words'])]
     if not param_dict.get('input_file'):
@@ -219,12 +243,19 @@ def gen_cmd(param_dict):
         if modulation:
             cmd += ['-M', modulation]
         cmd += ['-S', '%g' % param_dict['snr']]
+        if args.seed is not None:
+            cmd += ['--seed', str(args.seed)]
     cmd += ['-a', str(param_dict['algo'])]
     if (not param_dict.get('input_file')) and param_dict.get('puncture'):
         cmd.append('-P')
     if param_dict.get('use_tb') or param_dict.get('early_termination', args.early_termination):
         cmd.append('-b')
-    if param_dict.get('min_block_errors'):
+    if args.total_codeblocks is not None:
+        # Both decoder limits must be nonzero to generate successive batches.
+        # An error count cannot reach the total before the block count does.
+        total = str(args.total_codeblocks)
+        cmd += ['-e', total, '-c', total]
+    elif param_dict.get('min_block_errors'):
         cmd += ['-e', str(param_dict['min_block_errors'])]
     if param_dict.get('choose_throughput'):
         cmd.append('-t')
@@ -355,7 +386,7 @@ def do_latency_mode():
               'num_parity'        : 0,
               'num_iter'          : args.num_iter,
               'num_runs'          : args.num_runs,
-              'use_fp16'          : args.use_fp16,
+              'fptype'            : args.fptype,
               'num_words'         : args.num_words,
               'Z'                 : args.lifting_size if not args.input_file else 0,
               'snr'               : args.snr if not args.input_file else '',
@@ -409,7 +440,7 @@ def do_ber_mode():
               'input_file'        : '',
               'num_iter'          : args.num_iter,
               'num_runs'          : 1,
-              'use_fp16'          : args.use_fp16,
+              'fptype'            : args.fptype,
               'num_words'         : args.num_words,
               'algo'              : args.algo,
               'puncture'          : args.puncture,
@@ -613,7 +644,7 @@ def find_SNR_range(args,
               'num_parity'        : args.num_parity,
               'num_iter'          : args.num_iter,
               'num_runs'          : 1,
-              'use_fp16'          : args.use_fp16,
+              'fptype'            : args.fptype,
               'num_words'         : args.num_words,
               'Z'                 : args.lifting_size,
               'algo'              : args.algo,
@@ -647,7 +678,7 @@ def find_best_norm(args, SNR_range):
               'num_parity'        : args.num_parity,
               'num_iter'          : args.num_iter,
               'num_runs'          : 1,
-              'use_fp16'          : args.use_fp16,
+              'fptype'            : args.fptype,
               'num_words'         : args.num_words,
               'Z'                 : args.lifting_size,
               'algo'              : args.algo,
@@ -884,7 +915,7 @@ def do_test_mode():
               'input_file'        : None,
               'num_iter'          : 0,     # will populate for each config
               'num_runs'          : 1,
-              'use_fp16'          : args.use_fp16,
+              'fptype'            : args.fptype,
               'num_words'         : args.num_words,
               'algo'              : args.algo,
               'puncture'          : args.puncture,
@@ -902,6 +933,11 @@ def do_test_mode():
     results = []
     configs = load_test_config()
     for c in configs:
+        max_num_parity_value = max_num_parity[c['BG']] if args.max_num_parity < 0 else args.max_num_parity
+        if c['num_parity'] < args.min_num_parity:
+            continue
+        if c['num_parity'] > max_num_parity_value:
+            continue
         res_dict = c
         params['BG']         = c['BG']
         params['num_iter']   = c['num_iter']
@@ -909,6 +945,10 @@ def do_test_mode():
         params['num_parity'] = c['num_parity']
         params['snr']        = c['SNR']
         res = run_config(params, True)
+        if args.total_codeblocks is not None and not res.get('skipped', False):
+            if res['total_blocks'] != args.total_codeblocks:
+                raise RuntimeError("Expected %d decoded codeblocks, got %d for %s" %
+                                   (args.total_codeblocks, res['total_blocks'], res['cmd']))
         res_dict['BER'] = res['bit_error_rate']
         res_dict['BLER'] = res['block_error_rate']
         if res.get('skipped', False):
@@ -968,7 +1008,7 @@ def do_find_SNR_mode():
               'input_file'        : None,
               'num_iter'          : args.num_iter,
               'num_runs'          : 1,
-              'use_fp16'          : args.use_fp16,
+              'fptype'            : args.fptype,
               'num_words'         : args.num_words,
               'algo'              : args.algo,
               'puncture'          : args.puncture,

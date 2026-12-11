@@ -356,7 +356,22 @@ int main(int argc, char* argv[])
 
         pthread_setname_np(pthread_self(), "mac_main");
 
-        PrimaryCtxGuard ctx_guard(0);
+        // Same CUDA ordinal phase-4 writes into cuphycontroller and the L2 adapter.
+        int cuda_device_id = 0;
+        if (yaml_root.has_key("transport"))
+        {
+            yaml::node transport = yaml_root["transport"];
+            if (transport.has_key("shm_config") && transport["shm_config"].has_key("cuda_device_id"))
+            {
+                cuda_device_id = transport["shm_config"]["cuda_device_id"].as<int>();
+            }
+        }
+        if (!cuda_device_id_is_present(cuda_device_id))
+        {
+            return -1;
+        }
+        NVLOGC_FMT(TAG, "cuda_device_id={}", cuda_device_id);
+        PrimaryCtxGuard ctx_guard(cuda_device_id);
 
         testmac = new test_mac(test_mac_yaml_array);
 

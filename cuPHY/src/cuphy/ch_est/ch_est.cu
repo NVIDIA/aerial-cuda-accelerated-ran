@@ -16,9 +16,14 @@
  */
 
  #include <algorithm>
+ #include <array>
+ #include <cstddef>
  #include <functional>
  #include <vector>
  #include <sstream>
+ #include <tuple>
+ #include <type_traits>
+ #include <utility>
  #include "cuComplex.h"
  #include <cooperative_groups.h>
  #include <cooperative_groups/reduce.h>
@@ -67,8 +72,137 @@
  static constexpr uint32_t N_TONES_PER_PRB    = 12;
  static constexpr uint32_t N_TOCC   = 2;
 
+ // Named values for the pre-kernel's boolean template parameters.
+ static constexpr bool PER_PRG_CH_EST_ENABLED  = true;
+ static constexpr bool PER_PRG_CH_EST_DISABLED = false;
+ static constexpr bool DFT_S_OFDM_ENABLED      = true;
+ static constexpr bool DFT_S_OFDM_DISABLED     = false;
+
+ // Number of output PRB clusters processed by a single thread block of the windowed
+ // channel-estimation filter (chEstFilterNoDftSOfdmDispatchKernel). The filter in
+ // general is overlap-save and thus reads a halo region. That halo region is thus
+ // read by two CTAs if each CTA only handles a single cluster. By handling multiple
+ // clusters per CTA, we can reduce redundant reads.
+ //
+ // The best cluster count is a trade-off between reducing redundant loads while providing
+ // a large enough grid to hide global-load latency. Higher layer counts yield larger
+ // CTAs and thus smaller grids are sufficient to hide global-load latency due to the
+ // larger warp-per-CTA count. Thus, we tend to use larger cluster counts for higher layer
+ // counts. This value is a nominal heuristic: it can be further modified when accounting
+ // for other constraints.
+ __host__ __device__ static constexpr uint32_t chestFilterNominalClustersPerBlock(uint32_t nLayers)
+ {
+     return (nLayers >= 5u) ? 8u : 3u;
+ }
+ // Upper bound on the runtime cluster-fusion factor K. Larger max values can result in more
+ // fusion, but also increase shared memory usage.
+ static constexpr uint32_t CHEST_FILTER_MAX_CLUSTERS_PER_BLOCK = 16;
+ // Largest number of DMRS input PRBs per cluster over all supported geometries (8-in/4-out).
+ static constexpr uint32_t CHEST_FILTER_MAX_PRB_IN_PER_CLUSTER = 8;
+ // DMRS comb grids per PRB for the only supported DMRS type (type 1): pilots occupy every other
+ // subcarrier, so each grid has N_TONES_PER_PRB / CHEST_FILTER_DMRS_GRIDS_PER_PRB pilot tones/PRB.
+ static constexpr uint32_t CHEST_FILTER_DMRS_GRIDS_PER_PRB = 2;
+ // Worst-case unioned DMRS grid-tone count (per antenna, per layer) for one fused block:
+ // input window of the first cluster plus (K-1) output-cluster advances. The 8-in/4-out
+ // geometry (advance = 4 PRB) is the widest, so size the shared buffers for it. Counted in DMRS
+ // grid tones (per-grid comb pilots), not full subcarriers -- one layer's LS estimate lives on
+ // one grid.
+ static constexpr uint32_t CHEST_FILTER_MAX_UNION_GRID_TONES =
+     (CHEST_FILTER_MAX_PRB_IN_PER_CLUSTER + (CHEST_FILTER_MAX_CLUSTERS_PER_BLOCK - 1) * (CHEST_FILTER_MAX_PRB_IN_PER_CLUSTER / 2))
+     * (N_TONES_PER_PRB / CHEST_FILTER_DMRS_GRIDS_PER_PRB);
+
+ // Each non-PRG filter thread reuses a coefficient across two adjacent Rx antennas.
+ static constexpr uint32_t CHEST_ANT_PER_THREAD = 2;
+ // Consume four filter taps per unrolled step, preserving accumulation order.
+ static constexpr uint32_t CHEST_FILTER_TAPS_PER_QUAD = 4;
+
  // Total # of symbols after tOCC and fOCC removal
  static constexpr uint32_t N_DMRS_SYMS_OCC = 4; // reserve memory for the worst-case
+
+ // Packed work-entry codec shared by the host-side list builder and the device-side consumer. The
+ // entry stores a UE-group index and a work-group index within that UE group. The kernel derives
+ // the UE group's total channel-estimation time-instance count from its UE group parameters, and
+ // launch-local arguments select a range within that total, allowing the sub-slot and remainder
+ // launches to share the same spatial entry. Encoding validation stays on the host setup path; the
+ // device accessors compile to shifts and masks.
+ struct ChEstPreWorkEntry final
+ {
+     using Storage = uint16_t;
+
+     static constexpr uint32_t UE_GRP_BITS   = 10u;
+     static constexpr uint32_t WORK_GRP_BITS = 6u;
+
+     static constexpr uint32_t WORK_GRP_SHIFT = UE_GRP_BITS;
+
+     static constexpr uint32_t UE_GRP_MASK   = (1u << UE_GRP_BITS) - 1u;
+     static constexpr uint32_t WORK_GRP_MASK = (1u << WORK_GRP_BITS) - 1u;
+
+     static constexpr uint32_t UE_GRP_CAPACITY   = 1u << UE_GRP_BITS;
+     static constexpr uint32_t WORK_GRP_CAPACITY = 1u << WORK_GRP_BITS;
+
+     [[nodiscard]] static constexpr bool canEncodeUeGrpIdx(uint32_t ueGrpIdx)
+     {
+         return ueGrpIdx < UE_GRP_CAPACITY;
+     }
+
+     [[nodiscard]] static constexpr bool canEncodeWorkGrpCount(uint32_t workGrpCount)
+     {
+         return workGrpCount <= WORK_GRP_CAPACITY;
+     }
+
+     [[nodiscard]] __host__ __device__ __forceinline__ static constexpr Storage
+     pack(uint32_t ueGrpIdx, uint32_t workGrpIdx)
+     {
+         return static_cast<Storage>(ueGrpIdx | (workGrpIdx << WORK_GRP_SHIFT));
+     }
+
+     [[nodiscard]] __host__ __device__ __forceinline__ static constexpr uint32_t
+     ueGrpIdx(Storage entry)
+     {
+         return entry & UE_GRP_MASK;
+     }
+
+     [[nodiscard]] __host__ __device__ __forceinline__ static constexpr uint32_t
+     workGrpIdx(Storage entry)
+     {
+         return (entry >> WORK_GRP_SHIFT) & WORK_GRP_MASK;
+     }
+ };
+
+ static_assert(ChEstPreWorkEntry::UE_GRP_BITS + ChEstPreWorkEntry::WORK_GRP_BITS == 16u,
+               "ChEst pre-kernel fields must fill one 16-bit work entry");
+ static_assert(MAX_N_USER_GROUPS_SUPPORTED <= ChEstPreWorkEntry::UE_GRP_CAPACITY,
+               "ChEst pre-kernel work entry cannot encode this many UE groups");
+ static_assert(CH_EST_PRE_MAX_WORK_GROUPS_PER_UE_GRP <= ChEstPreWorkEntry::WORK_GRP_CAPACITY,
+               "ChEst pre-kernel work entry cannot encode this many work groups per UE group");
+
+ // Number of (PRB cluster, populated DMRS comb) work units processed by one thread block of the
+ // channel-estimation pre-kernel. Each unit owns N_DMRS_GRID_TONES_PER_PRB * <cluster size> pilot
+ // tone lanes: 24 for the 4-PRB non-PRG cluster, 72 for the 12-PRB PRG cluster. Four units per
+ // block makes the block an exact multiple of the warp size for both cluster geometries
+ // (4*24 = 96 = 3 warps, 4*72 = 288 = 9 warps), so no warp is launched carrying lanes that can
+ // never be filled. The legacy geometry instead hard-wired one slot per DMRS comb, which both
+ // left a 16-lane hole in the trailing warp of every 48-thread block and spawned a full CTA for
+ // combs carrying no layer at all.
+ static constexpr uint32_t CHEST_PRE_N_WORK_UNITS_PER_BLOCK = CH_EST_PRE_N_WORK_UNITS_PER_BLOCK;
+
+ // BS antennas processed by one thread block of the channel-estimation pre-kernel. All antennas of a
+ // work item share the descrambling sequence, the cover-code masks and every index computation, and
+ // their received-DMRS loads are mutually independent. Folding several antennas into one block
+ // therefore amortises the (large, latency-bound) per-block setup over more useful work, lets the
+ // loads of all antennas be in flight at once, and shrinks the launched grid by the same factor.
+ static constexpr uint32_t CHEST_PRE_N_ANTS_PER_BLOCK = 2u;
+
+ // Resolve the device SM count used to size the ch-est filter's launch geometry. The count is
+ // normally provided once at component creation (PuschRx::createComponents -> setDeviceSmCount).
+ // When it was never set (e.g. pyAerial or a stand-alone builder) we return a nominal count
+ // rather than querying the device: cuda* calls are discouraged in new cuBB code. An incorrect
+ // SM count can cost runtime due to sub-optimal launch geometry, but it does not impact correctness.
+ static int chestFilterResolveDeviceSmCount(int cachedSmCount)
+ {
+     constexpr int CHEST_FILTER_NOMINAL_SM_COUNT = 64;
+     return (cachedSmCount > 0) ? cachedSmCount : CHEST_FILTER_NOMINAL_SM_COUNT;
+ }
 
  template <typename TElem>
  struct tensor_ref
@@ -1068,20 +1202,98 @@ static inline __device__ float2 gen_pusch_dftsofdm_descrcode(uint16_t M_ZC, uint
      }
  } //windowedChEstNoDftSOfdmKernel
 
+// Auxiliary vector whose element type, width, and alignment adapt to TComplexCompute and AW.
+// It enables vectorized writes to shared memory after strided global reads, and vectorized
+// shared reads of the AW adjacent antennas for accumulation.
+template <typename TComplexCompute, uint32_t AW>
+struct alignas(sizeof(TComplexCompute) * AW) chestFilterAntVec { TComplexCompute e[AW]; };
+
+// Gather filter inputs before geometry dispatch so descriptor loads can overlap.
+template <typename TStorage, typename TCompute>
+struct chestFilterUeGrpPrms
+{
+    typedef typename complex_from_scalar<TCompute>::type TComplexCompute;
+    typedef typename complex_from_scalar<TStorage>::type TComplexStorage;
+
+    const TComplexCompute* lsAddr;        // DMRS LS estimates, already offset to this time instance
+    TComplexStorage*       hAddr;         // channel estimates, already offset to this time instance
+    const TComplexCompute* accumAddr;     // DMRS accumulation buffer (delay-mean input)
+    TCompute*              delayMeanAddr; // debug output for the delay mean
+    const uint8_t*         occIdx;        // per-layer OCC index table
+    const TCompute*        coefAddr;      // strided frequency-interpolation coefficients
+
+    int lsToneStride, lsLayerStride, lsAntStride;
+    int hAntStride, hLayerStride, hToneStride;
+    int coefRowStride, coefToneStride, coefFiltStride;
+    int delayMeanStride;
+
+    uint32_t nPrb;
+    uint32_t nRxAnt;
+    uint32_t nLayers;
+    uint32_t nDmrsCdmGrpsNoData;
+    float    df;   // subcarrier spacing (Hz)
+};
+
+// Resolve instance offsets and coefficient tables before entering the filter.
+template <typename TStorage, typename TCompute>
+static __device__ __forceinline__ void
+chestFilterGatherUeGrpPrms(chestFilterUeGrpPrms<TStorage, TCompute>& P,
+                           const puschRxChEstStatDescr_t&            statDescr,
+                           const cuphyPuschRxUeGrpPrms_t&            g,
+                           uint32_t                                  NH_IDX)
+{
+    typedef typename complex_from_scalar<TCompute>::type TComplexCompute;
+    typedef typename complex_from_scalar<TStorage>::type TComplexStorage;
+
+    const uint16_t nPrb = g.nPrb;
+    P.nPrb    = nPrb;
+    P.nRxAnt  = g.nRxAnt;
+    P.nLayers = g.nLayers;
+    P.nDmrsCdmGrpsNoData = g.nDmrsCdmGrpsNoData;
+    // Subcarrier spacing df is 15 kHz * 2^mu for mu in [0, 6]
+    P.df = 15.0e3f * static_cast<float>(1U << g.mu);
+
+    tensor_ref<const TComplexCompute> tLs(g.tInfoDmrsLSEst.pAddr, g.tInfoDmrsLSEst.strides);
+    P.lsAddr        = tLs.pAddr + tLs.offset(0, 0, 0, static_cast<int>(NH_IDX));
+    P.lsToneStride  = g.tInfoDmrsLSEst.strides[0];
+    P.lsLayerStride = g.tInfoDmrsLSEst.strides[1];
+    P.lsAntStride   = g.tInfoDmrsLSEst.strides[2];
+
+    tensor_ref<TComplexStorage> tH(g.tInfoHEst.pAddr, g.tInfoHEst.strides);
+    P.hAddr        = tH.pAddr + tH.offset(0, 0, 0, static_cast<int>(NH_IDX));
+    P.hAntStride   = g.tInfoHEst.strides[0];
+    P.hLayerStride = g.tInfoHEst.strides[1];
+    P.hToneStride  = g.tInfoHEst.strides[2];
+
+    P.accumAddr = reinterpret_cast<const TComplexCompute*>(g.tInfoDmrsAccum.pAddr);
+    P.delayMeanAddr   = static_cast<TCompute*>(g.tInfoDmrsDelayMean.pAddr);
+    P.delayMeanStride = g.tInfoDmrsDelayMean.strides[0];
+    P.occIdx          = g.OCCIdx;
+
+    // Select the coefficient table for this PRB geometry.
+    const puschRxChEstTensorPrm_t<CUPHY_PUSCH_RX_CH_EST_N_DIM_FREQ_INTERP_COEFS>& coefPrm =
+        (nPrb <= 3) ? statDescr.tPrmFreqInterpCoefsSmall
+                    : ((nPrb >= 8 && nPrb % 4 == 0) ? statDescr.tPrmFreqInterpCoefs
+                                                    : statDescr.tPrmFreqInterpCoefs4);
+    P.coefAddr       = static_cast<const TCompute*>(coefPrm.pAddr);
+    P.coefRowStride  = coefPrm.strides[0];
+    P.coefToneStride = coefPrm.strides[1];
+    P.coefFiltStride = coefPrm.strides[2];
+
+}
+
 template <typename TStorage,
-           typename TDataRx,
            typename TCompute,
-           //uint32_t N_LAYERS,                          // # of layers (# of cols in H matrix) ** may be larger than the actual number of layers in the group
            uint32_t N_DMRS_GRIDS_PER_PRB,              // # of DMRS grids per PRB (2 or 3)
            uint32_t N_DMRS_PRB_IN_PER_CLUSTER,
-           uint32_t N_DMRS_INTERP_PRB_OUT_PER_CLUSTER,
-           uint32_t N_DMRS_SYMS>                       // # of consecutive DMRS symbols (1 or 2)
+           uint32_t N_DMRS_INTERP_PRB_OUT_PER_CLUSTER>
 static __device__ void
 windowedChEstFilterNoDftSOfdmKernel(
-    puschRxChEstStatDescr_t* pStatDescr, puschRxChEstDynDescr_t* pDynDescr,
+    const chestFilterUeGrpPrms<TStorage, TCompute>& P,
     typename complex_from_scalar<TCompute>::type *sh_shiftSeq,
     typename complex_from_scalar<TCompute>::type *sh_unShiftSeq,
-    typename complex_from_scalar<TCompute>::type *sh_ls_est)
+    typename complex_from_scalar<TCompute>::type *sh_ls_est_full,
+    uint32_t K)                                        // # of output PRB clusters fused into one block (runtime)
 {
      typedef typename complex_from_scalar<TCompute>::type TComplexCompute;
      typedef typename complex_from_scalar<TStorage>::type TComplexStorage;
@@ -1091,148 +1303,317 @@ windowedChEstFilterNoDftSOfdmKernel(
      static_assert(N_DMRS_GRIDS_PER_PRB == N_DMRS_TYPE1_GRIDS_PER_PRB, "Kernel only supports type 1 DMRS grids");
      constexpr uint32_t N_DMRS_TONE_STRIDE = 2;
 
-     thread_block const& block = this_thread_block();
+     // Each block produces up to K adjacent output PRB clusters
+     const uint32_t FIRST_CLUSTER_IDX = blockIdx.x * K;
 
-     puschRxChEstStatDescr_t& statDescr = *pStatDescr;
-     puschRxChEstDynDescr_t& dynDescr = *pDynDescr;
-
-     // UE group processed by this thread block
-     const uint32_t UE_GRP_IDX = dynDescr.hetCfgUeGrpMap[blockIdx.z];
-     // PRB cluster being processed by this thread block
-     const uint32_t PRB_CLUSTER_IDX = blockIdx.x;
-
-     // Channel estimation expands tones in a DMRS grid (4 or 6, given by N_DMRS_GRID_TONES_PER_PRB) into a full PRB
+     // Channel estimation expands tones in a DMRS grid into a full PRB
      constexpr uint32_t N_DMRS_INTERP_TONES_PER_GRID = N_TONES_PER_PRB;
-
-     // Per grid tone counts present in input and output PRB clusters. These tones counts are expected to be equal
      constexpr uint32_t N_TOTAL_DMRS_INTERP_GRID_TONES_PER_CLUSTER = N_DMRS_INTERP_TONES_PER_GRID * N_DMRS_INTERP_PRB_OUT_PER_CLUSTER;
 
-     const uint32_t THREAD_IDX = threadIdx.x;
-     const uint32_t LAYER_IDX = THREAD_IDX / N_TOTAL_DMRS_INTERP_GRID_TONES_PER_CLUSTER;
-     const uint32_t THREAD_IDX_MOD_LAYER = THREAD_IDX - LAYER_IDX * (N_TOTAL_DMRS_INTERP_GRID_TONES_PER_CLUSTER);
+     // CTA axes: x = antenna group, y = output tone, z = layer.
+     // Each thread processes AW adjacent antennas across the staged output clusters.
+     // Shared pilots and H stores are antenna-contiguous.
+     constexpr uint32_t AW = CHEST_ANT_PER_THREAD;
 
-     const uint32_t tid = threadIdx.x;
-     const uint32_t nthreads = blockDim.x;
+     const uint32_t N_ANT_GRP  = blockDim.x;                 // antenna groups in this CTA
+     const uint32_t N_ANT_BLK  = N_ANT_GRP * AW;             // rx antennas covered by this CTA
+     const uint32_t ANT_GRP    = threadIdx.x;
+     const uint32_t ANT_LOCAL  = ANT_GRP * AW;               // first antenna of this thread's group
+     const uint32_t DMRS_INTERP_TONE_IDX = threadIdx.y;      // output tone within the cluster
+     const uint32_t N_LAYER_BLK = blockDim.z;              // block-local layers
+     const uint32_t LAYER_LOCAL = threadIdx.z;
 
-     cuphyPuschRxUeGrpPrms_t& drvdUeGrpPrms = dynDescr.pDrvdUeGrpPrms[UE_GRP_IDX];
-     const uint16_t nPrb   = drvdUeGrpPrms.nPrb;
-     const uint16_t nRxAnt = drvdUeGrpPrms.nRxAnt;
-     uint8_t*       OCCIdx = drvdUeGrpPrms.OCCIdx;
-     const uint8_t   nDmrsCdmGrpsNoData = drvdUeGrpPrms.nDmrsCdmGrpsNoData;
-     // BS antenna being processed by this thread block. The y dimension of the CTA is an rx antenna
-     // blocking dimension.
-     const uint32_t BS_ANT_IDX = blockDim.y * blockIdx.y + threadIdx.y;
-     const uint32_t N_PRB_CLUSTERS_PER_BS_ANT = div_round_up(nPrb, static_cast<uint16_t>(N_DMRS_INTERP_PRB_OUT_PER_CLUSTER));
-     if((PRB_CLUSTER_IDX >= N_PRB_CLUSTERS_PER_BS_ANT) || (BS_ANT_IDX >= nRxAnt)) return;
+     // Linear thread id / count for the cooperative block-wide LS staging pass below.
+     const uint32_t tid      = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+     const uint32_t nthreads = blockDim.x * blockDim.y * blockDim.z;
 
-     const uint32_t N_PRB_CLUSTERS = N_PRB_CLUSTERS_PER_BS_ANT;
-     const uint16_t  nLayers            = drvdUeGrpPrms.nLayers;
-     const uint8_t   chEstTimeInst      = dynDescr.chEstTimeInst;
+     const uint32_t nPrb   = P.nPrb;
+     const uint32_t nRxAnt = P.nRxAnt;
+     const uint32_t nLayers = P.nLayers;
 
-     const uint32_t N_EDGE_PRB = (N_DMRS_PRB_IN_PER_CLUSTER - N_DMRS_INTERP_PRB_OUT_PER_CLUSTER) / 2; // Lower and Upper edge PRBs
+     // Decode grid.y using this group's antenna-block count. The launch covers the
+     // maximum antenna/layer extents; surplus blocks exit below.
+     const uint32_t N_ANT_BLOCKS = div_round_up(nRxAnt, N_ANT_BLK);
+     uint32_t ANT_BLK_IDX, LAYER_BLK_IDX;
+     if (N_ANT_BLOCKS <= 1u) {
+         ANT_BLK_IDX   = 0u;
+         LAYER_BLK_IDX = blockIdx.y;
+     } else {
+         ANT_BLK_IDX   = blockIdx.y % N_ANT_BLOCKS;
+         LAYER_BLK_IDX = blockIdx.y / N_ANT_BLOCKS;
+     }
+     const uint32_t ANT_BASE   = ANT_BLK_IDX * N_ANT_BLK;
+     const uint32_t LAYER_BASE = LAYER_BLK_IDX * N_LAYER_BLK;
+     // Whole-block early exit when this CTA's entire antenna or layer block is out of range.
+     // Both tests are uniform across the block, so returning before the barrier is safe.
+     // Per-thread out-of-range antennas/layers are handled after the barrier.
+     if (ANT_BASE >= nRxAnt)     return;
+     if (LAYER_BASE >= nLayers)  return;
+     const uint32_t N_ANT_VALID = ((nRxAnt - ANT_BASE) < N_ANT_BLK) ? (nRxAnt - ANT_BASE) : N_ANT_BLK;
+     const uint32_t N_LAYER_VALID = ((nLayers - LAYER_BASE) < N_LAYER_BLK) ? (nLayers - LAYER_BASE) : N_LAYER_BLK;
+     const uint32_t BS_ANT_IDX = ANT_BASE + ANT_LOCAL;
+     const uint32_t LAYER_IDX  = LAYER_BASE + LAYER_LOCAL;
 
+     const uint32_t N_PRB_CLUSTERS = div_round_up(nPrb, N_DMRS_INTERP_PRB_OUT_PER_CLUSTER);
+
+     constexpr uint32_t N_EDGE_PRB = (N_DMRS_PRB_IN_PER_CLUSTER - N_DMRS_INTERP_PRB_OUT_PER_CLUSTER) / 2; // Lower and Upper edge PRBs
      constexpr uint32_t N_DMRS_GRID_TONES_PER_PRB = N_TONES_PER_PRB / N_DMRS_GRIDS_PER_PRB;
      constexpr uint32_t N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER = N_DMRS_GRID_TONES_PER_PRB * N_DMRS_PRB_IN_PER_CLUSTER;
+     // Advance (in grid tones) between the input windows of two adjacent output clusters.
+     constexpr uint32_t CLUSTER_ADVANCE_GRID_TONES = N_DMRS_INTERP_PRB_OUT_PER_CLUSTER * N_DMRS_GRID_TONES_PER_PRB;
+     // Shared-memory layer stride (grid tones) for this block's (runtime) fusion factor K.
+     // The host sizes the shared allocation for the launch-wide maximum K, so K here is <= that.
+     const uint32_t unionGridTonesStride = N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER + (K - 1) * CLUSTER_ADVANCE_GRID_TONES;
+     constexpr uint32_t HALF_N_EDGE_TONES = N_TONES_PER_PRB * (N_DMRS_PRB_IN_PER_CLUSTER - N_DMRS_INTERP_PRB_OUT_PER_CLUSTER) / 2;
 
-     // The filter coefficients are different depending on PRB count and PRB location (i.e.
-     // edge PRBs have different filter coefficients than central PRBs)
-     tensor_ref<const TCompute> tFreqInterpCoefs = [nPrb, &statDescr]() -> auto {
-        if (nPrb <= 3) {
-            return tensor_ref<const TCompute>{ statDescr.tPrmFreqInterpCoefsSmall.pAddr, statDescr.tPrmFreqInterpCoefsSmall.strides };
-        } else if (nPrb >= 8 && nPrb % 4 == 0) {
-            return tensor_ref<const TCompute>{ statDescr.tPrmFreqInterpCoefs.pAddr, statDescr.tPrmFreqInterpCoefs.strides };
-        } else {
-            return tensor_ref<const TCompute>{ statDescr.tPrmFreqInterpCoefs4.pAddr, statDescr.tPrmFreqInterpCoefs4.strides };
-        }
-     }();
+     // Pad the shared antenna axis by AW to spread bank accesses and preserve vector alignment.
+     const uint32_t SH_ANT_PAD      = N_ANT_BLK + AW;
+     const uint32_t SH_LAYER_STRIDE = unionGridTonesStride * SH_ANT_PAD;
 
-     const uint32_t filtIdx = [nPrb, PRB_CLUSTER_IDX, N_PRB_CLUSTERS]() -> uint32_t {
-        if (nPrb == 0) {
-            return 0;
-        } else if (nPrb <= 3) {
-            return nPrb - 1;
-        } else {
-            // Interpolation filter indices for middle and edge PRBs
-            constexpr uint32_t MIDDLE_INTERP_FILT_IDX     = 0;
-            constexpr uint32_t LOWER_EDGE_INTERP_FILT_IDX = 1;
-            constexpr uint32_t UPPER_EDGE_INTERP_FILT_IDX = 2;
-            if (PRB_CLUSTER_IDX == 0) {
-                return LOWER_EDGE_INTERP_FILT_IDX;
-            } else if (PRB_CLUSTER_IDX == N_PRB_CLUSTERS-1) {
-                return UPPER_EDGE_INTERP_FILT_IDX;
-            } else {
-                return MIDDLE_INTERP_FILT_IDX;
-            }
-        }
-     }();
+     const int coefToneStride = P.coefToneStride;
 
-     // Determine first PRB in the cluster being processed
-     uint32_t prbClusterStartIdx = (PRB_CLUSTER_IDX * N_DMRS_INTERP_PRB_OUT_PER_CLUSTER) - N_EDGE_PRB;
-     if(0 == PRB_CLUSTER_IDX) prbClusterStartIdx = 0;                                                             // Lower edge
-     if((N_PRB_CLUSTERS - 1) == PRB_CLUSTER_IDX) prbClusterStartIdx = nPrb - N_DMRS_PRB_IN_PER_CLUSTER;     // Upper edge
+     // Start PRB (within the band) of the input window for output cluster c. Middle clusters
+     // are centred; the first/last clusters of the band are clamped to the band edges. This
+     // is identical to the per-cluster kernel's window placement.
+     auto clusterStartPrb = [nPrb, N_PRB_CLUSTERS](uint32_t c) -> uint32_t {
+        if (c == 0)                    return 0u;
+        if (c == N_PRB_CLUSTERS - 1)   return nPrb - N_DMRS_PRB_IN_PER_CLUSTER;
+        return c * N_DMRS_INTERP_PRB_OUT_PER_CLUSTER - N_EDGE_PRB;
+     };
 
-    // When populating the LS intermediate data structure, different values of DMRS_GRID_IDX
-    // map to different layers rather than an offset in the tone subcarrier frequency.
-    const uint32_t toneOffset = prbClusterStartIdx * N_TONES_PER_PRB;
-    const uint32_t DMRS_LS_EST_TONE_OFFSET = toneOffset / N_DMRS_TONE_STRIDE;
+     // Union of the input windows of the (valid) output clusters handled by this block.
+     // Cluster start PRBs are monotonic in c, so the union is [start(first), start(last)+N_IN).
+     const uint32_t lastValidCluster = (FIRST_CLUSTER_IDX + K - 1 < N_PRB_CLUSTERS)
+                                       ? (FIRST_CLUSTER_IDX + K - 1) : (N_PRB_CLUSTERS - 1);
+     const uint32_t unionStartPrb  = clusterStartPrb(FIRST_CLUSTER_IDX);
+     const uint32_t unionGridTonesValid = (clusterStartPrb(lastValidCluster) + N_DMRS_PRB_IN_PER_CLUSTER - unionStartPrb)
+                                     * N_DMRS_GRID_TONES_PER_PRB;
 
-    const uint32_t NH_IDX = chEstTimeInst;
+     // Per-block base of the DMRS LS estimates at (unionStartTone, LAYER_BASE, ANT_BASE, NH).
+     const uint32_t toneStride  = P.lsToneStride;
+     const uint32_t layerStride = P.lsLayerStride;
+     const uint32_t antStride   = P.lsAntStride;
+     const TComplexCompute *dmrsLSEstBlk = P.lsAddr +
+         ((unionStartPrb * N_TONES_PER_PRB) / N_DMRS_TONE_STRIDE) * toneStride +
+         LAYER_BASE * layerStride + ANT_BASE * antStride;
 
-    tensor_ref<const TComplexCompute> tInfoDmrsLSEst(drvdUeGrpPrms.tInfoDmrsLSEst.pAddr, drvdUeGrpPrms.tInfoDmrsLSEst.strides);
-    const TComplexCompute *dmrsLSEst = tInfoDmrsLSEst.pAddr + tInfoDmrsLSEst.offset(DMRS_LS_EST_TONE_OFFSET, 0, BS_ANT_IDX, NH_IDX);
-    const uint32_t toneStride = tInfoDmrsLSEst.strides[0];
-    const uint32_t layerStride = tInfoDmrsLSEst.strides[1];
+     using AntVecC = chestFilterAntVec<TComplexCompute, AW>;
 
-    const int nIter = N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER * nLayers;
-    for (int i = tid; i < nIter; i += nthreads) {
-        const int layer = i / N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER;
-        const int tone = i % N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER;
-        sh_ls_est[i] = dmrsLSEst[tone * toneStride + layer * layerStride] * sh_shiftSeq[tone];
-    }
+     // Stage the unioned LS window as [layer][tone][antenna], rotating each pilot once.
+     // Threads traverse layer/tone pairs within each antenna group. Full groups use
+     // vector stores; partial groups zero-fill the unused antennas.
+     {
+         const uint32_t T = unionGridTonesValid;
+         const uint32_t seedLayer = tid / T;
+         const uint32_t seedTone  = tid - seedLayer * T;
+         const uint32_t stepLayer = nthreads / T;
+         const uint32_t stepTone  = nthreads - stepLayer * T;
+         const uint32_t nLT       = N_LAYER_VALID * T;
+         const uint32_t nGrpValid = div_round_up(N_ANT_VALID, AW);
+         for (uint32_t g = 0; g < nGrpValid; ++g) {
+             const uint32_t a0 = g * AW;
+             const bool fullGrp = (a0 + AW) <= N_ANT_VALID;
+             uint32_t layer = seedLayer;
+             uint32_t u     = seedTone;
+             for (uint32_t i = tid; i < nLT; i += nthreads) {
+                 const TComplexCompute      sq  = sh_shiftSeq[u];
+                 const TComplexCompute*     pG  = dmrsLSEstBlk + a0 * antStride + u * toneStride + layer * layerStride;
+                 TComplexCompute*           pSh = sh_ls_est_full + layer * SH_LAYER_STRIDE + u * SH_ANT_PAD + a0;
+                 if (fullGrp) {
+                     AntVecC v;
+                     #pragma unroll
+                     for (uint32_t w = 0; w < AW; ++w) { v.e[w] = pG[w * antStride] * sq; }
+                     *reinterpret_cast<AntVecC*>(pSh) = v;
+                 } else {
+                     #pragma unroll
+                     for (uint32_t w = 0; w < AW; ++w) {
+                         pSh[w] = ((a0 + w) < N_ANT_VALID) ? (pG[w * antStride] * sq)
+                                                           : TComplexCompute{0.0f, 0.0f};
+                     }
+                 }
+                 u     += stepTone;
+                 layer += stepLayer;
+                 if (u >= T) { u -= T; ++layer; }
+             }
+         }
+     }
 
      __syncthreads();
 
-     // All block synchronizations have completed, so threads that will not generate outputs can now exit.
-     if (LAYER_IDX >= nLayers) {
-        return;
-     }
+     // All block synchronizations have completed, so threads that will not generate outputs exit.
+     // blockDim.y is the launch-wide maximum output-tone count, which can exceed this
+     // specialization's per-cluster tone count for a UE group with a narrower cluster geometry.
+     if (DMRS_INTERP_TONE_IDX >= N_TOTAL_DMRS_INTERP_GRID_TONES_PER_CLUSTER) return;
+     if (LAYER_LOCAL >= N_LAYER_VALID) return;
+     if (ANT_LOCAL  >= N_ANT_VALID)    return;
+     // Antennas this thread actually produces (the last group of an odd extent is partial).
+     const uint32_t N_ANT_THREAD = ((N_ANT_VALID - ANT_LOCAL) < AW) ? (N_ANT_VALID - ANT_LOCAL) : AW;
 
-     const uint32_t DMRS_INTERP_TONE_IDX = THREAD_IDX_MOD_LAYER % N_TOTAL_DMRS_INTERP_GRID_TONES_PER_CLUSTER;
-
-     constexpr uint32_t HALF_N_EDGE_TONES = N_TONES_PER_PRB * (N_DMRS_PRB_IN_PER_CLUSTER - N_DMRS_INTERP_PRB_OUT_PER_CLUSTER) / 2;
-     uint32_t CLUSTER_INTERP_TONE_IDX = DMRS_INTERP_TONE_IDX + HALF_N_EDGE_TONES;
-     if(0 == PRB_CLUSTER_IDX) CLUSTER_INTERP_TONE_IDX = CLUSTER_INTERP_TONE_IDX - HALF_N_EDGE_TONES;                        // Lower edge
-     if((N_PRB_CLUSTERS - 1) == PRB_CLUSTER_IDX) CLUSTER_INTERP_TONE_IDX = CLUSTER_INTERP_TONE_IDX + HALF_N_EDGE_TONES;     // Upper edge
-
-     // Absolute index of interpolated tone produced by this thread
-     const uint32_t INTERP_PRB_CLUSTER_IDX   = blockIdx.x;
-     uint32_t INTERP_DMRS_ABS_TONE_IDX = INTERP_PRB_CLUSTER_IDX * N_DMRS_INTERP_PRB_OUT_PER_CLUSTER * N_TONES_PER_PRB + DMRS_INTERP_TONE_IDX;
-
-     if((N_DMRS_PRB_IN_PER_CLUSTER == 4) && (nPrb % 2 == 1) && (PRB_CLUSTER_IDX == N_PRB_CLUSTERS-1)) {
-         INTERP_DMRS_ABS_TONE_IDX = INTERP_DMRS_ABS_TONE_IDX - N_TONES_PER_PRB;
-     }
+     const TCompute scaling = (P.nDmrsCdmGrpsNoData == 1) ? static_cast<TCompute>(1.414213562373095f) : static_cast<TCompute>(1.0f);
+     const uint32_t gridShiftIdx = get_inter_dmrs_grid_freq_shift_idx(N_DMRS_GRIDS_PER_PRB, (P.occIdx[LAYER_IDX] >> 2) & 0x1);
      const uint32_t MAX_INTERP_ABS_TONE = nPrb * N_TONES_PER_PRB - 1;
 
-     if (INTERP_DMRS_ABS_TONE_IDX <= MAX_INTERP_ABS_TONE) {
-        const TCompute scaling = (nDmrsCdmGrpsNoData == 1) ? static_cast<TCompute>(1.414213562373095f) : 1.0f;
-        const uint32_t gridShiftIdx = get_inter_dmrs_grid_freq_shift_idx(N_DMRS_GRIDS_PER_PRB, (OCCIdx[LAYER_IDX] >> 2) & 0x1);
+     const uint32_t estToneStride  = P.hToneStride;
+     const uint32_t estAntStride   = P.hAntStride;
+     TComplexStorage *HEstBase = P.hAddr + BS_ANT_IDX * estAntStride + LAYER_IDX * P.hLayerStride;
+     // A thread's AW antennas are adjacent in H whenever the rx antenna is the unit-stride
+     // dimension, which lets the AW results leave as one wide store. The alignment test is
+     // loop-invariant: the only per-cluster term is a multiple of the (even) tone stride.
+     struct alignas(sizeof(TComplexStorage) * AW) AntVecS { TComplexStorage e[AW]; };
+     const bool vecStoreH = (estAntStride == 1u) && ((estToneStride % AW) == 0u) &&
+                            ((reinterpret_cast<uintptr_t>(HEstBase) & (sizeof(TComplexStorage) * AW - 1u)) == 0u);
 
-        tensor_ref<TComplexStorage> tHEst(drvdUeGrpPrms.tInfoHEst.pAddr, drvdUeGrpPrms.tInfoHEst.strides);
-        TComplexStorage *HEst = tHEst.pAddr + tHEst.offset(BS_ANT_IDX, 0, INTERP_DMRS_ABS_TONE_IDX, NH_IDX);
-        const uint32_t estLayerStride = tHEst.strides[1];
+     // Base of this thread's antenna group inside the staged window, for its block-local layer.
+     const TComplexCompute *sh_ls_ant = sh_ls_est_full + LAYER_LOCAL * SH_LAYER_STRIDE + ANT_LOCAL;
 
-        const TCompute *coefs = tFreqInterpCoefs.pAddr + tFreqInterpCoefs.offset(DMRS_INTERP_TONE_IDX+gridShiftIdx, 0, filtIdx);
-        const int coefToneStride = tFreqInterpCoefs.strides[1];
+     // Loop-invariant filter-coefficient column base, selected by this thread's output tone;
+     // the per-cluster filter variant is applied as a column offset inside the loop.
+     const int coefFiltStride = P.coefFiltStride;
+     const TCompute *coefRow = P.coefAddr + static_cast<int>(DMRS_INTERP_TONE_IDX + gridShiftIdx) * P.coefRowStride;
 
-        TComplexCompute accum { 0.0f, 0.0f };
-        for (int j = 0; j < N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER; j++) {
-            const TComplexCompute prod = sh_ls_est[LAYER_IDX*N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER+j] *
-                coefs[j * coefToneStride];
-            accum += prod;
-        }
+     // Read four taps per unrolled step using the original coefficient strides.
+     constexpr uint32_t N_FULL_TAP_QUADS = N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER / CHEST_FILTER_TAPS_PER_QUAD;
 
-        accum *= (sh_unShiftSeq[CLUSTER_INTERP_TONE_IDX+gridShiftIdx] * scaling);
-        HEst[LAYER_IDX * estLayerStride] = type_convert<TComplexStorage>(accum);
+     // Retain complete rows of at most 24 taps in registers across output clusters.
+     // Reload only when the edge/interior filter changes; wider rows stream coefficients from the original layout.
+     constexpr uint32_t CHEST_FILTER_MAX_RESIDENT_TAPS = 24;
+     constexpr bool HOLD_COEFS_IN_REGS =
+         (N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER <= CHEST_FILTER_MAX_RESIDENT_TAPS) &&
+         ((N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER % CHEST_FILTER_TAPS_PER_QUAD) == 0);
+     float4   cResident[HOLD_COEFS_IN_REGS ? N_FULL_TAP_QUADS : 1];
+     uint32_t cResidentFilt = 0xFFFFFFFFu; // no variant resident yet
+
+     // Produce each of this block's output clusters from the staged window.
+     #pragma unroll 1
+     for (uint32_t s = 0; s < K; ++s) {
+         const uint32_t PRB_CLUSTER_IDX = FIRST_CLUSTER_IDX + s;
+         if (PRB_CLUSTER_IDX >= N_PRB_CLUSTERS) break;
+
+         // Interpolation filter variant (middle / lower-edge / upper-edge) for this cluster.
+         uint32_t filtIdx;
+         if (nPrb <= 3) {
+             filtIdx = nPrb - 1;
+         } else if (PRB_CLUSTER_IDX == 0) {
+             filtIdx = 1; // lower edge
+         } else if (PRB_CLUSTER_IDX == N_PRB_CLUSTERS - 1) {
+             filtIdx = 2; // upper edge
+         } else {
+             filtIdx = 0; // middle
+         }
+
+         // Offset (in grid tones) of this cluster's input window within the shared union.
+         const uint32_t delta = (clusterStartPrb(PRB_CLUSTER_IDX) - unionStartPrb) * N_DMRS_GRID_TONES_PER_PRB;
+
+         // Output-window unshift index (window-relative, exactly as in the per-cluster kernel).
+         uint32_t CLUSTER_INTERP_TONE_IDX = DMRS_INTERP_TONE_IDX + HALF_N_EDGE_TONES;
+         if (0 == PRB_CLUSTER_IDX)                    CLUSTER_INTERP_TONE_IDX -= HALF_N_EDGE_TONES; // Lower edge
+         if ((N_PRB_CLUSTERS - 1) == PRB_CLUSTER_IDX)  CLUSTER_INTERP_TONE_IDX += HALF_N_EDGE_TONES; // Upper edge
+
+         uint32_t INTERP_DMRS_ABS_TONE_IDX = PRB_CLUSTER_IDX * N_DMRS_INTERP_PRB_OUT_PER_CLUSTER * N_TONES_PER_PRB + DMRS_INTERP_TONE_IDX;
+         if ((N_DMRS_PRB_IN_PER_CLUSTER == 4) && (nPrb % 2 == 1) && (PRB_CLUSTER_IDX == N_PRB_CLUSTERS - 1)) {
+             // Odd nPrb: this cluster's natural output slot (2c, 2c+1) overshoots the band, so it
+             // is shifted down one PRB to (nPrb-2, nPrb-1). PRB nPrb-2 is then also produced by the
+             // previous (middle) cluster, which shares this cluster's input window exactly --
+             // clusterStartPrb(N-2) == clusterStartPrb(N-1) == nPrb-4 -- and lands on the same
+             // unshift index. Since two writers can populate nPrb-2, we must choose one. We choose
+             // to keep the value written by the previous cluster and skip the computation/write
+             // here. In practice, we use the same input window and shifted coefficients so that we
+             // would write identical values whether we keep the middle or last cluster nPrb-2 output.
+             // In an earlier version of the kernel, two CTAs wrote nPrb-2 in this case. That was
+             // value-benign despite the race because both computed the same result.
+             if (DMRS_INTERP_TONE_IDX < N_TONES_PER_PRB) { continue; }
+             INTERP_DMRS_ABS_TONE_IDX -= N_TONES_PER_PRB;
+         }
+         if (INTERP_DMRS_ABS_TONE_IDX > MAX_INTERP_ABS_TONE) continue;
+
+         // Accumulate taps in ascending order independently for each antenna.
+         TComplexCompute accum[AW];
+         #pragma unroll
+         for (uint32_t w = 0; w < AW; ++w) { accum[w] = TComplexCompute{0.0f, 0.0f}; }
+
+         const TComplexCompute *ls = sh_ls_ant + delta * SH_ANT_PAD;
+         // Resident and streamed quads use the same tap order and antenna accumulation.
+         auto accumulateQuad = [&](const float4 c) {
+             const float cq[CHEST_FILTER_TAPS_PER_QUAD] = { c.x, c.y, c.z, c.w };
+             #pragma unroll
+             for (uint32_t t = 0; t < CHEST_FILTER_TAPS_PER_QUAD; ++t) {
+                 const AntVecC v = *reinterpret_cast<const AntVecC *>(ls);
+                 #pragma unroll
+                 for (uint32_t w = 0; w < AW; ++w) { accum[w] += v.e[w] * static_cast<TCompute>(cq[t]); }
+                 ls += SH_ANT_PAD;
+             }
+         };
+         if constexpr (std::is_same<TCompute, float>::value) {
+             const TCompute *coefs = coefRow + filtIdx * coefFiltStride;
+             if constexpr (HOLD_COEFS_IN_REGS) {
+                 if (filtIdx != cResidentFilt) {
+                     #pragma unroll
+                     for (uint32_t q = 0; q < N_FULL_TAP_QUADS; ++q) {
+                         cResident[q] = make_float4(__ldg(coefs + (q * 4 + 0) * coefToneStride),
+                                                    __ldg(coefs + (q * 4 + 1) * coefToneStride),
+                                                    __ldg(coefs + (q * 4 + 2) * coefToneStride),
+                                                    __ldg(coefs + (q * 4 + 3) * coefToneStride));
+                     }
+                     cResidentFilt = filtIdx;
+                 }
+                 #pragma unroll
+                 for (uint32_t q = 0; q < N_FULL_TAP_QUADS; ++q) {
+                     accumulateQuad(cResident[q]);
+                 }
+             } else {
+                 #pragma unroll
+                 for (uint32_t q = 0; q < N_FULL_TAP_QUADS; ++q) {
+                     const float4 c = make_float4(__ldg(coefs + (q * 4 + 0) * coefToneStride),
+                                                  __ldg(coefs + (q * 4 + 1) * coefToneStride),
+                                                  __ldg(coefs + (q * 4 + 2) * coefToneStride),
+                                                  __ldg(coefs + (q * 4 + 3) * coefToneStride));
+                     accumulateQuad(c);
+                 }
+                 // Taps of a partial trailing quad. Only the <=3 PRB geometries have a tap count
+                 // that is not a multiple of four, so this loop is empty otherwise.
+                 #pragma unroll
+                 for (uint32_t j = N_FULL_TAP_QUADS * CHEST_FILTER_TAPS_PER_QUAD; j < N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER; ++j) {
+                     const TCompute cj = __ldg(coefs + j * coefToneStride);
+                     const AntVecC  v  = *reinterpret_cast<const AntVecC *>(
+                         sh_ls_ant + (delta + j) * SH_ANT_PAD);
+                     #pragma unroll
+                     for (uint32_t w = 0; w < AW; ++w) { accum[w] += v.e[w] * cj; }
+                 }
+             }
+         } else {
+             const TCompute *coefs = coefRow + filtIdx * coefFiltStride;
+             #pragma unroll 1
+             for (int j = 0; j < N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER; j++) {
+                 const TCompute cj = coefs[j * coefToneStride];
+                 const AntVecC  v  = *reinterpret_cast<const AntVecC *>(
+                     sh_ls_ant + (static_cast<uint32_t>(j) + delta) * SH_ANT_PAD);
+                 #pragma unroll
+                 for (uint32_t w = 0; w < AW; ++w) { accum[w] += v.e[w] * cj; }
+             }
+         }
+
+         // Undo the delay pre-shift. Because the input was pre-shifted with the union window
+         // reference (rather than this cluster's own window start), correct by the constant
+         // phase conj(shiftSeq[delta]) that factors out of the linear filter sum. This is
+         // algebraically identical to the per-cluster kernel.
+         TComplexCompute delayCorr = sh_shiftSeq[delta];
+         delayCorr.y = -delayCorr.y;
+         const TComplexCompute post = delayCorr * sh_unShiftSeq[CLUSTER_INTERP_TONE_IDX + gridShiftIdx] * scaling;
+         #pragma unroll
+         for (uint32_t w = 0; w < AW; ++w) { accum[w] *= post; }
+
+         TComplexStorage *pH = HEstBase + INTERP_DMRS_ABS_TONE_IDX * estToneStride;
+         if (vecStoreH && (N_ANT_THREAD == AW)) {
+             AntVecS out;
+             #pragma unroll
+             for (uint32_t w = 0; w < AW; ++w) { out.e[w] = type_convert<TComplexStorage>(accum[w]); }
+             *reinterpret_cast<AntVecS *>(pH) = out;
+         } else {
+             #pragma unroll
+             for (uint32_t w = 0; w < AW; ++w) {
+                 if (w < N_ANT_THREAD) { pH[w * estAntStride] = type_convert<TComplexStorage>(accum[w]); }
+             }
+         }
      }
 }
 
@@ -1250,8 +1631,8 @@ chEstDelayShiftReduction(
     typedef typename complex_from_scalar<TCompute>::type TComplexCompute;
 
     if (block.thread_rank() == 0) {
-        const TComplexCompute *pAccum = reinterpret_cast<TComplexCompute *>(drvdUeGrpPrms.tInfoDmrsAccum.pAddr);
-        const TComplexCompute accum = pAccum[drvdUeGrpPrms.dmrsActiveAccumBuf];
+        const TComplexCompute accum =
+            *reinterpret_cast<const TComplexCompute *>(drvdUeGrpPrms.tInfoDmrsAccum.pAddr);
         const float P_dmrs = (drvdUeGrpPrms.nLayers == 1) ? 2.0f : 4.0f;
         sh_delay_mean = -atan2f(accum.y, accum.x)/2.0f/static_cast<float>(M_PI)/P_dmrs;
 
@@ -1273,8 +1654,30 @@ chEstDelayShiftReduction(
     __syncthreads();
 }
 
+// Compute the delay mean per thread to avoid a shared-memory publication barrier.
+// Only one thread writes the debug output for this group and time instance.
+template <typename TStorage, typename TCompute>
+static __device__ __forceinline__ TCompute
+chestFilterDelayMean(const chestFilterUeGrpPrms<TStorage, TCompute>& P,
+                     uint32_t                                       chEstTimeInst,
+                     uint32_t                                       tid)
+{
+    typedef typename complex_from_scalar<TCompute>::type TComplexCompute;
+
+    const TComplexCompute accum = *P.accumAddr;
+    const float P_dmrs = (P.nLayers == 1) ? 2.0f : 4.0f;
+    TCompute delayMean = -atan2f(accum.y, accum.x)/2.0f/static_cast<float>(M_PI)/P_dmrs;
+
+    // All threads use this value, but we also save it to global memory for debugging purposes.
+    if ((tid == 0) && (blockIdx.x == 0) && (blockIdx.y == 0)) {
+        P.delayMeanAddr[chEstTimeInst * P.delayMeanStride] = delayMean;
+    }
+
+    delayMean /= P.df;
+    return delayMean;
+}
+
 template <typename TStorage,
-          typename TDataRx,
           typename TCompute,
           uint32_t N_DMRS_GRIDS_PER_PRB>              // # of DMRS grids per PRB (2 or 3)
 static __global__ void
@@ -1286,9 +1689,24 @@ chEstFilterNoDftSOfdmDispatchKernel(puschRxChEstStatDescr_t* pStatDescr, puschRx
 
     const puschRxChEstDynDescr_t& dynDescr = *pDynDescr;
 
-    // UE group processed by this thread block
+    // Gather this group's inputs once, before geometry dispatch.
     const uint32_t UE_GRP_IDX = dynDescr.hetCfgUeGrpMap[blockIdx.z];
-    cuphyPuschRxUeGrpPrms_t& drvdUeGrpPrms = dynDescr.pDrvdUeGrpPrms[UE_GRP_IDX];
+    const uint32_t NH_IDX     = dynDescr.chEstTimeInst;
+    chestFilterUeGrpPrms<TStorage, TCompute> P;
+    chestFilterGatherUeGrpPrms<TStorage, TCompute>(P, *pStatDescr, dynDescr.pDrvdUeGrpPrms[UE_GRP_IDX], NH_IDX);
+
+    // Runtime fusion factor K: each block produces K adjacent output clusters. K is derived
+    // from gridDim.x (the launch-wide number of cluster-blocks the host chose to fill whole
+    // hardware waves) and this group's cluster count, so the host can shape the CTA count via
+    // gridDim.x alone without any per-launch descriptor field. Blocks whose first output
+    // cluster is past the end of the band do nothing (uniform test, safe before __syncthreads).
+    const uint32_t nPrb = P.nPrb;
+    // No output clusters; return early to avoid the divide by zero in div_round_up() below.
+    if (nPrb == 0) return;
+    const uint32_t nOutBlk      = (nPrb <= 3) ? nPrb : ((nPrb >= 8 && nPrb % 4 == 0) ? 4u : 2u);
+    const uint32_t nClustersBlk = div_round_up(nPrb, nOutBlk);
+    const uint32_t CLUSTERS_PER_BLOCK = div_round_up(nClustersBlk, static_cast<uint32_t>(gridDim.x));
+    if (blockIdx.x * CLUSTERS_PER_BLOCK >= nClustersBlk) return;
 
     constexpr uint32_t MAX_N_DMRS_PRB_IN_PER_CLUSTER = 8;
     constexpr uint32_t N_DMRS_GRID_TONES_PER_PRB = N_TONES_PER_PRB / N_DMRS_GRIDS_PER_PRB;
@@ -1296,41 +1714,35 @@ chEstFilterNoDftSOfdmDispatchKernel(puschRxChEstStatDescr_t* pStatDescr, puschRx
 
     // Worst-case shared memory allocations
     constexpr uint32_t MAX_NUM_PRBS_PER_FILTER = 8;
-    __shared__ TComplexCompute sh_shiftSeq[MAX_NUM_PRBS_PER_FILTER*(N_TONES_PER_PRB/N_DMRS_GRIDS_PER_PRB)];
+    // sh_shiftSeq now spans the fused (unioned) input window shared by the K output
+    // clusters this block produces; sh_unShiftSeq stays a single output cluster (the
+    // output unshift is applied window-relative per cluster).
+    static_assert(CHEST_FILTER_MAX_UNION_GRID_TONES >= MAX_N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER,
+                  "Fused shift-sequence buffer must cover at least one cluster");
+    __shared__ TComplexCompute sh_shiftSeq[CHEST_FILTER_MAX_UNION_GRID_TONES];
     __shared__ TComplexCompute sh_unShiftSeq[(MAX_NUM_PRBS_PER_FILTER*N_TONES_PER_PRB)+1];
-    extern __shared__ TComplexCompute sh_ls_est_full[];
+    using AntVecC = chestFilterAntVec<TComplexCompute, CHEST_ANT_PER_THREAD>;
+    // AntVecC accesses require an aligned base; the padded strides preserve that alignment.
+    static_assert(sizeof(AntVecC) <= 16, "AntVecC must fit within the shared buffer's 16-byte alignment");
+    extern __shared__ __align__(16) TComplexCompute sh_ls_est_full[];
 
     const uint32_t tid = block.thread_rank();
     const uint32_t nthreads = block.num_threads();
 
-    const uint8_t mu = drvdUeGrpPrms.mu;
-    // Subcarrier spacing df is 15 kHz * 2^mu for mu in [0, 6]
-    const float df = 15.0e3f * static_cast<float>(1U << mu);
+    // Delay-mean estimate. Computed by every thread from the gathered descriptor rather than by
+    // one thread behind a barrier, which keeps the phase tables below off the block's critical
+    // path (see chestFilterDelayMean).
+    const TCompute delay_mean = chestFilterDelayMean<TStorage, TCompute>(P, NH_IDX, tid);
 
-    __shared__ TCompute sh_delay_mean;
-    chEstDelayShiftReduction<TCompute>(
-        sh_delay_mean,
-        dynDescr,
-        drvdUeGrpPrms,
-        block,
-        drvdUeGrpPrms.dmrsAddlnPos + 1,
-        df,
-        tid);
+    const uint32_t nPrbInPerCluster = (nPrb <= 3) ? nPrb : ((nPrb >= 8 && nPrb % 4 == 0) ? 8u : 4u);
 
-    const uint16_t nPrb = drvdUeGrpPrms.nPrb;
-    const uint32_t nPrbInPerCluster = [nPrb]() -> uint32_t {
-        if (nPrb <= 3) {
-            return nPrb;
-        } else if (nPrb >= 8 && nPrb % 4 == 0) {
-            return 8;
-        } else {
-            return 4;
-        }
-    }();
-
-    // Calculate the shift/unshift coefficients, which depend on sh_delay_mean
-    const float partial_arg = df * 2.0f * static_cast<float>(M_PI) * sh_delay_mean;
-    for (uint32_t i = tid; i < nPrbInPerCluster*(N_TONES_PER_PRB/N_DMRS_GRIDS_PER_PRB); i += nthreads) {
+    // Calculate the shift/unshift coefficients, which depend on delay_mean
+    const float partial_arg = P.df * 2.0f * static_cast<float>(M_PI) * delay_mean;
+    // The unioned input window = first cluster's input plus (K-1) output-cluster advances.
+    const uint32_t nOutPerCluster  = (nPrb <= 3) ? nPrb : (nPrbInPerCluster / 2);
+    const uint32_t unionShiftTones =
+        (nPrbInPerCluster + (CLUSTERS_PER_BLOCK - 1) * nOutPerCluster) * (N_TONES_PER_PRB / N_DMRS_GRIDS_PER_PRB);
+    for (uint32_t i = tid; i < unionShiftTones; i += nthreads) {
         const float f_dmrs = partial_arg * (2 * i);
         sincosf(f_dmrs, &sh_shiftSeq[i].y, &sh_shiftSeq[i].x);
     }
@@ -1342,83 +1754,28 @@ chEstFilterNoDftSOfdmDispatchKernel(puschRxChEstStatDescr_t* pStatDescr, puschRx
 
     __syncthreads();
 
-    // Logically, the smem data is stored as [antenna][layer][tone]
-    TComplexCompute *sh_ls_est = sh_ls_est_full + threadIdx.y *
-        drvdUeGrpPrms.nLayers * MAX_N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER;
-
-    const uint8_t maxLen = drvdUeGrpPrms.dmrsMaxLen;
+    // Specialize only on cluster geometry; the filter does not use the DMRS symbol count.
     if (nPrb <= 3) {
-        if (maxLen == 1) {
-            const uint32_t MAX_LEN = 1;
-            switch (nPrb) {
-                case 1:
-                    windowedChEstFilterNoDftSOfdmKernel<
-                        TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB, 1, 1, MAX_LEN>(
-                            pStatDescr, pDynDescr, sh_shiftSeq, sh_unShiftSeq, sh_ls_est);
-                    break;
-                case 2:
-                    windowedChEstFilterNoDftSOfdmKernel<
-                        TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB, 2, 2, MAX_LEN>(
-                            pStatDescr, pDynDescr, sh_shiftSeq, sh_unShiftSeq, sh_ls_est);
-                    break;
-                case 3:
-                    windowedChEstFilterNoDftSOfdmKernel<
-                        TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB, 3, 3, MAX_LEN>(
-                            pStatDescr, pDynDescr, sh_shiftSeq, sh_unShiftSeq, sh_ls_est);
-                    break;
-            }
-        } else {
-            const uint32_t MAX_LEN = 2;
-            switch (nPrb) {
-                case 1:
-                    windowedChEstFilterNoDftSOfdmKernel<
-                        TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB, 1, 1, MAX_LEN>(
-                            pStatDescr, pDynDescr, sh_shiftSeq, sh_unShiftSeq, sh_ls_est);
-                    break;
-                case 2:
-                    windowedChEstFilterNoDftSOfdmKernel<
-                        TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB, 2, 2, MAX_LEN>(
-                            pStatDescr, pDynDescr, sh_shiftSeq, sh_unShiftSeq, sh_ls_est);
-                    break;
-                case 3:
-                    windowedChEstFilterNoDftSOfdmKernel<
-                        TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB, 3, 3, MAX_LEN>(
-                            pStatDescr, pDynDescr, sh_shiftSeq, sh_unShiftSeq, sh_ls_est);
-                    break;
-            }
+        switch (nPrb) {
+            case 1:
+                windowedChEstFilterNoDftSOfdmKernel<TStorage, TCompute, N_DMRS_GRIDS_PER_PRB, 1, 1>(
+                    P, sh_shiftSeq, sh_unShiftSeq, sh_ls_est_full, CLUSTERS_PER_BLOCK);
+                break;
+            case 2:
+                windowedChEstFilterNoDftSOfdmKernel<TStorage, TCompute, N_DMRS_GRIDS_PER_PRB, 2, 2>(
+                    P, sh_shiftSeq, sh_unShiftSeq, sh_ls_est_full, CLUSTERS_PER_BLOCK);
+                break;
+            case 3:
+                windowedChEstFilterNoDftSOfdmKernel<TStorage, TCompute, N_DMRS_GRIDS_PER_PRB, 3, 3>(
+                    P, sh_shiftSeq, sh_unShiftSeq, sh_ls_est_full, CLUSTERS_PER_BLOCK);
+                break;
         }
     } else if (nPrb >= 8 && nPrb % 4 == 0) {
-        const uint32_t PRB_IN_PER_CLUSTER = 8;
-        const uint32_t INTERP_PRB_OUT_PER_CLUSTER = 4;
-        if (maxLen == 1) {
-            const uint32_t MAX_LEN = 1;
-            windowedChEstFilterNoDftSOfdmKernel<
-                TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB,
-                PRB_IN_PER_CLUSTER, INTERP_PRB_OUT_PER_CLUSTER, MAX_LEN>(
-                    pStatDescr, pDynDescr, sh_shiftSeq, sh_unShiftSeq, sh_ls_est);
-        } else {
-            const uint32_t MAX_LEN = 2;
-            windowedChEstFilterNoDftSOfdmKernel<
-                TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB,
-                PRB_IN_PER_CLUSTER, INTERP_PRB_OUT_PER_CLUSTER, MAX_LEN>(
-                    pStatDescr, pDynDescr, sh_shiftSeq, sh_unShiftSeq, sh_ls_est);
-        }
+        windowedChEstFilterNoDftSOfdmKernel<TStorage, TCompute, N_DMRS_GRIDS_PER_PRB, 8, 4>(
+            P, sh_shiftSeq, sh_unShiftSeq, sh_ls_est_full, CLUSTERS_PER_BLOCK);
     } else {
-        const uint32_t PRB_IN_PER_CLUSTER = 4;
-        const uint32_t INTERP_PRB_OUT_PER_CLUSTER = 2;
-        if (maxLen == 1) {
-            const uint32_t MAX_LEN = 1;
-            windowedChEstFilterNoDftSOfdmKernel<
-                TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB,
-                PRB_IN_PER_CLUSTER, INTERP_PRB_OUT_PER_CLUSTER, MAX_LEN>(
-                    pStatDescr, pDynDescr, sh_shiftSeq, sh_unShiftSeq, sh_ls_est);
-        } else {
-            const uint32_t MAX_LEN = 2;
-            windowedChEstFilterNoDftSOfdmKernel<
-                TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB,
-                PRB_IN_PER_CLUSTER, INTERP_PRB_OUT_PER_CLUSTER, MAX_LEN>(
-                    pStatDescr, pDynDescr, sh_shiftSeq, sh_unShiftSeq, sh_ls_est);
-        }
+        windowedChEstFilterNoDftSOfdmKernel<TStorage, TCompute, N_DMRS_GRIDS_PER_PRB, 4, 2>(
+            P, sh_shiftSeq, sh_unShiftSeq, sh_ls_est_full, CLUSTERS_PER_BLOCK);
     }
 } //chEstFilterNoDftSOfdmDispatchKernel
 
@@ -1569,14 +1926,39 @@ windowedChEstFilterPrgNoDftSOfdmKernel(
         TComplexStorage *HEst = tHEst.pAddr + tHEst.offset(BS_ANT_IDX, 0, INTERP_DMRS_ABS_TONE_IDX, NH_IDX);
         const uint32_t estLayerStride = tHEst.strides[1];
 
-        const TCompute *coefs = tFreqInterpCoefs.pAddr + tFreqInterpCoefs.offset(DMRS_INTERP_TONE_IDX+gridShiftIdx, 0, filtIdx);
-        const int coefToneStride = tFreqInterpCoefs.strides[1];
+        // Consume each quad in ascending tap order using the original coefficient strides.
+        const TComplexCompute *ls_base = sh_ls_est + LAYER_IDX * N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER;
 
         TComplexCompute accum { 0.0f, 0.0f };
-        for (int j = 0; j < N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER; j++) {
-            const TComplexCompute prod = sh_ls_est[LAYER_IDX*N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER+j] *
-                coefs[j * coefToneStride];
-            accum += prod;
+        if constexpr (std::is_same<TCompute, float>::value) {
+            const TCompute *coefs = tFreqInterpCoefs.pAddr + tFreqInterpCoefs.offset(DMRS_INTERP_TONE_IDX+gridShiftIdx, 0, filtIdx);
+            const int coefToneStride = tFreqInterpCoefs.strides[1];
+            const TComplexCompute *ls = ls_base;
+            constexpr uint32_t N_FULL_QUADS = N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER / CHEST_FILTER_TAPS_PER_QUAD;
+            #pragma unroll
+            for (uint32_t q = 0; q < N_FULL_QUADS; ++q) {
+                const float4 c = make_float4(__ldg(coefs + (q * 4 + 0) * coefToneStride),
+                                             __ldg(coefs + (q * 4 + 1) * coefToneStride),
+                                             __ldg(coefs + (q * 4 + 2) * coefToneStride),
+                                             __ldg(coefs + (q * 4 + 3) * coefToneStride));
+                accum += ls[0] * static_cast<TCompute>(c.x);
+                accum += ls[1] * static_cast<TCompute>(c.y);
+                accum += ls[2] * static_cast<TCompute>(c.z);
+                accum += ls[3] * static_cast<TCompute>(c.w);
+                ls += CHEST_FILTER_TAPS_PER_QUAD;
+            }
+            #pragma unroll
+            for (uint32_t j = N_FULL_QUADS * CHEST_FILTER_TAPS_PER_QUAD; j < N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER; ++j) {
+                accum += ls_base[j] * __ldg(coefs + j * coefToneStride);
+            }
+        } else {
+            const TCompute *coefs = tFreqInterpCoefs.pAddr + tFreqInterpCoefs.offset(DMRS_INTERP_TONE_IDX+gridShiftIdx, 0, filtIdx);
+            const int coefToneStride = tFreqInterpCoefs.strides[1];
+            #pragma unroll 1
+            for (int j = 0; j < N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER; j++) {
+                const TComplexCompute prod = ls_base[j] * coefs[j * coefToneStride];
+                accum += prod;
+            }
         }
         
         accum *= (sh_unShiftSeq[CLUSTER_INTERP_TONE_IDX+gridShiftIdx] * scaling);
@@ -1801,46 +2183,116 @@ chEstFilterPrgNoDftSOfdmDispatchKernel(puschRxChEstStatDescr_t* pStatDescr, pusc
     }
 } //chEstFilterPrgNoDftSOfdmDispatchKernel
 
+template <bool ENABLE_PER_PRG_CH_EST>
+static __device__ __forceinline__ bool
+chestPreIsValidR1Cal(uint32_t                         dmrsToneIdx,
+                    uint16_t                         nLayers,
+                    const cuphyPuschRxUeGrpPrms_t&   drvdUeGrpPrms)
+{
+    if constexpr(ENABLE_PER_PRG_CH_EST)
+    {
+        const uint16_t prgSize = drvdUeGrpPrms.prgSize;
+        // Drop the last tone of each PRG from the delay accumulation. The dropped tone differs
+        // between the multi-layer path (which averages tone pairs first) and the single-layer path.
+        if(nLayers > 1)
+        {
+            if((prgSize == 1) && (dmrsToneIdx % 6 == 4)) return false;
+            if((prgSize == 2) && (dmrsToneIdx % 12 == 10)) return false;
+            if((prgSize == 3) && (dmrsToneIdx % 18 == 16)) return false;
+            if((prgSize == 4) && (dmrsToneIdx % 24 == 22)) return false;
+        }
+        else
+        {
+            if((prgSize == 1) && (dmrsToneIdx % 6 == 5)) return false;
+            if((prgSize == 2) && (dmrsToneIdx % 12 == 11)) return false;
+            if((prgSize == 3) && (dmrsToneIdx % 18 == 17)) return false;
+            if((prgSize == 4) && (dmrsToneIdx % 24 == 23)) return false;
+        }
+    }
+    return true;
+}
+
 template <typename TStorage,
            typename TDataRx,
            typename TCompute,
            uint32_t N_DMRS_GRIDS_PER_PRB,              // # of DMRS grids per PRB (2 or 3)
            uint32_t N_DMRS_SYMS,                       // # of consecutive DMRS symbols (1 or 2)
-           uint16_t CUPHY_PUSCH_RX_CH_EST_DELAY_EST_PRB_CLUSTER_SIZE>                       
+           uint16_t CUPHY_PUSCH_RX_CH_EST_DELAY_EST_PRB_CLUSTER_SIZE,
+           bool     ENABLE_PER_PRG_CH_EST,
+           bool     ENABLE_DFT_S_OFDM>                 // allows dead-code removal when ENABLE_DFT_S_OFDM is false
  static __global__ void
- windowedChEstPreNoDftSOfdmKernel(puschRxChEstStatDescr_t* pStatDescr, puschRxChEstDynDescr_t* pDynDescr)
+ windowedChEstPreNoDftSOfdmKernel(puschRxChEstPreKernelArgs_t kernelArgs)
  {
-     puschRxChEstDynDescr_t& dynDescr = *pDynDescr;
-
+     // Work entry for this full CTA
+     const ChEstPreWorkEntry::Storage WORK_ENTRY = kernelArgs.pWorkEntries[blockIdx.x];
      // UE group processed by this thread block
-     const uint32_t UE_GRP_IDX = dynDescr.hetCfgUeGrpMap[blockIdx.z];
-     // PRB cluster being processed by this thread block
-     const uint32_t PRB_CLUSTER_IDX = blockIdx.x;
-     // BS antenna being processed by this thread block
-     const uint32_t BS_ANT_IDX = blockIdx.y;
+     const uint32_t UE_GRP_IDX = ChEstPreWorkEntry::ueGrpIdx(WORK_ENTRY);
+     // Index of this block's group of work units within the UE group
+     const uint32_t WORK_GROUP_IDX = ChEstPreWorkEntry::workGrpIdx(WORK_ENTRY);
+     // First BS antenna of the antenna group being processed by this thread block
+     const uint32_t BS_ANT_BASE = blockIdx.y * CHEST_PRE_N_ANTS_PER_BLOCK;
 
-     // Early exit check
-     // The grid is sized to process the max # of PRB clusters in a given heterogenous config. Exit if the PRB cluster to be
-     // processed by this thread block does not exist in the UE group
-     cuphyPuschRxUeGrpPrms_t& drvdUeGrpPrms = dynDescr.pDrvdUeGrpPrms[UE_GRP_IDX];
+     const cuphyPuschRxUeGrpPrms_t& drvdUeGrpPrms = kernelArgs.pDrvdUeGrpPrms[UE_GRP_IDX];
      const uint16_t nPrb   = drvdUeGrpPrms.nPrb;
      const uint16_t nRxAnt = drvdUeGrpPrms.nRxAnt;
+
+     // Intersect the UE's total time range with this launch's range. Remainder-ineligible entries
+     // are excluded from that launch's grid on the host.
+     // # of time domain channel estimates is equal to the number of DMRS additional positions + 1
+     const uint32_t N_UE_CH_EST_TIME_INST = static_cast<uint32_t>(drvdUeGrpPrms.dmrsAddlnPos) + 1u;
+     const uint32_t FIRST_CH_EST_TIME_INST = kernelArgs.firstTimeInst;
+     const uint32_t LAST_CH_EST_TIME_INST =
+         min(N_UE_CH_EST_TIME_INST, static_cast<uint32_t>(kernelArgs.timeInstLimit));
+
+     // Early exit check
+     // The grid's y extent is the largest antenna-group count of any UE group in the heterogenous
+     // config. Exit if this antenna group holds no antenna of this UE group. Block uniform.
+     if(BS_ANT_BASE >= nRxAnt) return;
+
+     //--------------------------------------------------------------------------------------------------------
+     // Work decomposition
+     //
+     // The unit of work is one PRB cluster of one populated DMRS comb. A comb that
+     // carries no layer produces no LS estimate and contributes nothing to the delay accumulator.
+     // activeDMRSGridBmsk is the per UE group record of which combs carry at least one DMRS port
+     // (see 38.211 7.4.1.1.2 CDM groups).
+     constexpr uint32_t ALL_DMRS_GRIDS_BMSK = (1u << N_DMRS_GRIDS_PER_PRB) - 1u;
+     const uint32_t activeGridBmsk = drvdUeGrpPrms.activeDMRSGridBmsk & ALL_DMRS_GRIDS_BMSK;
+     // Host work-list construction rejects an empty effective mask before this kernel is launched.
+     __builtin_assume(0 != activeGridBmsk);
+     const uint32_t N_ACTIVE_DMRS_GRIDS = __popc(activeGridBmsk);
+
      const uint32_t N_PRB_CLUSTERS_PER_BS_ANT = div_round_up(nPrb, static_cast<uint16_t>(CUPHY_PUSCH_RX_CH_EST_DELAY_EST_PRB_CLUSTER_SIZE));
-     if((PRB_CLUSTER_IDX >= N_PRB_CLUSTERS_PER_BS_ANT) || (BS_ANT_IDX >= nRxAnt)) return;
+     const uint32_t N_WORK_UNITS              = N_PRB_CLUSTERS_PER_BS_ANT * N_ACTIVE_DMRS_GRIDS;
+
+     // Iterative through time instances specified in the work unit
+     for(uint32_t chEstTimeInst = FIRST_CH_EST_TIME_INST;
+                  chEstTimeInst < LAST_CH_EST_TIME_INST;
+                  ++chEstTimeInst)
+     {
 
      //--------------------------------------------------------------------------------------------------------
      // Setup local parameters based on descriptor
      const uint16_t  slotNum            = drvdUeGrpPrms.slotNum;
-     const uint8_t   chEstTimeInst      = dynDescr.chEstTimeInst;
-     uint8_t*        OCCIdx             = drvdUeGrpPrms.OCCIdx;
      const uint16_t  nLayers            = drvdUeGrpPrms.nLayers;
      const uint8_t   dmrsMaxLen         = drvdUeGrpPrms.dmrsMaxLen;
      const uint8_t   scid               = drvdUeGrpPrms.scid;
-     // We only apply DFT-s-OFDM if both the enableDftSOfdm and enableTfPrcd flags are
-     // set. enableDftSOfdm is a global setting and enableTfPrcd is finer-grained.
-     const bool      enableTfPrcd       = (drvdUeGrpPrms.enableTfPrcd != 0) && (drvdUeGrpPrms.enableDftSOfdm != 0);
-     // Pointer to DMRS symbol used for channel estimation (single-symbol if maxLen = 1, double-symbol if maxLen = 2)
-     const uint8_t* const pDmrsSymPos   = &drvdUeGrpPrms.dmrsSymLoc[chEstTimeInst*dmrsMaxLen];
+     // We only apply DFT-s-OFDM if enableTfPrcd is set and compile-time template parameter ENABLE_DFT_S_OFDM is true.
+     // ENABLE_DFT_S_OFDM being known at compile time allows for dead-code removal when ENABLE_DFT_S_OFDM is false.
+     const bool      enableTfPrcd       = ENABLE_DFT_S_OFDM && (drvdUeGrpPrms.enableTfPrcd != 0);
+
+     // DMRS symbol positions used for channel estimation (single-symbol if maxLen = 1, double-symbol if
+     // maxLen = 2). Held in registers to avoid reloads.
+     uint32_t dmrsSymPos[N_DMRS_SYMS];
+     {
+         const uint8_t* const pDmrsSymPosSrc = &drvdUeGrpPrms.dmrsSymLoc[chEstTimeInst*dmrsMaxLen];
+         for(uint32_t i = 0; i < N_DMRS_SYMS; ++i) dmrsSymPos[i] = pDmrsSymPosSrc[i];
+     }
+
+     // Per layer OCC descriptor bytes, likewise pulled into registers
+     uint8_t OCCIdx[MAX_N_LAYERS_PUSCH];
+     for(uint32_t i = 0; i < MAX_N_LAYERS_PUSCH; ++i) OCCIdx[i] = drvdUeGrpPrms.OCCIdx[i];
+
      const uint16_t  startPrb = drvdUeGrpPrms.startPrb;
      const uint16_t  dmrsScId = drvdUeGrpPrms.dmrsScrmId;
      //--------------------------------------------------------------------------------------------------------
@@ -1848,8 +2300,17 @@ template <typename TStorage,
      typedef typename complex_from_scalar<TDataRx>::type TComplexDataRx;
      typedef typename complex_from_scalar<TStorage>::type TComplexStorage;
 
-     tensor_ref<const TComplexDataRx> tDataRx           (drvdUeGrpPrms.tInfoDataRx.pAddr  , drvdUeGrpPrms.tInfoDataRx.strides);// (NF, ND, N_BS_ANTS)
-     tensor_ref<TComplexCompute>      tInfoDmrsLSEst    (drvdUeGrpPrms.tInfoDmrsLSEst.pAddr, drvdUeGrpPrms.tInfoDmrsLSEst.strides);
+     // Received-data and LS-estimate tensor descriptors. Hoist to registers to avoid reloads.
+     const TComplexDataRx* const pDataRx       = static_cast<const TComplexDataRx*>(drvdUeGrpPrms.tInfoDataRx.pAddr); // (NF, ND, N_BS_ANTS)
+     const int                   dataRxStride0 = drvdUeGrpPrms.tInfoDataRx.strides[0];
+     const int                   dataRxStride1 = drvdUeGrpPrms.tInfoDataRx.strides[1];
+     const int                   dataRxStride2 = drvdUeGrpPrms.tInfoDataRx.strides[2];
+     // Layout: (DMRS grid tone, layer, BS antenna, time instance)
+     TComplexCompute* const      pDmrsLSEst    = static_cast<TComplexCompute*>(drvdUeGrpPrms.tInfoDmrsLSEst.pAddr);
+     const int                   lsEstStride0  = drvdUeGrpPrms.tInfoDmrsLSEst.strides[0];
+     const int                   lsEstStride1  = drvdUeGrpPrms.tInfoDmrsLSEst.strides[1];
+     const int                   lsEstStride2  = drvdUeGrpPrms.tInfoDmrsLSEst.strides[2];
+     const int                   lsEstStride3  = drvdUeGrpPrms.tInfoDmrsLSEst.strides[3];
 
      //--------------------------------------------------------------------------------------------------------
      // Dimensions and indices
@@ -1865,6 +2326,11 @@ template <typename TStorage,
      constexpr uint32_t N_DMRS_GRID_TONES_PER_PRB = N_TONES_PER_PRB / N_DMRS_GRIDS_PER_PRB;
      // Per grid tone counts present in input and output PRB clusters. These tones counts are expected to be equal
      constexpr uint32_t N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER        = N_DMRS_GRID_TONES_PER_PRB * CUPHY_PUSCH_RX_CH_EST_DELAY_EST_PRB_CLUSTER_SIZE;
+
+     // Work units resident in this thread block. One lane per (work unit, pilot tone).
+     constexpr uint32_t N_WORK_UNITS_PER_BLOCK = CHEST_PRE_N_WORK_UNITS_PER_BLOCK;
+     static_assert(((N_WORK_UNITS_PER_BLOCK * N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER) % WARP_SIZE) == 0,
+                   "block must be a whole number of warps so no launched lane is permanently idle");
 
      // Ensure configured symbol count does not exceed max value prescribed by spec
      static_assert((N_DMRS_SYMS <= N_MAX_DMRS_SYMS), "DMRS symbol count exceeds max value");
@@ -1886,35 +2352,85 @@ template <typename TStorage,
 
      const uint32_t THREAD_IDX = threadIdx.x;
 
-     const uint32_t prbClusterStartIdx = PRB_CLUSTER_IDX * CUPHY_PUSCH_RX_CH_EST_DELAY_EST_PRB_CLUSTER_SIZE + startPrb;
-     if (prbClusterStartIdx >= startPrb+nPrb) {
-        return;
+     // The first group of N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER lanes process the block's first work unit, the second
+     // group processes the second unit and so on.
+     const uint32_t LOCAL_WORK_UNIT_IDX = THREAD_IDX / N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER;
+     // Relative index of DMRS tone (within a DMRS grid) being processed by this thread
+     const uint32_t DMRS_TONE_IDX  = THREAD_IDX - (LOCAL_WORK_UNIT_IDX * N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER);
+
+     const uint32_t FIRST_WORK_UNIT_IDX = WORK_GROUP_IDX * N_WORK_UNITS_PER_BLOCK;
+
+     const uint32_t WORK_UNIT_IDX = FIRST_WORK_UNIT_IDX + LOCAL_WORK_UNIT_IDX;
+     const uint32_t N_VALID_WORK_UNITS =
+         min(N_WORK_UNITS_PER_BLOCK, N_WORK_UNITS - FIRST_WORK_UNIT_IDX);
+
+     // Type 1 has one or two populated combs. Comb rank is the fastest-changing work-unit
+     // coordinate so all populated combs of a PRB cluster remain in the same block. With four work
+     // units per block, both supported comb counts divide the block exactly.
+     uint32_t PRB_CLUSTER_IDX;
+     uint32_t DMRS_GRID_RANK;
+     uint32_t firstPrbClusterIdx;
+     uint32_t N_LOCAL_PRB_CLUSTERS;
+     if(N_ACTIVE_DMRS_GRIDS == 1u)
+     {
+         PRB_CLUSTER_IDX      = WORK_UNIT_IDX;
+         DMRS_GRID_RANK       = 0u;
+         firstPrbClusterIdx   = FIRST_WORK_UNIT_IDX;
+         N_LOCAL_PRB_CLUSTERS = N_VALID_WORK_UNITS;
      }
+     else
+     {
+         __builtin_assume(N_ACTIVE_DMRS_GRIDS == 2u);
+         constexpr uint32_t ASSUMED_N_ACTIVE_DMRS_GRIDS = 2u;
+         PRB_CLUSTER_IDX      = WORK_UNIT_IDX / ASSUMED_N_ACTIVE_DMRS_GRIDS;
+         DMRS_GRID_RANK       = WORK_UNIT_IDX % ASSUMED_N_ACTIVE_DMRS_GRIDS;
+         firstPrbClusterIdx   = FIRST_WORK_UNIT_IDX / ASSUMED_N_ACTIVE_DMRS_GRIDS;
+         N_LOCAL_PRB_CLUSTERS = N_VALID_WORK_UNITS / ASSUMED_N_ACTIVE_DMRS_GRIDS;
+     }
+     // In [0, N_WORK_UNITS_PER_BLOCK) for every lane, including lanes beyond N_WORK_UNITS
+     const uint32_t LOCAL_PRB_CLUSTER_IDX = PRB_CLUSTER_IDX - firstPrbClusterIdx;
+
+     // Index of DMRS grid in which the DMRS tone being processed by this thread resides: the
+     // DMRS_GRID_RANK-th populated comb of this UE group.
+     uint32_t dmrsGridIdx = 0;
+     {
+         uint32_t nSeen = 0;
+         for(uint32_t g = 0; g < N_DMRS_GRIDS_PER_PRB; ++g)
+         {
+             if(activeGridBmsk & (1u << g))
+             {
+                 if(nSeen == DMRS_GRID_RANK) dmrsGridIdx = g;
+                 ++nSeen;
+             }
+         }
+     }
+     const uint32_t DMRS_GRID_IDX = dmrsGridIdx;
+
+     const uint32_t prbClusterStartIdx = PRB_CLUSTER_IDX * CUPHY_PUSCH_RX_CH_EST_DELAY_EST_PRB_CLUSTER_SIZE + startPrb;
+     // Lanes of a unit beyond the UE group's work count have no work. They are kept alive so that
+     // every block-wide barrier below is reached by the whole block.
+     const bool isActiveWorkUnit = (WORK_UNIT_IDX < N_WORK_UNITS) && (prbClusterStartIdx < (startPrb + nPrb));
 
      const uint32_t DMRS_DESCR_SHIFT_SEQ_START_IDX = prbClusterStartIdx * N_DMRS_GRID_TONES_PER_PRB;
-
-     // Index of DMRS grid in which the DMRS tone being processed by this thread resides
-     // Note: although the grid index is calculated using total number of DMRS grid tones in the cluster, its
-     // used as an index in context of both input DMRS tones and interpolated DMRS tones under the assumption:
-     // N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER == N_TOTAL_DMRS_INTERP_GRID_TONES_PER_CLUSTER
-     const uint32_t DMRS_GRID_IDX = THREAD_IDX / N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER;
-
-     // This index calculation intends to divvy up threads in the thread block for processing as follows:
-     // the first group of N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER to process the first DMRS grid, the second group
-     // to process the second DMRS grid and so on
-     // Relative index of DMRS tone (within a DMRS grid) being processed by this thread
-     const uint32_t DMRS_TONE_IDX        = THREAD_IDX % N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER;
 
      // Absolute index of DMRS tone within the input OFDM symbol (used as index when loading tone from OFDM
      // symbol)
      const uint32_t DMRS_ABS_TONE_IDX = prbClusterStartIdx * N_TONES_PER_PRB + N_DMRS_TONE_STRIDE * DMRS_TONE_IDX + DMRS_GRID_IDX; // FIXME: handle type 2 grid
 
+     // The tone coordinate of the received-data access is fixed for this thread, so fold it (and the
+     // block's first antenna) into a base pointer once instead of re-deriving the full 3-D offset per
+     // DMRS symbol and per antenna.
+     const TComplexDataRx* const pDataRxTone = pDataRx + (dataRxStride0 * static_cast<int>(DMRS_ABS_TONE_IDX)) +
+                                                         (dataRxStride2 * static_cast<int>(BS_ANT_BASE));
+
+     // BS antennas of this block that actually exist in the UE group. Block uniform, so it may gate
+     // block-wide barriers.
+     const uint32_t N_BS_ANTS_THIS_BLK = min(static_cast<uint32_t>(CHEST_PRE_N_ANTS_PER_BLOCK),
+                                             static_cast<uint32_t>(nRxAnt) - BS_ANT_BASE);
+
      const uint32_t lastPrbThisCluster = min(startPrb+nPrb-1, prbClusterStartIdx + CUPHY_PUSCH_RX_CH_EST_DELAY_EST_PRB_CLUSTER_SIZE - 1);
-     const bool isValidTone = (DMRS_ABS_TONE_IDX / N_TONES_PER_PRB) <= lastPrbThisCluster;
+     const bool isValidTone = isActiveWorkUnit && ((DMRS_ABS_TONE_IDX / N_TONES_PER_PRB) <= lastPrbThisCluster);
      const bool nextToneIsValid = ((DMRS_ABS_TONE_IDX+N_DMRS_TONE_STRIDE) / N_TONES_PER_PRB) <= lastPrbThisCluster; // FIXME: handle type 2 grid
-     bool isValidR1Cal = true;
-     uint8_t enablePerPrgChEst = drvdUeGrpPrms.enablePerPrgChEst;
-     uint16_t prgSize = drvdUeGrpPrms.prgSize;
 
      const uint32_t tmpGridIdx = DMRS_GRID_IDX > 1 ? 1 : DMRS_GRID_IDX;
      const uint8_t  activeTOCCBmsk     = drvdUeGrpPrms.activeTOCCBmsk[tmpGridIdx];
@@ -1925,7 +2441,7 @@ template <typename TStorage,
      // The fast-forward of 1600 prescribed by spec is already baked into the gold sequence generator
      constexpr uint32_t DMRS_DESCR_FF = 0; // 1600;
 
-     // First descrambler bit index needed by this thread block
+     // First descrambler bit index needed by this thread
      // Note:The DMRS scrambling sequence is the same for all the DMRS grids. There are 2 sequences one for
      // scid 0 and other for scid 1 but the same sequences is reused for all DMRS grids
      const uint32_t DMRS_DESCR_PRB_CLUSTER_START_BIT =
@@ -1947,51 +2463,62 @@ template <typename TStorage,
      const uint32_t DMRS_DESCR_SEQ_RD_BIT_IDX  = DMRS_TONE_DESCR_BIT_IDX % N_DMRS_DESCR_BITS_GEN;
      const uint32_t DMRS_DESCR_SEQ_RD_WORD_IDX = DMRS_TONE_DESCR_BIT_IDX / N_DMRS_DESCR_BITS_GEN;
 
-     const uint32_t DMRS_DESCR_SEQ_WR_WORD_IDX = THREAD_IDX % N_DMRS_DESCR_WORDS;
-     const uint32_t DMRS_DESCR_SEQ_WR_SYM_IDX  = THREAD_IDX / N_DMRS_DESCR_WORDS;
-
      // Data layouts:
      // Global memory read into shared memory
-     // N_DMRS_TONES x N_DMRS_SYMS -> N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER x N_DMRS_SYMS x N_DMRS_GRIDS_PER_PRB
+     // N_DMRS_TONES x N_DMRS_SYMS -> N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER x N_DMRS_SYMS x N_WORK_UNITS_PER_BLOCK
 
      // tOCC removal
-     // N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER x N_DMRS_SYMS x N_DMRS_GRIDS_PER_PRB ->
-     // N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER x N_DMRS_SYMS_TOCC x N_DMRS_GRIDS_PER_PRB
+     // N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER x N_DMRS_SYMS x N_WORK_UNITS_PER_BLOCK ->
+     // N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER x N_DMRS_SYMS_TOCC x N_WORK_UNITS_PER_BLOCK
 
      // fOCC removal
-     // N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER x N_DMRS_SYMS_TOCC x N_DMRS_GRIDS_PER_PRB ->
-     // N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER x N_DMRS_SYMS_FOCC x NUM_DMRS_SYMS_TOCC x N_DMRS_GRIDS_PER_PRB
-
-     // Interpolation
-     // N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER x N_DMRS_SYMS_FOCC x NUM_DMRS_SYMS_TOCC x N_DMRS_GRIDS_PER_PRB ->
-     // N_TOTAL_DMRS_INTERP_GRID_TONES_PER_CLUSTER x N_DMRS_SYMS_FOCC x NUM_DMRS_SYMS_TOCC x N_DMRS_GRIDS_PER_PRB =
-     // N_TOTAL_DMRS_INTERP_GRID_TONES_PER_CLUSTER x N_LAYERS x N_DMRS_GRIDS_PER_PRB
+     // N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER x N_DMRS_SYMS_TOCC x N_WORK_UNITS_PER_BLOCK ->
+     // N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER x N_DMRS_SYMS_FOCC x NUM_DMRS_SYMS_TOCC x N_WORK_UNITS_PER_BLOCK
 
      //--------------------------------------------------------------------------------------------------------
      // Allocate shared memory
 
-     constexpr uint32_t N_SMEM_ELEMS = N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER * N_DMRS_SYMS_OCC * N_DMRS_GRIDS_PER_PRB;
+     constexpr uint32_t N_SMEM_ELEMS = N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER * N_DMRS_SYMS_OCC * N_WORK_UNITS_PER_BLOCK;
 
      __shared__ TComplexCompute smemBlk[N_SMEM_ELEMS];
-     block_3D<TComplexCompute*, N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER, N_DMRS_SYMS_OCC, N_DMRS_GRIDS_PER_PRB> shH(&smemBlk[0]);
+     block_3D<TComplexCompute*, N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER, N_DMRS_SYMS_OCC, N_WORK_UNITS_PER_BLOCK> shH(&smemBlk[0]);
 
-     __shared__ uint32_t descrWords[N_DMRS_SYMS][N_DMRS_DESCR_WORDS];
+     __shared__ uint32_t descrWords[N_WORK_UNITS_PER_BLOCK][N_DMRS_SYMS][N_DMRS_DESCR_WORDS];
 
      if (enableTfPrcd == 0)
      {
-        // Compute the descsrambler sequence
+        // Compute the descsrambler sequence, once per distinct PRB cluster resident in this block
         const uint32_t TWO_POW_17 = bit(17);
 
-        if(DMRS_DESCR_SEQ_WR_SYM_IDX < N_DMRS_SYMS)
+        constexpr uint32_t N_DESCR_GEN_PER_CLUSTER = N_DMRS_SYMS * N_DMRS_DESCR_WORDS;
+        static_assert(N_DESCR_GEN_PER_CLUSTER <= N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER,
+                      "block must have one lane per (PRB cluster, DMRS symbol, descrambler word)");
+
+        if(THREAD_IDX < (N_LOCAL_PRB_CLUSTERS * N_DESCR_GEN_PER_CLUSTER))
         {
-            uint32_t symIdx = pDmrsSymPos[DMRS_DESCR_SEQ_WR_SYM_IDX];
+            const uint32_t genClusterIdx = THREAD_IDX / N_DESCR_GEN_PER_CLUSTER;
+            const uint32_t genRem        = THREAD_IDX - (genClusterIdx * N_DESCR_GEN_PER_CLUSTER);
+            const uint32_t genSymSlot    = genRem / N_DMRS_DESCR_WORDS;
+            const uint32_t genWordIdx    = genRem - (genSymSlot * N_DMRS_DESCR_WORDS);
+
+            const uint32_t genClusterStartPrb =
+                (firstPrbClusterIdx + genClusterIdx) * CUPHY_PUSCH_RX_CH_EST_DELAY_EST_PRB_CLUSTER_SIZE + startPrb;
+            const uint32_t genClusterStartBit =
+                DMRS_DESCR_FF + (genClusterStartPrb * N_DMRS_GRID_TONES_PER_PRB * N_DMRS_DESCR_BITS_PER_TONE);
+            const uint32_t genAlignedStartBit =
+                (genClusterStartBit / N_DMRS_DESCR_BITS_GEN) * N_DMRS_DESCR_BITS_GEN;
+
+            // genSymSlot is a runtime value; N_DMRS_SYMS is a compile-time bound (<= 2), so select
+            // the register-resident entry rather than re-loading the position from global memory.
+            uint32_t symIdx = 0;
+            for(uint32_t s = 0; s < N_DMRS_SYMS; ++s) { if(s == genSymSlot) symIdx = dmrsSymPos[s]; }
 
             // see 38.211 section 6.4.1.1.1.1
             uint32_t cInit = TWO_POW_17 * (slotNum * OFDM_SYMBOLS_PER_SLOT + symIdx + 1) * (2 * dmrsScramId + 1) + (2 * dmrsScramId) + scid;
             cInit &= ~bit(31);
 
-            descrWords[DMRS_DESCR_SEQ_WR_SYM_IDX][DMRS_DESCR_SEQ_WR_WORD_IDX] =
-                gold32(cInit, (DMRS_DESCR_GEN_ALIGNED_START_BIT + DMRS_DESCR_SEQ_WR_WORD_IDX * N_DMRS_DESCR_BITS_GEN));
+            descrWords[genClusterIdx][genSymSlot][genWordIdx] =
+                gold32(cInit, (genAlignedStartBit + genWordIdx * N_DMRS_DESCR_BITS_GEN));
         }
      }
 
@@ -1999,27 +2526,49 @@ template <typename TStorage,
      // to shared memory. Thus each thread may not process the same tone which it wrote to shared memory
      thread_block const& thisThrdBlk = this_thread_block();
      thread_block_tile<WARP_SIZE> tile = tiled_partition<WARP_SIZE>(thisThrdBlk);
+
+     //--------------------------------------------------------------------------------------------------------
+     // Received DMRS tones of every BS antenna owned by this work item.
+     //
+     // The loads of different antennas are independent of each other and none of them depends on the
+     // descrambling sequence just written to shared memory, so all of them are issued before the barrier.
+     // That leaves N_BS_ANTS_THIS_BLK * N_DMRS_SYMS requests in flight per thread and overlaps them with
+     // the sequence generation, which is what this DRAM-latency-bound kernel needs.
+     TComplexDataRx rxTones[CHEST_PRE_N_ANTS_PER_BLOCK][N_DMRS_SYMS];
+     if (isValidTone)
+     {
+ #pragma unroll
+        for(uint32_t a = 0; a < CHEST_PRE_N_ANTS_PER_BLOCK; ++a)
+        {
+            if(a >= N_BS_ANTS_THIS_BLK) break;
+            const TComplexDataRx* const pDataRxAnt = pDataRxTone + (dataRxStride2 * static_cast<int>(a));
+            for(uint32_t i = 0; i < N_DMRS_SYMS; ++i)
+            {
+                rxTones[a][i] = pDataRxAnt[dataRxStride1 * static_cast<int>(dmrsSymPos[i])];
+            }
+        }
+     }
+
      thisThrdBlk.sync();
 
      //--------------------------------------------------------------------------------------------------------
-     // Apply de-scrambling + delay domain centering sequence for tone index processed by this thread across all
-     // DMRS symbols
+     // De-scrambling + delay domain centering sequence for the tone processed by this thread, across all DMRS
+     // symbols. The sequence depends only on the tone and the DMRS symbol, never on the BS antenna, so it is
+     // formed once for the whole work item instead of once per antenna.
      const TCompute RECIPROCAL_SQRT2 = 0.7071068f;
      const TCompute SQRT2            = 1.41421356f;
 
-     TComplexCompute pilots[N_TOCC]{};
+     TComplexCompute descrConj[N_DMRS_SYMS]{};
      if (isValidTone && enableTfPrcd == 0)
      {
  #pragma unroll
         for(uint32_t i = 0; i < N_DMRS_SYMS; ++i)
         {
-            int8_t descrIBit = (descrWords[i][DMRS_DESCR_SEQ_RD_WORD_IDX] >> DMRS_DESCR_SEQ_RD_BIT_IDX) & 0x1;
-            int8_t descrQBit = (descrWords[i][DMRS_DESCR_SEQ_RD_WORD_IDX] >> (DMRS_DESCR_SEQ_RD_BIT_IDX + 1)) & 0x1;
+            int8_t descrIBit = (descrWords[LOCAL_PRB_CLUSTER_IDX][i][DMRS_DESCR_SEQ_RD_WORD_IDX] >> DMRS_DESCR_SEQ_RD_BIT_IDX) & 0x1;
+            int8_t descrQBit = (descrWords[LOCAL_PRB_CLUSTER_IDX][i][DMRS_DESCR_SEQ_RD_WORD_IDX] >> (DMRS_DESCR_SEQ_RD_BIT_IDX + 1)) & 0x1;
 
-            const TComplexCompute descrCode =
+            descrConj[i] =
                 cuConj(cuGet<TComplexCompute>((1 - 2 * descrIBit) * RECIPROCAL_SQRT2, (1 - 2 * descrQBit) * RECIPROCAL_SQRT2));
-            const TComplexCompute data = type_convert<TComplexCompute>(tDataRx(DMRS_ABS_TONE_IDX, pDmrsSymPos[i], BS_ANT_IDX));
-            pilots[i] = descrCode * data;
         }
      }
      else if (isValidTone && enableTfPrcd == 1)
@@ -2049,7 +2598,7 @@ template <typename TStorage,
                     uint32_t cInit = floor(puschIdentity/30);
                     for(int m = 0; m < 8; m++)
                     {
-                        uint32_t idxSeq = 8 * (slotNum * N_symb_slot + pDmrsSymPos[i]) + m;
+                        uint32_t idxSeq = 8 * (slotNum * N_symb_slot + dmrsSymPos[i]) + m;
                         f_gh = f_gh + ((gold32(cInit, idxSeq) >> (idxSeq % 32)) & 0x1) * (1 << m);
                     }
                     f_gh = f_gh % 30;
@@ -2058,7 +2607,7 @@ template <typename TStorage,
                 {
                     if(M_ZC > 6 * N_TONES_PER_PRB)
                     {
-                        uint32_t idxSeq = slotNum * N_symb_slot + pDmrsSymPos[i];
+                        uint32_t idxSeq = slotNum * N_symb_slot + dmrsSymPos[i];
                         v = (gold32(puschIdentity, idxSeq) >> (idxSeq % 32)) & 0x1;
                     }
                 }
@@ -2073,144 +2622,147 @@ template <typename TStorage,
 #else
             float2 descrCode = gen_pusch_dftsofdm_descrcode(M_ZC, rIdx, u, v, nPrb);
 #endif
-            const TComplexCompute data = type_convert<TComplexCompute>(tDataRx(DMRS_ABS_TONE_IDX, pDmrsSymPos[i], BS_ANT_IDX));
-            TComplexCompute descrCodeConj = cuConj(cuGet<TComplexCompute>(descrCode.x, descrCode.y));
-            pilots[i] = descrCodeConj * data;
+            descrConj[i] = cuConj(cuGet<TComplexCompute>(descrCode.x, descrCode.y));
         }
      }
 
-    int32_t tOCCIdx = 0;
-    TComplexCompute    avg[N_TOCC]{};
-    if (isValidTone) {
-        //--------------------------------------------------------------------------------------------------------
-        // Time domain cover code removal
-
-        // For first tOCC output, multiply all DMRS symbols with +1 and average
-        if (activeTOCCBmsk & 0x1) {
-            if constexpr (N_DMRS_SYMS == 1) {
-                avg[tOCCIdx] = pilots[0];
-            } else {
-                avg[tOCCIdx] = 0.5f * (pilots[0] + pilots[1]);
-            }
-            tOCCIdx++;
-        }
-
-        // For second tOCC output, multiply even DMRS symbols with +1, odd DMRS symbols with -1 and average
-        if (activeTOCCBmsk & 0x2) {
-            if constexpr (N_DMRS_SYMS == 1) {
-                avg[tOCCIdx] = pilots[0];
-            } else {
-                avg[tOCCIdx] = 0.5f * (pilots[0] - pilots[1]);
-            }
-            tOCCIdx++;
-        }
-
-        //--------------------------------------------------------------------------------------------------------
-        // Apply frequecy domain cover code and store inplace in shared memory
-        // Multiply even tones with +1 and odd tones with -1
-
-        // Note that the loop termination count below is tOCC symbol count
- #pragma unroll
-        for(int32_t i = 0; i < tOCCIdx; ++i)
-        {
-            int32_t fOCCIdx = 0;
-
- #pragma unroll
-            for(int32_t j = 0; j < 2; ++j)
-            {
-                int32_t temp = (activeFOCCBmsk >> j) & 0x1;
-                if (!temp) {
-                    continue;
-                }
-                // First fOCC output: multiply all tones by +1s
-                // Second fOCC output: multiply even tones by +1s and odd tones by -1s
-                const int32_t sign = (-(DMRS_TONE_IDX & j)) | 1;
-                shH(DMRS_TONE_IDX, (N_DMRS_SYMS_FOCC * i) + fOCCIdx, DMRS_GRID_IDX) = avg[i] * sign;
-                fOCCIdx++;
-            }
-        }
-     }
-
-     thisThrdBlk.sync();
-
+     //--------------------------------------------------------------------------------------------------------
+     // LS-estimate output coordinates and delay (R1) accumulation validity. Both are antenna independent
+     // (the antenna only shifts the output base pointer), so they are computed once ahead of the antenna loop.
     const uint32_t DMRS_LS_EST_TONE_IDX = (DMRS_ABS_TONE_IDX - startPrb * N_TONES_PER_PRB - DMRS_GRID_IDX) / N_DMRS_TONE_STRIDE;
 
-    coalesced_group active = coalesced_threads();
+    TComplexCompute* const pLsEstBase = pDmrsLSEst + (lsEstStride0 * static_cast<int>(DMRS_LS_EST_TONE_IDX)) +
+                                                     (lsEstStride2 * static_cast<int>(BS_ANT_BASE)) +
+                                                     (lsEstStride3 * static_cast<int>(NH_IDX));
+
+    const bool isValidR1Cal = chestPreIsValidR1Cal<ENABLE_PER_PRG_CH_EST>(
+        DMRS_TONE_IDX, nLayers, drvdUeGrpPrms);
+    const bool nextToneIsValidAfterAvg = ((DMRS_ABS_TONE_IDX+2*N_DMRS_TONE_STRIDE) / N_TONES_PER_PRB) <= lastPrbThisCluster;
+    const bool doR1CalMulti  = (DMRS_TONE_IDX % 2 == 0) && nextToneIsValidAfterAvg && isValidR1Cal;
+    const bool doR1CalSingle = nextToneIsValid && isValidR1Cal;
+
+    static_assert(N_TOCC == 2, "avg constant-index scalarization assumes 2 tOCC outputs");
+
     TComplexCompute R1_thread { 0.0f, 0.0f };
 
-    if (nLayers > 1) {
+    //--------------------------------------------------------------------------------------------------------
+    // Per BS antenna cover-code removal and LS-estimate output. The loop bound is a compile-time constant and
+    // the trip count is block uniform, so every barrier below is still reached by the whole block.
+ #pragma unroll
+    for(uint32_t a = 0; a < CHEST_PRE_N_ANTS_PER_BLOCK; ++a)
+    {
+        if(a >= N_BS_ANTS_THIS_BLK) break;
+
+        // The shared cover-code buffer is reused by each antenna, so wait for the previous antenna's readers
+        // before overwriting it.
+        if(a > 0) thisThrdBlk.sync();
+
+        int32_t tOCCIdx = 0;
+        TComplexCompute    avg[N_TOCC]{};
         if (isValidTone) {
-            for (uint32_t i = 0; i < nLayers; i++) {
-                uint32_t k = (OCCIdx[i] >> 2) & 0x1;
-                if (DMRS_GRID_IDX != k) {
-                    continue;
-                }
-                uint32_t j = OCCIdx[i] & 0x3;
-                tInfoDmrsLSEst(DMRS_LS_EST_TONE_IDX, i, BS_ANT_IDX, NH_IDX) =
-                    type_convert<TComplexCompute>(shH(DMRS_TONE_IDX, j, DMRS_GRID_IDX));
+            TComplexCompute pilots[N_TOCC]{};
+ #pragma unroll
+            for(uint32_t i = 0; i < N_DMRS_SYMS; ++i)
+            {
+                pilots[i] = descrConj[i] * type_convert<TComplexCompute>(rxTones[a][i]);
             }
-        }
-        
-        if(enablePerPrgChEst==1)
-        {
-            if((prgSize==1)&&(DMRS_TONE_IDX%6==4))
-                isValidR1Cal = false;
-                
-            if((prgSize==2)&&(DMRS_TONE_IDX%12==10))
-                isValidR1Cal = false;
-                
-            if((prgSize==3)&&(DMRS_TONE_IDX%18==16))
-                isValidR1Cal = false;
-                
-            if((prgSize==4)&&(DMRS_TONE_IDX%24==22))
-                isValidR1Cal = false;
-        }
-        
-        const bool nextToneIsValidAfterAvg = ((DMRS_ABS_TONE_IDX+2*N_DMRS_TONE_STRIDE) / N_TONES_PER_PRB) <= lastPrbThisCluster;
-        if (DMRS_TONE_IDX % 2 == 0 && nextToneIsValidAfterAvg && isValidR1Cal) {
-            for (uint32_t i = 0; i < nLayers; i++) {
-                uint32_t j = OCCIdx[i] & 0x3;
-                uint32_t k = (OCCIdx[i] >> 2) & 0x1;
-                if (DMRS_GRID_IDX != k) {
-                    continue;
-                }
-                const TComplexCompute avg0 = 0.5f *
-                    (shH(DMRS_TONE_IDX, j, DMRS_GRID_IDX) + shH(DMRS_TONE_IDX+1, j, DMRS_GRID_IDX));
-                const TComplexCompute avg1 = 0.5f *
-                    (shH(DMRS_TONE_IDX+N_DMRS_TONE_STRIDE, j, DMRS_GRID_IDX) + shH(DMRS_TONE_IDX+N_DMRS_TONE_STRIDE+1, j, DMRS_GRID_IDX));
-                const TComplexCompute prod = cuConjf(avg0) * avg1;
-                R1_thread += prod;
+
+            //--------------------------------------------------------------------------------------------------------
+            // Time domain cover code removal
+
+            // tOCC despreading: sum and difference of the two DMRS symbols (single-symbol => both equal pilots[0]).
+            TComplexCompute occSum, occDiff;
+            if constexpr (N_DMRS_SYMS == 1) {
+                occSum  = pilots[0];
+                occDiff = pilots[0];
+            } else {
+                occSum  = 0.5f * (pilots[0] + pilots[1]);
+                occDiff = 0.5f * (pilots[0] - pilots[1]);
             }
-        }
-    } else {
-        if (isValidTone) {
-            for (uint32_t i = 0; i < nLayers; i++) {
-                uint32_t j = OCCIdx[i] & 0x3;
-                uint32_t k = (OCCIdx[i] >> 2) & 0x1;
-                if (DMRS_GRID_IDX != k) {
-                    continue;
-                }
-                
-                if(enablePerPrgChEst==1)
+            // activeTOCCBmsk is a 2-bit mask; handle each combination with constant avg[] indices
+            // so avg[] stays in registers (avg[0] first active output, avg[1] second).
+            switch (activeTOCCBmsk & 0x3) {
+                case 0x1: avg[0] = occSum;                     tOCCIdx = 1; break;
+                case 0x2: avg[0] = occDiff;                    tOCCIdx = 1; break;
+                case 0x3: avg[0] = occSum; avg[1] = occDiff;   tOCCIdx = 2; break;
+                default:  break;
+            }
+
+            //--------------------------------------------------------------------------------------------------------
+            // Apply frequecy domain cover code and store inplace in shared memory
+            // Multiply even tones with +1 and odd tones with -1
+
+            // Note that the loop termination count below is tOCC symbol count. Iterate over the
+            // compile-time N_TOCC bound (skipping inactive outputs) so the loop fully unrolls and the
+            // avg[] accesses become constant-indexed.
+ #pragma unroll
+            for(int32_t i = 0; i < static_cast<int32_t>(N_TOCC); ++i)
+            {
+                if (i >= tOCCIdx) continue;
+                int32_t fOCCIdx = 0;
+
+ #pragma unroll
+                for(int32_t j = 0; j < 2; ++j)
                 {
-                    if((prgSize==1)&&(DMRS_TONE_IDX%6==5))
-                        isValidR1Cal = false;
-                        
-                    if((prgSize==2)&&(DMRS_TONE_IDX%12==11))
-                        isValidR1Cal = false;
-                        
-                    if((prgSize==3)&&(DMRS_TONE_IDX%18==17))
-                        isValidR1Cal = false;
-                        
-                    if((prgSize==4)&&(DMRS_TONE_IDX%24==23))
-                        isValidR1Cal = false;
+                    int32_t temp = (activeFOCCBmsk >> j) & 0x1;
+                    if (!temp) {
+                        continue;
+                    }
+                    // First fOCC output: multiply all tones by +1s
+                    // Second fOCC output: multiply even tones by +1s and odd tones by -1s
+                    const int32_t sign = (-(DMRS_TONE_IDX & j)) | 1;
+                    shH(DMRS_TONE_IDX, (N_DMRS_SYMS_FOCC * i) + fOCCIdx, LOCAL_WORK_UNIT_IDX) = avg[i] * sign;
+                    fOCCIdx++;
                 }
-                
-                if (nextToneIsValid && isValidR1Cal) {
-                    R1_thread += cuConj(shH(DMRS_TONE_IDX, j, DMRS_GRID_IDX)) * shH(DMRS_TONE_IDX+1, j, DMRS_GRID_IDX);
+            }
+        }
+
+        thisThrdBlk.sync();
+
+        TComplexCompute* const pLsEstAnt = pLsEstBase + (lsEstStride2 * static_cast<int>(a));
+
+        // The layer count is a runtime value, but the spec bounds it by MAX_N_LAYERS_PUSCH. Iterating to the
+        // compile-time bound and breaking out lets the per-layer dispatch fully unroll, so the OCC descriptor
+        // byte and the store offset come from registers instead of a dependent load and a re-derived 4-D index
+        // on every trip. The store and delay-accumulation passes are fused: both walk the layers in ascending
+        // order, so R1 accumulates the same terms in the same order as before.
+        if (nLayers > 1) {
+            if (isValidTone) {
+ #pragma unroll
+                for (uint32_t i = 0; i < MAX_N_LAYERS_PUSCH; i++) {
+                    if (i >= nLayers) {
+                        break;
+                    }
+                    const uint32_t occIdx = OCCIdx[i];
+                    uint32_t k = (occIdx >> 2) & 0x1;
+                    if (DMRS_GRID_IDX != k) {
+                        continue;
+                    }
+                    uint32_t j = occIdx & 0x3;
+                    pLsEstAnt[lsEstStride1 * static_cast<int>(i)] =
+                        type_convert<TComplexCompute>(shH(DMRS_TONE_IDX, j, LOCAL_WORK_UNIT_IDX));
+                    if (doR1CalMulti) {
+                        const TComplexCompute avg0 = 0.5f *
+                            (shH(DMRS_TONE_IDX, j, LOCAL_WORK_UNIT_IDX) + shH(DMRS_TONE_IDX+1, j, LOCAL_WORK_UNIT_IDX));
+                        const TComplexCompute avg1 = 0.5f *
+                            (shH(DMRS_TONE_IDX+N_DMRS_TONE_STRIDE, j, LOCAL_WORK_UNIT_IDX) + shH(DMRS_TONE_IDX+N_DMRS_TONE_STRIDE+1, j, LOCAL_WORK_UNIT_IDX));
+                        const TComplexCompute prod = cuConjf(avg0) * avg1;
+                        R1_thread += prod;
+                    }
                 }
-                tInfoDmrsLSEst(DMRS_LS_EST_TONE_IDX, i, BS_ANT_IDX, NH_IDX) =
-                    type_convert<TComplexCompute>(shH(DMRS_TONE_IDX, j, DMRS_GRID_IDX));
+            }
+        } else {
+            // nLayers is 0 or 1 on this path, so the layer loop runs at most once.
+            if (isValidTone && (nLayers == 1)) {
+                const uint32_t occIdx = OCCIdx[0];
+                uint32_t j = occIdx & 0x3;
+                uint32_t k = (occIdx >> 2) & 0x1;
+                if (DMRS_GRID_IDX == k) {
+                    if (doR1CalSingle) {
+                        R1_thread += cuConj(shH(DMRS_TONE_IDX, j, LOCAL_WORK_UNIT_IDX)) * shH(DMRS_TONE_IDX+1, j, LOCAL_WORK_UNIT_IDX);
+                    }
+                    pLsEstAnt[0] = type_convert<TComplexCompute>(shH(DMRS_TONE_IDX, j, LOCAL_WORK_UNIT_IDX));
+                }
             }
         }
     }
@@ -2229,13 +2781,12 @@ template <typename TStorage,
             sh_R1[0] += sh_R1[i];
         }
         TComplexCompute *pAccum = reinterpret_cast<TComplexCompute *>(drvdUeGrpPrms.tInfoDmrsAccum.pAddr);
-        atomicAdd(&pAccum[drvdUeGrpPrms.dmrsActiveAccumBuf].x, sh_R1[0].x);
-        atomicAdd(&pAccum[drvdUeGrpPrms.dmrsActiveAccumBuf].y, sh_R1[0].y);
-        if (blockIdx.x == 0 && blockIdx.y == 0) {
-            // Clear the inactive accumulation buffer
-            pAccum[drvdUeGrpPrms.dmrsActiveAccumBuf ^ 1].x = 0.0f;
-            pAccum[drvdUeGrpPrms.dmrsActiveAccumBuf ^ 1].y = 0.0f;
-        }
+        atomicAdd(&pAccum->x, sh_R1[0].x);
+        atomicAdd(&pAccum->y, sh_R1[0].y);
+    }
+    // Shared storage is reused by the next time instance. In particular, all threads must wait for
+    // thread zero's final reduction read before any warp starts overwriting sh_R1.
+    thisThrdBlk.sync();
     }
  } //windowedChEstPreNoDftSOfdmKernel
 
@@ -4367,6 +4918,11 @@ static inline __device__ void twoStageFourierTransform(const uint32_t THREAD_IDX
         // Perform second stage FFTs:
         warpFourierTransform<secondStageFourierSize, log2SecondStageFourierSize>(THREAD_IDX, sigValue, pSecondStageFourierPerm);
 
+        // Each thread just loaded workspace[THREAD_IDX]. The store below writes the
+        // transposed slot, which belongs to another thread, so every load must
+        // complete before any thread overwrites the buffer.
+        __syncthreads();
+
         // permute the signal secondStageFourierSize x firstStageFourierSize --> firstStageFourierSize x secondStageFourierSize
         uint8_t secondStageBlockIdx              = THREAD_IDX / secondStageFourierSize;
         uint8_t idxWithinSecondStageFourierBlock = THREAD_IDX % secondStageFourierSize;
@@ -5130,12 +5686,13 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
  {
      if((enablePerPrgChEst==1)&&(enablePerPrgChEstPerUeg==1))
      {
-         void* kernelFunc = reinterpret_cast<void*>(windowedChEstPreNoDftSOfdmKernel<TStorage,
-                                                        TDataRx,
-                                                        TCompute,
-                                                        N_DMRS_GRIDS_PER_PRB,
-                                                        N_DMRS_SYMS,
-                                                        CUPHY_PUSCH_RX_CH_EST_PRG_DELAY_EST_PRB_CLUSTER_SIZE>);
+         void* kernelFunc = reinterpret_cast<void*>(enableDftSOfdm ?
+            windowedChEstPreNoDftSOfdmKernel<TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB, N_DMRS_SYMS,
+                CUPHY_PUSCH_RX_CH_EST_PRG_DELAY_EST_PRB_CLUSTER_SIZE,
+                PER_PRG_CH_EST_ENABLED, DFT_S_OFDM_ENABLED> :
+            windowedChEstPreNoDftSOfdmKernel<TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB, N_DMRS_SYMS,
+                CUPHY_PUSCH_RX_CH_EST_PRG_DELAY_EST_PRB_CLUSTER_SIZE,
+                PER_PRG_CH_EST_ENABLED, DFT_S_OFDM_DISABLED>);
     
          {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&launchCfg.kernelNodeParamsDriver.func, kernelFunc));}
     
@@ -5148,17 +5705,17 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
      }
      else
      {
-         void* kernelFunc = reinterpret_cast<void*>(windowedChEstPreNoDftSOfdmKernel<TStorage,
-                                                        TDataRx,
-                                                        TCompute,
-                                                        N_DMRS_GRIDS_PER_PRB,
-                                                        N_DMRS_SYMS,
-                                                        CUPHY_PUSCH_RX_CH_EST_NON_PRG_DELAY_EST_PRB_CLUSTER_SIZE>);
+         void* kernelFunc = reinterpret_cast<void*>(enableDftSOfdm ?
+            windowedChEstPreNoDftSOfdmKernel<TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB, N_DMRS_SYMS,
+                CUPHY_PUSCH_RX_CH_EST_NON_PRG_DELAY_EST_PRB_CLUSTER_SIZE,
+                PER_PRG_CH_EST_DISABLED, DFT_S_OFDM_ENABLED> :
+            windowedChEstPreNoDftSOfdmKernel<TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB, N_DMRS_SYMS,
+                CUPHY_PUSCH_RX_CH_EST_NON_PRG_DELAY_EST_PRB_CLUSTER_SIZE,
+                PER_PRG_CH_EST_DISABLED, DFT_S_OFDM_DISABLED>);
     
          {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&launchCfg.kernelNodeParamsDriver.func, kernelFunc));}
     
          void* kernelFunc2 = reinterpret_cast<void*>(chEstFilterNoDftSOfdmDispatchKernel<TStorage,
-                                                        TDataRx,
                                                         TCompute,
                                                         N_DMRS_GRIDS_PER_PRB>);
     
@@ -5194,12 +5751,13 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
                        uint8_t                         enableDftSOfdm,
                        cuphyPuschRxChEstLaunchCfg_t&   launchCfg)
  {
-     void* kernelFunc = reinterpret_cast<void*>(windowedChEstPreNoDftSOfdmKernel<TStorage,
-                                                    TDataRx,
-                                                    TCompute,
-                                                    N_DMRS_GRIDS_PER_PRB,
-                                                    N_DMRS_SYMS,
-                                                    CUPHY_PUSCH_RX_CH_EST_NON_PRG_DELAY_EST_PRB_CLUSTER_SIZE>);
+     void* kernelFunc = reinterpret_cast<void*>(enableDftSOfdm ?
+        windowedChEstPreNoDftSOfdmKernel<TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB, N_DMRS_SYMS,
+            CUPHY_PUSCH_RX_CH_EST_NON_PRG_DELAY_EST_PRB_CLUSTER_SIZE,
+            PER_PRG_CH_EST_DISABLED, DFT_S_OFDM_ENABLED> :
+        windowedChEstPreNoDftSOfdmKernel<TStorage, TDataRx, TCompute, N_DMRS_GRIDS_PER_PRB, N_DMRS_SYMS,
+            CUPHY_PUSCH_RX_CH_EST_NON_PRG_DELAY_EST_PRB_CLUSTER_SIZE,
+            PER_PRG_CH_EST_DISABLED, DFT_S_OFDM_DISABLED>);
 
      {MemtraceDisableScope md; CUDA_CHECK(cudaGetFuncBySymbol(&launchCfg.kernelNodeParamsDriver.func, kernelFunc));}
 
@@ -5835,15 +6393,124 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
      copyEntries(statDescrCpuOut.strides, layout.strides.begin(), layout.rank());
  }
 
+ void populatePuschRxChEstMmseStatDescrs(
+     const cuphyChEstSettings& settings,
+     const gsl_lite::span<uint8_t*> ppStatDescrsCpu)
+ {
+     const cuphyTensorPrm_t* const pFreqInterpCoefs      = &settings.WFreq.tPrm;
+     const cuphyTensorPrm_t* const pFreqInterpCoefs4     = &settings.WFreq4.tPrm;
+     const cuphyTensorPrm_t* const pFreqInterpCoefsSmall = &settings.WFreqSmall.tPrm;
+     const cuphyTensorPrm_t* const pShiftSeq             = &settings.ShiftSeq.tPrm;
+     const cuphyTensorPrm_t* const pShiftSeq4            = &settings.ShiftSeq4.tPrm;
+     const cuphyTensorPrm_t* const pUnShiftSeq           = &settings.UnShiftSeq.tPrm;
+     const cuphyTensorPrm_t* const pUnShiftSeq4          = &settings.UnShiftSeq4.tPrm;
+
+     // Validate coefficient layouts once at initialization, before publishing them to either filter.
+     for (const auto* coefs : {pFreqInterpCoefs, pFreqInterpCoefs4, pFreqInterpCoefsSmall}) {
+         const auto& layout = static_cast<const tensor_desc&>(*coefs->desc).layout();
+         if (layout.rank() != 3 || layout.strides[0] <= 0 || layout.strides[1] <= 0 || layout.strides[2] <= 0) {
+             NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "Channel-estimation frequency coefficients require rank 3 and positive strides");
+             throw ch_est::ModuleInitializationError{CUPHY_STATUS_INVALID_ARGUMENT};
+         }
+     }
+
+     for(auto* cpuDesc : ppStatDescrsCpu)
+     {
+        auto& statDescrCpu = *reinterpret_cast<puschRxChEstStatDescr_t*>(cpuDesc);
+        statDescrCpu.pSymbolRxStatus = settings.pSymbolRxStatus;
+
+        populateStatDescrCpu(statDescrCpu.tPrmFreqInterpCoefs, pFreqInterpCoefs);
+        populateStatDescrCpu(statDescrCpu.tPrmFreqInterpCoefs4, pFreqInterpCoefs4);
+        populateStatDescrCpu(statDescrCpu.tPrmFreqInterpCoefsSmall, pFreqInterpCoefsSmall);
+
+        populateStatDescrCpu(statDescrCpu.tPrmShiftSeq, pShiftSeq);
+        populateStatDescrCpu(statDescrCpu.tPrmShiftSeq4, pShiftSeq4);
+        populateStatDescrCpu(statDescrCpu.tPrmUnShiftSeq, pUnShiftSeq);
+        populateStatDescrCpu(statDescrCpu.tPrmUnShiftSeq4, pUnShiftSeq4);
+     }
+ }
+
+ CUgraphExec preloadPuschRxChEstMmseKernels(const cuphyChEstSettings& settings)
+ {
+     // Instantiate every supported fallback function before slot processing so
+     // CUDA prepares both code and stack resources. This graph is never launched.
+     CUgraph graph{};
+     CUgraphExec graphExec{};
+     CU_CHECK_EXCEPTION(cuGraphCreate(&graph, 0));
+     const auto cleanup = gsl_lite::finally([&graph, &graphExec] {
+         if (graphExec != nullptr) {
+             std::ignore = cuGraphExecDestroy(graphExec);
+         }
+         std::ignore = cuGraphDestroy(graph);
+     });
+     puschRxChEstKernelBuilder builder{settings.chEstAlgo, nullptr};
+     constexpr std::array<std::pair<cuphyDataType_t, cuphyDataType_t>, 3> tensorTypes{{
+         {CUPHY_C_16F, CUPHY_C_32F}, {CUPHY_C_32F, CUPHY_C_32F}, {CUPHY_C_16F, CUPHY_C_16F}}};
+     constexpr std::size_t maxFunctions = tensorTypes.size() * 2U * 3U * 2U * 2U;
+     std::array<CUfunction, maxFunctions> functions{};
+     std::size_t functionCount{};
+     puschRxChEstKernelArgs_t descriptors{};
+     std::array<void*, 2> arguments{&descriptors.pStatDescr, &descriptors.pDynDescr};
+     // The fused pre-kernel takes one by-value worklist descriptor; CE2 still
+     // takes the static and dynamic descriptor pointers separately.
+     puschRxChEstPreKernelArgs_t preDescriptors{};
+     std::array<void*, 1> preArguments{&preDescriptors};
+     for (const auto& types : tensorTypes) {
+         for (const uint8_t dmrsMaxLen : {uint8_t{1}, uint8_t{2}}) {
+             for (const uint8_t layers : {uint8_t{1}, uint8_t{4}, uint8_t{8}}) {
+                 if (dmrsMaxLen == 1 && layers > 4) {
+                     continue;
+                 }
+                 for (const uint8_t perPrg : {uint8_t{0}, uint8_t{1}}) {
+                     if (perPrg != 0 && settings.enablePerPrgChEst == 0) {
+                         continue;
+                     }
+                     cuphyPuschRxChEstLaunchCfg_t config{};
+                     builder.kernelSelectL2<float>(MAX_N_ANTENNAS_SUPPORTED, layers, dmrsMaxLen,
+                         2, perPrg, MAX_N_PRBS_SUPPORTED, 1, 1, settings.enableDftSOfdm,
+                         PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST,
+                         settings.enablePerPrgChEst, types.first, types.second, config);
+                     for (const CUfunction function : {config.kernelNodeParamsDriver.func,
+                                                       config.kernelNodeParamsDriverSecond.func}) {
+                         if (function == nullptr) {
+                             throw ModuleInitializationError{CUPHY_STATUS_NOT_SUPPORTED};
+                         }
+                         const auto end = functions.begin() + static_cast<std::ptrdiff_t>(functionCount);
+                         if (std::find(functions.begin(), end, function) != end) {
+                             continue;
+                         }
+                         functions[functionCount++] = function;
+#if CUDA_VERSION >= 12040
+                         CU_CHECK_EXCEPTION(cuFuncLoad(function));
+#else
+                         int maxThreads{};
+                         CU_CHECK_EXCEPTION(cuFuncGetAttribute(
+                             &maxThreads, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, function));
+#endif
+                         CUDA_KERNEL_NODE_PARAMS nodeParams{};
+                         nodeParams.func = function;
+                         nodeParams.gridDimX = nodeParams.gridDimY = nodeParams.gridDimZ = 1;
+                         nodeParams.blockDimX = nodeParams.blockDimY = nodeParams.blockDimZ = 1;
+                         nodeParams.kernelParams = function == config.kernelNodeParamsDriver.func
+                                                     ? preArguments.data() : arguments.data();
+                         CUgraphNode node{};
+                         CU_CHECK_EXCEPTION(cuGraphAddKernelNode(&node, graph, nullptr, 0, &nodeParams));
+                     }
+                 }
+             }
+         }
+     }
+#if CUDA_VERSION >= 12000
+     CU_CHECK_EXCEPTION(cuGraphInstantiate(&graphExec, graph, 0));
+#else
+     CU_CHECK_EXCEPTION(cuGraphInstantiate(&graphExec, graph, nullptr, nullptr, 0));
+#endif
+     return std::exchange(graphExec, nullptr);
+ }
+
  /**
-  * copy ppStatDescrsCpu to ppStatDescrsGpu.
-  * Loop over [0..3]
-  * for each index [i], loop over m_kernelArgsArr[4][16] I.e. iterate over 16 kernel-args.
-  *  - static
-  *  - dynamic.
-  *  we cache the static descriptor passed in parameter (and is passed after fully populated).
-  *  So now kernelArgs.pStatDescr points to this part of the CPU allocated (pinned_alloc) big contigous memory.
-  *  Copy from ppStatDescrsCpu[i] to ppStatDescrsGpu[i]
+  * Cache each time instance's GPU static-descriptor pointer in the established ChEst argument
+  * structures and copy the populated CPU descriptor when requested.
   */
  void puschRxChEstKernelBuilder::init(gsl_lite::span<uint8_t*> ppStatDescrsCpu,
                                       gsl_lite::span<uint8_t*> ppStatDescrsGpu,
@@ -5851,9 +6518,9 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
                                       cudaStream_t strm){
 
      for(int32_t chEstTimeInstIdx = 0; chEstTimeInstIdx < CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST; ++chEstTimeInstIdx) {
-
-         for (auto &kernelArgs: m_kernelArgsArr[chEstTimeInstIdx]) {
-             kernelArgs.pStatDescr = reinterpret_cast<puschRxChEstStatDescr_t *>(ppStatDescrsGpu[chEstTimeInstIdx]);
+         for(auto& kernelArgs : m_kernelArgsArr[chEstTimeInstIdx]) {
+             kernelArgs.pStatDescr =
+                 reinterpret_cast<puschRxChEstStatDescr_t *>(ppStatDescrsGpu[chEstTimeInstIdx]);
          }
 
          if (enableCpuToGpuDescrAsyncCpy) {
@@ -5912,36 +6579,13 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
          NVLOGF_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "Invalid nullptr pKernelBuilder");
      }
 
-     cuphyTensorPrm_t const*           pFreqInterpCoefs = &m_chEstSettings.WFreq.tPrm;
-     cuphyTensorPrm_t const*           pFreqInterpCoefs4 = &m_chEstSettings.WFreq4.tPrm;
-     cuphyTensorPrm_t const*           pFreqInterpCoefsSmall = &m_chEstSettings.WFreqSmall.tPrm;
-     cuphyTensorPrm_t const*           pShiftSeq = &m_chEstSettings.ShiftSeq.tPrm;
-     cuphyTensorPrm_t const*           pShiftSeq4 = &m_chEstSettings.ShiftSeq4.tPrm;
-     cuphyTensorPrm_t const*           pUnShiftSeq = &m_chEstSettings.UnShiftSeq.tPrm;
-     cuphyTensorPrm_t const*           pUnShiftSeq4 = &m_chEstSettings.UnShiftSeq4.tPrm;
      cuphyPuschRkhsPrms_t const*       pPuschRkhsPrms = m_chEstSettings.pPuschRkhsPrms;
 
-     if(!pFreqInterpCoefs || !pShiftSeq || !pUnShiftSeq)
-     {
-         // only const_cast to void* works here (CU file?)
-         NVLOGF_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "Invalid coef/seq pFreqInterpCoefs {:p} pShiftSeq {:p} pUnShiftSeq {:p}",
-                    static_cast<void*>(const_cast<cuphyTensorPrm_t*>(pFreqInterpCoefs)),
-                    static_cast<void*>(const_cast<cuphyTensorPrm_t*>(pShiftSeq)),
-                    static_cast<void*>(const_cast<cuphyTensorPrm_t*>(pUnShiftSeq)));
-     }
+     populatePuschRxChEstMmseStatDescrs(m_chEstSettings, ppStatDescrsCpu);
 
      for(auto* cpuDesc : ppStatDescrsCpu)
      {
         auto& statDescrCpu = *reinterpret_cast<puschRxChEstStatDescr_t*>(cpuDesc);
-        statDescrCpu.pSymbolRxStatus = m_chEstSettings.pSymbolRxStatus;
-
-        populateStatDescrCpu(statDescrCpu.tPrmFreqInterpCoefs, pFreqInterpCoefs);
-        populateStatDescrCpu(statDescrCpu.tPrmFreqInterpCoefs4, pFreqInterpCoefs4);
-        populateStatDescrCpu(statDescrCpu.tPrmFreqInterpCoefsSmall, pFreqInterpCoefsSmall);
-        populateStatDescrCpu(statDescrCpu.tPrmShiftSeq, pShiftSeq);
-        populateStatDescrCpu(statDescrCpu.tPrmShiftSeq4, pShiftSeq4);
-        populateStatDescrCpu(statDescrCpu.tPrmUnShiftSeq, pUnShiftSeq);
-        populateStatDescrCpu(statDescrCpu.tPrmUnShiftSeq4, pUnShiftSeq4);
 
         if(m_chEstSettings.chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_RKHS)
         {
@@ -5991,6 +6635,9 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
      // Initialize the batch config data structure
      puschRxChEstHetCfgArr_t& hetCfgs = m_hetCfgsArr[chEstTimeInstIdx];
      hetCfgs.fill({nullptr, 0, 0});
+     const auto chEstAlgoType = static_cast<cuphyPuschChEstAlgoType_t>(chEstAlgo);
+     const bool chEstPreUsesWorkList = chEstPreUsesFusedWorkList(chEstAlgoType);
+     const uint32_t nMaxHetCfgs = chEstMaxHetCfgs(chEstAlgoType);
 
 #ifdef DO_NOT_USE_HASH_TABLE
      // Helper to find kernel function
@@ -6027,6 +6674,13 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
          // Skip UE group if there aren't enough DMRS additional positions
          // # of time domain channel estimates is equal to the number of DMRS additional positions + 1
          if(chEstTimeInstIdx > drvdUeGrpPrms.dmrsAddlnPos)  continue;
+
+         // The fused pre-kernel has no initialization side effect, so a UE group with no allocated
+         // PRBs contributes no work and does not need a launch configuration or graph node.
+         if(chEstPreUsesWorkList && (0 == drvdUeGrpPrms.nPrb))
+         {
+             continue;
+         }
 
          uint16_t nPrb        = drvdUeGrpPrms.nPrb;
          uint16_t nRxAnt      = drvdUeGrpPrms.nRxAnt;
@@ -6078,9 +6732,7 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
          // New heterogenous configuration found
          else
          {
-             const uint32_t nMaxtHetCfgs = (chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST) ?
-                                               CUPHY_PUSCH_RX_CH_EST_MULTISTAGE_MMSE_N_MAX_HET_CFGS : CUPHY_PUSCH_RX_CH_EST_LEGACY_MMSE_N_MAX_HET_CFGS;
-             if(nHetCfgs >= nMaxtHetCfgs)
+             if(nHetCfgs >= nMaxHetCfgs)
              {
                  NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "{}: Exceeded limit on supported heterogneous configurations", __FUNCTION__);
                  return CUPHY_STATUS_INTERNAL_ERROR;
@@ -6100,12 +6752,18 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
 #endif
          }
 #else // using hash table
-         // FixMe: it is assumed all UE groups use the same element type for tInfoHEst and tInfoDataRx,
-         // hence hash table is build only based on nRxAnt, nLayers, dmrsMaxLen, nDmrsGridsPerPrb and nPrb
-         // also note nRxAnt is not strictly needed
+         // nRxAnt is retained in the key for compatibility with the existing batching policy even
+         // though it is not strictly needed by every kernel specialization.
          bool newHetCfgFound = false;
          cuphyPuschRxChEstLaunchCfg_t launchCfg;
-         auto hashKey = std::make_tuple(drvdUeGrpPrms.nRxAnt, drvdUeGrpPrms.nLayers, drvdUeGrpPrms.dmrsMaxLen, drvdUeGrpPrms.nDmrsGridsPerPrb, drvdUeGrpPrms.enablePerPrgChEst, nPrb);
+         const puschRxChEstHashKey_t hashKey{drvdUeGrpPrms.nRxAnt,
+                                             drvdUeGrpPrms.nLayers,
+                                             drvdUeGrpPrms.dmrsMaxLen,
+                                             drvdUeGrpPrms.nDmrsGridsPerPrb,
+                                             drvdUeGrpPrms.enablePerPrgChEst,
+                                             nPrb,
+                                             drvdUeGrpPrms.tInfoDataRx.elemType,
+                                             drvdUeGrpPrms.tInfoHEst.elemType};
          auto hashItr = m_ChEstHashTable.find(hashKey);
          if (hashItr == m_ChEstHashTable.end() )
          {
@@ -6145,9 +6803,7 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
 
          if (newHetCfgFound)
          {
-             const uint32_t nMaxtHetCfgs = (chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST) ?
-                                               CUPHY_PUSCH_RX_CH_EST_MULTISTAGE_MMSE_N_MAX_HET_CFGS : CUPHY_PUSCH_RX_CH_EST_LEGACY_MMSE_N_MAX_HET_CFGS;
-             if(nHetCfgs >= nMaxtHetCfgs)
+             if(nHetCfgs >= nMaxHetCfgs)
              {
                  NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "{}: Exceeded limit on supported heterogneous configurations", __FUNCTION__);
                  return CUPHY_STATUS_INTERNAL_ERROR;
@@ -6220,6 +6876,7 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
                                   gsl_lite::span<uint8_t*>                        ppDynDescrsGpu,
                                   pusch::IStartKernels*                      pStartKernels,
                                   gsl_lite::span<cuphyPuschRxChEstLaunchCfgs_t>   launchCfgs,
+                                  uint32_t&                              fullSlotPreLaunchIdx,
                                   uint8_t                               enableEarlyHarqProc,
                                   uint8_t                               enableFrontLoadedDmrsProc,
                                   uint8_t                               enableDeviceGraphLaunch,
@@ -6232,7 +6889,9 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
                                   cudaStream_t                          strm)
 
  {
-     if (!launchCfgs.data() ||
+    fullSlotPreLaunchIdx = CH_EST_PRE_INVALID_LAUNCH_IDX;
+    const CUstream driverStream = reinterpret_cast<CUstream>(strm);
+    if (!launchCfgs.data() ||
          launchCfgs.empty()) {
          NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "Unexpected null/empty kernel launch configs");
          return CUPHY_STATUS_INVALID_ARGUMENT;
@@ -6261,6 +6920,39 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
         NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "Unexpected channel estimate algorithem value={}", chEstAlgo);
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
+    const bool chEstPreUsesWorkList =
+        chEstPreUsesFusedWorkList(static_cast<cuphyPuschChEstAlgoType_t>(chEstAlgo));
+    auto* const pPreWorkEntriesCpu = m_pChEstPreWorkEntriesCpu;
+    auto* const pPreWorkEntriesGpu = m_pChEstPreWorkEntriesGpu;
+    if(chEstPreUsesWorkList &&
+       ((nullptr == pPreWorkEntriesCpu) || (nullptr == pPreWorkEntriesGpu)))
+    {
+        NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                   "{}: fused ChEst Pre selected without scheduling storage", __FUNCTION__);
+        return CUPHY_STATUS_INTERNAL_ERROR;
+    }
+    const bool hasSubSlotPreLaunch =
+        (0 != enableEarlyHarqProc) || (0 != enableFrontLoadedDmrsProc);
+    const uint32_t firstFullSlotTimeInst = chEstPreFullSlotLaunchIdx(hasSubSlotPreLaunch);
+    // The full-slot anchor published below must be a launch configuration this setup builds.
+    if((launchCfgs.size() < ppDynDescrsCpu.size()) ||
+       (chEstPreUsesWorkList && (ppDynDescrsCpu.size() <= firstFullSlotTimeInst)))
+    {
+        NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                   "{}: {} launch configs and {} time instances cannot build full-slot anchor {}",
+                   __FUNCTION__, launchCfgs.size(), ppDynDescrsCpu.size(), firstFullSlotTimeInst);
+        return CUPHY_STATUS_INVALID_ARGUMENT;
+    }
+    struct ChEstPreSharedCfg final
+    {
+        CUfunction func{};
+        uint32_t workEntryOffset{};
+        uint32_t nAllWorkEntries{};
+        uint32_t nRemainderWorkEntries{};
+    };
+    std::array<ChEstPreSharedCfg, CH_EST_PRE_N_MAX_HET_CFGS> preSharedCfgs{};
+    uint32_t nPreSharedCfgs = 0;
+    uint32_t nPreWorkEntries = 0;
     using TCompute = float;
     // Right now, we have restriction - we cannot have ppDynDescrsCpu.size() > CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST
     if (ppDynDescrsCpu.size() > CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST) {
@@ -6499,13 +7191,136 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
             NVLOGI_FMT(NVLOG_PUSCH, "{}: startPrb {} dmrsScId {}", __FUNCTION__, pDrvdUeGrpPrmsCpu[hetCfgIdx].startPrb, pDrvdUeGrpPrmsCpu[hetCfgIdx].dmrsScrmId);
  #endif // ENABLE_DEBUG
 
+            //--------------------------------------------------------------------------------------------
+            // ChEst pre-kernel work list
+            //
+            // Enumerate the exact set of (UE group, work group) entries this invocation needs, so the
+            // pre-kernel grid is the ragged union of the per UE group extents instead of a rectangle sized
+            // by the largest PRB count in the heterogeneous config. Blocks that used to exist only to chase
+            // the UE group descriptor and return are simply never created.
+            //
+            // Recomputed from this invocation's own UE group parameters every slot; nothing is carried over.
             puschRxChEstKernelArgs_t& kernelArgs = m_kernelArgsArr[chEstTimeInstIdx][hetCfgIdx];
+            const bool isPreLaunchAnchor = chEstPreUsesWorkList &&
+                ((0 == chEstTimeInstIdx) || (firstFullSlotTimeInst == static_cast<uint32_t>(chEstTimeInstIdx)));
+            uint32_t nChEstPreWorkEntries = 0;
+            uint32_t preWorkEntryOffset = 0;
+            if(chEstPreUsesWorkList && (0 == chEstTimeInstIdx))
+            {
+                gsl_Expects(nPreSharedCfgs < preSharedCfgs.size());
+                ChEstPreSharedCfg& sharedCfg = preSharedCfgs[nPreSharedCfgs++];
+                sharedCfg.func = hetCfg.func;
+                sharedCfg.workEntryOffset = nPreWorkEntries;
+                preWorkEntryOffset = nPreWorkEntries;
+
+                const uint16_t preClusterSize =
+                    ((enablePerPrgChEst==1)&&(pDrvdUeGrpPrmsCpu[dynDescr.hetCfgUeGrpMap[0]].enablePerPrgChEst==1)) ?
+                        CUPHY_PUSCH_RX_CH_EST_PRG_DELAY_EST_PRB_CLUSTER_SIZE :
+                        CUPHY_PUSCH_RX_CH_EST_NON_PRG_DELAY_EST_PRB_CLUSTER_SIZE;
+                const uint32_t nEntryPasses = hasSubSlotPreLaunch ? 2u : 1u;
+                for(uint32_t entryPass = 0; entryPass < nEntryPasses; ++entryPass)
+                {
+                    for (uint32_t k = 0; k < hetCfg.nUeGrps; k++)
+                    {
+                        const uint32_t ueGrpIdx = dynDescr.hetCfgUeGrpMap[k];
+                        cuphyPuschRxUeGrpPrms_t const& drvdUeGrpPrmsK = pDrvdUeGrpPrmsCpu[ueGrpIdx];
+                        const uint32_t nUeTimeInst =
+                            static_cast<uint32_t>(drvdUeGrpPrmsK.dmrsAddlnPos) + 1u;
+                        const bool remainderEligible = nUeTimeInst > firstFullSlotTimeInst;
+                        if(hasSubSlotPreLaunch && ((0u == entryPass) != remainderEligible)) continue;
+
+                        // Populated DMRS combs of this UE group: a comb carrying no layer produces no LS
+                        // estimate, so it contributes no work unit (kernel side applies the same rule).
+                        const uint32_t allGridsBmsk =
+                            (1u << drvdUeGrpPrmsK.nDmrsGridsPerPrb) - 1u;
+                        const uint32_t activeGridBmsk =
+                            drvdUeGrpPrmsK.activeDMRSGridBmsk & allGridsBmsk;
+                        if(0 == activeGridBmsk)
+                        {
+                            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                                       "{}: UE group {} has no active DMRS grid",
+                                       __FUNCTION__, ueGrpIdx);
+                            return CUPHY_STATUS_INVALID_ARGUMENT;
+                        }
+                        const uint32_t nActiveGrids = __builtin_popcount(activeGridBmsk);
+                        const uint32_t nPreClusters =
+                            div_round_up(drvdUeGrpPrmsK.nPrb, preClusterSize);
+                        const uint32_t nWorkUnits = nPreClusters * nActiveGrids;
+                        const uint32_t nWorkGroups =
+                            div_round_up(nWorkUnits, CHEST_PRE_N_WORK_UNITS_PER_BLOCK);
+
+                        if(((nPreWorkEntries + nWorkGroups) > CH_EST_PRE_MAX_WORK_ENTRIES) ||
+                           !ChEstPreWorkEntry::canEncodeUeGrpIdx(ueGrpIdx) ||
+                           !ChEstPreWorkEntry::canEncodeWorkGrpCount(nWorkGroups))
+                        {
+                            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                                       "{}: ChEst pre-kernel shared-list invariant failed (UE grp {} work groups {} list entries {})",
+                                       __FUNCTION__, ueGrpIdx, nWorkGroups, nPreWorkEntries);
+                            return CUPHY_STATUS_INTERNAL_ERROR;
+                        }
+
+                        for (uint32_t b = 0; b < nWorkGroups; ++b)
+                        {
+                            pPreWorkEntriesCpu[nPreWorkEntries++] =
+                                ChEstPreWorkEntry::pack(ueGrpIdx, b);
+                        }
+                    }
+                    if(hasSubSlotPreLaunch && (0u == entryPass))
+                    {
+                        sharedCfg.nRemainderWorkEntries =
+                            nPreWorkEntries - sharedCfg.workEntryOffset;
+                    }
+                }
+
+                sharedCfg.nAllWorkEntries = nPreWorkEntries - sharedCfg.workEntryOffset;
+                gsl_Expects(0 != sharedCfg.nAllWorkEntries);
+                nChEstPreWorkEntries = sharedCfg.nAllWorkEntries;
+            }
+            else if(isPreLaunchAnchor)
+            {
+                const ChEstPreSharedCfg* pSharedCfg = nullptr;
+                for(uint32_t cfgIdx = 0; cfgIdx < nPreSharedCfgs; ++cfgIdx)
+                {
+                    if(preSharedCfgs[cfgIdx].func == hetCfg.func)
+                    {
+                        pSharedCfg = &preSharedCfgs[cfgIdx];
+                        break;
+                    }
+                }
+                if(nullptr == pSharedCfg)
+                {
+                    NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                               "{}: remainder ChEst pre configuration {} has no time-zero shared-list configuration",
+                               __FUNCTION__, hetCfgIdx);
+                    return CUPHY_STATUS_INTERNAL_ERROR;
+                }
+                preWorkEntryOffset = pSharedCfg->workEntryOffset;
+                nChEstPreWorkEntries = pSharedCfg->nRemainderWorkEntries;
+                gsl_Expects(0 != nChEstPreWorkEntries);
+            }
+
+            if(isPreLaunchAnchor)
+            {
+                const uint32_t preLaunchIdx = static_cast<uint32_t>(chEstTimeInstIdx);
+                puschRxChEstPreKernelArgs_t& preKernelArgs =
+                    m_chEstPreKernelArgs[preLaunchIdx][hetCfgIdx];
+                preKernelArgs.pDrvdUeGrpPrms = pDrvdUeGrpPrmsGpu.data();
+                preKernelArgs.pWorkEntries = &pPreWorkEntriesGpu[preWorkEntryOffset];
+                preKernelArgs.firstTimeInst = static_cast<uint8_t>(chEstTimeInstIdx);
+                preKernelArgs.timeInstLimit = static_cast<uint8_t>(
+                    (hasSubSlotPreLaunch && (0 == chEstTimeInstIdx)) ?
+                        1u : CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST);
+            }
+
             kernelArgs.pDynDescr = &pDynDescrVecGpu[hetCfgIdx];
 
-            // Optional descriptor copy to GPU memory
             if(enableCpuToGpuDescrAsyncCpy)
             {
-                CUDA_CHECK(cudaMemcpyAsync(&pDynDescrVecGpu[hetCfgIdx], &dynDescr, sizeof(puschRxChEstDynDescr_t), cudaMemcpyHostToDevice, strm));
+                CU_CHECK_EXCEPTION(cuMemcpyHtoDAsync(
+                    reinterpret_cast<CUdeviceptr>(&pDynDescrVecGpu[hetCfgIdx]),
+                    &dynDescr,
+                    sizeof(dynDescr),
+                    driverStream));
             }
 
             // Select kernel
@@ -6543,9 +7358,20 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
             // needs 10 because the former handles two PRBs per cluster and the latter handles 4. Thus,
             // we loop over all UE groups to determine the maximum number of clusters of threads needed
             // across all groups and update the launch configuration accordingly.
-            if(chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST || chEstAlgo==PUSCH_CH_EST_ALGO_TYPE_LS_ONLY)
+            if(chEstPreUsesWorkList)
             {
                 uint16_t nMaxPrbClusters = 0, nMaxThreads = 0, nMaxRxAnt = 0, nMaxPrb = 0, nMaxLayers = 0;
+                // Maximum output tones per cluster; sizes threadIdx.y across mixed geometries.
+                uint16_t nMaxTonesPerCluster = 0;
+                bool mixedFilterGeometry = false;
+                // Largest DMRS input-window width (in PRBs) of any group's cluster geometry
+                // (8 for 8-in/4-out, 4 for 4-in/2-out, nPrb for the tiny <=3 PRB cases). Used to
+                // size the fused shared window tightly for the actual configuration rather than
+                // the compile-time 8-in worst case.
+                uint16_t nMaxPrbInPerCluster = 0;
+                // PRB cluster size used by the ChEst pre-kernel. Fixed per launch configuration.
+                const uint16_t preClusterSize = ((enablePerPrgChEst==1)&&(drvdUeGrpPrms.enablePerPrgChEst==1)) ?
+                    CUPHY_PUSCH_RX_CH_EST_PRG_DELAY_EST_PRB_CLUSTER_SIZE : CUPHY_PUSCH_RX_CH_EST_NON_PRG_DELAY_EST_PRB_CLUSTER_SIZE;
                 for (uint32_t k = 0; k < hetCfg.nUeGrps; k++) {
                     cuphyPuschRxUeGrpPrms_t & drvdUeGrpPrms = pDrvdUeGrpPrmsCpu[dynDescr.hetCfgUeGrpMap[k]];
                     const uint16_t nPrb = drvdUeGrpPrms.nPrb;
@@ -6613,11 +7439,21 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
                         }
                         const uint16_t nPrbClusters = div_round_up(nPrb, static_cast<uint16_t>(nPrbOutPerCluster));
                         const uint16_t nThreads = nPrbOutPerCluster * N_TONES_PER_PRB * nLayers;
+                        const uint16_t nTonesPerCluster = nPrbOutPerCluster * N_TONES_PER_PRB;
+                        mixedFilterGeometry |= nMaxTonesPerCluster != 0 && nTonesPerCluster != nMaxTonesPerCluster;
+                        if (nTonesPerCluster > nMaxTonesPerCluster) {
+                            nMaxTonesPerCluster = nTonesPerCluster;
+                        }
+                        // Input-window width for this geometry: 8-in/4-out, 4-in/2-out, or (<=3) nPrb.
+                        const uint16_t nPrbInThis = (nPrb > 7 && (nPrb % 4 == 0)) ? 8u : ((nPrb > 3) ? 4u : nPrb);
                         if (nPrbClusters > nMaxPrbClusters) {
                             nMaxPrbClusters = nPrbClusters;
                         }
                         if (nThreads > nMaxThreads) {
                             nMaxThreads = nThreads;
+                        }
+                        if (nPrbInThis > nMaxPrbInPerCluster) {
+                            nMaxPrbInPerCluster = nPrbInThis;
                         }
                     }
                     
@@ -6632,15 +7468,23 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
                     }
                 }
 
-                uint16_t CUPHY_PUSCH_RX_CH_EST_DELAY_EST_PRB_CLUSTER_SIZE = ((enablePerPrgChEst==1)&&(drvdUeGrpPrms.enablePerPrgChEst==1)) ? CUPHY_PUSCH_RX_CH_EST_PRG_DELAY_EST_PRB_CLUSTER_SIZE : CUPHY_PUSCH_RX_CH_EST_NON_PRG_DELAY_EST_PRB_CLUSTER_SIZE;
+                const uint16_t CUPHY_PUSCH_RX_CH_EST_DELAY_EST_PRB_CLUSTER_SIZE = preClusterSize;
                 CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriver = launchCfg.kernelNodeParamsDriver;
-                kernelNodeParamsDriver.gridDimX = div_round_up(static_cast<int>(nMaxPrb), static_cast<int>(CUPHY_PUSCH_RX_CH_EST_DELAY_EST_PRB_CLUSTER_SIZE));
-                kernelNodeParamsDriver.gridDimY = nMaxRxAnt;
-                kernelNodeParamsDriver.gridDimZ = hetCfg.nUeGrps;
+                // One x block per entry of the work list built above: exactly the (UE group, work group)
+                // pairs this invocation has work for, with the UE group folded into x instead of z.
+                // y batches the BS antennas CHEST_PRE_N_ANTS_PER_BLOCK at a time.
+                // Non-anchor time instances are retired after specialization validation below. Keep
+                // their provisional launch geometry valid even though they have no arena region.
+                kernelNodeParamsDriver.gridDimX = isPreLaunchAnchor ? nChEstPreWorkEntries : 1u;
+                kernelNodeParamsDriver.gridDimY = div_round_up(static_cast<uint32_t>(nMaxRxAnt),
+                                                               static_cast<uint32_t>(CHEST_PRE_N_ANTS_PER_BLOCK));
+                kernelNodeParamsDriver.gridDimZ = 1;
                 // The PRB cluster size is fixed for the first kernel, so we always use the
                 // same number of threads, at least for DMRS type 1 grids, which is all that
-                // we currently support.
-                kernelNodeParamsDriver.blockDimX = N_TONES_PER_PRB *
+                // we currently support. Each of the block's CHEST_PRE_N_WORK_UNITS_PER_BLOCK
+                // units owns one lane per pilot tone of one PRB cluster of one DMRS comb.
+                kernelNodeParamsDriver.blockDimX = CHEST_PRE_N_WORK_UNITS_PER_BLOCK *
+                    (N_TONES_PER_PRB / CHEST_FILTER_DMRS_GRIDS_PER_PRB) *
                     CUPHY_PUSCH_RX_CH_EST_DELAY_EST_PRB_CLUSTER_SIZE;
                 kernelNodeParamsDriver.blockDimY = 1;
                 kernelNodeParamsDriver.blockDimZ = 1;
@@ -6648,9 +7492,22 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
                 if(chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST) {
 
                     CUDA_KERNEL_NODE_PARAMS& kernelNodeParamsDriverSecond = launchCfg.kernelNodeParamsDriverSecond;
-                    kernelNodeParamsDriverSecond.gridDimX = nMaxPrbClusters;
+                    const bool     chEstFilterIsPrg = (enablePerPrgChEst==1) && (drvdUeGrpPrms.enablePerPrgChEst==1);
+                    // "Nominal" per-layer fusion factor K: a per-family constant (see
+                    // chestFilterNominalClustersPerBlock, layer-count keyed) that is NOT the final K.
+                    // It serves three roles:
+                    //   1. Antenna batching (below): the batching decision keys off an estimated grid
+                    //      size, which needs some K to turn cluster count into a block count. We use
+                    //      the fixed nominal here as a seed.
+                    //   2. Kmin: the wave-fill search starts at this floor, reduced if needed to fit
+                    //      the per-CTA shared-memory limit.
+                    //   3. Fallback: the memory-bounded K when the wave-fill search does not run.
+                    // PRG uses 1 (no fusion).
+                    const uint32_t nominalClustersPerBlock = chEstFilterIsPrg ? 1u : chestFilterNominalClustersPerBlock(nMaxLayers);
+                    const uint32_t gridDimXNominal = div_round_up(static_cast<int>(nMaxPrbClusters),
+                                                                  static_cast<int>(nominalClustersPerBlock));
                     kernelNodeParamsDriverSecond.gridDimZ = hetCfg.nUeGrps;
-                    const uint32_t gridDimXZ = kernelNodeParamsDriverSecond.gridDimX * kernelNodeParamsDriverSecond.gridDimZ;
+                    const uint32_t gridDimXZ = gridDimXNominal * kernelNodeParamsDriverSecond.gridDimZ;
                     // For the second kernel, we want to batch by antennas in the case of large
                     // grids and small CTAs. This is particularly important on H100 where high execution
                     // times have been noted for large grid, small CTA cases of this kernel. The
@@ -6668,10 +7525,48 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
                     } else if (targetBlockSz >= N_MAX_RX_ANT_PER_BLOCK/2 && nMaxThreads < 256) {
                         nRxAntPerBlock = N_MAX_RX_ANT_PER_BLOCK/2;
                     }
-                    kernelNodeParamsDriverSecond.gridDimY = div_round_up(nMaxRxAnt, nRxAntPerBlock);
-                    kernelNodeParamsDriverSecond.blockDimX = nMaxThreads;
-                    kernelNodeParamsDriverSecond.blockDimY = nRxAntPerBlock;
-                    kernelNodeParamsDriverSecond.blockDimZ = 1;
+                    // Antenna and layer extents of the (antenna x layer) tile one CTA owns. The
+                    // PRG kernel keeps the historical (tone-fast x, antenna y) layout; the non-PRG
+                    // fused filter is reshaped below.
+                    uint32_t nAntPerBlock    = nRxAntPerBlock;
+                    uint32_t nLayersPerBlock = nMaxLayers;
+                    if (chEstFilterIsPrg) {
+                        kernelNodeParamsDriverSecond.gridDimY  = div_round_up(nMaxRxAnt, nRxAntPerBlock);
+                        kernelNodeParamsDriverSecond.blockDimX = nMaxThreads;
+                        kernelNodeParamsDriverSecond.blockDimY = nRxAntPerBlock;
+                        kernelNodeParamsDriverSecond.blockDimZ = 1;
+                    } else {
+                        // Prefer complete antenna runs, splitting layers across CTAs as needed.
+                        const uint32_t tonesDim     = std::max<uint32_t>(1u, nMaxTonesPerCluster);
+                        const uint32_t antLayerTile = static_cast<uint32_t>(nRxAntPerBlock) * nMaxLayers;
+                        const uint32_t antExtent    = div_round_up(static_cast<uint32_t>(nMaxRxAnt),
+                                                                   CHEST_ANT_PER_THREAD) * CHEST_ANT_PER_THREAD;
+                        nAntPerBlock = std::min(antExtent,
+                                                div_round_up(antLayerTile, CHEST_ANT_PER_THREAD) * CHEST_ANT_PER_THREAD);
+                        nAntPerBlock = std::max(CHEST_ANT_PER_THREAD, nAntPerBlock);
+                        nLayersPerBlock = std::max(1u, antLayerTile / nAntPerBlock);
+                        nLayersPerBlock = std::max(1u, std::min<uint32_t>(nLayersPerBlock, nMaxLayers));
+                        // Bound register pressure per CTA: split layers first, preserving complete
+                        // antenna runs where possible, then split antennas for wide tone geometries.
+                        constexpr uint32_t MAX_BLOCK_THREADS = 96;
+                        auto ctaThreads = [&](uint32_t a, uint32_t l) -> uint32_t {
+                            return (a / CHEST_ANT_PER_THREAD) * tonesDim * l;
+                        };
+                        while ((nLayersPerBlock > 1u) && (ctaThreads(nAntPerBlock, nLayersPerBlock) > MAX_BLOCK_THREADS)) {
+                            --nLayersPerBlock;
+                        }
+                        while ((nAntPerBlock > CHEST_ANT_PER_THREAD) &&
+                               (ctaThreads(nAntPerBlock, nLayersPerBlock) > MAX_BLOCK_THREADS)) {
+                            nAntPerBlock -= CHEST_ANT_PER_THREAD;
+                        }
+                        // grid.y carries both blocking factors; the kernel decodes it as
+                        // (layer block, antenna block) with the antenna-block count innermost.
+                        kernelNodeParamsDriverSecond.gridDimY  = div_round_up(static_cast<uint32_t>(nMaxRxAnt), nAntPerBlock) *
+                                                                 div_round_up(static_cast<uint32_t>(nMaxLayers), nLayersPerBlock);
+                        kernelNodeParamsDriverSecond.blockDimX = nAntPerBlock / CHEST_ANT_PER_THREAD;
+                        kernelNodeParamsDriverSecond.blockDimY = tonesDim;
+                        kernelNodeParamsDriverSecond.blockDimZ = nLayersPerBlock;
+                    }
 
                     constexpr uint32_t MAX_N_DMRS_PRB_IN_PER_CLUSTER = 8;
                     // DRMS grid type 1 has 6 tones per PRB and type 2 has 4 tones per PRB. We only currently
@@ -6679,8 +7574,119 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
                     constexpr uint32_t N_DMRS_MAX_GRID_TONES_PER_PRB = CUPHY_N_TONES_PER_PRB / 2;
                     constexpr uint32_t MAX_N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER = N_DMRS_MAX_GRID_TONES_PER_PRB * MAX_N_DMRS_PRB_IN_PER_CLUSTER;
                     using TComplexCompute = complex_from_scalar<TCompute>::type;
-                    kernelNodeParamsDriverSecond.sharedMemBytes = sizeof(TComplexCompute) *
-                        nRxAntPerBlock * nMaxLayers * MAX_N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER;
+
+                    // A fused block holds the unioned DMRS input window of its K output clusters. Size
+                    // it for this launch's widest cluster geometry rather than the worst-case
+                    const uint32_t chOutPerCluster = (nMaxPrbInPerCluster > 3u)
+                                                     ? (static_cast<uint32_t>(nMaxPrbInPerCluster) / 2u)
+                                                     : static_cast<uint32_t>(nMaxPrbInPerCluster);
+                    auto unionTonesForK = [&](uint32_t K) -> uint32_t {
+                        return (static_cast<uint32_t>(nMaxPrbInPerCluster) + (K - 1u) * chOutPerCluster)
+                               * N_DMRS_MAX_GRID_TONES_PER_PRB;
+                    };
+                    auto sharedBytesForK = [&](uint32_t K) -> size_t {
+                        if (chEstFilterIsPrg) {
+                            return sizeof(TComplexCompute) *
+                                (static_cast<size_t>(nRxAntPerBlock) * nMaxLayers * MAX_N_TOTAL_DMRS_GRID_TONES_PER_CLUSTER);
+                        }
+                        // The non-PRG fused filter stages [block-local layer][unioned tone][antenna]
+                        // with the antenna extent padded by one antenna group, which spreads the
+                        // cooperative store (whose lanes walk the tone axis) over the shared banks.
+                        return sizeof(TComplexCompute) *
+                            (static_cast<size_t>(nAntPerBlock + CHEST_ANT_PER_THREAD) * nLayersPerBlock * unionTonesForK(K));
+                    };
+
+                    // Keep each CTA below the no-opt-in limit, including a conservative allowance
+                    // for the static shift/unshift arrays, alignment, and driver reservation.
+                    constexpr size_t SMEM_PER_BLOCK_LIMIT = 48u * 1024u;
+                    constexpr size_t SMEM_FIXED_EST =
+                        ((sizeof(TComplexCompute) * (CHEST_FILTER_MAX_UNION_GRID_TONES +
+                                                     MAX_N_DMRS_PRB_IN_PER_CLUSTER * CUPHY_N_TONES_PER_PRB + 1u)
+                          + 15u) & ~size_t(15u)) + 1024u;
+                    auto fitsSharedMemory = [&](uint32_t K) {
+                        return sharedBytesForK(K) + SMEM_FIXED_EST <= SMEM_PER_BLOCK_LIMIT;
+                    };
+
+                    uint32_t chosenClustersPerBlock = nominalClustersPerBlock;
+                    while (chosenClustersPerBlock > 1u && !fitsSharedMemory(chosenClustersPerBlock)) {
+                        chosenClustersPerBlock /= 2u;
+                    }
+                    if (!fitsSharedMemory(chosenClustersPerBlock)) {
+                        NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "Channel-estimation filter exceeds the 48-KiB shared-memory limit");
+                        return CUPHY_STATUS_INVALID_ARGUMENT;
+                    }
+                    if (!chEstFilterIsPrg && nMaxPrbClusters > 0) {
+                        // Device SM count for the wave-fill heuristic; normally provided at component
+                        // creation, else a nominal fallback (see chestFilterResolveDeviceSmCount).
+                        const int nSm = chestFilterResolveDeviceSmCount(m_deviceSmCount);
+                        const uint32_t blockThreads = kernelNodeParamsDriverSecond.blockDimX *
+                                                      kernelNodeParamsDriverSecond.blockDimY *
+                                                      kernelNodeParamsDriverSecond.blockDimZ;
+                        const uint32_t Kmin = chosenClustersPerBlock;
+                        // Bound the fusion factor K by three limits; the tightest wins:
+                        //   - CHEST_FILTER_MAX_CLUSTERS_PER_BLOCK (16): hard ceiling. The static sh_shiftSeq
+                        //     buffer (sized via CHEST_FILTER_MAX_UNION_GRID_TONES) assumes this K, so exceeding
+                        //     it overflows shared memory.
+                        //   - 3 * nominal: over-fusion guardrail. The wave-fill search below minimizes waves*K,
+                        //     biasing K upward to pack the workload into a single wave. On SM-constrained parts,
+                        //     this can overfuse and fail to hide memory latency without this guardrail.
+                        //   - nMaxPrbClusters: cannot fuse more clusters than the group actually has.
+                        constexpr uint32_t CHEST_FILTER_MAX_FUSION_DEPTH_MULT = 3u;
+                        uint32_t Kmax = std::min({CHEST_FILTER_MAX_CLUSTERS_PER_BLOCK,
+                                                  CHEST_FILTER_MAX_FUSION_DEPTH_MULT * nominalClustersPerBlock,
+                                                  static_cast<uint32_t>(nMaxPrbClusters)});
+                        if (Kmax < Kmin) { Kmax = Kmin; }
+                        // Use a heuristic to determine the cluster batching factor K. We could use the CUDA
+                        // occupancy API for this, but we want to avoid per-slot runtime API calls.
+                        // Use a conservative register estimate across SM80/SM90 when selecting the
+                        // number of clusters per CTA.
+                        constexpr uint32_t CHEST_FILTER_REGS_PER_THREAD_EST = 96;
+                        constexpr uint32_t REGS_PER_SM       = 65536;
+                        constexpr uint32_t MAX_BLOCKS_PER_SM = 32;
+                        // Nominal shared-memory capacity of one SM, used only to keep the fusion
+                        // search from choosing a K whose staged window would evict resident CTAs.
+                        // Parts with a larger capacity simply see the register limit bind first.
+                        constexpr size_t   SMEM_PER_SM_EST   = 100u * 1024u;
+                        const uint32_t bpsmReg = REGS_PER_SM / (CHEST_FILTER_REGS_PER_THREAD_EST * blockThreads);
+                        // Resident CTAs per SM for a given K: the register limit is K-invariant, the
+                        // shared-memory limit is not, so the fusion depth is co-tuned against both.
+                        auto blocksPerSmForK = [&](uint32_t K) -> uint32_t {
+                            const size_t   shBytes = sharedBytesForK(K) + SMEM_FIXED_EST;
+                            const uint32_t bpsmSh  = static_cast<uint32_t>(SMEM_PER_SM_EST / std::max<size_t>(1u, shBytes));
+                            uint32_t b = std::min(bpsmReg, bpsmSh);
+                            return std::max(1u, std::min(b, MAX_BLOCKS_PER_SM));
+                        };
+                        uint32_t bestCost  = 0xFFFFFFFFu;
+                        uint32_t bestWaves = 0xFFFFFFFFu;
+                        uint32_t bestK     = Kmin;
+                        // The occupancy heuristic targets whole waves with minimal quantisation waste,
+                        // minimizing serialized work (waves * K). On ties it prefers the layout with the
+                        // fewest waves (i.e. the larger K): equal-cost layouts do the same serialized work,
+                        // but fewer waves incur less per-wave launch/tail overhead. This matters for small
+                        // cluster groups (e.g. few-PRB 4T4R) where several K tie yet only the largest K
+                        // collapses to a single wave.
+                        for (uint32_t K = Kmin; K <= Kmax; ++K) {
+                            if (!fitsSharedMemory(K)) break; // The staged window grows with K.
+                            // Prefer power-of-two batches for mixed geometries; retain Kmin if none fit.
+                            if (mixedFilterGeometry && (K & (K - 1u)) != 0u) continue;
+                            const uint32_t gridX = div_round_up(nMaxPrbClusters, static_cast<uint16_t>(K));
+                            const uint32_t total = gridX * kernelNodeParamsDriverSecond.gridDimY
+                                                         * kernelNodeParamsDriverSecond.gridDimZ;
+                            const uint32_t wave  = static_cast<uint32_t>(nSm) * blocksPerSmForK(K);
+                            const uint32_t waves = div_round_up(total, (wave > 0u ? wave : 1u));
+                            const uint32_t cost  = waves * K;
+                            if (cost < bestCost || (cost == bestCost && waves < bestWaves)) {
+                                bestCost  = cost;
+                                bestWaves = waves;
+                                bestK     = K;
+                            }
+                        }
+                        chosenClustersPerBlock = bestK;
+                    }
+
+                    kernelNodeParamsDriverSecond.gridDimX = div_round_up(static_cast<int>(nMaxPrbClusters),
+                                                                         static_cast<int>(chosenClustersPerBlock));
+                    kernelNodeParamsDriverSecond.sharedMemBytes = sharedBytesForK(chosenClustersPerBlock);
                 }
             }
             else if(chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_RKHS)
@@ -6703,7 +7709,53 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
             launchCfg.kernelArgs[0] = &kernelArgs.pStatDescr;
             launchCfg.kernelArgs[1] = &kernelArgs.pDynDescr;
 
-            launchCfg.kernelNodeParamsDriver.kernelParams = &(launchCfg.kernelArgs[0]);
+            if(chEstPreUsesWorkList)
+            {
+                if(isPreLaunchAnchor)
+                {
+                    const uint32_t preLaunchIdx = static_cast<uint32_t>(chEstTimeInstIdx);
+                    m_chEstPreKernelArgPtrs[preLaunchIdx][hetCfgIdx] =
+                        &m_chEstPreKernelArgs[preLaunchIdx][hetCfgIdx];
+                    launchCfg.kernelNodeParamsDriver.kernelParams =
+                        &m_chEstPreKernelArgPtrs[preLaunchIdx][hetCfgIdx];
+                }
+                else
+                {
+                    // Later time instances are covered by the full-slot anchor's work entries. The
+                    // function comparison only verifies that the anchor has the kernel specialization
+                    // selected for this configuration; UE-group coverage follows from the batch map.
+                    const CUfunction nonAnchorFunc = launchCfg.kernelNodeParamsDriver.func;
+                    bool foundAtAnchor = false;
+                    for(uint32_t anchorHetCfg = 0;
+                        anchorHetCfg < launchCfgs[firstFullSlotTimeInst].nCfgs;
+                        ++anchorHetCfg)
+                    {
+                        foundAtAnchor =
+                            (nonAnchorFunc ==
+                             launchCfgs[firstFullSlotTimeInst]
+                                 .cfgs[anchorHetCfg]
+                                 .kernelNodeParamsDriver.func);
+                        if(foundAtAnchor) break;
+                    }
+                    if(!foundAtAnchor)
+                    {
+                        NVLOGE_FMT(
+                            NVLOG_PUSCH, AERIAL_CUPHY_EVENT,
+                            "{}: ChEst pre-kernel specialization at time instance {} is absent from full-slot anchor {}",
+                            __FUNCTION__, chEstTimeInstIdx, firstFullSlotTimeInst);
+                        return CUPHY_STATUS_INTERNAL_ERROR;
+                    }
+
+                    // Retire the primary pre-kernel as part of configuring it. The secondary filter
+                    // remains active for every time instance with its original kernel parameters.
+                    launchCfg.kernelNodeParamsDriver.func = nullptr;
+                    launchCfg.kernelNodeParamsDriver.kernelParams = nullptr;
+                }
+            }
+            else
+            {
+                launchCfg.kernelNodeParamsDriver.kernelParams = &(launchCfg.kernelArgs[0]);
+            }
             launchCfg.kernelNodeParamsDriverSecond.kernelParams = &(launchCfg.kernelArgs[0]);
 
             // pLaunchCfgsEHQ needs to be configured only once, hence running for hetCfgIdx == 0
@@ -6722,6 +7774,21 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
             }
         }
     }
+
+    // PUSCH places this fixed-size list in its dynamic-descriptor bundle, whose existing H2D copy
+    // transfers it in full. Standalone ChEst retains private storage and copies the full list here.
+    // If per-component descriptor copies are re-enabled, PUSCH also needs this fallback because the
+    // descriptor bundle itself is then not copied as a whole.
+    if(chEstPreUsesWorkList &&
+       (!m_preWorkListIncludedInOwnerCopy || enableCpuToGpuDescrAsyncCpy))
+    {
+        CU_CHECK_EXCEPTION(cuMemcpyHtoDAsync(
+            reinterpret_cast<CUdeviceptr>(pPreWorkEntriesGpu),
+            pPreWorkEntriesCpu,
+            CH_EST_PRE_MAX_WORK_ENTRIES * sizeof(uint16_t),
+            driverStream));
+    }
+
     if(enableDftSOfdm==1)
     {
         for(uint32_t idx = 0; idx < nUeGrps; idx++)
@@ -6739,16 +7806,7 @@ __global__ void puschRkhsChEstKernel(puschRxChEstStatDescr_t* pStatDescr, puschR
         }
     }
 
-    if(chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST || chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_LS_ONLY)
-    {
-        for(int32_t ueGrpIdx = 0; ueGrpIdx < nUeGrps; ++ueGrpIdx)
-        {
-            // swap the active accumulation buffer
-            cuphyPuschRxUeGrpPrms_t & drvdUeGrpPrms = pDrvdUeGrpPrmsCpu[ueGrpIdx];
-            drvdUeGrpPrms.dmrsActiveAccumBuf ^= 1;
-        }
-    }
-
+    fullSlotPreLaunchIdx = firstFullSlotTimeInst;
     return CUPHY_STATUS_SUCCESS;
  }
 
@@ -6756,14 +7814,13 @@ puschRxChEst::puschRxChEst(const cuphyChEstSettings& chEstSettings,
                            const bool earlyHarqModeEnabled) :
     m_chEstSettings(chEstSettings),
     m_chestGraphMgr(chEstSettings.nMaxChEstHetCfgs,
-                    earlyHarqModeEnabled,
                     chEstSettings.chEstAlgo),
     m_chestStream(m_chestGraphMgr.getLaunchCfgs(),
                   earlyHarqModeEnabled,
-                  chEstSettings.chEstAlgo) {}
+                  chEstSettings.chEstAlgo,
+                  m_chestGraphMgr.fullSlotPreLaunchIdx()) {}
 
 void puschRxChEst::setEarlyHarqModeEnabled(const bool earlyHarqModeEnabled) {
-    m_chestGraphMgr.setEarlyHarqModeEnabled(earlyHarqModeEnabled);
     m_chestStream.setEarlyHarqModeEnabled(earlyHarqModeEnabled);
 }
 
@@ -6819,6 +7876,7 @@ pusch::IStartKernels& puschRxChEst::startKernels() { return m_startKernels; }
                                            ppDynDescrsGpu,
                                            &m_startKernels,
                                            m_chestGraphMgr.getLaunchCfgs(),
+                                           m_chestGraphMgr.fullSlotPreLaunchIdx(),
                                            enableEarlyHarqProc,
                                            enableFrontLoadedDmrsProc,
                                            enableDeviceGraphLaunch,

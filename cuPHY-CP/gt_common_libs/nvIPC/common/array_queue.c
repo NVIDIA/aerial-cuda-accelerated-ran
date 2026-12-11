@@ -429,6 +429,13 @@ int array_queue_reset(array_queue_t *queue)
 
 array_queue_t* array_queue_open(int primary, const char* name, void* header, int32_t length)
 {
+    if(((uintptr_t)header % NVIPC_CACHE_LINE_SIZE) != 0)
+    {
+        NVLOGE_NO(TAG, AERIAL_NVIPC_API_EVENT, "%s: header %p not aligned to %d bytes: name=%s", __func__, header,
+                  NVIPC_CACHE_LINE_SIZE, name);
+        return NULL;
+    }
+
     int            size  = sizeof(array_queue_t) + sizeof(priv_data_t);
     array_queue_t* queue = malloc(size);
     if(queue == NULL)

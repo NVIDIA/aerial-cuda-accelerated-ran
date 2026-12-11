@@ -57,7 +57,7 @@ else
     % contentions with CICD generating them in 2 places at once (SRS + BFW)
     % Ideally, better handling of single-write-multiple-read (SWMR) should be
     % supported to resolve contentions automatically
-    disabled_TC = [8046,8412,8413,8512:8526,8531,8532,8535:8555,8558,8559:8566];
+    disabled_TC = [8046,8412,8413,8512:8526,8531,8532,8535:8555,8558];
 end
 [~,TcIdx] = ismember(disabled_TC, selected_TC);
 selected_TC(TcIdx) = [];
@@ -315,6 +315,7 @@ CFG = {...
     8422   51     1   1     1    9    60     1     0        2   0        0   0    0      0    0     0      1     0       0; % 1 AP, comb2, wideband (c_SRS=60), prgSize=2 (default)
     8423   52     1   1     1    9    60     1     0        2   0        0   0    0      0    0     0      1     0       0; % 1 AP, comb2, wideband (c_SRS=60), prgSize=1 (override below)
     8424   53     1   1     1    9    60     1     0        2   0        0   0    0      0    0     0      1     0       0; % 1 AP, comb2, wideband (c_SRS=60), prgSize=4 (override below)
+    8425   54     2   4     4   10    63     1     0        4   1        0   0    0      0    0     0      1     0       0; % 3 users on one comb with 4, 1 and 2 symbols, cyclic shift multiplexed
 
     % TC numbers 85XX reserved for 64 antennas TCs
     % TC#  rnti  Nap nSym  Nrep sym0 cfgIdx seqId bwIdx cmbSz cmbOffset cs  fPos fShift frqH grpH resType Tsrs  Toffset idxSlot
@@ -426,7 +427,7 @@ parfor n = 1:NallTest
     idxSet = n;
     caseNum = CFG{idxSet, 1};
     if ismember(caseNum, TcToTest) && (mod(caseNum, subSetMod(2)) == subSetMod(1))
-        rng(caseNum);
+        rng(caseNum, 'threefry');
         SysPar = initSysPar(testAlloc);
         SysPar.SimCtrl.relNum = relNum;        
         SysPar.SimCtrl.N_frame = 1;
@@ -435,6 +436,7 @@ parfor n = 1:NallTest
             nTV = nTV + 1;
             SysPar.SimCtrl.genTV.enable = 1;
             SysPar.SimCtrl.genTV.enableUE = 1;
+            SysPar.SimCtrl.genTV.genYamlCfg = 0;
             SysPar.SimCtrl.genTV.slotIdx = CFG{idxSet, 20};
             SysPar.SimCtrl.N_slot_run = CFG{idxSet, 20} + 1;
             SysPar.SimCtrl.genTV.TVname = sprintf('TVnr_%04d', caseNum);
@@ -778,6 +780,27 @@ parfor n = 1:NallTest
 
             SysPar.SimCtrl.alg.srs_chEst_toL2_constant_scaler = 8196;
 
+        elseif caseNum == 8425
+            % UEs with different symbol counts on shared symbols of one comb: each group estimates
+            % the other UEs as interfering ports, present on all or only some of its repetitions.
+            SysPar.testAlloc.srs = 3;
+            SysPar.SimCtrl.N_UE  = 3;
+            [SysPar.srs{2:SysPar.SimCtrl.N_UE}] = deal(SysPar.srs{1});
+            [SysPar.Chan{2:SysPar.SimCtrl.N_UE}] = deal(SysPar.Chan{1});
+
+            % UE 1: 2 ports (cyclic shifts 0 and 6) on symbols 10-13, from the CFG row
+            SysPar.srs{2}.numAntPorts       = 1;
+            SysPar.srs{2}.numSymbols        = 1;
+            SysPar.srs{2}.numRepetitions    = 1;
+            SysPar.srs{2}.timeStartPosition = 13;
+            SysPar.srs{2}.cyclicShift       = 3;
+
+            SysPar.srs{3}.numAntPorts       = 1;
+            SysPar.srs{3}.numSymbols        = 2;
+            SysPar.srs{3}.numRepetitions    = 2;
+            SysPar.srs{3}.timeStartPosition = 12;
+            SysPar.srs{3}.cyclicShift       = 9;
+
         elseif caseNum == 8414
             SysPar.testAlloc.srs = 16;
             SysPar.SimCtrl.N_UE  = 16;
@@ -1111,7 +1134,7 @@ parfor n = 1:NallTest
             SysPar.carrier.N_grid_size_mu = 100; % 40 MHz
             SysPar.srs{1}.BWPSize = SysPar.carrier.N_grid_size_mu;   
         elseif ismember(caseNum, [8801, 8802, 8803, 8804])
-            rng(1);
+            rng(1, 'threefry');
             
             % if ismember(caseNum, [8801, 8802])
             %     SysPar.carrier.Nant_gNB        = 32;
@@ -1234,7 +1257,7 @@ parfor n = 1:NallTest
             SysPar.srs{12}.RNTI = 3;
         end
 
-        if ismember(caseNum, [8401:8424])
+        if ismember(caseNum, [8401:8425])
             SysPar.carrier.Nant_gNB        = 32;
             SysPar.carrier.Nant_gNB_srs    = 32;
             SysPar.carrier.N_FhPort_DL     = 8;
@@ -1271,7 +1294,7 @@ parfor n = 1:NallTest
             SysPar.Chan{1}.SNR = 0;
             SysPar.SimCtrl.timeDomainSim = 1;
             SysPar.SimCtrl.enable_dynamic_BF = 0;
-            SysPar.Chan{1}.model_source='MATLAB5Gtoolbox';
+            SysPar.Chan{1}.model_source='custom';
             SysPar.Chan{1}.type='CDL';
             SysPar.Chan{1}.DelayProfile='CDL-B';
             SysPar.Chan{1}.DelaySpread=1e-7;
@@ -1726,12 +1749,6 @@ parfor n = 1:NallTest
         % update Nre_max which is used to calculate beta value in BFP
         SysPar.SimCtrl.oranComp.Nre_max = SysPar.carrier.N_grid_size_mu*12;
         
-        % save SysPar into Cfg_<TC#>.yaml config file
-        if SysPar.SimCtrl.genTV.genYamlCfg
-            fileName = sprintf('Cfg_%04d.yaml', caseNum);
-            WriteYaml(fileName, SysPar);
-        end
-        
 %         if SysPar.SimCtrl.genTV.enable && SysPar.SimCtrl.genTV.launchPattern
 %             if ~ismember(caseNum, disabled_TC)
 %                 LPFileName = 'launch_pattern_nrSim';
@@ -1742,6 +1759,15 @@ parfor n = 1:NallTest
 %             genSingleSlotLPFile(LPFileName, caseNum, slotIdx);
 %         end
         
+        % save final SysPar passed to nrSimulator into Cfg_<TC#>.yaml
+        if SysPar.SimCtrl.genTV.genYamlCfg
+            fileName = sprintf('Cfg_%04d.yaml', caseNum);
+            tvDirName = 'GPU_test_input';
+            [status,msg] = mkdir(tvDirName);
+            fileName = [tvDirName filesep fileName];
+            WriteYaml(fileName, SysPar);
+        end
+
         [SysPar, UE, gNB] = nrSimulator(SysPar);        
         SimCtrl = SysPar.SimCtrl;        
 
@@ -1766,6 +1792,12 @@ parfor n = 1:NallTest
             Detected = 0;
         else
             Detected = 1;
+        end
+
+        % 8425: estimated jointly, every UE reads within 4 dB of the channel SNR; counting the
+        % other UEs as noise puts them 15 dB or more below it
+        if caseNum == 8425 && snrErr > 6
+            Detected = 0;
         end
         
         % bypass detection check for forceRxZero case

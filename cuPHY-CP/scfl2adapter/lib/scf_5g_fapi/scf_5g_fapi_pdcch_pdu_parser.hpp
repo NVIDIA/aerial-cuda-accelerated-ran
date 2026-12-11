@@ -30,6 +30,7 @@
 #include <gsl-lite/gsl-lite.hpp>
 
 #include "aerial/casts/casts.hpp"
+#include "scf_5g_fapi_l1_limits.hpp"
 #include "scf_5g_fapi_slot_concepts.hpp"
 #include "scf_5g_fapi_tags.hpp"
 #include "scf_5g_slot_commands_pdcch.hpp"
@@ -79,7 +80,33 @@ public:
                     bool temporary_sym_prb_info_enabled) noexcept;
 
     /**
+     * Sets the L1-limit admission of the next message's PDCCH PDUs. A PDU the
+     * admission rejects is dropped whole, with its CORESET and all its DCIs.
+     *
+     * @param[in] admission  Admission for the message's PDCCH PDUs.
+     */
+    void set_l1_admission(const L1Admission<PdcchL1Limit>& admission) noexcept { l1_admission_ = admission; }
+
+    /**
      * Process one PDCCH PDU for the given sfn/slot.
+     *
+     * @param[in] sfn        System Frame Number.
+     * @param[in] slot       Slot number.
+     * @param[in] pdu        PDCCH PDU to process.
+     * @param[in] pdu_bytes  Bytes of @p pdu, from its first byte, known to be
+     *                       readable. Every DCI the PDU declares must lie within
+     *                       them; a rejected PDU's identity is read only within
+     *                       them too.
+     * @return true on success; false if processing could not be completed, or
+     *         if the PDU's declared DCIs run past pdu_bytes.
+     *         Return value must be checked.
+     */
+    [[nodiscard]] bool parse(uint16_t sfn, uint16_t slot, const pdu_t& pdu, std::size_t pdu_bytes) noexcept;
+
+    /**
+     * Process one PDCCH PDU whose only readable bytes are its fixed body, as PduParser
+     * requires. A PDU that declares DCIs is refused, since their bytes are not known to
+     * be readable; use the four-argument overload to parse a PDU with DCIs.
      *
      * @param[in] sfn   System Frame Number.
      * @param[in] slot  Slot number.
@@ -87,7 +114,10 @@ public:
      * @return true on success; false if processing could not be completed.
      *         Return value must be checked.
      */
-    [[nodiscard]] bool parse(uint16_t sfn, uint16_t slot, const pdu_t& pdu) noexcept;
+    [[nodiscard]] bool parse(const uint16_t sfn, const uint16_t slot, const pdu_t& pdu) noexcept
+    {
+        return parse(sfn, slot, pdu, sizeof(pdu_t));
+    }
 
 private:
     gsl_lite::not_null<V*> view_; //!< Non-owning; must outlive this parser.
@@ -96,6 +126,7 @@ private:
     int32_t carrier_id_{-1};       //!< Carrier id resolved during setup_cell; consumed by parse().
     bool temporary_sym_prb_info_enabled_{}; //!< PDCCH-only non-direct validation bridge.
     bool setup_valid_{};           //!< True after setup resolves a valid carrier id.
+    L1Admission<PdcchL1Limit> l1_admission_; //!< Disabled until set for a message.
 
     [[nodiscard]] static constexpr uint32_t ceil_div(uint32_t numerator,
                                                      uint32_t denominator) noexcept
@@ -153,17 +184,6 @@ private:
             &dci.payload[0] + tx_precoding_size(pc_bf) + sizeof(scf_fapi_pdcch_tx_power_info_t));
     }
 
-    [[nodiscard]] static std::size_t dci_wire_size(const scf_fapi_dl_dci_t& dci) noexcept
-    {
-        const auto& pc_bf   = tx_precoding(dci);
-        const auto& payload = dci_payload_info(dci, pc_bf);
-        return sizeof(scf_fapi_dl_dci_t)
-            + tx_precoding_size(pc_bf)
-            + sizeof(scf_fapi_pdcch_tx_power_info_t)
-            + sizeof(scf_fapi_pdcch_dci_payload_t)
-            + ceil_div(static_cast<uint32_t>(payload.payload_size_bits), 8u);
-    }
-
     [[nodiscard]] static float beta_from_power(const scf_fapi_pdcch_tx_power_info_t& power) noexcept
     {
 #ifdef SCF_FAPI_10_04
@@ -186,6 +206,7 @@ private:
     [[nodiscard]] static bool validate_dci_payloads(uint16_t    sfn,
                                                     uint16_t    slot,
                                                     const pdu_t& pdu,
+                                                    std::size_t pdu_bytes,
                                                     uint16_t    n_dcis_to_process) noexcept;
 
     void apply_pm_weights(cuphyPdcchDciPrm_t&      dci,
@@ -229,8 +250,8 @@ void PdcchPduParser<V>::setup_cell(uint32_t msg_cell_id,
 }
 
 template<DlModuleView V>
-bool PdcchPduParser<V>::parse(uint16_t sfn, uint16_t slot,
-                              const pdu_t& pdu) noexcept
+bool PdcchPduParser<V>::parse(const uint16_t sfn, const uint16_t slot,
+                              const pdu_t& pdu, const std::size_t pdu_bytes) noexcept
 {
     try
     {
@@ -242,6 +263,9 @@ bool PdcchPduParser<V>::parse(uint16_t sfn, uint16_t slot,
         auto& params = *cell_group->pdcch;
         auto& group  = params.csets_group;
         if (carrier_id_ < 0) [[unlikely]] { return false; }
+        if (l1_admission_.enabled() && l1_admission_.admit(pdu, pdu_bytes) == Admission::Rejected) [[unlikely]] {
+            return true;
+        }
         const auto cell_index = carrier_id_;
 
         const auto n_dcis_to_process = dci_count_to_process(pdu);
@@ -257,7 +281,7 @@ bool PdcchPduParser<V>::parse(uint16_t sfn, uint16_t slot,
                        sfn, slot, group.nDcis, n_dcis_to_process, group.dcis.size());
             return false;
         }
-        if (!validate_dci_payloads(sfn, slot, pdu, n_dcis_to_process)) [[unlikely]] {
+        if (!validate_dci_payloads(sfn, slot, pdu, pdu_bytes, n_dcis_to_process)) [[unlikely]] {
             return false;
         }
 
@@ -298,9 +322,18 @@ bool PdcchPduParser<V>::parse(uint16_t sfn, uint16_t slot,
         // write index below by CUPHY_PDCCH_MAX_DCIS_PER_CORESET, so this is safe.
         std::array<std::size_t, CUPHY_PDCCH_MAX_DCIS_PER_CORESET> dci_offsets{};
 
+        const std::size_t dci_readable = (pdu_bytes > sizeof(pdu_t)) ? pdu_bytes - sizeof(pdu_t) : 0u;
         for (uint16_t i = 0u; i < pdu.num_dl_dci; ++i) {
             const auto& msg_dci = *aerial::casts::assume_cast<scf_fapi_dl_dci_t>(dci_bytes + dci_offset);
-            const auto  size    = dci_wire_size(msg_dci);
+            const auto  next    = PdcchL1Limit::dci_end(dci_bytes, dci_readable, dci_offset);
+            if (!next) [[unlikely]] {
+                // Unreachable: validate_dci_payloads walked the same bytes. Undo the CORESET as a failed DCI does.
+                --group.nCoresets;
+                group.nDcis = coreset.dciStartIdx;
+                params.cell_index_list.pop_back();
+                params.phy_cell_index_list.pop_back();
+                return false;
+            }
             if (i < n_dcis_to_process) {
                 dci_offsets[i] = dci_offset;
                 auto& dci     = group.dcis[group.nDcis];
@@ -315,7 +348,7 @@ bool PdcchPduParser<V>::parse(uint16_t sfn, uint16_t slot,
                 apply_pm_weights(dci, msg_dci, pm_group, cell_index);
                 ++group.nDcis;
             }
-            dci_offset += size;
+            dci_offset = *next;
         }
 
         if (temporary_sym_prb_info_enabled_) {
@@ -418,10 +451,19 @@ template<DlModuleView V>
 bool PdcchPduParser<V>::validate_dci_payloads(uint16_t    sfn,
                                               uint16_t    slot,
                                               const pdu_t& pdu,
+                                              std::size_t pdu_bytes,
                                               uint16_t    n_dcis_to_process) noexcept
 {
+    // The walk below sizes every declared DCI, so they must all lie within the PDU's bytes.
+    if (!PdcchL1Limit::fits(pdu, pdu_bytes)) [[unlikely]] {
+        NVLOGE_FMT(detail::k_tag, AERIAL_L2ADAPTER_EVENT,
+                   "PdcchPduParser: sfn={} slot={} declared DCIs run past the PDU's {} bytes; dropping PDU",
+                   sfn, slot, pdu_bytes);
+        return false;
+    }
     std::size_t offset = 0u;
     const auto* bytes  = reinterpret_cast<const uint8_t*>(pdu.dl_dci);
+    const std::size_t readable = (pdu_bytes > sizeof(pdu_t)) ? pdu_bytes - sizeof(pdu_t) : 0u;
     for (uint16_t i = 0u; i < pdu.num_dl_dci; ++i) {
         const auto& msg_dci = *aerial::casts::assume_cast<scf_fapi_dl_dci_t>(bytes + offset);
         const auto& pc_bf   = tx_precoding(msg_dci);
@@ -434,7 +476,15 @@ bool PdcchPduParser<V>::validate_dci_payloads(uint16_t    sfn,
                        sfn, slot, payload_len, CUPHY_PDCCH_MAX_DCI_PAYLOAD_BYTES);
             return false;
         }
-        offset += dci_wire_size(msg_dci);
+        // The same sizing as the admission's fits(), so the walk and the bound cannot disagree.
+        const auto next = PdcchL1Limit::dci_end(bytes, readable, offset);
+        if (!next) [[unlikely]] {
+            NVLOGE_FMT(detail::k_tag, AERIAL_L2ADAPTER_EVENT,
+                       "PdcchPduParser: sfn={} slot={} DCI {} runs past the PDU's {} bytes; dropping PDU",
+                       sfn, slot, i, pdu_bytes);
+            return false;
+        }
+        offset = *next;
     }
     return true;
 }

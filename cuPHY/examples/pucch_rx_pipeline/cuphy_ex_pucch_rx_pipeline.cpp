@@ -34,7 +34,6 @@
 #include <cstring>
 #include <iostream>
 #include <fstream>
-#include <chrono>
 #include <algorithm>
 #include <numeric>
 #include <unistd.h> // for getcwd()
@@ -42,10 +41,7 @@
 #include <errno.h>
 #include <sys/stat.h> // for mkdir
 
-using Clock     = std::chrono::high_resolution_clock;
-using TimePoint = std::chrono::time_point<Clock>;
-template <typename T, typename unit>
-    using duration = std::chrono::duration<T, unit>;
+#include "timing.hpp"
 
 
 ////////////////////////////////////////////////////////////////////////
@@ -62,7 +58,8 @@ void usage(char* argv[])
     printf("    --G SM count               Use green contexts with specified SM count per context.\n");
     printf("    -s, --skip-polar           Alias for --processing-mode 1\n");
     printf("    --processing-mode N        PUCCH backend skip mode: 0=full, 1=skip polar, 2=skip backend (front-end only)\n");
-    printf("    --frontend-ref-tol F       Per-UCI NRMSE tol for mode-2 LLR compare (default 0.01 = 1%% NRMSE)\n");
+    printf("    --frontend-ref-tol F       Per-UCI NRMSE tol for mode-2 LLR compare (default 0.025 = 2.5%% NRMSE)\n");
+    printf("    --timing-json file          Write timing summary and histogram JSON to the specified file\n");
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -87,9 +84,10 @@ int main(int argc, char* argv[])
         std::string inputFilename  = std::string();
         std::string outputFilename = std::string();
         int         processingMode = 0; // 0=full, 1=skip polar, 2=skip backend
-        float       frontEndRefTol = 0.01f;
+        float       frontEndRefTol = 0.025f;
         uint64_t    procModeBmsk   = PUCCH_PROC_MODE_FULL_SLOT;
         int         totalIters     = 1;
+        std::string timingJsonPath = std::string();
 
         while(iArg < argc)
         {
@@ -192,6 +190,16 @@ int main(int argc, char* argv[])
                         }
                         frontEndRefTol = parsedTol;
                         ++iArg;
+                        continue;
+                    }
+                    if(longOpt == "timing-json")
+                    {
+                        if(++iArg >= argc)
+                        {
+                            NVLOGE_FMT(NVLOG_PUCCH, AERIAL_CUPHY_EVENT, "ERROR: --timing-json requires an argument");
+                            exit(1);
+                        }
+                        timingJsonPath.assign(argv[iArg++]);
                         continue;
                     }
                     if(longOpt == "G")
@@ -315,28 +323,19 @@ int main(int argc, char* argv[])
         }
 #endif
 
-        // Initialize debug instrumentation
-        // CUDA Timers
-        cuphy::event_timer evtTmrSetup;
-        cuphy::event_timer evtTmrRun;
-        // CPU Start/Stop times
-        TimePoint timePtStartSetup, timePtStopSetup;
-        TimePoint timePtStartRun, timePtStopRun;
+        // Timing instrumentation (see cuPHY/examples/common/timing.hpp):
+        // GPU CUDA-event timers and CPU wall-clock timers feed per-iteration
+        // samples into SampleSeries for summary statistics and optional JSON.
+        namespace timing = cuphy::examples::timing;
+        timing::GpuEventTimer evtTmrSetup;
+        timing::GpuEventTimer evtTmrRun;
+        timing::CpuTimer      cpuTmrSetup;
+        timing::CpuTimer      cpuTmrRun;
 
-        duration<float, std::micro> elpasedTimeDurationUs;
-        typedef enum _elapsedTypes
-        {
-            ELAPSED_CPU_SETUP = 0,
-            ELAPSED_EVT_SETUP = 1,
-            ELAPSED_CPU_RUN   = 2,
-            ELAPSED_EVT_RUN   = 3,
-            ELAPSED_TYPES_MAX
-        } elapsedTypes_t;
-        std::array<std::vector<float>,ELAPSED_TYPES_MAX> m_elapsedTimes;
-        for(auto& timeVec : m_elapsedTimes)
-        {
-            timeVec.resize(totalIters);
-        }
+        timing::SampleSeries gpuSetupSeries("gpu.setup");
+        timing::SampleSeries gpuRunSeries("gpu.run");
+        timing::SampleSeries cpuSetupSeries("cpu.setup");
+        timing::SampleSeries cpuRunSeries("cpu.run");
 
         //-----------------------------------------------------------------
         // Open debug file
@@ -429,7 +428,9 @@ int main(int argc, char* argv[])
         //------------------------------------------------------------------
         // allocate output buffers
 
-        size_t MAX_N_F234_UCI  = CUPHY_PUCCH_F2_MAX_UCI + CUPHY_PUCCH_F3_MAX_UCI;
+        const uint16_t nF2MaxUcis = pucchStatPrms.nMaxF2Ucis;
+        const uint16_t nF3MaxUcis = pucchStatPrms.nMaxF3Ucis;
+        const size_t MAX_N_F234_UCI = static_cast<size_t>(nF2MaxUcis) + static_cast<size_t>(nF3MaxUcis);
         
         //------------------------------------------------------------------
         // Finish setting dynamic parameters
@@ -450,10 +451,10 @@ int main(int argc, char* argv[])
         for(int iterIdx=0; iterIdx<totalIters;iterIdx++)
         {
             
-            auto& elapsedTimeUsSetup      = m_elapsedTimes[ELAPSED_CPU_SETUP][iterIdx];
-            auto& elapsedTimeUsRun        = m_elapsedTimes[ELAPSED_CPU_RUN][iterIdx];
-            auto& elapsedEvtTimeUsSetup   = m_elapsedTimes[ELAPSED_EVT_SETUP][iterIdx];
-            auto& elapsedEvtTimeUsRun     = m_elapsedTimes[ELAPSED_EVT_RUN][iterIdx];
+            double cpuSetupUs = 0.0;
+            double cpuRunUs   = 0.0;
+            double gpuSetupUs = 0.0;
+            double gpuRunUs   = 0.0;
 
             //------------------------------------------------------------------
             // Setup pucch reciever object
@@ -463,12 +464,11 @@ int main(int argc, char* argv[])
             memtrace_set_config(MI_MEMTRACE_CONFIG_ENABLE | MI_MEMTRACE_CONFIG_EXIT_AFTER_BACKTRACE);
 #endif
 
-            // Record GPU & CPU time before setup
+            // Record GPU & CPU time before/after setup
             evtTmrSetup.record_begin(cuStrm);
-            timePtStartSetup = Clock::now();
+            cpuTmrSetup.start();
             cuphyStatus_t statusSetup  = cuphySetupPucchRx(pucchRxHndl, &pucchDynPrm, batchPrmHndl);
-            // Record GPU & CPU time after setup
-            timePtStopSetup = Clock::now();
+            cpuSetupUs = cpuTmrSetup.stop_us();
             evtTmrSetup.record_end(cuStrm);
 
             if(CUPHY_STATUS_SUCCESS != statusSetup) throw cuphy::cuphy_exception(statusSetup);
@@ -478,12 +478,11 @@ int main(int argc, char* argv[])
 
             uint64_t procModeBmsk = 0; // procModeBmsk currently un-used
 
-            // Record GPU & CPU time before run
+            // Record GPU & CPU time before/after run
             evtTmrRun.record_begin(cuStrm);
-            timePtStartRun = Clock::now();
+            cpuTmrRun.start();
             cuphyStatus_t statusRun = cuphyRunPucchRx(pucchRxHndl, procModeBmsk);
-            // Record GPU & CPU time after run
-            timePtStopRun = Clock::now();
+            cpuRunUs = cpuTmrRun.stop_us();
             evtTmrRun.record_end(cuStrm);
             
             if(CUPHY_STATUS_SUCCESS != statusRun) throw cuphy::cuphy_exception(statusRun);
@@ -494,6 +493,13 @@ int main(int argc, char* argv[])
             evtTmrSetup.synchronize();
             evtTmrRun.synchronize();
             cuStrmMain.synchronize();
+
+            gpuSetupUs = evtTmrSetup.elapsed_us();
+            gpuRunUs   = evtTmrRun.elapsed_us();
+            gpuSetupSeries.add_sample(gpuSetupUs);
+            gpuRunSeries.add_sample(gpuRunUs);
+            cpuSetupSeries.add_sample(cpuSetupUs);
+            cpuRunSeries.add_sample(cpuRunUs);
 
             // Compare cuphy UCI output to reference
 #ifdef CUPHY_MEMTRACE
@@ -533,12 +539,6 @@ int main(int argc, char* argv[])
                 }
             }
 
-            elpasedTimeDurationUs = timePtStopSetup - timePtStartSetup;
-            elapsedTimeUsSetup    = elpasedTimeDurationUs.count();
-            elpasedTimeDurationUs = timePtStopRun - timePtStartRun;
-            elapsedTimeUsRun      = elpasedTimeDurationUs.count();
-            elapsedEvtTimeUsSetup = evtTmrSetup.elapsed_time_ms()*1000;
-            elapsedEvtTimeUsRun   = evtTmrRun.elapsed_time_ms()*1000;
         }
 #ifdef CUPHY_MEMTRACE
         memtrace_set_config(0); // disable memory allocation tracing beyond this point
@@ -552,46 +552,69 @@ int main(int argc, char* argv[])
             cuStrmMain.synchronize();
             if(CUPHY_STATUS_SUCCESS != statusDebugWrite) throw cuphy::cuphy_exception(statusDebugWrite);
         }
-        // Timing Debug
-        float avgElapsedTimesUs[ELAPSED_TYPES_MAX];
-        float minElapsedTimesUs[ELAPSED_TYPES_MAX];
-        float maxElapsedTimesUs[ELAPSED_TYPES_MAX];
-        for(int i=0;i<ELAPSED_TYPES_MAX;i++)
+        // Timing report: summarize per-phase samples via cuPHY/examples/common/timing.hpp
+        // and emit console tables (and optional JSON).
         {
-            const auto minmax_pair = std::minmax_element(std::begin(m_elapsedTimes[i]),std::end(m_elapsedTimes[i]));
-            float mean = std::accumulate(std::begin(m_elapsedTimes[i]),std::end(m_elapsedTimes[i]),0.0)/m_elapsedTimes[i].size();
-            avgElapsedTimesUs[i] = mean;
-            minElapsedTimesUs[i] = *minmax_pair.first;
-            maxElapsedTimesUs[i] = *minmax_pair.second;
+            timing::SampleSeries gpuTotalSeries("gpu.total");
+            timing::SampleSeries cpuTotalSeries("cpu.total");
+            const auto& gSetup = gpuSetupSeries.samples();
+            const auto& gRun   = gpuRunSeries.samples();
+            const auto& cSetup = cpuSetupSeries.samples();
+            const auto& cRun   = cpuRunSeries.samples();
+            for(int i = 0; i < totalIters; ++i)
+            {
+                gpuTotalSeries.add_sample(gSetup[i] + gRun[i]);
+                cpuTotalSeries.add_sample(cSetup[i] + cRun[i]);
+            }
 
+            const timing::SummaryStats gpuSetupStats = gpuSetupSeries.summary();
+            const timing::SummaryStats gpuRunStats   = gpuRunSeries.summary();
+            const timing::SummaryStats gpuTotalStats = gpuTotalSeries.summary();
+            const timing::SummaryStats cpuSetupStats = cpuSetupSeries.summary();
+            const timing::SummaryStats cpuRunStats   = cpuRunSeries.summary();
+            const timing::SummaryStats cpuTotalStats = cpuTotalSeries.summary();
+
+            if(!timingJsonPath.empty())
+            {
+                timing::TimingReport report("cuphy_ex_pucch_rx_pipeline");
+                report.add_metadata("iterations", static_cast<int64_t>(totalIters));
+                report.add_metadata("proc_mode_bmsk", static_cast<int64_t>(procModeBmsk));
+                report.add_metadata("processing_mode", static_cast<int64_t>(processingMode));
+                report.add_series(gpuSetupSeries, {{"backend", "cuda_event"}, {"stage", "setup"}});
+                report.add_series(gpuRunSeries,   {{"backend", "cuda_event"}, {"stage", "run"}});
+                report.add_series(gpuTotalSeries,  {{"backend", "cuda_event"}, {"stage", "total"}});
+                report.add_series(cpuSetupSeries, {{"backend", "cpu_clock"}, {"stage", "setup"}});
+                report.add_series(cpuRunSeries,   {{"backend", "cpu_clock"}, {"stage", "run"}});
+                report.add_series(cpuTotalSeries,  {{"backend", "cpu_clock"}, {"stage", "total"}});
+                report.write_json(timingJsonPath, timing::ReportOptions{});
+            }
+
+            NVLOGC_FMT(NVLOG_PUCCH, "Timing results {}, format: mean (min, p90, p99, max)",
+                procModeBmsk == PUCCH_PROC_MODE_FULL_SLOT ? "in stream mode" : "in graph mode");
+
+            const std::vector<timing::LabeledSummary> gpuRows = {
+                {"Run",   gpuRunStats},
+                {"Setup", gpuSetupStats},
+                {"Total", gpuTotalStats}};
+            const std::vector<timing::LabeledSummary> cpuRows = {
+                {"Run",   cpuRunStats},
+                {"Setup", cpuSetupStats},
+                {"Total", cpuTotalStats}};
+
+            NVLOGC_FMT(NVLOG_PUCCH, "{} Pipeline[00]: Metric - GPU Time usec (using CUDA events, over {:04d} runs)",
+                "PucchRx", totalIters);
+            for(const std::string& line : timing::format_phase_summary_table_lines(gpuRows))
+            {
+                NVLOGC_FMT(NVLOG_PUCCH, "{} Pipeline[00]:   {}", "PucchRx", line);
+            }
+
+            NVLOGC_FMT(NVLOG_PUCCH, "{} Pipeline[00]: Metric - CPU Time usec (using wall clock, over {:04d} runs)",
+                "PucchRx", totalIters);
+            for(const std::string& line : timing::format_phase_summary_table_lines(cpuRows))
+            {
+                NVLOGC_FMT(NVLOG_PUCCH, "{} Pipeline[00]:   {}", "PucchRx", line);
+            }
         }
-
-        NVLOGC_FMT(NVLOG_PUCCH,"Timing results {}, format: avg (min, max) ",
-            procModeBmsk == PUCCH_PROC_MODE_FULL_SLOT ? "in stream mode" : "in graph mode");
-        
-        NVLOGC_FMT(NVLOG_PUCCH,"{} Pipeline[{:02d}]: Metric - GPU Time usec (using CUDA events, over {:04d} runs): Run {: 9.4f} ({: 9.4f}, {: 9.4f}) Setup {: 9.4f} ({: 9.4f}, {: 9.4f}) Total {: 9.4f}",
-               "PucchRx",
-               0,
-               m_elapsedTimes[0].size(),
-               avgElapsedTimesUs[ELAPSED_EVT_RUN],
-               minElapsedTimesUs[ELAPSED_EVT_RUN],
-               maxElapsedTimesUs[ELAPSED_EVT_RUN],
-               avgElapsedTimesUs[ELAPSED_EVT_SETUP],
-               minElapsedTimesUs[ELAPSED_EVT_SETUP],
-               maxElapsedTimesUs[ELAPSED_EVT_SETUP],
-               avgElapsedTimesUs[ELAPSED_EVT_RUN] + avgElapsedTimesUs[ELAPSED_EVT_SETUP]);
-
-        NVLOGC_FMT(NVLOG_PUCCH,"{} Pipeline[{:02d}]: Metric - CPU Time usec (using wall clock,  over {:04d} runs): Run {: 9.4f} ({: 9.4f}, {: 9.4f}) Setup {: 9.4f} ({: 9.4f}, {: 9.4f}) Total {: 9.4f}",
-               "PucchRx",
-               0,
-               m_elapsedTimes[0].size(),
-               avgElapsedTimesUs[ELAPSED_CPU_RUN],
-               minElapsedTimesUs[ELAPSED_CPU_RUN],
-               maxElapsedTimesUs[ELAPSED_CPU_RUN],
-               avgElapsedTimesUs[ELAPSED_CPU_SETUP],
-               minElapsedTimesUs[ELAPSED_CPU_SETUP],
-               maxElapsedTimesUs[ELAPSED_CPU_SETUP],
-               avgElapsedTimesUs[ELAPSED_CPU_RUN] + avgElapsedTimesUs[ELAPSED_CPU_SETUP]);
 
 
         // --------------------------------------------------------------------

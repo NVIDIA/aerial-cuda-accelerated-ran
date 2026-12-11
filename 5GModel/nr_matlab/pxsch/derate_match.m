@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -51,14 +51,11 @@ function [derateCbs,nV_parity,derateCbsIndices,derateCbsIndicesSizes] = derate_m
 % G = N_data * qam * nl;
 
 %derive number of rate matched bits per codeblock:
-E = zeros(C,1);
-
-for r = 0 : (C - 1)
-    if r <= (C - mod( G / (nl * qam) , C) - 1)
-        E(r + 1) = nl * qam * floor( G / (C * nl * qam) );
-    else
-        E(r + 1) = nl * qam * ceil( G / (C * nl * qam) );
-    end
+bitsPerLayerSymbol = nl * qam;
+nLargeBlocks = mod(G / bitsPerLayerSymbol,C);
+E = repmat(bitsPerLayerSymbol * floor(G / (C * bitsPerLayerSymbol)),C,1);
+if nLargeBlocks > 0
+    E(C-nLargeBlocks+1:C) = E(C-nLargeBlocks+1:C) + bitsPerLayerSymbol;
 end
 
 
@@ -129,6 +126,10 @@ nParLLRPerCb = nLLRPerCb - nSymLLRPerCb;
 nV_parity    = max(4, min(ceil(nParLLRPerCb / Zc), maxParityNodes));
 
 
+circle = mod(k0 + (0:N_cb-1),N_cb) + 1;
+validPosition = (circle <= (K_prime - 2*Zc)) | (circle > (K - 2*Zc));
+validCircle = circle(validPosition);
+
 for c = 1 : C
 
     %recover llrs corresponding to this codeblock:
@@ -139,34 +140,33 @@ for c = 1 : C
     LLR_c = LLR_c';
     LLR_c = LLR_c(:);
 
-    %undo bit-selection:
-    k = 0;
-    j = 0;
-
-    %display(['Zc=',num2str(Zc),' BGN=',num2str(BGN),' K=',num2str(K),' K_prime=',num2str(K_prime)]);
-    %if (c == 1) || (c == C)
-    %    global SimCtrl;
-    %    display(['    {',num2str(E(c)),', ',num2str(K-2*Zc),', ',num2str(F),', ',num2str(k0),', ',num2str(N_cb),', ',num2str(Zc),'}, // ',SimCtrl.genTV.TVname,' c=',num2str(c)]);
-    %end
-
-    while k < E(c)
-        %avoid filler bits:
-        idx = mod(k0+j,N_cb) + 1;
-        if ( idx <= (K_prime - 2*Zc) ) || ( idx > (K - 2*Zc) )
-            cur_llr = derateCbs(idx,c) + LLR_c(k + 1);
-            % clamp LLR as in cuPHY rate_matching.cu
-            if (cur_llr > 10000)
-                cur_llr = 10000;
-            elseif (cur_llr < -10000)
-                cur_llr = -10000;
-            end
-            derateCbs(idx,c) = cur_llr;
-            derateCbsIndices(k+1,c) = idx;
-            %line = sprintf('c,outIdx,inIdx,llr,%05d,%05d,%05d,%f',c,idx,k,derateCbs(idx,c));
-            %display([' ',line]);
-            k = k + 1;
+    % Undo bit selection using the same circular index sequence as the
+    % transmitter.  If no destination can reach the saturation threshold,
+    % accumarray is exactly equivalent to the scalar update loop.  Retain an
+    % exact sequential fallback for rare saturated, sign-changing sequences.
+    selected = validCircle(mod(0:E(c)-1,numel(validCircle)) + 1).';
+    derateCbsIndices(1:E(c),c) = selected;
+    if E(c) <= numel(validCircle)
+        % No circular-buffer repetition: every destination is unique.
+        derateCbs(selected,c) = LLR_c;
+    elseif E(c) < 8192
+        % Avoid accumarray setup for short repeated sequences.
+        for k = 1:E(c)
+            idx = selected(k);
+            cur_llr = derateCbs(idx,c) + LLR_c(k);
+            derateCbs(idx,c) = max(-10000,min(10000,cur_llr));
         end
-        j = j + 1;
+    else
+        absoluteTotals = accumarray(selected,abs(LLR_c),[N,1],@sum,0);
+        if all(absoluteTotals <= 10000)
+        derateCbs(:,c) = accumarray(selected,LLR_c,[N,1],@sum,0);
+        else
+            for k = 1:E(c)
+                idx = selected(k);
+                cur_llr = derateCbs(idx,c) + LLR_c(k);
+                derateCbs(idx,c) = max(-10000,min(10000,cur_llr));
+            end
+        end
     end
 
     derateCbsIndicesSizes(c) = E(c);

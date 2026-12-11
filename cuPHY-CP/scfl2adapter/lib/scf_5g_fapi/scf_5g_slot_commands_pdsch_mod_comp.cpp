@@ -26,8 +26,8 @@ namespace scf_5g_fapi {
     static constexpr uint16_t DEFAULT_DMRS_MASK_1 = 0xAAA;
     static constexpr uint16_t DEFAULT_DMRS_MASK_2 = ~DEFAULT_DMRS_MASK_1 & 0xFFF;
     
-    // QAM modulation order array size: max QAM is 8 (CUPHY_QAM_256), divided by 2 gives index 4, so we need size 5
-    static constexpr std::size_t QAM_MOD_ORDER_ARRAY_SIZE = 5;
+    // Indexed by qamModOrder/2. Max QAM is CUPHY_QAM_1024 (10) -> index 5, so size 6.
+    static constexpr std::size_t QAM_MOD_ORDER_ARRAY_SIZE = 6;
 
     enum HandlerOptions : uint8_t{
         GROUP = 0,

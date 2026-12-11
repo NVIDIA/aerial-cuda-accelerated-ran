@@ -20,6 +20,8 @@
 
 #include "ru_emulator_wrapper.hpp"
 #include "ru_emulator.hpp"
+
+#include <string>
 #include "slot_command/slot_command.hpp"
 #include "aerial/casts/casts.hpp"
 
@@ -115,9 +117,16 @@ void ru_emulator_verify_dl_cplane_content(void* ru_emulator, uint8_t *mbuf_paylo
     aerial_fh::MsgReceiveInfo msg_info{};
     msg_info.buffer_length = buffer_length;
 
-    // First parse the C-Plane message to construct the c_plane_info
-    get_ru_emulator(ru_emulator)->parse_c_plane(c_plane_info, 0 /* nb_rx */, 0 /* index_rx */, 0 /* rte_rx_time */, mbuf_payload, buffer_length, cell_index);
-    get_ru_emulator(ru_emulator)->verify_dl_cplane_content(c_plane_info, cell_index, mbuf_payload, msg_info, fss_pdsch_prb_seen);
+    // First parse the C-Plane message to construct the c_plane_info.
+    // A rejected packet leaves c_plane_info incomplete, so skip verification.
+    if (!get_ru_emulator(ru_emulator)->parse_c_plane(c_plane_info, 0 /* nb_rx */, 0 /* index_rx */, 0 /* rte_rx_time */, mbuf_payload, buffer_length, cell_index))
+    {
+        throw std::runtime_error("C-plane test bench: DL C-plane parse rejected packet on cell " + std::to_string(cell_index));
+    }
+    if (!get_ru_emulator(ru_emulator)->verify_dl_cplane_content(c_plane_info, cell_index, mbuf_payload, msg_info, fss_pdsch_prb_seen))
+    {
+        throw std::runtime_error("C-plane test bench: DL C-plane verify rejected packet on cell " + std::to_string(cell_index));
+    }
 
 }
 
@@ -126,8 +135,14 @@ void ru_emulator_verify_ul_cplane_content(void* ru_emulator, uint8_t *mbuf_paylo
     oran_c_plane_info_t c_plane_info{};
     slot_tx_info slot_tx{};
 
-    get_ru_emulator(ru_emulator)->parse_c_plane(c_plane_info, 0 /* nb_rx */, 0 /* index_rx */, 0 /* rte_rx_time */, mbuf_payload, buffer_length, cell_index);
-    get_ru_emulator(ru_emulator)->verify_ul_cplane_content(c_plane_info, cell_index, mbuf_payload, slot_tx);
+    if (!get_ru_emulator(ru_emulator)->parse_c_plane(c_plane_info, 0 /* nb_rx */, 0 /* index_rx */, 0 /* rte_rx_time */, mbuf_payload, buffer_length, cell_index))
+    {
+        throw std::runtime_error("C-plane test bench: UL C-plane parse rejected packet on cell " + std::to_string(cell_index));
+    }
+    if (!get_ru_emulator(ru_emulator)->verify_ul_cplane_content(c_plane_info, cell_index, mbuf_payload, slot_tx))
+    {
+        throw std::runtime_error("C-plane test bench: UL C-plane verify rejected packet on cell " + std::to_string(cell_index));
+    }
 }
 
 // Shared BFW PDU collector for a DL/UL bfw tv_object. Maps (sfn, slot, cell) to
@@ -174,7 +189,11 @@ static void construct_bfw_pdus(const dl_tv_object& tv_object, int sfn, int slot,
         pdu.rb_start = static_cast<uint16_t>(bfw.rbStart);
         pdu.rb_size = static_cast<uint16_t>(bfw.rbSize);
         pdu.num_prgs = static_cast<uint16_t>(bfw.numPRGs);
-        pdu.prg_size = static_cast<uint16_t>(bfw.prgSize);
+        // testMAC copies bfwPrbGrpSize into the FAPI prg_size that L2 puts on the
+        // completion record. The TV field prgSize is the beam-id grid (often 2)
+        // and is not the coefficient group size.
+        const auto coeff_prg_size = bfw.bfwPrbGrpSize > 0 ? bfw.bfwPrbGrpSize : bfw.prgSize;
+        pdu.prg_size = static_cast<uint16_t>(coeff_prg_size);
         pdu.bfw_iq_bitwidth = static_cast<uint8_t>(bfw.compressBitWidth);
         pdu.num_antenna_ports = static_cast<uint16_t>(slot_command_api::NUM_GNB_TX_RX_ANT_PORTS);
         out.push_back(pdu);

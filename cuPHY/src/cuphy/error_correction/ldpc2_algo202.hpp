@@ -24,26 +24,19 @@ namespace ldpc2
 {
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_cms_shtail_x2
-// BG1 / Z=384 / p=15..21 half2 row-layered decoder (2 codewords per CTA).
+// bg1_z32up_cms_shtail_x2
+// BG1 / Z=32..384 / p=12..21 half2 row-layered decoder (2 codewords per CTA).
 // Deep-p band decoder: bounded runtime-p
-// schedule rows 0..20 (MIN_P=15), E5M5 compressed-min-sum core, box-plus
+// schedule rows 0..20 (MIN_P=12), E5M5 compressed-min-sum core, box-plus
 // register rows 4..13, and rows 14..20 as COMPRESSED (min-sum, 3 words)
 // C2V in a shared-memory tail region -- the register plan cannot hold the
 // deep rows and a box-plus shmem tail does not fit the 99KB budget.
 // GB203-only, transport-block interface only (decode() returns
 // CUPHY_STATUS_NOT_SUPPORTED).
-class bg1_z256up_cms_shtail_x2 : public ldpc::decode_algo
+class bg1_z32up_cms_shtail_x2 : public ldpc::decode_algo
 {
 public:
-    explicit bg1_z256up_cms_shtail_x2(ldpc::decoder& desc);
-
-    virtual cuphyStatus_t decode(ldpc::decoder&                     dec,
-                                 LDPC_output_t&                     tDst,
-                                 const_tensor_pair&                 tLLR,
-                                 const cuphy_optional<tensor_pair>& optSoftOutputs,
-                                 const cuphyLDPCDecodeConfigDesc_t& config,
-                                 cudaStream_t                       strm) override;
+    explicit bg1_z32up_cms_shtail_x2(ldpc::decoder& desc);
 
     virtual cuphyStatus_t decode_tb(ldpc::decoder&               dec,
                                     const cuphyLDPCDecodeDesc_t& decodeDesc,
@@ -63,8 +56,7 @@ public:
     // decode_algo::supported_config_desc().
     const char* supported_config_desc() const override
     {
-        return "the transport-block interface, and punctured input (it never "
-                   "loads the punctured columns V0/V1)";
+        return "punctured input (it never loads the punctured columns V0/V1)";
     }
     //------------------------------------------------------------------
     // decode_algo::requirements(). The machine-readable form of the string
@@ -72,8 +64,7 @@ public:
     [[nodiscard]]
     uint32_t requirements() const override
     {
-        return CUPHY_LDPC_ALGO_REQUIRES_PUNCTURED_INPUT |
-               CUPHY_LDPC_ALGO_REQUIRES_TB_INTERFACE;
+        return CUPHY_LDPC_ALGO_REQUIRES_PUNCTURED_INPUT;
     }
 };
 

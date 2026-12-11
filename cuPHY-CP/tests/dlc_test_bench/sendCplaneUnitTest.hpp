@@ -33,6 +33,7 @@
 
 #include "aerial-fh-driver/api.hpp"
 #include <slot_command/slot_command.hpp>
+#include "slot_command/slot_command_test_layout.hpp"
 #include <rte_mbuf.h>
 #include <rte_mempool.h>
 #include <rte_eal.h>
@@ -233,7 +234,7 @@ private:
     void* ru_emulator_;
         
     // Create cell_group_command and cell_sub_command objects (use slot_command_api namespace)
-    slot_command_api::cell_group_command cell_group_{};
+    slot_command_api::cell_group_command cell_group_{slot_command_api::make_test_slot_command_layout()};
     slot_command_api::cell_sub_command cell_cmd_{};
 
     aerial_fh::FronthaulHandle fronthaul;
@@ -253,16 +254,57 @@ private:
 // Inherits from Peer to allow for intercepting the FH C-Plane flow right before the NIC send. 
 class MockPeer : public Peer {
 public:
+    /**
+     * @brief Construct a MockPeer with an empty ULPI-A eAxC list.
+     *
+     * @param nic            NIC handle owning the peer.
+     * @param info           Peer configuration (MAC, VLAN, compression, etc.).
+     * @param eAxC_list_ul   UL eAxC ID list.
+     * @param eAxC_list_srs  SRS eAxC ID list.
+     * @param eAxC_list_dl   DL eAxC ID list.
+     */
     MockPeer(Nic* nic, PeerInfo const* info, std::vector<uint16_t>& eAxC_list_ul, std::vector<uint16_t>& eAxC_list_srs, std::vector<uint16_t>& eAxC_list_dl)
-        : Peer(nic, info, eAxC_list_ul, eAxC_list_srs, eAxC_list_dl) {}
-    
-    // Override the key methods that send_cplane_mmimo calls to intercept populated MBUFs
+        : Peer(nic, info, eAxC_list_ul, eAxC_list_srs, {}, eAxC_list_dl) {}
+
+    /**
+     * @brief Intercept DL C-plane packets before NIC transmission.
+     * @param mbufs_bfw      BFW C-plane MBUFs.
+     * @param mbufs_regular  Regular C-plane MBUFs.
+     * @param mbufs          Array of raw MBUFs to send.
+     * @param num_packets    Number of MBUFs in the array.
+     * @param created_pkts   Number of packets created for this slot.
+     */
     void send_cplane_packets_dl(MbufArray& mbufs_bfw, MbufArray& mbufs_regular, rte_mbuf* mbufs[], size_t num_packets, size_t created_pkts) override;
+
+    /**
+     * @brief Intercept UL C-plane packets before NIC transmission.
+     * @param mbufs_bfw      BFW C-plane MBUFs.
+     * @param mbufs_regular  Regular C-plane MBUFs.
+     * @param mbufs          Array of raw MBUFs to send.
+     * @param num_packets    Number of MBUFs in the array.
+     * @param created_pkts   Number of packets created for this slot.
+     */
     void send_cplane_packets_ul(MbufArray& mbufs_bfw, MbufArray& mbufs_regular, rte_mbuf* mbufs[], size_t num_packets, size_t created_pkts) override;
-    void send_cplane_enqueue_nic(Txq *txq, rte_mbuf* mbufs[], size_t num_packets); 
-   
-    static void add_mock_peer(void* nic, PeerInfo const* info, void** output_handle, std::vector<uint16_t>& eAxC_list_ul, std::vector<uint16_t>& eAxC_list_srs, std::vector<uint16_t>& eAxC_list_dl); 
-    
+
+    /**
+     * @brief Enqueue C-plane MBUFs directly to the NIC TX queue.
+     * @param txq         TX queue to enqueue on.
+     * @param mbufs       Array of MBUFs to enqueue.
+     * @param num_packets Number of MBUFs to enqueue.
+     */
+    void send_cplane_enqueue_nic(Txq *txq, rte_mbuf* mbufs[], size_t num_packets);
+
+    /**
+     * @brief Factory helper: allocate and register a MockPeer on a NIC.
+     * @param nic           Opaque NIC handle.
+     * @param info          Peer configuration.
+     * @param output_handle Output opaque handle for the created peer.
+     * @param eAxC_list_ul  UL eAxC ID list.
+     * @param eAxC_list_srs SRS eAxC ID list.
+     * @param eAxC_list_dl  DL eAxC ID list.
+     */
+    static void add_mock_peer(void* nic, PeerInfo const* info, void** output_handle, std::vector<uint16_t>& eAxC_list_ul, std::vector<uint16_t>& eAxC_list_srs, std::vector<uint16_t>& eAxC_list_dl);
+
 private:
     void capture_packets(rte_mbuf** mbufs, size_t num_packets, bool dump_pcap);
 };

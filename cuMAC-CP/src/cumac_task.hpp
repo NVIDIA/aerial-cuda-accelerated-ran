@@ -223,6 +223,10 @@ public:
     //! cuMAC task bitmask: b0 - multiCellUeSelection; b1 - multiCellScheduler; b2 - multiCellLayerSel; b3 - mcsSelectionLUT
     uint32_t taskBitMask{};
 
+    //! Set in setup() when any cell's SCH_TTI.req fails validation. The task then skips all GPU setup/run and
+    //! sends no response, but still releases its IPC buffers and keeps the slot-ordering semaphore chain intact.
+    bool setup_failed{false};
+
     //! Module-level bitmask set from CONFIG.request: controls which modules are initialized (bits 0-3 = 4T4R, bit 4 = PFM SORT, bit 5 = MU UE GRP)
     uint32_t module_bitmask{CUMAC_CP_TASK_MASK_DEFAULT};
 

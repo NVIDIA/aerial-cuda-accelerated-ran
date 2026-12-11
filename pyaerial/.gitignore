@@ -7,6 +7,7 @@ __pycache__
 .mypy_cache
 .pytest_cache
 dist
+dist-manylinux-*/
 src/*.egg-info
 src/aerial/pycuphy/*.so*
 notebooks/*.onnx

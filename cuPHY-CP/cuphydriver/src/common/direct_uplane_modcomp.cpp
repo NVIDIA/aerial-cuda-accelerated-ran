@@ -36,11 +36,11 @@
 #include <cstring>
 #include <span>
 
-using ran::oran::make_error_code;
-using ran::oran::OranErrc;
+using aerial::oran::make_error_code;
+using aerial::oran::OranErrc;
 
 [[nodiscard]] std::error_code fill_mod_compression_params(
-    std::span<const ran::oran::ModCompUplaneConfigEntry> entries,
+    std::span<const aerial::oran::ModCompUplaneConfigEntry> entries,
     const std::uint16_t active_pdsch_antennas,
     mod_compression_params& dst)
 {
@@ -88,7 +88,7 @@ using ran::oran::OranErrc;
 
 [[nodiscard]] std::error_code fill_direct_modcomp_config(
     bool dl_modcomp_enabled,
-    std::span<const ran::oran::ModCompUplaneConfigEntry> entries,
+    std::span<const aerial::oran::ModCompUplaneConfigEntry> entries,
     std::uint16_t active_pdsch_antennas,
     mod_compression_params* modcomp_temp)
 {

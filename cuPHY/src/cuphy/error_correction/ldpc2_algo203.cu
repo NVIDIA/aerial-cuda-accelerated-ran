@@ -80,6 +80,7 @@
 #include "nrLDPC_templates.cuh"
 #include "ldpc2_desc.cuh"
 #include "ldpc2_algo203.hpp"
+#include "ldpc2_mixed_band.hpp"
 #include "ldpc2_c2v_cache_split.cuh"
 #include "ldpc2_crc_dispatch.cuh"
 
@@ -94,7 +95,7 @@ namespace
     const int MIN_CTA_PER_SM      = 1;
 
     //------------------------------------------------------------------
-    // bg1_z256up_bp_shwin_x2 band specialization (BG1 / Z in {256..384} / p=22..34, 2 CW/CTA).
+    // bg1_z32up_bp_shwin_x2 band specialization (BG1 / Z in {32..384} / p=22..34, 2 CW/CTA).
     // Fork of the ALGO 55 bp-hybrid-bigreg variant
     // (ldpc2_BG1_split_index_bp_x2_desc_dyn_bigreg_tb_msc: box-plus
     // non-core C2V, compressed min-sum core C2V in registers,
@@ -103,7 +104,7 @@ namespace
     //     rows keep their C2V in registers/local -- the shared-memory
     //     C2V band never exists for p <= 34, so shmem holds APP only
     //     (max 86KB @ p=34 x2). This is what lifts the GB203 fit
-    //     ceiling: bigreg's shmem C2V tail (40B/row/thread from
+    //     ceiling: bigreg's shmem C2V tail (36B/row/thread from
     //     c2v_storage_x2_box_plus<9>) fails the 99KB budget at p=32;
     //     with no tail, p=32..34 fit. The extra 4 rows cost ~160B/thread
     //     of local spill on top of bigreg's existing 200B (REG is
@@ -142,12 +143,12 @@ namespace
     // The Z zone, stated once. A203_Z_MAX is also the compile-time lifting the
     // Z-pinned variant is specialized for, and the worst case every shared
     // memory budget in this file is sized against.
-    static constexpr int A203_Z_MIN = 256;
+    static constexpr int A203_Z_MIN = 32;
     static constexpr int A203_Z_MAX = 384;
 
     //------------------------------------------------------------------
     // TWO COMPILED VARIANTS, selected by RT_Z
-    // option 3). The band is p=22..34 over Z in {256,288,320,352,384}, and
+    // option 3). The band is p=22..34 over every 38.212 lifting in [32,384], and
     // runtime-Z addressing costs 10.9-13.8% at Z=384 -- too much to pay on the
     // largest lifting, and not recoverable: the shared-address-class port that
     // was expected to fix it was built, proved bit-identical and measured
@@ -166,8 +167,8 @@ namespace
     // storage plan, the schedule, the register plan and the shared-memory
     // budget are identical in both, which is why the Z=384 variant is expected
     // to be code-identical to the single kernel this file used to compile.
-    template <int BG, bool RT_Z>
-    using app_loc_t = std::conditional_t<RT_Z,
+    template <int BG, int RT_Z>
+    using app_loc_t = std::conditional_t<(RT_Z != 0),
                                          app_loc_address_fp_dp_desc<__half2, BG>,
                                          app_loc_address_dp_z_imm<__half2, BG, A203_Z_MAX>>;
 
@@ -189,12 +190,12 @@ namespace
     // so Z-genericity needs no extra value carried live through the decode
     // loop -- %ntid.x is uniform and rematerializable, unlike a Z member on the
     // C2V cache, which would be a register live across every iteration (the B.3
-    // failure mode). Measured on bg1_z256up_bp_gmext_x2: the stride sites cost nothing on top
+    // failure mode). Measured on bg1_z32up_bp_gmext_x2: the stride sites cost nothing on top
     // of the address-generator swap.
     //
     // MUST move with the address generator: a runtime-Z address generator over
     // compile-time-384 strides (or vice versa) indexes past the APP image.
-    template <bool RT_Z>
+    template <int RT_Z>
     __device__ __forceinline__
     int a203_zstride()
     {
@@ -223,9 +224,14 @@ namespace
     // The transport-block lookup is CTA-uniform. Resolve it in one warp and
     // broadcast the owner lane's completed token, avoiding the CTA-wide
     // shared-memory token round trip before LLR staging.
-    template <int CW_PER_CTA>
+    //
+    // The warp scan is kept wherever it is valid; only the liftings that leave
+    // a short warp take the serial form. The test is on blockDim.x, so the
+    // branch is CTA-uniform and resolves to one path per lifting, and the
+    // Z-pinned variant does not compile it at all.
+    template <int CW_PER_CTA, int RT_Z>
     __device__ __forceinline__
-    tb_token bg1_z256up_bp_shwin_x2_find_token(const cuphyLDPCDecodeDesc_t& decode_desc,
+    tb_token bg1_z32up_bp_shwin_x2_find_token(const cuphyLDPCDecodeDesc_t& decode_desc,
                                 unsigned int                 decode_index)
     {
         if(decode_desc.num_tbs == 1)
@@ -234,6 +240,13 @@ namespace
             const unsigned int offset  = decode_index * CW_PER_CTA;
             const bool partial = ((offset + CW_PER_CTA) > static_cast<unsigned int>(num_cw));
             return to_token<CW_PER_CTA>(0, offset, partial);
+        }
+        if constexpr(RT_Z)
+        {
+            if(0 != (blockDim.x & 31))
+            {
+                return find_block_tb_token_serial<CW_PER_CTA>(decode_desc, decode_index);
+            }
         }
         const int lane = static_cast<int>(threadIdx.x) & 31;
         const int entry_cw = (lane < decode_desc.num_tbs)
@@ -263,7 +276,7 @@ namespace
     static constexpr int EXT_END   = 34;
 
     template <int ROW>
-    struct bg1_z256up_bp_shwin_x2_window_row_words
+    struct bg1_z32up_bp_shwin_x2_window_row_words
     {
         static constexpr int value =
             (ROW == 24) ? 3 :
@@ -272,18 +285,18 @@ namespace
     };
 
     template <int ROW, int CUR = WINDOW_FIRST>
-    struct bg1_z256up_bp_shwin_x2_window_prefix
+    struct bg1_z32up_bp_shwin_x2_window_prefix
     {
-        static constexpr int value = bg1_z256up_bp_shwin_x2_window_row_words<CUR>::value +
-                                     bg1_z256up_bp_shwin_x2_window_prefix<ROW, CUR + 1>::value;
+        static constexpr int value = bg1_z32up_bp_shwin_x2_window_row_words<CUR>::value +
+                                     bg1_z32up_bp_shwin_x2_window_prefix<ROW, CUR + 1>::value;
     };
     template <int ROW>
-    struct bg1_z256up_bp_shwin_x2_window_prefix<ROW, ROW>
+    struct bg1_z32up_bp_shwin_x2_window_prefix<ROW, ROW>
     {
         static constexpr int value = 0;
     };
 
-    CUDA_BOTH_INLINE int bg1_z256up_bp_shwin_x2_window_words(int num_parity_nodes)
+    CUDA_BOTH_INLINE int bg1_z32up_bp_shwin_x2_window_words(int num_parity_nodes)
     {
         const int end = (num_parity_nodes < WINDOW_END) ? num_parity_nodes : WINDOW_END;
         int words = 0;
@@ -300,12 +313,15 @@ namespace
     // APP columns as a rows-22..30 word-major C2V window. Extension state is
     // read-only after construction; moved C2V state avoids a local store on
     // every iteration as well as its following load.
+    template <int RT_Z> struct a203_z_storage {};
+    template <> struct a203_z_storage<2> { int logical_z_; };
+
     template <class TC2V,
               class TStorageCore,
               class TStorageNonCore,
               class TKernelParams,
-              bool  RT_Z>          // runtime lifting size (see a203_zstride)
-    struct c2v_cache_bg1_z256up_bp_shwin_x2_window
+              int   RT_Z>          // runtime lifting size (see a203_zstride)
+    struct c2v_cache_bg1_z32up_bp_shwin_x2_window : a203_z_storage<RT_Z>
     {
         typedef TC2V                  c2v_t;
         typedef typename c2v_t::app_t app_t;
@@ -314,16 +330,21 @@ namespace
 
         // Every shared-memory row stride below goes through this, so the two
         // variants cannot disagree with their address generator.
-        static __device__ __forceinline__ int ZSTRIDE() { return a203_zstride<RT_Z>(); }
+        __device__ __forceinline__ int ZSTRIDE() const
+        {
+            if constexpr(RT_Z == 2) return this->logical_z_;
+            else return a203_zstride<RT_Z>();
+        }
 
-        static_assert(bg1_z256up_bp_shwin_x2_window_prefix<WINDOW_END>::value == WINDOW_MAX_WORDS,
+        static_assert(bg1_z32up_bp_shwin_x2_window_prefix<WINDOW_END>::value == WINDOW_MAX_WORDS,
                       "rows 22..25 and 27 shared window size");
         static_assert(sizeof(c2v_storage_core_t) <= 4 * sizeof(word_t),
                       "ALGO203 expects register-resident min-sum core state");
 
         __device__
-        c2v_cache_bg1_z256up_bp_shwin_x2_window(char* smem, const TKernelParams& params)
+        c2v_cache_bg1_z32up_bp_shwin_x2_window(char* smem, const TKernelParams& params)
         {
+            if constexpr(RT_Z == 2) this->logical_z_ = params.Z;
             setup_window(smem);
             capture_extensions<EXT_FIRST>(smem, params.num_parity_nodes);
             init_register_c2v();
@@ -360,7 +381,7 @@ namespace
             }
             else if constexpr(CHECK_IDX < WINDOW_END && CHECK_IDX != 26)
             {
-                constexpr int WOFF = bg1_z256up_bp_shwin_x2_window_prefix<CHECK_IDX>::value;
+                constexpr int WOFF = bg1_z32up_bp_shwin_x2_window_prefix<CHECK_IDX>::value;
                 if constexpr(CHECK_IDX == 24)
                 {
                     cC2V_storage_x2_low_degree st;
@@ -502,7 +523,7 @@ namespace
 
         __device__ void init_window(int num_parity_nodes, int /*Z*/)
         {
-            const int words = bg1_z256up_bp_shwin_x2_window_words(num_parity_nodes);
+            const int words = bg1_z32up_bp_shwin_x2_window_words(num_parity_nodes);
             for(int i = 0; i < words; ++i)
             {
                 window_[i * ZSTRIDE()].u32 = 0;
@@ -536,7 +557,7 @@ namespace
               class                BGDesc,
               int                  MIN_PARITY_ROWS,
               int                  MAX_PARITY_ROWS>
-    struct bg1_z256up_bp_shwin_x2_schedule;
+    struct bg1_z32up_bp_shwin_x2_schedule;
 
     template <class TAPPLoc,
               class TC2VCache,
@@ -544,7 +565,7 @@ namespace
               class BGDesc,
               int   MIN_PARITY_ROWS,
               int   MAX_PARITY_ROWS>
-    struct bg1_z256up_bp_shwin_x2_schedule<1,
+    struct bg1_z32up_bp_shwin_x2_schedule<1,
                             TAPPLoc,
                             TC2VCache,
                             TKernelParams,
@@ -572,7 +593,7 @@ namespace
         static_assert(MAX_PARITY_ROWS == 34, "ALGO203 BG1 suffix ends at row 33");
 
         __device__
-        bg1_z256up_bp_shwin_x2_schedule(char*                smem,
+        bg1_z32up_bp_shwin_x2_schedule(char*                smem,
                          const TKernelParams& params,
                          const bg_desc_t&     bg_desc,
                          int                  soffset,
@@ -648,7 +669,7 @@ namespace
               class BGDesc,
               int   MIN_PARITY_ROWS,
               int   MAX_PARITY_ROWS>
-    struct bg1_z256up_bp_shwin_x2_schedule<2,
+    struct bg1_z32up_bp_shwin_x2_schedule<2,
                             TAPPLoc,
                             TC2VCache,
                             TKernelParams,
@@ -673,7 +694,7 @@ namespace
         typedef BGDesc bg_desc_t;
 
         __device__
-        bg1_z256up_bp_shwin_x2_schedule(char*                smem,
+        bg1_z32up_bp_shwin_x2_schedule(char*                smem,
                          const TKernelParams& params,
                          const bg_desc_t&     bg_desc,
                          int                  soffset,
@@ -688,8 +709,8 @@ namespace
     template <int   BG_,           // base graph (1 or 2)
               class TKernelParams, // struct with kernel params
               int   MIN_P_,        // compile-time floor on parity rows
-              bool  RT_Z_>         // runtime lifting size
-    struct ldpc2_bg1_z256up_bp_shwin_x2_kernel_config
+              int   RT_Z_>         // runtime lifting size
+    struct ldpc2_bg1_z32up_bp_shwin_x2_kernel_config
     {
         static constexpr int  BG                 = BG_;
         static constexpr int MIN_PARITY_ROWS     = MIN_P_;
@@ -725,7 +746,7 @@ namespace
         // BG2 symbols retain the generic cache for legacy resolution.
         typedef std::conditional_t<
             (BG == 1),
-            c2v_cache_bg1_z256up_bp_shwin_x2_window<C2V_t,
+            c2v_cache_bg1_z32up_bp_shwin_x2_window<C2V_t,
                                       typename core_storage_x2<BG>::type,
                                       typename noncore_storage_x2_local<BG>::type,
                                       kernel_params_t,
@@ -743,7 +764,7 @@ namespace
         typedef llr_loader_t::app_buf_t                                    app_buf_t;
         //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
         // "Dynamic" schedule, with the number of parity rows not known until runtime.
-        typedef bg1_z256up_bp_shwin_x2_schedule<BG,
+        typedef bg1_z32up_bp_shwin_x2_schedule<BG,
                                  app_loc_t<BG, RT_Z_>,
                                  c2v_cache_t,
                                  kernel_params_t,
@@ -806,19 +827,16 @@ namespace
 
     //------------------------------------------------------------------
     // a203_z_supported()
-    // The Z zone: the 38.212 liftings in [A203_Z_MIN, A203_Z_MAX] for which the
-    // 1-CTA/SM, blockDim==Z design is sensible (below ~256 the SM holds too few
-    // threads), all multiples of 32 as the all-warps hard-output writer
-    // requires. Mirrors a204_z_supported(). Both compiled variants are covered:
+    // The Z zone: every 38.212 lifting in [A203_Z_MIN, A203_Z_MAX]. Both
+    // compiled variants are covered, and all four entry points share this gate:
     // dispatch routes Z==A203_Z_MAX to the Z-pinned kernel and everything else
-    // to the runtime-Z one, so this gate is the union, not a per-variant test.
+    // to the runtime-Z one, so this is the union, not a per-variant test.
+    //
+    // Legality is DERIVED from nr_is_lifting() rather than hand-listed -- see
+    // the note at its definition for why no arithmetic shorthand substitutes.
     bool a203_z_supported(int Z)
     {
-        // Over [256,384] this is exactly {256,288,320,352,384}. Matches
-        // algo201's form; a multiple of 32 in range that is not a legal 38.212
-        // lifting has no descriptor table and is refused by the launch paths
-        // when a203_get_bg_desc() returns nullptr.
-        return (Z >= A203_Z_MIN) && (Z <= A203_Z_MAX) && (0 == (Z % 32));
+        return ldpc2::nr_lifting_in_range(Z, A203_Z_MIN, A203_Z_MAX);
     }
 
     //------------------------------------------------------------------
@@ -868,111 +886,64 @@ namespace
 #endif // if LDPC_DECODE_USE_TB_SCAN
 } // namespace
 
-////////////////////////////////////////////////////////////////////////
-// bg1_bg1_z256up_bp_shwin_x2_body()
-// Shared body for the BG1 tensor-interface kernels. RT_Z picks the
-// runtime-Z or the Z=A203_Z_MAX-pinned variant.
-namespace
-{
-template <bool RT_Z>
-__device__ __forceinline__
-void bg1_bg1_z256up_bp_shwin_x2_body(const LDPC_kernel_params& params, const a203_bg_desc_t<1>& bgdesc)
-{
-    // Shared memory is allocated dynamically
-    extern __shared__ char smem[];
-
-    //------------------------------------------------------------------
-    // Kernel configuration template
-    typedef ldpc2_bg1_z256up_bp_shwin_x2_kernel_config<1,                         // BG
-                                        ldpc2::LDPC_kernel_params, // params struct
-                                        BG1_MIN_P,
-                                        RT_Z> kernel_config_t;
-
-    //------------------------------------------------------------------
-    // Load LLR data from global to shared memory
-    kernel_config_t::llr_loader_t::load_sync(smem, params, blockIdx.x);
-
-    //------------------------------------------------------------------
-    // Perform iterations
-    typename kernel_config_t::sched_t sched(smem,
-                                   params,
-                                   bgdesc,
-                                   static_cast<int>(__cvta_generic_to_shared(smem)),
-                                   threadIdx.x);
-    for(int iter = 0; iter < params.max_iterations; ++iter)
-    {
-        sched.do_iteration();
-    }
-
-    //------------------------------------------------------------------
-    // Write hard output based on APP values.
-    ldpc_dec_output_variable_loop(params, reinterpret_cast<const typename kernel_config_t::app_buf_t*>(smem));
-    //------------------------------------------------------------------
-    // Write soft outputs if the caller provided a buffer
-    if(params.soft_out != nullptr)
-    {
-        ldpc_dec_soft_output(params, reinterpret_cast<const typename kernel_config_t::app_buf_t*>(smem));
-    }
-}
-} // namespace
 
 ////////////////////////////////////////////////////////////////////////
-// ldpc2_BG1_z256up_bp_shwin_x2()
-// Base graph 1, tensor interface, RUNTIME Z (the whole zone).
-extern "C"
-__global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG1_z256up_bp_shwin_x2(LDPC_kernel_params params, a203_bg_desc_t<1> bgdesc)
-{
-    bg1_bg1_z256up_bp_shwin_x2_body<true>(params, bgdesc);
-}
-
-////////////////////////////////////////////////////////////////////////
-// ldpc2_BG1_z256up_bp_shwin_x2_z384()
-// Base graph 1, tensor interface, Z pinned to A203_Z_MAX at compile time.
-extern "C"
-__global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG1_z256up_bp_shwin_x2_z384(LDPC_kernel_params params, a203_bg_desc_t<1> bgdesc)
-{
-    bg1_bg1_z256up_bp_shwin_x2_body<false>(params, bgdesc);
-}
-
-////////////////////////////////////////////////////////////////////////
-// bg1_bg1_z256up_bp_shwin_x2_tb_body()
+// bg1_bg1_z32up_bp_shwin_x2_tb_body()
 // Shared body for the BG1 transport-block kernels. RT_Z selects the
 // runtime-Z variant; the Z-pinned variant bakes the lifting size in.
 namespace
 {
-template <bool RT_Z>
+template <int RT_Z, bool MIXED = false>
 __device__ __forceinline__
-void bg1_bg1_z256up_bp_shwin_x2_tb_body(const cuphyLDPCDecodeDesc_t& decodeDesc, const a203_bg_desc_t<1>& bgdesc)
+void bg1_bg1_z32up_bp_shwin_x2_tb_body(const cuphyLDPCDecodeDesc_t& decodeDesc, const a203_bg_desc_t<1>& bgdesc, unsigned decode_index = blockIdx.x)
 {
     // Shared memory is allocated dynamically
     extern __shared__ char smem[];
 
     //------------------------------------------------------------------
     // Kernel configuration template
-    typedef ldpc2_bg1_z256up_bp_shwin_x2_kernel_config<1,                           // BG
+    typedef ldpc2_bg1_z32up_bp_shwin_x2_kernel_config<1,                           // BG
                                         cuphyLDPCDecodeConfigDesc_t, // params struct
                                         BG1_MIN_P,
                                         RT_Z> kernel_config_t;
 #if !LDPC_DECODE_USE_TB_SCAN
     //------------------------------------------------------------------
     // Load LLR data from global to shared memory
-    kernel_config_t::llr_loader_t::load_sync(smem, decodeDesc, blockIdx.x);
+    kernel_config_t::llr_loader_t::load_sync(smem, decodeDesc, decode_index);
     //------------------------------------------------------------------
     // Pre-compute output params before iterations so the compiler can
     // release the large decodeDesc (TB arrays) during the decode loop.
     ldpc_dec_output_params<__half2> hard_out_params(decodeDesc);
     ldpc_dec_soft_output_params<__half2> soft_out_params(decodeDesc);
 #else
-    tb_token tok = bg1_z256up_bp_shwin_x2_find_token<2>(decodeDesc, blockIdx.x);
+    tb_token tok;
+    cuphyLDPCDecodeConfigDesc_t mixed_config;
+    if constexpr(MIXED)
+    {
+        tok = ldpc2::mixed_pair_token(decodeDesc);
+        mixed_config = decodeDesc.config;
+        mixed_config.num_parity_nodes = static_cast<int16_t>(decodeDesc.tb_config[tb_from_token(tok)].num_parity_nodes);
+        mixed_config.Z = static_cast<int16_t>(decodeDesc.tb_config[tb_from_token(tok)].Z);
+    }
+    else tok = bg1_z32up_bp_shwin_x2_find_token<2, RT_Z>(decodeDesc, decode_index);
     ldpc_dec_loader_params<__half2> loader_params(smem, decodeDesc, loader_token(tok));
+    if constexpr(MIXED) loader_params.num_cw_elements = (22 + mixed_config.num_parity_nodes) * mixed_config.Z;
     kernel_config_t::llr_loader_t::load_sync(loader_params);
     ldpc_dec_output_params<__half2> hard_out_params(decodeDesc, output_token(tok));
     ldpc_dec_soft_output_params<__half2> soft_out_params(decodeDesc, output_token(tok));
 #endif
+    if constexpr(RT_Z == 2)
+    {
+        if(threadIdx.x >= static_cast<unsigned>(mixed_config.Z)) return;
+    }
     const bool write_soft = (0 != (decodeDesc.config.flags & CUPHY_LDPC_DECODE_WRITE_SOFT_OUTPUTS));
     cuphyLDPCDecodeConfigDesc_t config = decodeDesc.config;
+    if constexpr(MIXED) config = mixed_config;
+    if constexpr(RT_Z == 2)
+    {
+        hard_out_params.num_cw_bits = config.Kb * config.Z;
+        hard_out_params.out_words_per_cw = (hard_out_params.num_cw_bits + 31) / 32;
+    }
 #if LDPC_MICRO_PACK_ARGMIN
     // E5M5 norm compensation: the
     // packed-argmin scan truncates magnitudes toward zero; scale the norm
@@ -1005,7 +976,7 @@ void bg1_bg1_z256up_bp_shwin_x2_tb_body(const cuphyLDPCDecodeDesc_t& decodeDesc,
         int size_before_et = get_app_c2v_shmem<kernel_config_t::BG>(decodeDesc.config.num_parity_nodes, decodeDesc.config.Z);
 #endif
         ldpc_et_context_t* et_ctx = ldpc2::get_et_ctx_ptr(smem, static_cast<uint32_t>(size_before_et));
-        ldpc2::early_term_initialize(et_ctx, decodeDesc, blockIdx.x);
+        ldpc2::early_term_initialize(et_ctx, decodeDesc, decode_index);
     #endif
 
     //------------------------------------------------------------------
@@ -1029,34 +1000,46 @@ void bg1_bg1_z256up_bp_shwin_x2_tb_body(const cuphyLDPCDecodeDesc_t& decodeDesc,
         #ifdef CUPHY_EXPERIMENTAL_LDPC_ET
             if(0 != (CUPHY_LDPC_DECODE_EARLY_TERM & decodeDesc.config.flags))
             {
-                crc = ldpc2::should_terminate_early_crc<kernel_config_t::BG>(decodeDesc, blockIdx.x, reinterpret_cast<const typename kernel_config_t::app_buf_t*>(smem), et_ctx);
+                crc = ldpc2::should_terminate_early_crc<kernel_config_t::BG>(decodeDesc, decode_index, reinterpret_cast<const typename kernel_config_t::app_buf_t*>(smem), et_ctx);
                 if(crc == 0) break;
             }
         #endif
     }
 
     //------------------------------------------------------------------
-    // Write hard output based on APP values. All-warps single-pass
-    // ballot-transpose writer. Its precondition is out_words_per_cw ==
-    // WORDS_PER_WARP * (blockDim.x/32), which the band gate guarantees at
-    // EVERY Z in the zone, not just at 384: Kb=22 gives (22*Z+31)/32 =
-    // 22*(Z/32) output words, and blockDim.x == Z with Z % 32 == 0 gives 22
-    // words/warp x (Z/32) warps. The Z % 32 term of a203_z_supported() is
-    // what makes this hold -- it is a correctness gate for this writer, not a
-    // tidiness rule.
-    ldpc_dec_output_x2_all_warps<22>(hard_out_params, reinterpret_cast<const typename kernel_config_t::app_buf_t*>(smem));
+    // Write hard output based on APP values. The all-warps single-pass
+    // ballot-transpose writer needs out_words_per_cw == WORDS_PER_WARP *
+    // (blockDim.x/32), which holds at every lifting with Z % 32 == 0: Kb=22
+    // gives (22*Z+31)/32 = 22*(Z/32) output words, spread as 22 words/warp x
+    // (Z/32) warps when blockDim.x == Z, so the per-warp word count is
+    // Z-invariant and stays a template argument. The rest of the zone, where
+    // blockDim == Z also leaves a short final warp, takes the remainder-aware
+    // twin. The branch is CTA-uniform and runs once, after the last iteration.
+    const auto* app_out = reinterpret_cast<const typename kernel_config_t::app_buf_t*>(smem);
+    if constexpr(!RT_Z)
+    {
+        ldpc_dec_output_x2_all_warps<22>(hard_out_params, app_out);
+    }
+    else if(0 == ((RT_Z == 2 ? config.Z : static_cast<int>(blockDim.x)) & 31))
+    {
+        ldpc_dec_output_x2_all_warps<22>(hard_out_params, app_out);
+    }
+    else
+    {
+        ldpc_dec_output_x2_remainder(hard_out_params, app_out, RT_Z == 2 ? config.Z / 32 : static_cast<int>(blockDim.x) / 32);
+    }
     #ifdef CUPHY_EXPERIMENTAL_LDPC_ET
         //------------------------------------------------------------------
         // Write CRC result if early termination enabled
         if(0 != (CUPHY_LDPC_DECODE_EARLY_TERM & decodeDesc.config.flags))
         {
-            ldpc2::ldpc_dec_crc_output(decodeDesc, blockIdx.x, crc);
+            ldpc2::ldpc_dec_crc_output(decodeDesc, decode_index, crc);
         }
         //------------------------------------------------------------------
         // Write iteration count if requested
         if(0 != (CUPHY_LDPC_DECODE_WRITE_ITER_COUNT & decodeDesc.config.flags))
         {
-            ldpc2::ldpc_dec_iter_output(decodeDesc, blockIdx.x, iter);
+            ldpc2::ldpc_dec_iter_output(decodeDesc, decode_index, iter);
         }
     #endif
     //------------------------------------------------------------------
@@ -1069,128 +1052,62 @@ void bg1_bg1_z256up_bp_shwin_x2_tb_body(const cuphyLDPCDecodeDesc_t& decodeDesc,
 } // namespace
 
 ////////////////////////////////////////////////////////////////////////
-// ldpc2_BG1_z256up_bp_shwin_x2_tb()
+// ldpc2_BG1_z32up_bp_shwin_x2_tb()
 // Kernel for base graph 1 (transport block interface), RUNTIME Z: correct at
 // every lifting in the zone. Selected for Z < A203_Z_MAX.
 extern "C"
 __global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG1_z256up_bp_shwin_x2_tb(cuphyLDPCDecodeDesc_t decodeDesc, a203_bg_desc_t<1> bgdesc)
+void ldpc2_BG1_z32up_bp_shwin_x2_tb(cuphyLDPCDecodeDesc_t decodeDesc, a203_bg_desc_t<1> bgdesc)
 {
-    bg1_bg1_z256up_bp_shwin_x2_tb_body<true>(decodeDesc, bgdesc);
+    bg1_bg1_z32up_bp_shwin_x2_tb_body<true>(decodeDesc, bgdesc);
 }
 
 ////////////////////////////////////////////////////////////////////////
-// ldpc2_BG1_z256up_bp_shwin_x2_tb_z384()
+// ldpc2_BG1_z32up_bp_shwin_x2_tb_z384()
 // Same kernel with Z pinned to A203_Z_MAX at compile time. Selected for
 // Z == A203_Z_MAX, where runtime-Z addressing costs 10.9-13.8%.
 extern "C"
 __global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG1_z256up_bp_shwin_x2_tb_z384(cuphyLDPCDecodeDesc_t decodeDesc, a203_bg_desc_t<1> bgdesc)
+void ldpc2_BG1_z32up_bp_shwin_x2_tb_z384(cuphyLDPCDecodeDesc_t decodeDesc, a203_bg_desc_t<1> bgdesc)
 {
-    bg1_bg1_z256up_bp_shwin_x2_tb_body<false>(decodeDesc, bgdesc);
+    bg1_bg1_z32up_bp_shwin_x2_tb_body<false>(decodeDesc, bgdesc);
+}
+
+template <int RT_Z>
+__device__ __forceinline__ void a203_mixed_body(const cuphyLDPCDecodeDesc_t& desc, const a203_bg_desc_t<1>& bg)
+{
+    bg1_bg1_z32up_bp_shwin_x2_tb_body<RT_Z, true>(desc, bg);
+}
+extern "C" __global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
+void ldpc2_BG1_a203_mixed_p(const __grid_constant__ cuphyLDPCDecodeDesc_t desc, a203_bg_desc_t<1> bg)
+{
+    a203_mixed_body<1>(desc, bg);
+}
+extern "C" __global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
+void ldpc2_BG1_a203_mixed_p_z384(const __grid_constant__ cuphyLDPCDecodeDesc_t desc, a203_bg_desc_t<1> bg)
+{
+    a203_mixed_body<0>(desc, bg);
+}
+extern "C" __global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
+void ldpc2_BG1_a203_mixed_pz(const __grid_constant__ cuphyLDPCDecodeDesc_t desc,
+                           const __grid_constant__ ldpc2::mixed_pz_parameters geometry)
+{
+    const int tb = ldpc2::mixed_tb(desc);
+    a203_mixed_body<2>(desc, geometry.bg[geometry.bg_index[tb]]);
 }
 
 
 namespace ldpc2
 {
 
-////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_shwin_x2::decode()
-cuphyStatus_t bg1_z256up_bp_shwin_x2::decode(ldpc::decoder&                     dec,
-                              LDPC_output_t&                     tDst,
-                              const_tensor_pair&                 tLLR,
-                              const cuphy_optional<tensor_pair>& optSoftOutputs,
-                              const cuphyLDPCDecodeConfigDesc_t& config,
-                              cudaStream_t                       strm)
-{
-    DEBUG_PRINTF("ldpc::decode_ldpc2_bg1_z256up_bp_shwin_x2()\n");
-    //------------------------------------------------------------------
-    // Same gate the other three entry points apply. Without it this path
-    // would accept a configuration the kernel cannot serve -- in particular
-    // Kb != 22, which the hard-decision writer (instantiated as
-    // <CFG_OUT_WORDS_PER_WARP = Kb>, writing 22*Z bits regardless) would
-    // turn into an out-of-bounds store into a buffer the caller sized from
-    // a smaller Kb.
-    if(!can_decode_config(dec, config))
-    {
-        return CUPHY_STATUS_UNSUPPORTED_CONFIG;
-    }
-    //------------------------------------------------------------------
-    cuphyDataType_t llrType = tLLR.first.get().type();
-    const int       NUM_CW  = tLLR.first.get().layout().dimensions[1];
-    //------------------------------------------------------------------
-    dim3 grdDim(div_round_up(NUM_CW, 2));
-    // We need to be mindful of the blockDim not being a multiple of 32.
-    // The hard decision output writes 32-bit words. We may need to
-    // revisit the output function to allow us to truncate the threads
-    // that write to the next lowest multiple of 32, but that  may also
-    // mean that we need to then have the output function LOOP.
-    //dim3 blkDim(((config.Z + 31) / 32) * 32);
-    dim3 blkDim(config.Z);
-
-    //------------------------------------------------------------------
-    // Initialize the kernel params struct
-    LDPC_kernel_params params(config, tLLR, tDst, optSoftOutputs);
-
-    cuphyStatus_t s = CUPHY_STATUS_NOT_SUPPORTED;
-
-    //------------------------------------------------------------------
-    // Determine the dynamic amount of shared memory
-    const uint32_t SHMEM_SIZE = get_shmem_required(config.BG,
-                                                   config.num_parity_nodes,
-                                                   config.Z);
-
-    if(llrType == CUPHY_R_16F)
-    {
-        switch(config.BG)
-        {
-        case 1:
-            {
-                //------------------------------------------------------------------
-                // Retrieve the base graph descriptor
-                const a203_bg_desc_t<1>* bgdesc = a203_get_bg_desc<1>(params.Z);
-                if(!bgdesc) break;
-
-                //------------------------------------------------------------------
-                // Launch the kernel (Z-pinned variant at Z=A203_Z_MAX)
-                if(A203_Z_MAX == params.Z)
-                {
-                    DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_z256up_bp_shwin_x2_z384, blkDim, SHMEM_SIZE);
-                    ldpc2_BG1_z256up_bp_shwin_x2_z384<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params, *bgdesc);
-                }
-                else
-                {
-                    DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_z256up_bp_shwin_x2, blkDim, SHMEM_SIZE);
-                    ldpc2_BG1_z256up_bp_shwin_x2<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params, *bgdesc);
-                }
-                s = CUPHY_STATUS_SUCCESS;
-            }
-            break;
-        default:
-            break;
-        }
-    }
-
-    if(CUPHY_STATUS_SUCCESS != s)
-    {
-        return s;
-    }
-
-#if CUPHY_DEBUG
-    cudaDeviceSynchronize();
-#endif
-    cudaError_t e = cudaGetLastError();
-    DEBUG_PRINTF("CUDA STATUS (%s:%i): %s\n", __FILE__, __LINE__, cudaGetErrorString(e));
-    return (e == cudaSuccess) ? CUPHY_STATUS_SUCCESS : CUPHY_STATUS_INTERNAL_ERROR;
-}
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_shwin_x2::decode_tb()
-cuphyStatus_t bg1_z256up_bp_shwin_x2::decode_tb(ldpc::decoder&               dec,
+// bg1_z32up_bp_shwin_x2::decode_tb()
+cuphyStatus_t bg1_z32up_bp_shwin_x2::decode_tb(ldpc::decoder&               dec,
                                  const cuphyLDPCDecodeDesc_t& decodeDesc,
                                  cudaStream_t                 strm)
 {
-    DEBUG_PRINTF("ldpc2::bg1_z256up_bp_shwin_x2::decode_tb()\n");
+    DEBUG_PRINTF("ldpc2::bg1_z32up_bp_shwin_x2::decode_tb()\n");
 
     cuphyStatus_t s = CUPHY_STATUS_NOT_SUPPORTED;
     //------------------------------------------------------------------
@@ -1235,36 +1152,25 @@ cuphyStatus_t bg1_z256up_bp_shwin_x2::decode_tb(ldpc::decoder&               dec
                 const bool z_pinned = (A203_Z_MAX == decodeDesc.config.Z);
                 if(z_pinned)
                 {
-                    DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_z256up_bp_shwin_x2_tb_z384, blkDim, SHMEM_SIZE);
-                    ldpc2_BG1_z256up_bp_shwin_x2_tb_z384<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(decodeDesc, *bgdesc);
+                    DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_z32up_bp_shwin_x2_tb_z384, blkDim, SHMEM_SIZE);
+                    s = launch_kernel_driver(ldpc2_BG1_z32up_bp_shwin_x2_tb_z384, grdDim, blkDim, SHMEM_SIZE, strm, decodeDesc, *bgdesc);
                 }
                 else
                 {
-                    DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_z256up_bp_shwin_x2_tb, blkDim, SHMEM_SIZE);
-                    ldpc2_BG1_z256up_bp_shwin_x2_tb<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(decodeDesc, *bgdesc);
+                    DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_z32up_bp_shwin_x2_tb, blkDim, SHMEM_SIZE);
+                    s = launch_kernel_driver(ldpc2_BG1_z32up_bp_shwin_x2_tb, grdDim, blkDim, SHMEM_SIZE, strm, decodeDesc, *bgdesc);
                 }
-                s = CUPHY_STATUS_SUCCESS;
             }
             break;
         default:
             break;
         }
     }
-    if(CUPHY_STATUS_SUCCESS != s)
-    {
-        return s;
-    }
-
-#if CUPHY_DEBUG
-    cudaDeviceSynchronize();
-#endif
-    cudaError_t e = cudaGetLastError();
-    DEBUG_PRINTF("CUDA STATUS (%s:%i): %s\n", __FILE__, __LINE__, cudaGetErrorString(e));
-    return (e == cudaSuccess) ? CUPHY_STATUS_SUCCESS : CUPHY_STATUS_INTERNAL_ERROR;
+    return LDPC_DEBUG_SYNC(s);
 }
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_shwin_x2::get_workspace_size()
-std::pair<bool, size_t> bg1_z256up_bp_shwin_x2::get_workspace_size(const ldpc::decoder&               dec,
+// bg1_z32up_bp_shwin_x2::get_workspace_size()
+std::pair<bool, size_t> bg1_z32up_bp_shwin_x2::get_workspace_size(const ldpc::decoder&               dec,
                                                     const cuphyLDPCDecodeConfigDesc_t& config,
                                                     int                                num_cw)
 {
@@ -1272,8 +1178,8 @@ std::pair<bool, size_t> bg1_z256up_bp_shwin_x2::get_workspace_size(const ldpc::d
 }
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_shwin_x2::bg1_z256up_bp_shwin_x2()
-bg1_z256up_bp_shwin_x2::bg1_z256up_bp_shwin_x2(ldpc::decoder& dec)
+// bg1_z32up_bp_shwin_x2::bg1_z32up_bp_shwin_x2()
+bg1_z32up_bp_shwin_x2::bg1_z32up_bp_shwin_x2(ldpc::decoder& dec)
 {
     //------------------------------------------------------------------
     // Determine the maximum amount of shared memory that could be used
@@ -1291,43 +1197,41 @@ bg1_z256up_bp_shwin_x2::bg1_z256up_bp_shwin_x2(ldpc::decoder& dec)
     // Both BG1 variants need the opt-in attribute: a kernel that never gets it
     // fails to launch the moment dispatch picks it, and the Z that selects it
     // may not be the Z anything was tested at.
-    std::array<func_attr_t, 4> func_attrs =
+    std::array<func_attr_t, 5> func_attrs =
     {
-        func_attr_t((const void*)ldpc2_BG1_z256up_bp_shwin_x2,         std::min(MAX_BG1_SHMEM_SIZE, MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG1_z256up_bp_shwin_x2_z384,    std::min(MAX_BG1_SHMEM_SIZE, MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG1_z256up_bp_shwin_x2_tb,      std::min(MAX_BG1_SHMEM_SIZE, MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG1_z256up_bp_shwin_x2_tb_z384, std::min(MAX_BG1_SHMEM_SIZE, MAX_SHMEM)),
+        func_attr_t((const void*)ldpc2_BG1_z32up_bp_shwin_x2_tb,      std::min(MAX_BG1_SHMEM_SIZE, MAX_SHMEM)),
+        func_attr_t((const void*)ldpc2_BG1_z32up_bp_shwin_x2_tb_z384, std::min(MAX_BG1_SHMEM_SIZE, MAX_SHMEM)),
+        func_attr_t((const void*)ldpc2_BG1_a203_mixed_p, std::min(MAX_BG1_SHMEM_SIZE, MAX_SHMEM)),
+        func_attr_t((const void*)ldpc2_BG1_a203_mixed_p_z384, std::min(MAX_BG1_SHMEM_SIZE, MAX_SHMEM)),
+        func_attr_t((const void*)ldpc2_BG1_a203_mixed_pz, std::min(MAX_BG1_SHMEM_SIZE, MAX_SHMEM)),
     };
     for(func_attr_t f_a : func_attrs)
     {
-        cudaError_t e = cudaFuncSetAttribute(f_a.first,
-                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                             f_a.second);
-        if(cudaSuccess != e)
-        {
-            throw cuphy_i::cuda_exception(e);
-        }
+        cudaFunction_t function{};
+        const auto resolved = cudaGetFuncBySymbol(&function, f_a.first);
+        if(resolved != cudaSuccess) throw cuphy_i::cuda_exception(resolved);
+        const auto result = cuFuncSetAttribute(static_cast<CUfunction>(function),
+                                               CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, f_a.second);
+        if(result != CUDA_SUCCESS) throw cuphy_i::cu_exception(result);
     }
     //------------------------------------------------------------------
-    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_z256up_bp_shwin_x2);
-    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_z256up_bp_shwin_x2_z384);
-    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_z256up_bp_shwin_x2_tb);
-    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_z256up_bp_shwin_x2_tb_z384);
+    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_z32up_bp_shwin_x2_tb);
+    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_z32up_bp_shwin_x2_tb_z384);
 }
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_shwin_x2::can_decode_config()
-bool bg1_z256up_bp_shwin_x2::can_decode_config(const ldpc::decoder&               dec,
+// bg1_z32up_bp_shwin_x2::can_decode_config()
+bool bg1_z32up_bp_shwin_x2::can_decode_config(const ldpc::decoder&               dec,
                                 const cuphyLDPCDecodeConfigDesc_t& cfg)
 {
-    // Band gate: BG1 / Z in {256..384} / p=22..34 / fp16 only (see the band
+    // Band gate: BG1 / Z in {32..384} / p=22..34 / fp16 only (see the band
     // specialization note at the top of this file). The schedule and
     // register plan are compiled for p<=34; higher p decodes garbage.
-    // Kb == 22 is a precondition, not a preference: the hard decision writer
-    // is ldpc_dec_output_x2_all_warps<22>, and because blockDim == Z its
-    // words-per-warp template argument IS Kb. It writes 22 * Z bits whatever
-    // cfg.Kb says, so a BG1 descriptor with a smaller Kb would overrun an
-    // output buffer the caller sized from it.
+    // Kb == 22 is a precondition, not a preference: on the Z % 32 == 0 arm the
+    // hard decision writer is ldpc_dec_output_x2_all_warps<22>, and because
+    // blockDim == Z its words-per-warp template argument IS Kb. It writes
+    // 22 * Z bits whatever cfg.Kb says, so a BG1 descriptor with a smaller Kb
+    // would overrun an output buffer the caller sized from it.
     if((1 != cfg.BG)                                    ||
        !a203_z_supported(cfg.Z)                         ||
        (22 != cfg.Kb)                                   ||
@@ -1346,8 +1250,8 @@ bool bg1_z256up_bp_shwin_x2::can_decode_config(const ldpc::decoder&             
 }
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_shwin_x2::get_launch_config()
-cuphyStatus_t bg1_z256up_bp_shwin_x2::get_launch_config(const ldpc::decoder&           dec,
+// bg1_z32up_bp_shwin_x2::get_launch_config()
+cuphyStatus_t bg1_z32up_bp_shwin_x2::get_launch_config(const ldpc::decoder&           dec,
                                          cuphyLDPCDecodeLaunchConfig_t& launchConfig)
 {
     if(!can_decode_config(dec, launchConfig.decode_desc.config))
@@ -1358,7 +1262,7 @@ cuphyStatus_t bg1_z256up_bp_shwin_x2::get_launch_config(const ldpc::decoder&    
     const int BG               = launchConfig.decode_desc.config.BG;
     const int NUM_PARITY_NODES = launchConfig.decode_desc.config.num_parity_nodes;
     //------------------------------------------------------------------
-    // Validate input arguments (band gate: BG1 / Z in {256..384} / p=22..34)
+    // Validate input arguments (band gate: BG1 / Z in {32..384} / p=22..34)
     if((1 != BG)                                        ||
        !a203_z_supported(Z)                             ||
        (NUM_PARITY_NODES < 22)                          ||
@@ -1388,8 +1292,8 @@ cuphyStatus_t bg1_z256up_bp_shwin_x2::get_launch_config(const ldpc::decoder&    
     cudaFunction_t deviceFunction;
     MemtraceDisableScope md;
     const bool  z_pinned   = (A203_Z_MAX == Z);
-    const void* bg1_kernel = z_pinned ? (const void*)ldpc2_BG1_z256up_bp_shwin_x2_tb_z384 :
-                                        (const void*)ldpc2_BG1_z256up_bp_shwin_x2_tb;
+    const void* bg1_kernel = z_pinned ? (const void*)ldpc2_BG1_z32up_bp_shwin_x2_tb_z384 :
+                                        (const void*)ldpc2_BG1_z32up_bp_shwin_x2_tb;
     cudaError_t    e = cudaGetFuncBySymbol(&deviceFunction, bg1_kernel);
     if (e != cudaSuccess)
     {
@@ -1412,6 +1316,25 @@ cuphyStatus_t bg1_z256up_bp_shwin_x2::get_launch_config(const ldpc::decoder&    
         const a203_bg_desc_t<2>* bgdesc = a203_get_bg_desc<2>(Z);
         launchConfig.kernel_args[1] = const_cast<void*>(reinterpret_cast<const void*>(bgdesc));
     }
+    return CUPHY_STATUS_SUCCESS;
+}
+
+cuphyStatus_t prepare_bg1_algo203_mixed_launch(cuphyLDPCDecoder_t decoder,
+                                              mixed_pz_launch_config& mixed, bool mixed_z)
+{
+    const auto status = prepare_mixed_band(decoder, mixed, 203, 22, 34, mixed_z,
+                                           [](int p, int z) { return get_shmem_required(1, p, z); });
+    if(status != CUPHY_STATUS_SUCCESS) return status;
+    const void* symbol = mixed_z ? reinterpret_cast<const void*>(ldpc2_BG1_a203_mixed_pz) :
+        mixed.launch.decode_desc.config.Z == 384 ? reinterpret_cast<const void*>(ldpc2_BG1_a203_mixed_p_z384) :
+                                                  reinterpret_cast<const void*>(ldpc2_BG1_a203_mixed_p);
+    cudaFunction_t function{};
+    if(cudaGetFuncBySymbol(&function, symbol) != cudaSuccess)
+    {
+        mixed.launch.kernel_node_params_driver = {};
+        return CUPHY_STATUS_INTERNAL_ERROR;
+    }
+    mixed.launch.kernel_node_params_driver.func = static_cast<CUfunction>(function);
     return CUPHY_STATUS_SUCCESS;
 }
 

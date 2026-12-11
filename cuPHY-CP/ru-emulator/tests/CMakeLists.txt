@@ -44,3 +44,36 @@ add_test(NAME ru_emulator_test COMMAND ${TARGET})
 set_tests_properties(ru_emulator_test PROPERTIES
     ENVIRONMENT "GTEST_FILTER=-RUEmulatorTest.CalculateT0ToAWithDifferentFrames"
     LABELS "cuphy-cp")
+
+# ULPI-A decode / O-DU contract unit tests (no DPDK / FH runtime required)
+set(TARGET ulpi_a_test)
+add_executable(${TARGET}
+    ulpi_a_test.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../ru_emulator/ulpi_a.cpp
+)
+link_target(${TARGET})
+target_link_libraries(${TARGET} PRIVATE sdk::options)
+target_link_system_libraries(${TARGET} PRIVATE GTest::gtest)
+add_test(NAME ulpi_a_test COMMAND ${TARGET})
+set_tests_properties(ulpi_a_test PROPERTIES LABELS "cuphy-cp")
+
+# CPU-only MLBF MI mathematics, BFP9 decoding, assembly and HDF5 contract.
+add_executable(mlbf_mi_test
+    mlbf_mi_test.cpp
+    mlbf_mi_worker_test.cpp
+    mlbf_mi_ingress_test.cpp
+    ../ru_emulator/mlbf/mlbf_mi.cpp
+    ../ru_emulator/mlbf/mlbf_mi_tv.cpp
+    ../ru_emulator/mlbf/mlbf_mi_worker.cpp)
+target_include_directories(mlbf_mi_test PRIVATE ../ru_emulator)
+target_link_libraries(mlbf_mi_test PRIVATE sdk::options sdk::warnings)
+target_link_system_libraries(mlbf_mi_test PRIVATE
+    GTest::gtest_main NamedType::NamedType tl::expected hdf5::hdf5)
+add_test(NAME mlbf_mi_test COMMAND mlbf_mi_test)
+set_tests_properties(mlbf_mi_test PROPERTIES LABELS "cuphy-cp")
+
+# Exercise the actual shell gate, including the NOPOST wrapper, in the existing CPU lane.
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME mlbf_post_processing_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/mlbf_post_processing_test.py)
+set_tests_properties(mlbf_post_processing_test PROPERTIES LABELS "cuphy-cp" TIMEOUT 120)

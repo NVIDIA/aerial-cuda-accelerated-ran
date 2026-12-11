@@ -259,11 +259,8 @@ hdf5_write_nv(h5File, dateSetName, PdcchParamsNew);
 global SimCtrl
 bypassComp = SimCtrl.genTV.bypassComp;
 if ~bypassComp
-    [cSamples_uint8, X_tf_fp16] = oranCompress(Xtf, 0); % generate ORAN compressed samples
+    [~, X_tf_fp16] = oranCompress(Xtf, 0);
     hdf5_write_nv(h5File, 'X_tf_fp16', X_tf_fp16, 'fp16');
-    for k=1:length(SimCtrl.oranComp.iqWidth)
-        hdf5_write_nv(h5File, ['X_tf_cSamples_bfp',num2str(SimCtrl.oranComp.iqWidth(k))], uint8(cSamples_uint8{k}));
-    end
 end
 
 hdf5_write_nv(h5File, 'x_rm_bytes', uint8(x_rm_bytes_save));   

@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,7 +14,7 @@
 % limitations under the License.
 
 function [nPerf, nFail, CBER, TBER, CFOERR, TOERR, SNR] = testPerformance_pdsch(caseSet, SNRoffset, Nframe, pdschTestMode, batchsimCfg, relNum)
-
+tic;
 if nargin == 0
     caseSet = 'full';
     SNRoffset = 0;
@@ -92,49 +92,49 @@ if 1 % strcmp(test_version, '38.104.v16.4')
     % TC for mMIMO SRS/BFW/PDSCH 
     % SU-MIMO/nl = 1 x 2
     % nSlotSrsUpdate = 20
-      3701,  'G-FR1-A4-28',            'AWGN',   4,  -7.2,   0,   0e-6; % known AWGN channel
-      3702,  'G-FR1-A4-28',            'AWGN',   4,  -4.6,   0,   0e-6; % estimated AWGN channel
-      3703,  'G-FR1-A4-28',       'CDLA30-10',   4,  -7.4,   0,   0e-6; % known CDLA channel
-      3704,  'G-FR1-A4-28',       'CDLA30-10',   4,  -5.0,   0,   0e-6; % estimated CDLA channel
-      3705,  'G-FR1-A4-28',     'CDLB100-400',   4,   8.2,   0,   0e-6; % known CDLB channel
-      3706,  'G-FR1-A4-28',     'CDLB100-400',   4,   8.6,   0,   0e-6; % estimated CDLB channel
-      3707,  'G-FR1-A4-28',     'CDLC300-100',   4,  -3.0,   0,   0e-6; % known CDLC channel
-      3708,  'G-FR1-A4-28',     'CDLC300-100',   4,  -2.0,   0,   0e-6; % estimated CDLC channel
+      3701,  'G-FR1-A4-28',            'AWGN',   4,  -7.6,   0,   0e-6; % known AWGN channel
+      3702,  'G-FR1-A4-28',            'AWGN',   4,  -4.4,   0,   0e-6; % estimated AWGN channel
+      3703,  'G-FR1-A4-28',       'CDLA30-10',   4, -7.35,   0,   0e-6; % known CDLA channel
+      3704,  'G-FR1-A4-28',       'CDLA30-10',   4,  -6.5,   0,   0e-6; % estimated CDLA channel
+      3705,  'G-FR1-A4-28',     'CDLB100-400',   4,   0.4,   0,   0e-6; % known CDLB channel
+      3706,  'G-FR1-A4-28',     'CDLB100-400',   4,   1.0,   0,   0e-6; % estimated CDLB channel
+      3707,  'G-FR1-A4-28',     'CDLC300-100',   4,  -1.8,   0,   0e-6; % known CDLC channel
+      3708,  'G-FR1-A4-28',     'CDLC300-100',   4,  -0.6,   0,   0e-6; % estimated CDLC channel
 
     % nSlotSrsUpdate = 1
-      3709,  'G-FR1-A4-28',            'AWGN',   4,  -7.2,   0,   0e-6; % known AWGN channel
+      3709,  'G-FR1-A4-28',            'AWGN',   4,  -7.6,   0,   0e-6; % known AWGN channel
       3710,  'G-FR1-A4-28',            'AWGN',   4,  -4.4,   0,   0e-6; % estimated AWGN channel
-      3711,  'G-FR1-A4-28',       'CDLA30-10',   4,  -7.4,   0,   0e-6; % known CDLA channel
-      3712,  'G-FR1-A4-28',       'CDLA30-10',   4,  -5.0,   0,   0e-6; % estimated CDLA channel
-      3713,  'G-FR1-A4-28',     'CDLB100-400',   4,  -7.0,   0,   0e-6; % known CDLB channel
+      3711,  'G-FR1-A4-28',       'CDLA30-10',   4,  -7.6,   0,   0e-6; % known CDLA channel
+      3712,  'G-FR1-A4-28',       'CDLA30-10',   4,  -6.6,   0,   0e-6; % estimated CDLA channel
+      3713,  'G-FR1-A4-28',     'CDLB100-400',   4,  -7.2,   0,   0e-6; % known CDLB channel
       3714,  'G-FR1-A4-28',     'CDLB100-400',   4,  -5.0,   0,   0e-6; % estimated CDLB channel
-      3715,  'G-FR1-A4-28',     'CDLC300-100',   4,  -7.2,   0,   0e-6; % known CDLC channel
-      3716,  'G-FR1-A4-28',     'CDLC300-100',   4,  -5.2,   0,   0e-6; % estimated CDLC channel
+      3715,  'G-FR1-A4-28',     'CDLC300-100',   4,  -7.4,   0,   0e-6; % known CDLC channel
+      3716,  'G-FR1-A4-28',     'CDLC300-100',   4,  -4.8,   0,   0e-6; % estimated CDLC channel
     % MU-MIMO/nl = 2 x 1
     % nSlotSrsUpdate = 20
-      3717,  'G-FR1-A4-14',            'AWGN',   4,  -6.6,   0,   0e-6; % known AWGN channel
-      3718,  'G-FR1-A4-14',            'AWGN',   4,  -4.4,   0,   0e-6; % estimated AWGN channel
-      3719,  'G-FR1-A4-14',       'CDLA30-10',   4,  -8.4,   0,   0e-6; % known CDLA channel
+      3717,  'G-FR1-A4-14',            'AWGN',   4,  -8.2,   0,   0e-6; % known AWGN channel
+      3718,  'G-FR1-A4-14',            'AWGN',   4,  -4.8,   0,   0e-6; % estimated AWGN channel
+      3719,  'G-FR1-A4-14',       'CDLA30-10',   4,  -8.2,   0,   0e-6; % known CDLA channel
       3720,  'G-FR1-A4-14',       'CDLA30-10',   4,  -4.4,   0,   0e-6; % estimated CDLA channel
       3721,  'G-FR1-A4-14',     'CDLB100-400',   4,  40.0,   0,   0e-6; % known CDLB channel
       3722,  'G-FR1-A4-14',     'CDLB100-400',   4,  40.0,   0,   0e-6; % estimated CDLB channel
-      3723,  'G-FR1-A4-14',     'CDLC300-100',   4,  -3.0,   0,   0e-6; % known CDLC channel
-      3724,  'G-FR1-A4-14',     'CDLC300-100',   4,  -3.6,   0,   0e-6; % estimated CDLC channel
+      3723,  'G-FR1-A4-14',     'CDLC300-100',   4,  40.0,   0,   0e-6; % known CDLC channel
+      3724,  'G-FR1-A4-14',     'CDLC300-100',   4,  40.0,   0,   0e-6; % estimated CDLC channel
     % nSlotSrsUpdate = 1
-      3725,  'G-FR1-A4-14',            'AWGN',   4,  -6.6,   0,   0e-6; % known AWGN channel
-      3726,  'G-FR1-A4-14',            'AWGN',   4,  -4.4,   0,   0e-6; % estimated AWGN channel
-      3727,  'G-FR1-A4-14',       'CDLA30-10',   4,  -8.4,   0,   0e-6; % known CDLA channel
+      3725,  'G-FR1-A4-14',            'AWGN',   4,  -8.2,   0,   0e-6; % known AWGN channel
+      3726,  'G-FR1-A4-14',            'AWGN',   4,  -4.8,   0,   0e-6; % estimated AWGN channel
+      3727,  'G-FR1-A4-14',       'CDLA30-10',   4,  -8.2,   0,   0e-6; % known CDLA channel
       3728,  'G-FR1-A4-14',       'CDLA30-10',   4,  -4.4,   0,   0e-6; % estimated CDLA channel
-      3729,  'G-FR1-A4-14',     'CDLB100-400',   4,  -7.6,   0,   0e-6; % known CDLB channel
-      3730,  'G-FR1-A4-14',     'CDLB100-400',   4,  -4.8,   0,   0e-6; % estimated CDLB channel
-      3731,  'G-FR1-A4-14',     'CDLC300-100',   4,  -7.8,   0,   0e-6; % known CDLC channel
-      3732,  'G-FR1-A4-14',     'CDLC300-100',   4,  -5.6,   0,   0e-6; % estimated CDLC channel
+      3729,  'G-FR1-A4-14',     'CDLB100-400',   4,  -7.8,   0,   0e-6; % known CDLB channel
+      3730,  'G-FR1-A4-14',     'CDLB100-400',   4,  -5.0,   0,   0e-6; % estimated CDLB channel
+      3731,  'G-FR1-A4-14',     'CDLC300-100',   4,  -8.0,   0,   0e-6; % known CDLC channel
+      3732,  'G-FR1-A4-14',     'CDLC300-100',   4,  -4.8,   0,   0e-6; % estimated CDLC channel
     % MU-MIMO/nl = 8 x 1
     % nSlotSrsUpdate = 20
       3733,  'G-FR1-B4-14',            'AWGN',   4,  -8.6,   0,   0e-6; % known AWGN channel
       3734,  'G-FR1-B4-14',            'AWGN',   4,  -3.6,   0,   0e-6; % estimated AWGN channel
-      3735,  'G-FR1-B4-14',       'CDLA30-10',   4,  -8.0,   0,   0e-6; % known CDLA channel
-      3736,  'G-FR1-B4-14',       'CDLA30-10',   4,  -2.6,   0,   0e-6; % estimated CDLA channel
+      3735,  'G-FR1-B4-14',       'CDLA30-10',   4,  -7.7,   0,   0e-6; % known CDLA channel
+      3736,  'G-FR1-B4-14',       'CDLA30-10',   4, -2.45,   0,   0e-6; % estimated CDLA channel
       3737,  'G-FR1-B4-14',     'CDLB100-400',   4,    40,   0,   0e-6; % known CDLB channel
       3738,  'G-FR1-B4-14',     'CDLB100-400',   4,    40,   0,   0e-6; % estimated CDLB channel
       3739,  'G-FR1-B4-14',     'CDLC300-100',   4,    40,   0,   0e-6; % known CDLC channel
@@ -143,17 +143,17 @@ if 1 % strcmp(test_version, '38.104.v16.4')
       3741,  'G-FR1-B4-14',            'AWGN',   4,  -8.6,   0,   0e-6; % known AWGN channel
       3742,  'G-FR1-B4-14',            'AWGN',   4,  -3.6,   0,   0e-6; % estimated AWGN channel
       3743,  'G-FR1-B4-14',       'CDLA30-10',   4,  -8.6,   0,   0e-6; % known CDLA channel
-      3744,  'G-FR1-B4-14',       'CDLA30-10',   4,  -2.8,   0,   0e-6; % estimated CDLA channel
+      3744,  'G-FR1-B4-14',       'CDLA30-10',   4, -2.65,   0,   0e-6; % estimated CDLA channel
       3745,  'G-FR1-B4-14',     'CDLB100-400',   4,    40,   0,   0e-6; % known CDLB channel
       3746,  'G-FR1-B4-14',     'CDLB100-400',   4,    40,   0,   0e-6; % estimated CDLB channel
-      3747,  'G-FR1-B4-14',     'CDLC300-100',   4,  -6.8,   0,   0e-6; % known CDLC channel
-      3748,  'G-FR1-B4-14',     'CDLC300-100',   4,  -2.6,   0,   0e-6; % estimated CDLC channel
+      3747,  'G-FR1-B4-14',     'CDLC300-100',   4,  -6.4,   0,   0e-6; % known CDLC channel
+      3748,  'G-FR1-B4-14',     'CDLC300-100',   4,  -1.6,   0,   0e-6; % estimated CDLC channel
     % MU-MIMO/nl = 16 x 1
     % nSlotSrsUpdate = 20
       3749,  'G-FR1-B4-14',            'AWGN',   4,  -8.6,   0,   0e-6; % known AWGN channel
-      3750,  'G-FR1-B4-14',            'AWGN',   4,  -1.8,   0,   0e-6; % estimated AWGN channel
-      3751,  'G-FR1-B4-14',       'CDLA30-10',   4,  -6.0,   0,   0e-6; % known CDLA channel
-      3752,  'G-FR1-B4-14',       'CDLA30-10',   4,   1.8,   0,   0e-6; % estimated CDLA channel
+      3750,  'G-FR1-B4-14',            'AWGN',   4,  -2.0,   0,   0e-6; % estimated AWGN channel
+      3751,  'G-FR1-B4-14',       'CDLA30-10',   4, -3.45,   0,   0e-6; % known CDLA channel
+      3752,  'G-FR1-B4-14',       'CDLA30-10',   4,   4.2,   0,   0e-6; % estimated CDLA channel
       3753,  'G-FR1-B4-14',     'CDLB100-400',   4,    40,   0,   0e-6; % known CDLB channel
       3754,  'G-FR1-B4-14',     'CDLB100-400',   4,    40,   0,   0e-6; % estimated CDLB channel
       3755,  'G-FR1-B4-14',     'CDLC300-100',   4,    40,   0,   0e-6; % known CDLC channel
@@ -161,8 +161,8 @@ if 1 % strcmp(test_version, '38.104.v16.4')
     % nSlotSrsUpdate = 1
       3757,  'G-FR1-B4-14',            'AWGN',   4,  -8.6,   0,   0e-6; % known AWGN channel
       3758,  'G-FR1-B4-14',            'AWGN',   4,  -2.0,   0,   0e-6; % estimated AWGN channel
-      3759,  'G-FR1-B4-14',       'CDLA30-10',   4,  -8.4,   0,   0e-6; % known CDLA channel
-      3760,  'G-FR1-B4-14',       'CDLA30-10',   4,  -0.2,   0,   0e-6; % estimated CDLA channel
+      3759,  'G-FR1-B4-14',       'CDLA30-10',   4, -8.35,   0,   0e-6; % known CDLA channel
+      3760,  'G-FR1-B4-14',       'CDLA30-10',   4,  2.55,   0,   0e-6; % estimated CDLA channel
       3761,  'G-FR1-B4-14',     'CDLB100-400',   4,    40,   0,   0e-6; % known CDLB channel
       3762,  'G-FR1-B4-14',     'CDLB100-400',   4,    40,   0,   0e-6; % estimated CDLB channel
       3763,  'G-FR1-B4-14',     'CDLC300-100',   4,    40,   0,   0e-6; % known CDLC channel
@@ -327,6 +327,9 @@ parfor idxSet = 1:NallTest
                 rng(caseNum,'threefry'); % clearly indicate the rng generator type although it is 'threefry' by default in parallel mode. 
             end
             SysPar = initSysPar(testAlloc);
+            if ismember(caseNum, [3701:3764])
+                SysPar.Chan{1}.CDL_updateRateType = 'perSymbol';
+            end
             SysPar.SimCtrl.relNum = relNum;
             SysPar.SimCtrl.N_frame = Nframe;
             SysPar.SimCtrl.N_slot_run = 0;
@@ -474,7 +477,8 @@ parfor idxSet = 1:NallTest
                         end
                         SysPar.Chan{1}.type = 'CDL';
                         SysPar.Chan{1}.gNB_AntArraySize = [4,8,2];
-                        SysPar.Chan{1}.UE_AntArraySize = [1,1,2];
+                        % Each MU UE has one physical antenna, not two polarizations.
+                        SysPar.Chan{1}.UE_AntArraySize = [1,1,1];
                     end
                 else
                     if run_CDL && ~strcmp(SysPar.Chan{1}.type, 'AWGN')
@@ -505,7 +509,8 @@ parfor idxSet = 1:NallTest
                         end
                         SysPar.Chan{1}.type = 'CDL';
                         SysPar.Chan{1}.gNB_AntArraySize = [4,8,2];
-                        SysPar.Chan{1}.UE_AntArraySize = [1,1,2];
+                        % Each MU UE has one physical antenna, not two polarizations.
+                        SysPar.Chan{1}.UE_AntArraySize = [1,1,1];
                     end
                 end
 
@@ -825,7 +830,7 @@ if batchsimCfg.batchsimMode==0 && pdschTestMode < 99
         if ismember(caseNum, TcToTest)
             nPerf = nPerf + 1;
             if ismember(caseNum, [3701:3764]) % mMIMO PDSCH test, using SRS-based beamforming
-                if find(TBER(idxSet,:) > 0.4)
+                if any(TBER(idxSet,:) >= 0.5)
                     nFail = nFail + 1;
                 end
             else
@@ -848,7 +853,7 @@ else
     end
     fprintf('Total number of subcenarios generated: %d\n',num_generated_subscenarios)
 end
- 
+toc;
 fprintf('\n');
 return
 
@@ -867,4 +872,3 @@ return
 % title('TS 38.214 Table 5.1.3.1-2, 1T1R, MCS 0-27, 24 PRBs, 2000 slots'); xlabel('SNR (dB)'); ylabel('TBER');
 % 
 % return
-

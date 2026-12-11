@@ -120,20 +120,6 @@ struct c2v_cache_split
 
     //------------------------------------------------------------------
     // c2v_cache_split()
-    __device__
-    c2v_cache_split(char*                     smem,
-                    const LDPC_kernel_params& params)
-    //: smem_(smem), Z_var_(params.Z_var)
-    {
-        init_reg_c2v();
-        //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-        // Determine the address of C2V data in shared memory (for this
-        // thread).
-        setup_shmem_addresses(smem, params.Z_var * sizeof(app_t), params.Z);
-        //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-        // Initialize shared memory with "zero" C2V data
-        init_shared_c2v(params.num_parity_nodes, params.Z);
-    }
     //------------------------------------------------------------------
     // c2v_cache_split()
     __device__

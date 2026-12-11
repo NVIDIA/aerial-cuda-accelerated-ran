@@ -340,11 +340,14 @@ switch pduType
                 mcs_table = pdschTable.McsTable2;
             case 2
                 mcs_table = pdschTable.McsTable3;
+            case 3
+                mcs_table = pdschTable.McsTable4; % TS 38.214 Table 5.1.3.1-4
         end
         if mcs == 100
             qam = 2;
             codeRate = 1;
-        elseif (ismember(mcsTable, [1, 3, 4]) && mcs > 27) || ...
+        elseif (mcsTable == 3 && mcs > 26) || ...
+                (ismember(mcsTable, [1, 4, 5]) && mcs > 27) || ...
                 (ismember(mcsTable, [0, 2]) && mcs > 28)
             qam = pdsch.qamModOrder;
             codeRate = pdsch.targetCodeRate/10/1024;
@@ -404,7 +407,8 @@ switch pduType
             end
         end
         pdu.TBSize = ceil(TBS/8);
-        if (ismember(mcsTable, [1, 3, 4]) && mcs > 27) || ...
+        if (mcsTable == 3 && mcs > 26) || ...
+                (ismember(mcsTable, [1, 4, 5]) && mcs > 27) || ...
                 (ismember(mcsTable, [0, 2]) && mcs > 28)
             pdu.TBSize = pdsch.TBSize;
         end
@@ -478,7 +482,9 @@ switch pduType
         % for LBRM
         pdu.I_LBRM = pdsch.I_LBRM;
         pdu.maxLayers = pdsch.maxLayers;
-        if mcsTable == 1
+        if mcsTable == 3
+            pdu.maxQm = 10;
+        elseif mcsTable == 1
             pdu.maxQm = 8;
         else
             pdu.maxQm = 6;

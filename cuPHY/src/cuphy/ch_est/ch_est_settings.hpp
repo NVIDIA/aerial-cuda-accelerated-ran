@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -23,6 +23,7 @@
 
 #include "cuphy.h"
 #include "cuphy.hpp"
+#include "ch_est_utils.hpp"
 
 //--------------------------------------------------------------------------------
 // cuphyChEstSettings contains receiver ChEst settings
@@ -110,8 +111,7 @@ struct cuphyChEstSettings final
         eqCoeffAlgo           = pStatPrms->eqCoeffAlgo;
         chEstAlgo             = pStatPrms->chEstAlgo;
         enablePerPrgChEst     = pStatPrms->enablePerPrgChEst;
-        nMaxChEstHetCfgs      = (chEstAlgo == PUSCH_CH_EST_ALGO_TYPE_MULTISTAGE_MMSE_WITH_DELAY_EST) ?
-                                CUPHY_PUSCH_RX_CH_EST_MULTISTAGE_MMSE_N_MAX_HET_CFGS : CUPHY_PUSCH_RX_CH_EST_LEGACY_MMSE_N_MAX_HET_CFGS;
+        nMaxChEstHetCfgs      = ch_est::chEstMaxHetCfgs(chEstAlgo);
         nMaxLdpcHetConfigs    = pStatPrms->nMaxLdpcHetConfigs;
     }
 };

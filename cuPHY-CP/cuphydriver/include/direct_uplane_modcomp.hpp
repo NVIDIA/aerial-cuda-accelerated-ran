@@ -21,7 +21,6 @@
 #include "compression_types.hpp"
 
 #include <aerial-fh-driver/partial_uplane_slot_info.hpp>
-#include <oran/cplane_types.hpp>
 
 #include <cuda.h>
 
@@ -30,6 +29,8 @@
 #include <span>
 
 class SlotMapDl;
+
+#include <oran/cplane_types.hpp>
 
 /**
  * Pack framework-emitted modcomp entries into cuphydriver mod-compression parameters.
@@ -40,7 +41,7 @@ class SlotMapDl;
  * @return Empty error_code on success; non-zero when input dimensions are invalid.
  */
 [[nodiscard]] std::error_code fill_mod_compression_params(
-    std::span<const ran::oran::ModCompUplaneConfigEntry> entries,
+    std::span<const aerial::oran::ModCompUplaneConfigEntry> entries,
     std::uint16_t active_pdsch_antennas,
     mod_compression_params& dst);
 
@@ -55,7 +56,7 @@ class SlotMapDl;
  */
 [[nodiscard]] std::error_code fill_direct_modcomp_config(
     bool dl_modcomp_enabled,
-    std::span<const ran::oran::ModCompUplaneConfigEntry> entries,
+    std::span<const aerial::oran::ModCompUplaneConfigEntry> entries,
     std::uint16_t active_pdsch_antennas,
     mod_compression_params* modcomp_temp);
 

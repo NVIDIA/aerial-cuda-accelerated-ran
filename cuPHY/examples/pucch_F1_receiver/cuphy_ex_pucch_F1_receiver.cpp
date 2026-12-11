@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -165,14 +165,15 @@ int main(int argc, char* argv[])
         //------------------------------------------------------------------
         // Pucch F1 descriptors
 
-        // descriptors hold Kernel parameters in GPU
-        size_t   dynDescrSizeBytes, dynDescrAlignBytes;
-        cuphyStatus_t statusGetWorkspaceSize = cuphyPucchF1RxGetDescrInfo(&dynDescrSizeBytes,
-                                                                          &dynDescrAlignBytes);
-        if(CUPHY_STATUS_SUCCESS != statusGetWorkspaceSize) throw cuphy::cuphy_exception(statusGetWorkspaceSize);
-
         // increase memory size to account for cell parameters
         int nCells = statPucchApiDataset.pucchStatPrms.nMaxCellsPerSlot;
+        const uint16_t nMaxGrps = statPucchApiDataset.pucchStatPrms.nMaxF1UciGrps;
+
+        // descriptors hold Kernel parameters in GPU
+        size_t   dynDescrSizeBytes, dynDescrAlignBytes;
+        cuphyStatus_t statusGetWorkspaceSize = cuphyPucchF1RxGetDescrInfo(nMaxGrps, &dynDescrSizeBytes,
+                                                                          &dynDescrAlignBytes);
+        if(CUPHY_STATUS_SUCCESS != statusGetWorkspaceSize) throw cuphy::cuphy_exception(statusGetWorkspaceSize);
         dynDescrSizeBytes += nCells * sizeof(cuphyPucchCellPrm_t);
 
         cuphy::buffer<uint8_t, cuphy::pinned_alloc> dynDescrBufCpu(dynDescrSizeBytes);
@@ -194,7 +195,7 @@ int main(int argc, char* argv[])
         // Create Pucch F1 receiver object
 
         cuphyPucchF1RxHndl_t pucchF1RxHndl;
-        cuphyStatus_t statusCreate = cuphyCreatePucchF1Rx(&pucchF1RxHndl, cuStrmMain.handle());
+        cuphyStatus_t statusCreate = cuphyCreatePucchF1Rx(&pucchF1RxHndl, nMaxGrps, cuStrmMain.handle());
 
         if(CUPHY_STATUS_SUCCESS != statusCreate) throw cuphy::cuphy_exception(statusCreate);
 

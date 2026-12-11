@@ -21,6 +21,8 @@
 #include "ru_emulator_wrapper.hpp"
 #include "ru_emulator.hpp"
 
+#include <string>
+
 // Helper to cast void* to RU_Emulator*
 static inline RU_Emulator* get_ru_emulator(void* ru_emulator) {
     return static_cast<RU_Emulator*>(ru_emulator);
@@ -112,9 +114,16 @@ void ru_emulator_verify_dl_cplane_content(void* ru_emulator, uint8_t *mbuf_paylo
     aerial_fh::MsgReceiveInfo msg_info{};
     msg_info.buffer_length = buffer_length;
 
-    // First parse the C-Plane message to construct the c_plane_info
-    get_ru_emulator(ru_emulator)->parse_c_plane(c_plane_info, 0 /* nb_rx */, 0 /* index_rx */, 0 /* rte_rx_time */, mbuf_payload, buffer_length, cell_index);
-    get_ru_emulator(ru_emulator)->verify_dl_cplane_content(c_plane_info, cell_index, mbuf_payload, msg_info, fss_pdsch_prb_seen);
+    // First parse the C-Plane message to construct the c_plane_info.
+    // A rejected packet leaves c_plane_info incomplete, so skip verification.
+    if (!get_ru_emulator(ru_emulator)->parse_c_plane(c_plane_info, 0 /* nb_rx */, 0 /* index_rx */, 0 /* rte_rx_time */, mbuf_payload, buffer_length, cell_index))
+    {
+        throw std::runtime_error("DLC test bench: C-plane parse rejected packet on cell " + std::to_string(cell_index));
+    }
+    if (!get_ru_emulator(ru_emulator)->verify_dl_cplane_content(c_plane_info, cell_index, mbuf_payload, msg_info, fss_pdsch_prb_seen))
+    {
+        throw std::runtime_error("DLC test bench: DL C-plane verify rejected packet on cell " + std::to_string(cell_index));
+    }
 
 }
 

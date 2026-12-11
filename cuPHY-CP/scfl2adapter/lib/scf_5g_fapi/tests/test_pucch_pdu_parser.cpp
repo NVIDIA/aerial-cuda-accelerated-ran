@@ -24,6 +24,8 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "aerial/casts/casts.hpp"
@@ -33,6 +35,7 @@
 #include "scf_5g_fapi_pucch234_pdu_parser.hpp"
 #include "scf_5g_fapi_pucch_pdu_parser.hpp"
 #include "scf_5g_fapi_ul_slot_processor.hpp"
+#include "slot_command/slot_command_test_layout.hpp"
 
 // Instrumentation recorded by the append_pucch_order_prbs() stub in test_stubs.cpp.
 // The cuPHY param fill itself happens in pucch::populate_slot_command(), which is
@@ -98,7 +101,9 @@ static_assert(scf_5g_fapi::CellView<MockCellView>);
 
 struct MockUlModuleView final
 {
-    mutable slot_command_api::slot_command       slot_cmd_{};
+    // Non-zero aggregate capacity for all formats so the behaviorally-substitutable
+    // validator stub accepts PUCCH PDUs.
+    mutable slot_command_api::slot_command        slot_cmd_;
     mutable slot_command_api::cell_sub_command   cell_sub_cmd_{};
     // Separate from cell_sub_cmd_.sym_prb_info(): the PUCCH parser routes its
     // Order PRB metadata to order_sym_prb_info() so the two destinations must
@@ -115,6 +120,13 @@ struct MockUlModuleView final
     int32_t                                      carrier_id_base_{pucch_test_defaults::k_carrier_id_base};
     mutable uint32_t                             last_cell_sub_idx_{};
     mutable uint32_t                             last_cell_view_id_{};
+    uint32_t                                     active_cell_count_{};
+
+    explicit MockUlModuleView(uint32_t active_cell_count = 1):
+    slot_cmd_(slot_command_api::make_test_slot_command_layout(active_cell_count)),
+    active_cell_count_(active_cell_count)
+    {
+    }
 
     [[nodiscard]] slot_command_api::cell_group_command* group_command() const noexcept
     {
@@ -158,6 +170,9 @@ struct MockUlModuleView final
         return group_limit_errors_;
     }
 
+    // Per-run active cell count for PUCCH L1 limit validation.
+    [[nodiscard]] uint32_t active_cell_count() const noexcept { return active_cell_count_; }
+
     [[nodiscard]] nv::phy_mac_transport& transport([[maybe_unused]] int carrier) const noexcept
     {
         // PUCCH parser must not reach the SRS transport accessor.
@@ -199,6 +214,21 @@ struct MockUlModuleView final
     // PuschModuleView concept stubs — required because ULSlotProcessor bundles the
     // PUSCH parser for all V; the PUCCH parser path never exercises these.
     [[nodiscard]] bool enable_weighted_avg_cfo() const noexcept { return false; }
+    /**
+     * PuschModuleView stub. The PUCCH tests never call it.
+     *
+     * @param[in] channel Unused.
+     * @return false. The return value must be checked.
+     */
+    [[nodiscard]] bool fapi_channel_check_enabled(slot_command_api::channel_type) const noexcept
+    {
+        return false;
+    }
+    [[nodiscard]] scf_5g_fapi::PuschUlpiUeIdConfig
+    pusch_ulpi_ueid_config(uint32_t) const noexcept
+    {
+        return {};
+    }
     [[nodiscard]] slot_command_api::bfw_coeff_mem_info_t*
     bfw_coeff_mem_info(uint32_t, uint8_t) const noexcept { return nullptr; }
     [[nodiscard]] scf_5g_fapi::SrsChestBuffVerdict
@@ -362,6 +392,14 @@ struct FapiUlMsg final
               const uint16_t slot,
               const uint32_t cell_id,
               std::initializer_list<scf_fapi_pucch_pdu_t> pdus)
+        : FapiUlMsg(sfn, slot, cell_id, std::vector<scf_fapi_pucch_pdu_t>{pdus})
+    {
+    }
+
+    FapiUlMsg(const uint16_t sfn,
+              const uint16_t slot,
+              const uint32_t cell_id,
+              const std::vector<scf_fapi_pucch_pdu_t>& pdus)
     {
         const std::size_t hdr_sz      = sizeof(scf_fapi_header_t);
         const std::size_t req_sz      = sizeof(scf_fapi_ul_tti_req_t);
@@ -520,7 +558,13 @@ TEST(PucchPduParser, L1LimitDropSkipsSlotCommandPopulation)
     using namespace scf_5g_fapi::test_support;
     reset_pucch_stub_state();
     MockUlModuleView view;
-    view.group_limit_errors_.pucch_errors.pf0_parsed = 0xFFu;
+    // Pre-fill the F0 parsed count to its configured aggregate capacity
+    // (nMaxF0UciGrps * CUPHY_PUCCH_F0_MAX_UCI_PER_GRP) so the next F0 PDU is
+    // rejected by the capacity-bounded validator stub (not the legacy
+    // uint8 wrap threshold).
+    view.group_limit_errors_.pucch_errors.pf0_parsed =
+        view.slot_cmd_.cell_groups.pucch->capacity.nMaxF0UciGrps *
+        CUPHY_PUCCH_F0_MAX_UCI_PER_GRP;
     scf_5g_fapi::PucchPduParser parser{view};
     parser.setup_cell(pucch_test_defaults::k_local_cell_1);
 
@@ -692,7 +736,10 @@ TEST(ULSlotProcessor, Process_TwoCellAccumulation)
 {
     using namespace scf_5g_fapi::test_support;
     reset_pucch_stub_state();
-    MockUlModuleView view;
+    MockUlModuleView view{2};
+    auto* const params = view.slot_cmd_.cell_groups.get_pucch_params();
+    ASSERT_NE(params, nullptr);
+    ASSERT_EQ(params->dyn_pars.size(), 2u);
     scf_5g_fapi::ULSlotProcessor processor{view};
     FapiUlMsg cell0{pucch_test_defaults::k_sfn,
                     pucch_test_defaults::k_slot,
@@ -716,8 +763,6 @@ TEST(ULSlotProcessor, Process_TwoCellAccumulation)
 #endif
 
     // Both cells accumulated into one group: 2 cells, 2 F1 UCIs, 2 F3 UCIs.
-    auto* const params = view.slot_cmd_.cell_groups.get_pucch_params();
-    ASSERT_NE(params, nullptr);
     EXPECT_EQ(params->grp_dyn_pars.nCells, 2u);
     EXPECT_EQ(params->grp_dyn_pars.nF1Ucis, 2u);
     EXPECT_EQ(params->grp_dyn_pars.nF3Ucis, 2u);
@@ -754,3 +799,135 @@ TEST(ULSlotProcessor, Process_NullGroupCommand_PropagatesParserFailure)
 #endif
     EXPECT_EQ(pucch_order_append_count, 0);
 }
+
+// F4 capacity is a first-class aggregate total independent of F3: with F3 disabled
+// (0) and F4 nonzero, slot-command F4 storage and the validator's F4 capacity
+// (both via pucch_uci_capacity) follow nMaxF4Ucis, not nMaxF3Ucis. No F4 decoder is
+// exercised -- this only checks slot-command/validator sizing logic.
+TEST(PucchCapacity, F4IndependentOfF3)
+{
+    namespace d = slot_command_api::detail;
+    const slot_command_api::pucch_capacity cap{0, 0, 0, /*F3=*/0, /*F4=*/5};
+    EXPECT_EQ(d::pucch_uci_capacity(3, cap), 0u); // F3 disabled
+    EXPECT_EQ(d::pucch_uci_capacity(4, cap), 5u); // F4 uses its own total
+
+    // Slot-command per-format storage vectors are sized from the same function.
+    slot_command_api::pucch_params pp{1, slot_command_api::pucch_layout{cap}};
+    EXPECT_EQ(pp.params[3].size(), 0u); // F3 disabled -> no F3 storage
+    EXPECT_EQ(pp.params[4].size(), 5u); // F4 storage sized by nMaxF4Ucis
+}
+
+#ifdef ENABLE_L2_SLT_RSP
+// ---------------------------------------------------------------------------
+// L1-limit admission
+//
+// Under the slot's admission, each PUCCH format admits PDUs up to the cell
+// group's configured capacity, across the cells of the group, and each cell's
+// UL_TTI report counts its drops. A disabled slot keeps the configured
+// capacity check.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+constexpr auto PUCCH_F2 = static_cast<uint8_t>(UL_TTI_PUCCH_FORMAT_2);
+constexpr auto PUCCH_F3 = static_cast<uint8_t>(UL_TTI_PUCCH_FORMAT_3);
+
+struct PucchAdmissionCase final
+{
+    const char*                                            name{};        //!< Test case name.
+    bool                                                   enabled{true}; //!< Whether the slot is under L1-limit admission.
+    uint16_t                                               f2_capacity{}; //!< nMaxF2Ucis of the cell group.
+    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> messages;      //!< (cell, PDU formats) of each message.
+    uint16_t                                               f2_ucis{};     //!< F2 UCIs expected in the slot command.
+    uint16_t                                               f3_ucis{};     //!< F3 UCIs expected in the slot command.
+    std::vector<std::pair<int32_t, uint16_t>>              drops;         //!< (cell, dropped) of each report.
+    uint16_t                                               own_check_errors{}; //!< F2 drops of the capacity check.
+};
+
+/**
+ * Table of PUCCH L1-limit admission cases.
+ *
+ * @return The PUCCH admission cases.
+ */
+std::vector<PucchAdmissionCase> pucch_admission_cases()
+{
+    return {
+        {.name        = "OverTheFormatCapacityIsReported",
+         .f2_capacity = 2U,
+         .messages    = {{0U, {PUCCH_F2, PUCCH_F2, PUCCH_F2}}},
+         .f2_ucis     = 2U,
+         .drops       = {{0, 1U}}},
+        {.name        = "EachFormatHasItsOwnCapacity",
+         .f2_capacity = 1U,
+         .messages    = {{0U, {PUCCH_F2, PUCCH_F3, PUCCH_F2, PUCCH_F3}}},
+         .f2_ucis     = 1U,
+         .f3_ucis     = 2U,
+         .drops       = {{0, 1U}}},
+        {.name        = "CellsShareTheGroupCapacity",
+         .f2_capacity = 2U,
+         .messages    = {{0U, {PUCCH_F2, PUCCH_F2}}, {1U, {PUCCH_F2}}},
+         .f2_ucis     = 2U,
+         .drops       = {{1, 1U}}},
+        {.name             = "DisabledSlotKeepsTheCapacityCheck",
+         .enabled          = false,
+         .f2_capacity      = 2U,
+         .messages         = {{0U, {PUCCH_F2, PUCCH_F2, PUCCH_F2}}},
+         .f2_ucis          = 2U,
+         .own_check_errors = 1U},
+    };
+}
+
+class PucchL1AdmissionTest : public testing::TestWithParam<PucchAdmissionCase> {};
+
+} // namespace
+
+TEST_P(PucchL1AdmissionTest, AdmitsUpToTheGroupCapacityAndReportsTheRest)
+{
+    using namespace scf_5g_fapi::test_support;
+    reset_pucch_stub_state();
+    const auto& c = GetParam();
+    MockUlModuleView view{2};
+    view.slot_cmd_.cell_groups.pucch->capacity.nMaxF2Ucis = c.f2_capacity;
+    auto slot = std::make_unique<scf_5g_fapi::SlotL1Admission>();
+    slot->begin_slot(c.enabled);
+
+    std::vector<FapiUlMsg> messages;
+    messages.reserve(c.messages.size());
+    std::vector<nv::phy_mac_msg_desc> descs;
+    for (const auto& [cell, formats] : c.messages)
+    {
+        std::vector<scf_fapi_pucch_pdu_t> pdus;
+        for (const uint8_t format : formats)
+        {
+            pdus.push_back(make_pucch_pdu(format));
+        }
+        const auto& msg =
+            messages.emplace_back(pucch_test_defaults::k_sfn, pucch_test_defaults::k_slot, cell, pdus);
+        descs.push_back(msg.desc);
+    }
+
+    scf_5g_fapi::ULSlotProcessor processor{view};
+    const auto result = processor.process<UL_TTI_PDU_TYPE_PUCCH>(
+        std::span<const nv::phy_mac_msg_desc>{descs}, {}, slot.get());
+
+    ASSERT_TRUE(result.has_value());
+    auto* const params = view.slot_cmd_.cell_groups.get_pucch_params();
+    ASSERT_NE(params, nullptr);
+    EXPECT_EQ(params->grp_dyn_pars.nF2Ucis, c.f2_ucis);
+    EXPECT_EQ(params->grp_dyn_pars.nF3Ucis, c.f3_ucis);
+    std::vector<std::pair<int32_t, uint16_t>> drops;
+    slot->for_each_report([&drops](const scf_5g_fapi::L1LimitReport& report) {
+        EXPECT_EQ(report.message_id(), SCF_FAPI_UL_TTI_REQUEST);
+        EXPECT_EQ(report.error_code(), static_cast<uint8_t>(SCF_FAPI_PUCCH_L1_LIMIT_EXCEEDED));
+        drops.emplace_back(report.cell().get(), report.dropped());
+    });
+    EXPECT_EQ(drops, c.drops);
+    EXPECT_EQ(view.group_limit_errors_.pucch_errors.pf2_errors, c.own_check_errors);
+}
+
+INSTANTIATE_TEST_SUITE_P(Admission, PucchL1AdmissionTest, testing::ValuesIn(pucch_admission_cases()),
+                         [](const testing::TestParamInfo<PucchAdmissionCase>& param_info) {
+                             return std::string{param_info.param.name};
+                         });
+#endif // ENABLE_L2_SLT_RSP

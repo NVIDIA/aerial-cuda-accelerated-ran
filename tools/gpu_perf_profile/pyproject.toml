@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpu-perf-profile"
+version = "0.1.0"
+description = "Measure how a GPU workload uses the hardware, from Nsight captures"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "numpy>=1.22",
+    "pandas>=1.4",
+    "bokeh>=3.0",
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+gpp-run-all = "gpu_perf_profile.capture.run_all:main"
+gpp-preflight = "gpu_perf_profile.capture.preflight:main"
+gpp-capture-sweep = "gpu_perf_profile.capture.run_capture_sweep:main"
+gpp-cotenant = "gpu_perf_profile.capture.cotenant_harness:main"
+gpp-validate = "gpu_perf_profile.capture.validate_on_hardware:main"
+gpp-synthetic-capture = "gpu_perf_profile.capture.make_synthetic_capture:main"
+gpp-measure = "gpu_perf_profile.measure.run_measure:main"
+gpp-dashboard = "gpu_perf_profile.measure.viz.plot_measurement:main"
+
+# The tool reads nsys_config/, experiments/ and its docs from beside its
+# modules, so they ship as package data. An editable install -- `pip install
+# -e .` -- or a checkout writes runs/ in this directory; a copy installed with
+# `pip install .` writes runs/ in the working directory instead, and keeps
+# build output under ~/.cache (see _layout.runs_dir and cache_dir). Without
+# installing, the same commands run as modules from this directory:
+# `PYTHONPATH=.. python3 -m gpu_perf_profile.capture.run_all ...`.
+[tool.setuptools]
+package-dir = { "gpu_perf_profile" = "." }
+packages = [
+    "gpu_perf_profile",
+    "gpu_perf_profile.common",
+    "gpu_perf_profile.measure",
+    "gpu_perf_profile.measure.viz",
+    "gpu_perf_profile.capture",
+    "gpu_perf_profile.capture.adapters",
+    "gpu_perf_profile.selftest",
+]
+
+[tool.setuptools.package-data]
+gpu_perf_profile = [
+    "nsys_config/*.config",
+    "experiments/*.json",
+    "README.md",
+    "docs/*.md",
+]

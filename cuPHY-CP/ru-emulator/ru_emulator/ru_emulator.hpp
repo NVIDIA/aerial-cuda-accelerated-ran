@@ -21,9 +21,11 @@
 #include <getopt.h>
 #include <signal.h>
 
+#include <algorithm>
 #include <cinttypes>
 #include <iostream>
 #include <fstream>
+#include <span>
 #include <vector>
 #include <stdexcept>
 #include <memory>
@@ -43,6 +45,9 @@
 #include "cuphyoam.hpp"
 #include "hdf5hpp.hpp"
 #include "timing_utils.hpp"
+#include "mlbf/mlbf_mi.hpp"
+#include "mlbf/mlbf_mi_worker.hpp"
+#include "ulpi_a.hpp"
 
 using FssDynBfwBeamIdArray = std::array<std::array<std::array<std::array<std::array<uint16_t, 2>, ORAN_MAX_PRB_X_SLOT>, MAX_LAUNCH_PATTERN_SLOTS>, MAX_AP_PER_SLOT>, MAX_CELLS_PER_SLOT>;
 using FssDisabledBfwDynBfwBeamIdArray = std::array<std::array<std::array<std::array<std::array<std::array<uint64_t, 4>, ORAN_MAX_PRB_X_SLOT>, SLOT_NUM_SYMS>, MAX_LAUNCH_PATTERN_SLOTS>, MAX_AP_PER_SLOT>, MAX_CELLS_PER_SLOT>;
@@ -85,6 +90,228 @@ int get_txq_index(const ul_channel channel_type, const int launch_pattern_slot, 
                   const int split_srs_txq, const int enable_srs_eaxcid_pacing,
                   const srs_slot_type_info& srs_s3_info, const srs_slot_type_info& srs_s4_info, const srs_slot_type_info& srs_s5_info,
                   const int srs_pacing_eaxcids_per_symbol, const int srs_pacing_eaxcids_per_tx_window);
+
+/**
+ * TX queue and time of the ULPI-A messages of one layer and symbol. The ST9 report of an
+ * allocation uses the target of its first symbol, so it leaves in the same send and window as
+ * that symbol's equalized U-plane.
+ */
+struct UlpiTxTarget final
+{
+    int           txq_index{};        //!< Dedicated ULPI-A TX queue of the symbol
+    uint64_t      tx_time{};          //!< Scheduled TX time of the symbol
+    aerial_fh::Ns tx_window_start{};  //!< TX window start for the FH driver: tx_time, or 0 without accurate TX scheduling
+};
+
+/**
+ * Kinds of message in a ULPI-A TX batch. The TX statistics count each kind apart.
+ */
+enum class UlpiTxMsgKind : uint8_t
+{
+    Uplane,  //!< Equalized U-plane
+    St9,     //!< Section Type 9: post-equalization SINR
+    St10,    //!< Section Type 10: RRM measurements
+};
+
+/**
+ * Outcome of preparing one ULPI-A C-plane message (ST9 or ST10).
+ */
+enum class UlpiCplanePrepareStatus : uint8_t
+{
+    NotBuilt,     //!< The message was not built, so nothing was prepared
+    Prepared,     //!< The message is in the batch
+    NoFlow,       //!< The eAxC has no C-plane TX flow
+    FhRejected,   //!< The FH driver rejected the message
+};
+
+/**
+ * @param[in] status Outcome of a prepare
+ * @return Short text for logs
+ */
+[[nodiscard]] constexpr const char* ulpi_cplane_prepare_text(UlpiCplanePrepareStatus status) noexcept
+{
+    switch(status)
+    {
+    case UlpiCplanePrepareStatus::NotBuilt: return "message not built";
+    case UlpiCplanePrepareStatus::Prepared: return "prepared";
+    case UlpiCplanePrepareStatus::NoFlow: return "no C-plane flow for the eAxC";
+    case UlpiCplanePrepareStatus::FhRejected: return "the FH driver rejected it";
+    }
+    return "unknown";
+}
+
+/**
+ * Result of preparing one ULPI-A C-plane message (ST9 or ST10).
+ */
+struct UlpiCplanePrepareResult final
+{
+    size_t                  uplane_sent{};                                //!< U-plane packets sent first to make room in the batch
+    UlpiCplanePrepareStatus status{UlpiCplanePrepareStatus::NotBuilt};  //!< Outcome
+
+    /**
+     * @return True when the message is in the batch
+     */
+    [[nodiscard]] bool prepared() const noexcept { return status == UlpiCplanePrepareStatus::Prepared; }
+};
+
+/**
+ * ULPI-A U-plane packets prepared in the TX request but not yet sent.
+ *
+ * Every ULPI-A packet of one symbol goes to the same TX queue, so a whole symbol can leave in
+ * one send. The TX queues are shared by all cells and each send takes the queue's lock, so
+ * one send per symbol instead of one per UE and symbol cuts the lock traffic accordingly.
+ */
+struct UlpiTxBatch final
+{
+    int                  prepared{};            //!< Messages prepared since the last send, of every kind
+    int                  st9_prepared{};        //!< ST9 messages among them
+    int                  st10_prepared{};       //!< ST10 messages among them
+    int                  txq_index{};           //!< TX queue the prepared messages go to
+    uint64_t             tx_time{};             //!< Scheduled TX time of the last prepared message
+    int                  launch_pattern_slot{}; //!< Launch-pattern slot, for TX timing stats
+    struct ul_tv_object* tv_object{};           //!< TV object the sent packets are credited to
+    struct fssId         fss{};                 //!< Frame/subframe/slot of the batched messages
+
+    /**
+     * @return Prepared equalized U-plane messages, ST9 and ST10 excluded
+     */
+    [[nodiscard]] int uplane_prepared() const noexcept { return prepared - st9_prepared - st10_prepared; }
+
+    /**
+     * A send goes to one queue at one TX time, and its stats go to one slot.
+     *
+     * @param[in] target TX queue and time of the next message
+     * @param[in] c_plane_info C-plane message of the next message
+     * @return True when the batch holds messages that the next message cannot join
+     */
+    [[nodiscard]] bool holds_other(const UlpiTxTarget& target, const oran_c_plane_info_t& c_plane_info) const noexcept
+    {
+        return prepared > 0 && (txq_index != target.txq_index || tx_time != target.tx_time ||
+                                launch_pattern_slot != c_plane_info.launch_pattern_slot);
+    }
+
+    /**
+     * Record one message prepared for @p target.
+     *
+     * @param[in] target TX queue and time of the message
+     * @param[in] c_plane_info C-plane message that the message answers
+     * @param[in] kind Kind of the message
+     */
+    void add(const UlpiTxTarget& target, const oran_c_plane_info_t& c_plane_info, UlpiTxMsgKind kind) noexcept
+    {
+        ++prepared;
+        if(kind == UlpiTxMsgKind::St9)
+        {
+            ++st9_prepared;
+        }
+        else if(kind == UlpiTxMsgKind::St10)
+        {
+            ++st10_prepared;
+        }
+        txq_index           = target.txq_index;
+        tx_time             = target.tx_time;
+        launch_pattern_slot = c_plane_info.launch_pattern_slot;
+        tv_object           = c_plane_info.tv_object;
+        fss                 = c_plane_info.fss;
+    }
+
+    /**
+     * Messages of one send, by kind.
+     */
+    struct SentCounts final
+    {
+        size_t uplane{};  //!< Equalized U-plane messages
+        size_t st9{};     //!< ST9 messages
+        size_t st10{};    //!< ST10 messages
+    };
+
+    /**
+     * Account for one send of everything prepared, and empty the batch.
+     *
+     * @param[in] tx_cnt Messages that the send handed to the NIC
+     * @return The messages of each kind among them
+     */
+    [[nodiscard]] SentCounts on_sent(size_t tx_cnt) noexcept
+    {
+        const size_t st9  = std::min(static_cast<size_t>(st9_prepared), tx_cnt);
+        const size_t st10 = std::min(static_cast<size_t>(st10_prepared), tx_cnt - st9);
+        prepared          = 0;
+        st9_prepared      = 0;
+        st10_prepared     = 0;
+        return SentCounts{tx_cnt - st9 - st10, st9, st10};
+    }
+};
+
+/**
+ * Order ULPI-A ST5 C-plane messages by slot, earliest slot first.
+ *
+ * One C-plane dequeue is not one slot: a worker that falls behind dequeues the tail of slot N
+ * together with slot N+1. Sent in one symbol-major pass, the two slots alternate within every
+ * symbol, which splits each symbol's batch in two and delays slot N's later symbols behind
+ * slot N+1's earlier ones. Sorted by slot, each slot's messages form one contiguous run that can
+ * be sent on its own, and the slot that is due first goes first. The sort is stable, so messages
+ * of one slot keep their arrival order.
+ *
+ * @param[in,out] cpi_indices Indices into @p cpis of the ST5 messages to send
+ * @param[in] cpis C-plane messages of the dequeue
+ */
+inline void ulpi_order_cpis_by_slot(std::span<int> cpi_indices, std::span<const oran_c_plane_info_t> cpis)
+{
+    // Insertion sort: stable, allocation-free (std::stable_sort may allocate a temporary
+    // buffer) and cheap for the handful of messages one dequeue holds.
+    for(std::size_t i = 1; i < cpi_indices.size(); ++i)
+    {
+        const int key = cpi_indices[i];
+        std::size_t j = i;
+        while(j > 0 && cpis[key].slot_t0 < cpis[cpi_indices[j - 1]].slot_t0)
+        {
+            cpi_indices[j] = cpi_indices[j - 1];
+            --j;
+        }
+        cpi_indices[j] = key;
+    }
+}
+
+/**
+ * Look up the TV index of a launch-pattern slot and cell without inserting a default entry.
+ *
+ * @param[in] launch_pattern Launch pattern matrix
+ * @param[in] launch_pattern_slot Slot index into @p launch_pattern
+ * @param[in] cell_index Cell to look up
+ * @return TV index, or -1 when the slot or cell is not in the pattern
+ */
+[[nodiscard]] inline int ulpi_lookup_launch_pattern_tv(const launch_pattern_matrix& launch_pattern,
+                                                       int launch_pattern_slot, int cell_index)
+{
+    if(launch_pattern_slot < 0 ||
+       launch_pattern_slot >= static_cast<int>(launch_pattern.size()))
+    {
+        return -1;
+    }
+    const auto& slot_map = launch_pattern[static_cast<std::size_t>(launch_pattern_slot)];
+    const auto it = slot_map.find(cell_index);
+    return it == slot_map.end() ? -1 : it->second;
+}
+
+/**
+ * Length of the run of same-slot ST5 messages at the front of @p cpi_indices.
+ *
+ * @param[in] cpi_indices Indices into @p cpis, ordered by ulpi_order_cpis_by_slot()
+ * @param[in] cpis C-plane messages of the dequeue
+ * @return Number of leading indices whose message has the first message's slot; 0 when empty
+ */
+[[nodiscard]] inline std::size_t ulpi_slot_run_length(std::span<const int> cpi_indices,
+                                                      std::span<const oran_c_plane_info_t> cpis)
+{
+    if(cpi_indices.empty())
+    {
+        return 0;
+    }
+    const int64_t slot_t0 = cpis[cpi_indices.front()].slot_t0;
+    const auto    run_end = std::find_if(cpi_indices.begin(), cpi_indices.end(),
+                                         [&](int i) { return cpis[i].slot_t0 != slot_t0; });
+    return static_cast<std::size_t>(run_end - cpi_indices.begin());
+}
 
 class RU_Emulator
 {
@@ -563,6 +790,28 @@ class RU_Emulator
                                 perf_metrics::PerfMetricsAccumulator* profiler);
 
         /**
+         * @brief Transmit the slot's ULPI-A (Section Type 5) U-plane.
+         *
+         * Called by the precomputed TX path after every other UL channel of the slot,
+         * PRACH included, has been enqueued. ULPI-A has by far the latest TX offset
+         * and ST5 packets are built on the CPU at send time (not precomputed), so
+         * running it earlier delays channels whose TX times come first.
+         *
+         * @param[in,out] slot_tx           Slot TX info with C-plane messages
+         * @param[in] cell_index            Cell identifier
+         * @param[in,out] timers            Timing metrics
+         * @param[in] txqs                  Transmit queue handles
+         * @param[in] tx_request            Transmit request handle
+         * @param[in] profiler              Performance metrics accumulator
+         * @return number of U-plane packets transmitted
+         */
+        int tx_slot_ulpi(slot_tx_info& slot_tx, int cell_index,
+                         tx_symbol_timers& timers,
+                         aerial_fh::TxqHandle* txqs,
+                         aerial_fh::TxRequestHandle* tx_request,
+                         perf_metrics::PerfMetricsAccumulator* profiler);
+
+        /**
          * Build the pre-computed UL TX cache from launch patterns and TVs.
          * Called once after test vectors are loaded and peers are configured.
          */
@@ -594,6 +843,26 @@ class RU_Emulator
          * @return 0 on success, negative error code on failure
          */
         int handle_sect3_c_plane(oran_c_plane_info_t& c_plane_info, uint16_t cell_index, tx_symbol_timers& timers, aerial_fh::TxqHandle* txqs, aerial_fh::TxRequestHandle* tx_request, int sym);
+
+        /**
+         * Handle section type 5 C-plane message (ULPI-A equalized PUSCH layers).
+         * Emits one U-plane packet per associated layer eAxC for @p sym, and on the allocation's
+         * first symbol the ST9 and ST10 reports that the cell's profile enables.
+         *
+         * @param[in,out] c_plane_info C-plane packet information
+         * @param[in] cell_index Cell identifier
+         * @param[in,out] timers Timing metrics accumulator
+         * @param[in] txqs Transmit queue handles
+         * @param[in] tx_request Transmit request handle
+         * @param[in] sym Symbol index
+         * @param[in] profiler Performance metrics accumulator, or nullptr
+         * @param[in,out] batch Caller-owned batch to prepare into, left unsent for the caller
+         *                to flush; nullptr sends this call's packets before returning
+         * @return Number of U-plane packets transmitted by this call; zero when ULPI-A is
+         *         disabled, no TV is bound, no layer is eligible for @p sym, or the packets
+         *         were left in @p batch
+         */
+        int handle_sect5_c_plane(oran_c_plane_info_t& c_plane_info, uint16_t cell_index, tx_symbol_timers& timers, aerial_fh::TxqHandle* txqs, aerial_fh::TxRequestHandle* tx_request, int sym, perf_metrics::PerfMetricsAccumulator* profiler, UlpiTxBatch* batch = nullptr);
 
         /**
          * Handle section type 1 C-plane message (legacy, non-mMIMO)
@@ -701,6 +970,23 @@ class RU_Emulator
         inline void update_ul_throughput_counters(oran_c_plane_info_t& c_plane_info, uint16_t cell_index);
 
         /**
+         * Mark ST1 sections whose PRB span is outside the populated TV Slot.
+         *
+         * Must run before opt_dlc_tb calls increment_section_rx_counter(): that
+         * path credits prb/throughput counters, and a later error_status from
+         * handle_sect1_c_plane() cannot undo them. Matches the TX-path guard in
+         * handle_sect1_c_plane / handle_sect1_c_plane_v2 (skips when
+         * should_zero_uplane).
+         *
+         * @param[in,out] c_plane_info C-plane info whose ST1 sections may be marked
+         * @param[in]     cell_index   Cell identifier
+         *
+         * @see slot_prb_in_range
+         * @see increment_section_rx_counter
+         */
+        void mark_st1_oob_prb_sections(oran_c_plane_info_t& c_plane_info, int cell_index);
+
+        /**
          * Process C-plane packet timing and update timing statistics
          *
          * @param[in] cell_index Cell identifier
@@ -786,8 +1072,11 @@ class RU_Emulator
          * @param[in] mbuf_payload Pointer to packet payload
          * @param[in] buffer_length Length of @p mbuf_payload in bytes
          * @param[in] cell_index Cell identifier
+         * @return true when the packet was parsed. false when FSS or the launch-pattern
+         *         slot is out of range, or a header/section check fails. The caller
+         *         drops that packet and keeps receiving.
          */
-        void parse_c_plane(oran_c_plane_info_t& c_plane_info, int nb_rx, int index_rx, uint64_t rte_rx_time, uint8_t* mbuf_payload, size_t buffer_length, int cell_index);
+        [[nodiscard]] bool parse_c_plane(oran_c_plane_info_t& c_plane_info, int nb_rx, int index_rx, uint64_t rte_rx_time, uint8_t* mbuf_payload, size_t buffer_length, int cell_index);
 
         /**
          * Parse all sections within a C-plane packet
@@ -808,25 +1097,39 @@ class RU_Emulator
          * @param[in] section_ptr Pointer to section data
          * @return Number of bytes parsed
          */
-        size_t parse_c_plane_section(oran_c_plane_section_info_t& section_info, int section_type, uint8_t* section_ptr);
+        /**
+         * Parse a C-plane section (section types 1, 3, or 5)
+         *
+         * @param[out] section_info Parsed section information
+         * @param[in] section_type ORAN section type
+         * @param[in] section_ptr Pointer to section data
+         * @param[in] remaining_len Bytes remaining in the packet from section_ptr
+         * @return Number of bytes parsed
+         */
+        size_t parse_c_plane_section(oran_c_plane_section_info_t& section_info, int section_type,
+                                     uint8_t* section_ptr, size_t remaining_len);
 
         /**
          * Parse all section extensions within a C-plane section
          *
          * @param[in,out] section_info Section information structure
          * @param[in] section_ext_ptr Pointer to section extension data
+         * @param[in] remaining_len Bytes remaining in the packet from section_ext_ptr
          * @return Number of bytes parsed
          */
-        size_t parse_c_plane_section_extensions(oran_c_plane_section_info_t& section_info, uint8_t* section_ext_ptr);
+        size_t parse_c_plane_section_extensions(oran_c_plane_section_info_t& section_info,
+                                                uint8_t* section_ext_ptr, size_t remaining_len);
 
         /**
          * Parse a single C-plane section extension
          *
          * @param[out] section_ext_info Section extension information structure
          * @param[in] section_ext_ptr Pointer to section extension data
+         * @param[in] remaining_len Bytes remaining in the packet from section_ext_ptr
          * @return Number of bytes parsed
          */
-        size_t parse_c_plane_section_extension(oran_c_plane_section_ext_info_t& section_ext_info, uint8_t* section_ext_ptr);
+        size_t parse_c_plane_section_extension(oran_c_plane_section_ext_info_t& section_ext_info,
+                                               uint8_t* section_ext_ptr, size_t remaining_len);
 
         /**
          * Track and update packet statistics
@@ -1106,6 +1409,21 @@ class RU_Emulator
         bool check_if_drop(uint16_t cell_index, ul_channel ch, const struct fssId& fss);
 
         /**
+         * Whether UL U-plane IQ for this cell/channel should be blanked.
+         *
+         * Consumes a one-shot OAM zero-U-plane arm on first use in the current
+         * radio slot (FSS) and keeps blanking for the rest of that slot across
+         * all eAxCs/symbols and concurrent C-plane workers.
+         *
+         * @param[in] cell_index Cell identifier
+         * @param[in] ch UL channel type
+         * @param[in] fss Frame/subframe/slot of the U-plane being sent
+         * @return true if IQ must be blanked for this cell/channel in this slot
+         * @return false if regular IQ data must be used
+         */
+        bool should_zero_uplane(uint8_t cell_index, ul_channel ch, const struct fssId& fss);
+
+        /**
          * Print C-plane beam IDs for debugging
          *
          * @param[in] info Message receive information
@@ -1241,6 +1559,8 @@ class RU_Emulator
          *    refs and enters Done (normal save + delayed validate).
          *
          * Lock-free per-key phase machine (atomics / CAS); no get_ns() on the warmup path.
+         * Out-of-range cell/eAxC/slot indices return skip_save=true and skip_validate=true
+         * so Ext11 never indexes the fixed beam-ID arrays with invalid keys.
          *
          * @param[in] cell_index Cell identifier
          * @param[in] eaxc_index Antenna-carrier (eAxC) index within the cell
@@ -1421,8 +1741,10 @@ class RU_Emulator
          * @param[in] mbuf_payload Packet payload buffer
          * @param[in,out] msg_info Message receive information
          * @param[in,out] fss_pdsch_prb_seen Array tracking seen PDSCH PRBs per FSS
+         * @return true when the packet is accepted. false when an extension check
+         *         rejects it; the caller drops the packet and keeps receiving.
          */
-        void verify_dl_cplane_content(oran_c_plane_info_t& c_plane_info, const int cell_index, uint8_t* mbuf_payload, aerial_fh::MsgReceiveInfo& msg_info, FssPdschPrbSeenArray& fss_pdsch_prb_seen);
+        [[nodiscard]] bool verify_dl_cplane_content(oran_c_plane_info_t& c_plane_info, const int cell_index, uint8_t* mbuf_payload, aerial_fh::MsgReceiveInfo& msg_info, FssPdschPrbSeenArray& fss_pdsch_prb_seen);
 
         /**
          * Verify uplink C-plane packet content against test vectors
@@ -1431,8 +1753,10 @@ class RU_Emulator
          * @param[in] cell_index Cell identifier
          * @param[in] mbuf_payload Packet payload buffer
          * @param[in,out] slot_tx Slot transmission information
+         * @return true when the packet is accepted for UL TX. false when the
+         *         packet is dropped; the caller restores UL counts and continues.
          */
-        void verify_ul_cplane_content(oran_c_plane_info_t& c_plane_info, const int cell_index, uint8_t* mbuf_payload, slot_tx_info& slot_tx);
+        [[nodiscard]] bool verify_ul_cplane_content(oran_c_plane_info_t& c_plane_info, const int cell_index, uint8_t* mbuf_payload, slot_tx_info& slot_tx);
 
         /**
          * Flow information for packet routing
@@ -1605,6 +1929,231 @@ class RU_Emulator
         const dl_tv_object &get_bfw_dl_obj() { return bfw_dl_object; }
 
     private:
+        /**
+         * Load and validate one DL MI reference against its mapped PDSCH flows.
+         *
+         * @param[in,out] file Open HDF5 TV file providing the MI reference dataset
+         * @param[in] pdu_name Dataset name for the MI reference PDU
+         * @param[in] tv_index Index into the loaded DL BFW TV list
+         * @param[in] group MI group index within the TV
+         * @param[in] info BFW TV metadata used to check layer/flow consistency
+         */
+        void load_mlbf_mi_reference(hdf5hpp::hdf5_file& file, const std::string& pdu_name,
+            std::size_t tv_index, ru::mlbf::GroupIndex group, const bfw_info& info);
+
+        /**
+         * Create per-cell scorers after every DL MI reference has been loaded.
+         */
+        void setup_mlbf_mi_validators();
+
+        /**
+         * Shared Ext11 verifier specialized by coefficient or MI validation policy.
+         *
+         * @param[in] section_ptr Pointer to the Ext11 body
+         * @param[in,out] c_plane_info Parsed C-plane packet context
+         * @param[in,out] section_info Section state updated on validation failure
+         * @param[in] cell_index Cell identifier
+         * @return Extension length in bytes on success, or a negative value to drop
+         */
+        template <typename Validation>
+        int verify_extType11_impl(uint8_t *section_ptr, oran_c_plane_info_t &c_plane_info, oran_c_plane_section_info_t &section_info, int cell_index);
+
+        /**
+         * Ext11 verifier for the legacy BFW coefficient validation path.
+         *
+         * @param[in] section_ptr Pointer to the Ext11 body
+         * @param[in,out] c_plane_info Parsed C-plane packet context
+         * @param[in,out] section_info Section state updated on validation failure
+         * @param[in] cell_index Cell identifier
+         * @return Extension length in bytes on success, or a negative value to drop
+         */
+        int verify_extType11_coefficients(uint8_t *section_ptr, oran_c_plane_info_t &c_plane_info, oran_c_plane_section_info_t &section_info, int cell_index);
+
+        /**
+         * Ext11 verifier for the MLBF MI validation path.
+         *
+         * @param[in] section_ptr Pointer to the Ext11 body
+         * @param[in,out] c_plane_info Parsed C-plane packet context
+         * @param[in,out] section_info Section state updated on validation failure
+         * @param[in] cell_index Cell identifier
+         * @return Extension length in bytes on success, or a negative value to drop
+         */
+        int verify_extType11_mi(uint8_t *section_ptr, oran_c_plane_info_t &c_plane_info, oran_c_plane_section_info_t &section_info, int cell_index);
+
+        /**
+         * Observe a DL C-plane packet for MLBF MI scoring cadence.
+         *
+         * @param[in] info Parsed C-plane packet context
+         * @param[in] cell Cell identifier
+         */
+        void observe_mlbf_cplane(const oran_c_plane_info_t& info, int cell);
+
+        /**
+         * No-op DL BFW observation used when MLBF MI scoring is disabled.
+         *
+         * @param[in] info Unused C-plane packet context
+         * @param[in] cell Unused cell identifier
+         */
+        void observe_bfw_noop([[maybe_unused]] const oran_c_plane_info_t& info, [[maybe_unused]] int cell) {}
+
+        /**
+         * Rate-limited log of an MLBF MI ingress validation failure.
+         *
+         * @param[in] info Parsed C-plane packet context
+         * @param[in] cell Cell identifier
+         * @param[in] error MLBF MI rejection reason
+         */
+        void log_mlbf_validation_error(const oran_c_plane_info_t& info, int cell, ru::mlbf::Error error);
+
+        /**
+         * Emit U-Plane packets for every layer in an accepted ST5 association.
+         *
+         * @param[in,out] c_plane_info C-plane packet information
+         * @param[in] cell_index Cell identifier
+         * @param[in,out] timers Timing metrics accumulator
+         * @param[in] txqs Transmit queue handles
+         * @param[in] tx_request Transmit request handle
+         * @param[in] sym Symbol index
+         * @param[in] profiler Performance metrics accumulator, or nullptr
+         * @param[in] section_info Parsed ST5 section information
+         * @param[in] assoc_copy Snapshot of the resolved ULPI-A association
+         * @param[in] eq_slot Equalized IQ slot source, or nullptr
+         * @param[in] ant_slot Antenna-domain IQ slot source, or nullptr
+         * @param[in,out] tx_symbol_info Transmit-symbol helper state
+         * @param[in,out] batch Batch the layers are prepared into; not sent here
+         * @return Number of U-Plane packets transmitted, which is non-zero only if @p batch
+         *         already held packets for a different TX queue and had to be sent first
+         */
+        size_t ulpi_tx_assoc_layers(oran_c_plane_info_t& c_plane_info, uint16_t cell_index,
+                                    tx_symbol_timers& timers, aerial_fh::TxqHandle* txqs,
+                                    aerial_fh::TxRequestHandle* tx_request, int sym,
+                                    perf_metrics::PerfMetricsAccumulator* profiler,
+                                    const oran_c_plane_section_info_t& section_info,
+                                    const ulpi_user_group_assoc& assoc_copy,
+                                    Slot* eq_slot, Slot* ant_slot,
+                                    tx_symbol_helper& tx_symbol_info,
+                                    UlpiTxBatch& batch);
+
+        /**
+         * TX queue and time of the ULPI-A messages of one layer and symbol.
+         *
+         * @param[in] c_plane_info C-plane packet information
+         * @param[in] sym Symbol index
+         * @param[in] layer_index Index of the layer in the association
+         * @return TX queue, time and FH TX window start
+         */
+        [[nodiscard]] UlpiTxTarget ulpi_tx_target(const oran_c_plane_info_t& c_plane_info, int sym,
+                                                  size_t layer_index) const;
+
+        /**
+         * Send @p batch first when it holds messages that a message to @p target cannot join,
+         * and report it: a mismatch means a C-plane message carries another slot's timing.
+         *
+         * @param[in] cell_index Cell identifier
+         * @param[in] txqs Transmit queue handles
+         * @param[in] tx_request Transmit request handle holding the prepared packets
+         * @param[in] c_plane_info C-plane message of the next message
+         * @param[in] sym Symbol index of the next message
+         * @param[in] target TX queue and time of the next message
+         * @param[in,out] batch Batch to check
+         * @param[in] profiler Performance metrics accumulator, or nullptr
+         * @return Number of U-Plane packets transmitted
+         */
+        size_t ulpi_batch_make_room(uint16_t cell_index, aerial_fh::TxqHandle* txqs,
+                                    aerial_fh::TxRequestHandle* tx_request,
+                                    const oran_c_plane_info_t& c_plane_info, int sym,
+                                    const UlpiTxTarget& target, UlpiTxBatch& batch,
+                                    perf_metrics::PerfMetricsAccumulator* profiler);
+
+        /**
+         * Prepare one C-plane message of a layer (ST9 or ST10) into @p batch: on the C-plane flow
+         * of the layer's eAxC, for the TX queue and time of symbol @p sym.
+         *
+         * @param[in] c_plane_info C-plane packet information
+         * @param[in] cell_index Cell identifier
+         * @param[in] txqs Transmit queue handles
+         * @param[in] tx_request Transmit request handle
+         * @param[in] sym Symbol index
+         * @param[in] layer_index Index of the layer in the association
+         * @param[in] eaxc_id eAxC ID of the layer
+         * @param[in] message Radio application header, section and data of the message
+         * @param[in] kind Kind of the message, for the TX statistics
+         * @param[in,out] batch Batch the message is prepared into; not sent here
+         * @param[in] profiler Performance metrics accumulator, or nullptr
+         * @return U-plane packets sent to make room, and the outcome: NoFlow when the eAxC has
+         *         no C-plane flow, FhRejected when the FH driver rejects the message
+         */
+        [[nodiscard]] UlpiCplanePrepareResult ulpi_prepare_cplane(
+            const oran_c_plane_info_t& c_plane_info, uint16_t cell_index, aerial_fh::TxqHandle* txqs,
+            aerial_fh::TxRequestHandle* tx_request, int sym, size_t layer_index, uint16_t eaxc_id,
+            std::span<const uint8_t> message, UlpiTxMsgKind kind, UlpiTxBatch& batch,
+            perf_metrics::PerfMetricsAccumulator* profiler);
+
+        /**
+         * Send every ULPI-A packet held in @p batch in one TX-queue send, update the ULPI-A
+         * U-plane, ST9 and ST10 TX timing stats, and reset the batch's prepared counts.
+         *
+         * @param[in] cell_index Cell identifier
+         * @param[in] txqs Transmit queue handles
+         * @param[in] tx_request Transmit request handle holding the prepared packets
+         * @param[in,out] batch Batch to send
+         * @param[in] profiler Performance metrics accumulator, or nullptr
+         * @return Number of U-Plane packets transmitted, ST9 and ST10 excluded
+         */
+        size_t ulpi_flush_tx_batch(uint16_t cell_index, aerial_fh::TxqHandle* txqs,
+                                   aerial_fh::TxRequestHandle* tx_request, UlpiTxBatch& batch,
+                                   perf_metrics::PerfMetricsAccumulator* profiler);
+
+        /**
+         * Prepare the ST9 SINR report of every layer of one ST5 section into @p batch, when the
+         * cell's profile enables SINR reporting. One report per allocation (sinr-slot-mask 1):
+         * it goes with the equalized U-plane of the allocation's first symbol S, as symbolId S,
+         * on the layer's eAxC (O-RAN CUS 7.2.11).
+         *
+         * @param[in] c_plane_info C-plane packet information
+         * @param[in] cell_index Cell identifier
+         * @param[in] txqs Transmit queue handles
+         * @param[in] tx_request Transmit request handle
+         * @param[in] sym Symbol index
+         * @param[in] profiler Performance metrics accumulator, or nullptr
+         * @param[in] assoc_copy Snapshot of the resolved ULPI-A association
+         * @param[in] tv_info TV of the section, or nullptr
+         * @param[in,out] batch Batch the reports are prepared into; not sent here
+         * @return Number of U-Plane packets transmitted, which is non-zero only if @p batch
+         *         already held packets for a different TX queue and had to be sent first
+         */
+        size_t ulpi_tx_st9_for_section(const oran_c_plane_info_t& c_plane_info, uint16_t cell_index,
+                                       aerial_fh::TxqHandle* txqs, aerial_fh::TxRequestHandle* tx_request,
+                                       int sym, perf_metrics::PerfMetricsAccumulator* profiler,
+                                       const ulpi_user_group_assoc& assoc_copy, const ul_tv_info* tv_info,
+                                       UlpiTxBatch& batch);
+
+        /**
+         * Prepare the ST10 measurement reports of every UE of one ST5 section into @p batch, when
+         * the cell's profile enables any (always with ULPI-A). One ST10 message per UE, on the eAxC
+         * and ueId of the UE's first layer in the section, with the values of the UE's PUSCH PDU in
+         * the TV. DMRS-based ST10 covers the whole slot (startSymbolId 0, numSymbol 14); it goes
+         * with the equalized U-plane of the allocation's first symbol, like ST9.
+         *
+         * @param[in] c_plane_info C-plane packet information
+         * @param[in] cell_index Cell identifier
+         * @param[in] txqs Transmit queue handles
+         * @param[in] tx_request Transmit request handle
+         * @param[in] sym Symbol index
+         * @param[in] profiler Performance metrics accumulator, or nullptr
+         * @param[in] section_info Parsed ST5 section information
+         * @param[in] assoc_copy Snapshot of the resolved ULPI-A association
+         * @param[in] tv_info TV of the section, or nullptr
+         * @param[in,out] batch Batch the reports are prepared into; not sent here
+         * @return Number of U-Plane packets transmitted, which is non-zero only if @p batch
+         *         already held packets for a different TX queue and had to be sent first
+         */
+        size_t ulpi_tx_st10_for_section(const oran_c_plane_info_t& c_plane_info, uint16_t cell_index,
+                                        aerial_fh::TxqHandle* txqs, aerial_fh::TxRequestHandle* tx_request,
+                                        int sym, perf_metrics::PerfMetricsAccumulator* profiler,
+                                        const oran_c_plane_section_info_t& section_info,
+                                        const ulpi_user_group_assoc& assoc_copy, const ul_tv_info* tv_info,
+                                        UlpiTxBatch& batch);
 
         /////////////////////////////////////////////////////
         //// CONFIGURATION OPTIONS (from YAML and command line)
@@ -1616,6 +2165,63 @@ class RU_Emulator
         int opt_pucch_enabled;                           //!< Enable PUCCH channel processing and transmission
         int opt_pusch_enabled;                           //!< Enable PUSCH channel processing and transmission
         int opt_srs_enabled;                             //!< Enable SRS channel processing and transmission
+        /// Ring slot. The association is immutable once published and shared, so a reader takes a
+        /// reference (one atomic increment) under ulpi_assoc_mtx_ instead of deep-copying its
+        /// three vectors there.
+        struct UlpiAssociationSlot final
+        {
+            std::shared_ptr<const ulpi_user_group_assoc> association{}; //!< Association stored in this ring slot
+            uint64_t generation{};                                      //!< Generation used to reject stale references
+        };
+
+        static constexpr size_t ULPI_ASSOC_STORE_CAPACITY{4096};
+
+        /// One cached association, keyed by generation. Backs the thread_local per-cell cache
+        /// in handle_sect5_c_plane().
+        ///
+        /// That function runs once per symbol per section, but an association only changes
+        /// when the C-plane rewrites it, which the generation counter already records. Copying
+        /// ulpi_user_group_assoc is not cheap -- it carries three vectors (layers,
+        /// se10.members, se24.entries) -- and it was being done under the emulator-wide
+        /// ulpi_assoc_mtx_ 14 times per section per slot, so 13 of every 14 copies were
+        /// redundant and every one of them serialised against all other cells.
+        ///
+        /// The cache itself is thread_local rather than a member: several UL cores can share
+        /// one start_cell_index (see assign_ul_cells_to_cores), so a per-cell member cache
+        /// would be written concurrently for the same cell.
+        struct UlpiAssocCacheEntry final
+        {
+            std::shared_ptr<const ulpi_user_group_assoc> association{}; //!< Cached reference
+            uint64_t generation{};                                      //!< Generation this reference was taken at
+            uint64_t owner{0};                   //!< ulpi_instance_id_ of the RU_Emulator whose ring the reference came from (0 = none)
+            bool     valid{false};               //!< False until first populated
+        };
+
+        ru_ulpi_a_config ulpi_a_cfg_{};                   //!< Emulator-wide RU-only ULPI defaults; .enabled mirrors any cell enabled
+        /// Source of per-lifetime ids; 0 is reserved for "no owner".
+        static inline std::atomic<uint64_t> ulpi_instance_counter_{1};
+        /// Unique per RU_Emulator lifetime, unlike `this`, which a later instance can reuse.
+        const uint64_t ulpi_instance_id_{ulpi_instance_counter_.fetch_add(1, std::memory_order_relaxed)};
+        ulpi_a_diag_counters ulpi_diags_{};               //!< ULPI-A diagnostic counters
+        /**
+         * Count a malformed C-plane packet that was dropped during parse.
+         *
+         * Used instead of @c re_warn() on the receive path. Logging would reach
+         * FMTLOG()/allocMsg() and allocate while the worker is still handling
+         * the packet.
+         */
+        void note_cplane_parse_reject() noexcept
+        {
+            cplane_parse_rejects_.fetch_add(1, std::memory_order_relaxed);
+        }
+        std::atomic<uint64_t> cplane_parse_rejects_{};    //!< Malformed C-plane packets dropped without logging
+        std::vector<UlpiAssociationSlot> ulpi_assoc_store_; //!< Bounded generation-stamped association ring
+        size_t ulpi_assoc_next_index_{};                  //!< Next ring entry to replace
+        uint64_t ulpi_assoc_next_generation_{1};          //!< Next nonzero association generation
+        /// Last slot (packed frame/subframe/slot + 1; 0 = none) credited to UL throughput per
+        /// cell, so a slot whose ST5 sections are sent over several calls counts once.
+        std::array<std::atomic<uint32_t>, MAX_CELLS_PER_SLOT> ulpi_tput_last_slot_{};
+        aerial_fh::FHMutex ulpi_assoc_mtx_;             //!< Guards association ring and diagnostics
         int opt_dl_enabled;                              //!< Enable downlink data processing (PDSCH/PBCH/PDCCH/CSI-RS)
         int opt_dlc_tb;                                  //!< Enable DL C-plane transport block mode (skip IQ validation, buffer is nullptr)
         int opt_prb_dup_check;                           //!< Enable C-plane PRB duplicate/missing detection via bitmap
@@ -1646,6 +2252,8 @@ class RU_Emulator
         // Core and thread assignment
         int opt_low_priority_core;                       //!< CPU core ID for low-priority background tasks
         int opt_oam_cell_ctrl_cmd;                       //!< Enable OAM cell control command processing
+        pthread_t oam_thread_id_{};                      //!< OAM worker pthread (joinable when started)
+        bool oam_thread_started_ = false;                //!< True after oam_init() successfully creates the OAM pthread
         
         // C-plane configuration
         int opt_multi_section_ul;                        //!< Enable multi-section uplink C-plane messages
@@ -1680,6 +2288,13 @@ class RU_Emulator
         int opt_pdcch_dl_validation;                     //!< Enable PDCCH DL grant validation against test vectors
         int opt_csirs_validation;                        //!< Enable CSI-RS validation against test vectors
         int opt_bfw_dl_validation;                       //!< Enable downlink beamforming weight validation
+        bool opt_mlbfw = false;                          //!< MLBF selection: DL uses MI, UL retains coefficient validation
+        using BfwExt11Validation = int (RU_Emulator::*)(uint8_t*, oran_c_plane_info_t&, oran_c_plane_section_info_t&, int);
+        std::array<BfwExt11Validation, 2> bfw_ext11_validation_{
+            &RU_Emulator::verify_extType11_coefficients, &RU_Emulator::verify_extType11_coefficients};
+        using BfwDlObservation = void (RU_Emulator::*)(const oran_c_plane_info_t&, int);
+        BfwDlObservation bfw_dl_observation_{&RU_Emulator::observe_bfw_noop};
+        std::array<std::array<std::atomic<uint64_t>, ru::mlbf::ERROR_COUNT>, MAX_CELLS_PER_SLOT> mlbf_error_diagnostics_{};
         int opt_bfw_ul_validation;                       //!< Enable uplink beamforming weight validation
         int opt_beamforming;                             //!< Enable beamforming weight processing
         int opt_beamid_validation;                       //!< Enable 4T4R beam ID validation against test vectors
@@ -1697,6 +2312,7 @@ class RU_Emulator
         int opt_enable_dl_proc_mt;                       //!< Enable multi-threaded downlink processing
         int opt_ul_only;                                 //!< Uplink-only mode (no DL processing, TX-only)
         int opt_enable_precomputed_tx = 0;               //!< Pre-compute UL TX messages from launch pattern at init
+        int opt_prach_interleave_ul_tx = 0;              //!< Non-mMIMO pre-computed TX: send PRACH per symbol with PUSCH/PUCCH (0=after all ST1, 1=interleaved)
 
         // DL processing configuration
         float opt_num_flows_per_dl_thread;               //!< Number of flows (eAxC IDs) per DL processing thread
@@ -1731,6 +2347,7 @@ class RU_Emulator
         int opt_srs_pacing_eaxcids_per_tx_window;        //!< Maximum eAxC IDs per TX window for SRS pacing
         int opt_srs_pacing_eaxcids_per_symbol;           //!< Maximum eAxC IDs per symbol for SRS pacing
         int num_srs_txqs;                                //!< Number of SRS TX queues allocated
+        int num_ulpi_txqs;                               //!< Number of ULPI-A TX queues allocated
         srs_slot_type_info srs_s3_info;                  //!< SRS slot type 3 configuration parameters
         srs_slot_type_info srs_s4_info;                  //!< SRS slot type 4 configuration parameters
         srs_slot_type_info srs_s5_info;                  //!< SRS slot type 5 configuration parameters
@@ -1775,6 +2392,13 @@ class RU_Emulator
         std::vector<std::vector<aerial_fh::FlowHandle>> ul_peer_flow_map;              //!< UL flows per peer (PUSCH/PUCCH)
         std::vector<std::vector<aerial_fh::FlowHandle>> peer_flow_map_prach;           //!< PRACH flows per peer
         std::vector<std::vector<aerial_fh::FlowHandle>> peer_flow_map_srs;             //!< SRS flows per peer
+        /// ULPI-A equalized U-Plane TX flows per cell, keyed by eAxC (representative + members).
+        /// Populated in add_flows() when ulpi_profile is enabled; may alias handles already in ul_peer_flow_map
+        /// when the same eAxC is also listed in cell eAxC_UL.
+        std::vector<std::unordered_map<uint16_t, aerial_fh::FlowHandle>> ulpi_peer_flow_map_;
+        /// ULPI-A C-Plane TX flows per cell, keyed by eAxC, for the ST9 and ST10 reports (eCPRI
+        /// real-time control). Populated in add_flows() for cells whose profile enables either.
+        std::vector<std::unordered_map<uint16_t, aerial_fh::FlowHandle>> ulpi_cplane_flow_map_;
 
         /////////////////////////////////////////////////////
         //// TEST VECTOR MANAGEMENT
@@ -1880,6 +2504,11 @@ class RU_Emulator
             }
 
             dl_tv_objs = {&pdsch_object, &pbch_object, &pdcch_ul_object, &pdcch_dl_object, &pdsch_object, &csirs_object};
+
+            for (auto& key : ul_zero_uplane_fss_key_)
+            {
+                key.store(FSS_KEY_UNUSED, std::memory_order_relaxed);
+            }
         }
 
         /////////////////////////////////////////////////////
@@ -1942,6 +2571,7 @@ class RU_Emulator
             int dl_u_plane_window_size;      //!< DL U-plane acceptance window size in microseconds
             int ul_u_plane_tx_offset;        //!< UL U-plane TX timing offset in microseconds (Ta3)
             int ul_u_plane_tx_offset_srs;    //!< UL U-plane TX timing offset for SRS in microseconds
+            int ul_u_plane_tx_offset_ulpia;  //!< Equalized (ULPI-A) UL U-plane TX timing offset in microseconds
         };
         ru_oran_timing_info oran_timing_info;    //!< ORAN timing configuration
 
@@ -2020,6 +2650,12 @@ class RU_Emulator
 
         std::array<std::array<struct ul_pkts_drop_test_cfg, MAX_UL_CHANNELS>, MAX_CELLS_PER_SLOT> ul_pkts_drop_test;  //!< Packet drop test config per cell per channel
         std::array<std::array<struct zero_uplane_test_cfg, MAX_UL_CHANNELS>, MAX_CELLS_PER_SLOT> ul_pkts_zero_uplane_test;  //!< Zero U-plane test config per cell per channel
+        //! Packed FSS key of the slot currently using zero-U-plane slot-active state (per cell)
+        std::array<std::atomic<uint32_t>, MAX_CELLS_PER_SLOT> ul_zero_uplane_fss_key_{};
+        //! Per-cell channels actively blanking IQ for the current radio slot after consuming a one-shot OAM arm
+        std::array<std::array<std::atomic<bool>, MAX_UL_CHANNELS>, MAX_CELLS_PER_SLOT> ul_zero_uplane_slot_active_{};
+        //! Serialises FSS rollover of zero-U-plane slot-active state (same-slot workers take the unlocked path)
+        std::array<aerial_fh::FHMutex, MAX_CELLS_PER_SLOT> ul_zero_uplane_mtx_{};
 
         FssPdschPrbSeenArray fss_pdsch_prb_seen;    //!< Tracks PDSCH PRBs seen per FSS for validation
 
@@ -2107,6 +2743,9 @@ class RU_Emulator
         Packet_Statistics ul_u_pucch_packet_stats;   //!< UL PUCCH packet statistics
         Packet_Statistics ul_u_pusch_packet_stats;   //!< UL PUSCH packet statistics
         Packet_Statistics ul_u_srs_packet_stats;     //!< UL SRS packet statistics
+        Packet_Statistics ul_u_ulpia_packet_stats;   //!< UL ULPI-A equalized U-plane packet statistics
+        Packet_Statistics ul_c_st9_packet_stats;     //!< UL ULPI-A ST9 (SINR) packet statistics
+        Packet_Statistics ul_c_st10_packet_stats;    //!< UL ULPI-A ST10 (RRM measurement) packet statistics
 
         /////////////////////////////////////////////////////
         //// UPLINK TEST VECTOR OBJECTS
@@ -2239,6 +2878,10 @@ class RU_Emulator
         }
 
         aerial_fh::FHMutex cplane_pcap_mutex;                              //!< Mutex for C-plane PCAP capture synchronization
+
+        // Destroy scorers first: their callbacks use the TV counters and their schedules borrow references.
+        std::vector<std::vector<ru::mlbf::Reference>> mlbf_mi_references_;
+        std::array<std::unique_ptr<ru::mlbf::BackgroundValidator>, MAX_CELLS_PER_SLOT> mlbf_mi_validators_;
 };
 
 #endif

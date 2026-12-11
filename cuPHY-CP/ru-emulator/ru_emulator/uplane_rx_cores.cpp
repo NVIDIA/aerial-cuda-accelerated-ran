@@ -17,9 +17,13 @@
 
 #include "ru_emulator.hpp"
 #include <chrono>
+#include <thread>
 #include "timing_utils.hpp"
 
 #define RX_TIMESTAMP
+
+// Idle RX poll yield: busy-spinning empty receive_flow polls has stalled co-resident cores.
+static constexpr std::chrono::microseconds kIdleRxPollSleep{10};
 
 int RU_Emulator::find_eAxC_index_from_flowVal(cell_config& cell_config,uint16_t flowVal,uint8_t& index)
 {
@@ -104,8 +108,14 @@ void *RU_Emulator::uplane_proc_rx_core(void *arg)
         nb_mbufs_rx = MAX_PACKET_PER_RX_BURST;
         ret = aerial_fh::receive_flow(dl_peer_flow_map[cell_index][flow_index], &mbuf_info[core_index*PACKET_RX_BUFFER_COUNT*MAX_PACKET_PER_RX_BURST+buf_write_idx*MAX_PACKET_PER_RX_BURST], &nb_mbufs_rx);
 
-        if ( ret != 0){
-            do_throw(sb() <<"PEER: "<<cell_index<<" Could not receive data on flow \n"<<flow_counter<<"\n");
+        if(ret != 0)
+        {
+            // No catch around this pthread entry. A throw here exits the
+            // process. Shut the emulator down instead of killing the thread.
+            re_cons("PEER: {} Could not receive data on flow {} — forcing quit",
+                    cell_index, flow_counter);
+            set_force_quit_error();
+            break;
         }
 
         if(nb_mbufs_rx == 0)
@@ -115,6 +125,10 @@ void *RU_Emulator::uplane_proc_rx_core(void *arg)
             {
                 flow_counter = 0;
             }
+            // Busy-poll empty receives on the dedicated DL RX producer. Do not
+            // sleep here: a 10 us yield per idle poll caused timer wakeups that
+            // jittered co-resident DU UL completion (t0_to_pucch / t0_to_pusch)
+            // in CICD. The combined validate/RX core still yields on idle.
             continue;
         }
 
@@ -237,14 +251,25 @@ void *RU_Emulator::uplane_proc_validate_core(void *arg)
                     bool res = uplane_pkt_sanity_check(byte_buffer, cell_configs[cell_index].dl_bit_width, (int)cell_configs[cell_index].dl_comp_meth);
                     if (!res)
                     {
-                        do_throw(sb() << "DL U Plane pkt sanity check failed, it could be erroneous BFP, numPrb or ecpri payload len, or other reasons... ");
+                        re_warn("DL U Plane pkt sanity check failed on cell {} — dropping packet",
+                                cell_index);
+                        continue;
                     }
                 }
 
                 header_info.fss.frameId = oran_cmsg_get_frame_id(byte_buffer);
                 header_info.fss.subframeId = oran_cmsg_get_subframe_id(byte_buffer);
                 header_info.fss.slotId = oran_cmsg_get_slot_id(byte_buffer);
-                header_info.launch_pattern_slot = fss_to_launch_pattern_slot(header_info.fss, launch_pattern_slot_size);
+                {
+                    int lp_slot = 0;
+                    if (!fss_to_bounded_launch_pattern_slot(header_info.fss, launch_pattern_slot_size, max_slot_id, lp_slot))
+                    {
+                        re_warn("U-plane validate: FSS/launch_pattern_slot out of range F{}S{}S{} — dropping packet",
+                                header_info.fss.frameId, header_info.fss.subframeId, header_info.fss.slotId);
+                        continue;
+                    }
+                    header_info.launch_pattern_slot = static_cast<uint8_t>(lp_slot);
+                }
                 curr_launch_pattern_slot = header_info.launch_pattern_slot;
                 header_info.symbolId = oran_cmsg_get_startsymbol_id(byte_buffer);
                 header_info.flowValue = oran_msg_get_flowid(byte_buffer);
@@ -257,7 +282,10 @@ void *RU_Emulator::uplane_proc_validate_core(void *arg)
                     int res=find_eAxC_index_from_flowVal(cell_configs[cell_index],header_info.flowValue,header_info.flow_index);
                     if (res<0)
                     {
-                        do_throw(sb() << "Flow index not found from Flow value... ");
+                        // Malformed/unknown flow must not kill the worker via do_throw.
+                        re_warn("U-plane validate: flow value {} not configured on cell {} — dropping packet",
+                                header_info.flowValue, cell_index);
+                        continue;
                     }
                 }
 
@@ -299,7 +327,9 @@ void *RU_Emulator::uplane_proc_validate_core(void *arg)
 
                 if(header_info.symbolId >= ORAN_ALL_SYMBOLS)
                 {
-                    do_throw(sb() << "U Plane pkt startSym exceeds 14... ");
+                    re_warn("U-plane validate: startSym {} exceeds {} — dropping packet",
+                            header_info.symbolId, ORAN_ALL_SYMBOLS);
+                    continue;
                 }
 
                 if(header_info.numPrb == 0)
@@ -458,7 +488,7 @@ void *RU_Emulator::uplane_proc_validate_core(void *arg)
             ret = aerial_fh::free_rx_messages(&mbuf_info[core_index*PACKET_RX_BUFFER_COUNT*MAX_PACKET_PER_RX_BURST+buf_read_idx*MAX_PACKET_PER_RX_BURST],nb_mbufs_rx);
             if ( ret != 0)
             {
-                do_throw(sb() <<"Error in FH free_rx_messages\n");
+                re_cons("Error in FH free_rx_messages on validate core {}", core_index);
             }
             if((buf_read_idx+1)==PACKET_RX_BUFFER_COUNT)
             {
@@ -507,7 +537,6 @@ void *RU_Emulator::uplane_proc_validate_core(void *arg)
 
     re_cons("Thread {} exiting", threadname);
     re_info("Cell {}-{} Exiting after {} DL slots\n", cell_index, core_index, pdsch_object.total_slot_counters[0].load());
-    usleep(2000000);
     return NULL;
 }
 
@@ -589,8 +618,14 @@ void *RU_Emulator::uplane_proc_core(void *arg)
         nb_mbufs_rx = MAX_PACKET_PER_RX_BURST;
         int ret = aerial_fh::receive_flow(dl_peer_flow_map[cell_index][flow_index], &info[0], &nb_mbufs_rx);
 
-        if ( ret != 0){
-            do_throw(sb() <<"PEER: "<<cell_index<<" Could not receive data on flow \n"<<flow_counter<<"\n");
+        if (ret != 0)
+        {
+            // No catch around this pthread entry. A throw here exits the
+            // process. Shut the emulator down instead of killing the thread.
+            re_cons("PEER: {} Could not receive data on flow {} — forcing quit",
+                    cell_index, flow_counter);
+            set_force_quit_error();
+            break;
         }
 
         if(nb_mbufs_rx == 0)
@@ -600,7 +635,7 @@ void *RU_Emulator::uplane_proc_core(void *arg)
             {
                 flow_counter = 0;
             }
-            usleep(10); // Busy spinning has caused other stalls in the system when running with other applications.
+            std::this_thread::sleep_for(kIdleRxPollSleep); // Busy spinning has caused other stalls in the system when running with other applications.
             // Issue can be reproduced by running the loopback test, DU cores will see "random" stalls when the usleep is commented out.
             continue;
         }
@@ -609,10 +644,30 @@ void *RU_Emulator::uplane_proc_core(void *arg)
         for(int i = 0; i < nb_mbufs_rx; ++i)
         {
             auto byte_buffer = (uint8_t*)info[i].buffer;
+            // Reject a bad packet before arrival counters and per-slot timing state move.
+            if (opt_dl_up_sanity_check == RE_ENABLED)
+            {
+                bool res = uplane_pkt_sanity_check(byte_buffer, cell_configs[cell_index].dl_bit_width, (int)cell_configs[cell_index].dl_comp_meth);
+                if (!res)
+                {
+                    re_warn("Cell {}-{}: DL U-plane sanity check failed — dropping packet",
+                            cell_index, core_index);
+                    continue;
+                }
+            }
             header_info.fss.frameId = oran_cmsg_get_frame_id(byte_buffer);
             header_info.fss.subframeId = oran_cmsg_get_subframe_id(byte_buffer);
             header_info.fss.slotId = oran_cmsg_get_slot_id(byte_buffer);
-            header_info.launch_pattern_slot = fss_to_launch_pattern_slot(header_info.fss, launch_pattern_slot_size);
+            {
+                int lp_slot = 0;
+                if (!fss_to_bounded_launch_pattern_slot(header_info.fss, launch_pattern_slot_size, max_slot_id, lp_slot))
+                {
+                    re_warn("U-plane: FSS/launch_pattern_slot out of range F{}S{}S{} — dropping packet",
+                            header_info.fss.frameId, header_info.fss.subframeId, header_info.fss.slotId);
+                    continue;
+                }
+                header_info.launch_pattern_slot = static_cast<uint8_t>(lp_slot);
+            }
             curr_launch_pattern_slot = header_info.launch_pattern_slot;
             header_info.symbolId = oran_cmsg_get_startsymbol_id(byte_buffer);
             header_info.flowValue = oran_msg_get_flowid(byte_buffer);
@@ -625,7 +680,10 @@ void *RU_Emulator::uplane_proc_core(void *arg)
                 int res=find_eAxC_index_from_flowVal(cell_configs[cell_index],header_info.flowValue,header_info.flow_index);
                 if (res<0)
                 {
-                    do_throw(sb() << "Flow index not found from Flow value... ");
+                    // Single malformed packet must not terminate the process via do_throw.
+                    re_warn("U-plane: flow value {} not configured on cell {} — dropping packet",
+                            header_info.flowValue, cell_index);
+                    continue;
                 }
             }
 
@@ -667,7 +725,9 @@ void *RU_Emulator::uplane_proc_core(void *arg)
 
             if(header_info.symbolId >= ORAN_ALL_SYMBOLS)
             {
-                do_throw(sb() << "U Plane pkt startSym exceeds 14... ");
+                re_warn("U-plane: startSym {} exceeds {} — dropping packet",
+                        header_info.symbolId, ORAN_ALL_SYMBOLS);
+                continue;
             }
 
             if(header_info.numPrb == 0)
@@ -849,17 +909,6 @@ void *RU_Emulator::uplane_proc_core(void *arg)
                 }
             }
 
-            if (opt_dl_up_sanity_check == RE_ENABLED)
-            {
-                bool res = uplane_pkt_sanity_check(byte_buffer, cell_configs[cell_index].dl_bit_width, (int)cell_configs[cell_index].dl_comp_meth);
-                if (!res)
-                {
-                    re_cons("Cell {}-{}: 3GPP {} F{} S{} S{} symbol {}", cell_index, core_index, header_info.launch_pattern_slot, header_info.fss.frameId, header_info.fss.subframeId, header_info.fss.slotId, header_info.symbolId);
-                    sleep(1);
-                    do_throw(sb() << "DL U Plane pkt sanity check failed, it could be erroneous BFP, numPrb, udCompHdr or ecpri payload len, or other reasons... ");
-                }
-            }
-
             int section_buf_offset = ORAN_IQ_STATIC_OVERHEAD;
             // - 4 Ecpri payload already includes ecpriRtcid / ecpriPcid and ecpriSeqid
             int packet_len = header_info.payload_len + (ORAN_IQ_HDR_OFFSET - 4);
@@ -881,9 +930,12 @@ void *RU_Emulator::uplane_proc_core(void *arg)
 
                     if (unlikely(static_cast<aerial_fh::UserDataCompressionMethod>(com_meth) != cell_configs[cell_index].dl_comp_meth || reserved_bits))
                     {
-                        re_cons("Cell {}-{}: 3GPP {} F{} S{} S{} symbol {} com_meth {} iq_width {} reserved_bits {}", cell_index, core_index, header_info.launch_pattern_slot, header_info.fss.frameId, header_info.fss.subframeId, header_info.fss.slotId, header_info.symbolId, com_meth, iq_width, reserved_bits);
-                        sleep(1);
-                        do_throw(sb() << "Wrong udCompHdr...\n");
+                        re_warn("Cell {}-{}: 3GPP {} F{} S{} S{} symbol {} com_meth {} iq_width {} reserved_bits {} — dropping packet",
+                                cell_index, core_index, header_info.launch_pattern_slot,
+                                header_info.fss.frameId, header_info.fss.subframeId,
+                                header_info.fss.slotId, header_info.symbolId,
+                                com_meth, iq_width, reserved_bits);
+                        break;
                     }
                     sect_iq_data_sz = static_cast<size_t>(header_info.numPrb) * iq_width * 3;
                 }
@@ -914,7 +966,7 @@ void *RU_Emulator::uplane_proc_core(void *arg)
             ret = aerial_fh::free_rx_messages(&info[0],nb_mbufs_rx);
             if ( ret != 0)
             {
-                do_throw(sb() <<"Error in FH free_rx_messages\n");
+                re_cons("Error in FH free_rx_messages on uplane core {}", core_index);
             }
             re_dbg("Cell {}-{}: 3GPP {} F{} S{} S{} Validate {} packets complete Avg Time {:4.2f} us per pkt Total Time {:4.2f} us t0 {} curr time {}",
                    cell_index, core_index, header_info.launch_pattern_slot, header_info.fss.frameId, header_info.fss.subframeId, header_info.fss.slotId, nb_mbufs_rx, (float)(validate_end_t - validate_start_t) / 1000 / nb_mbufs_rx, (float)(validate_end_t - validate_start_t) / 1000, slot_t0, get_ns());
@@ -953,6 +1005,5 @@ void *RU_Emulator::uplane_proc_core(void *arg)
     }
     re_cons("Thread {} exiting", threadname);
     re_info("Cell {}-{} Exiting after {} DL slots\n", cell_index, core_index, pdsch_object.total_slot_counters[0].load());
-    usleep(2000000);
     return NULL;
 }

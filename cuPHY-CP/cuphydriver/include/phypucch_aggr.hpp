@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,6 +20,8 @@
 
 #include "phychannel.hpp"
 #include "cell.hpp"
+
+#include <vector>
 
 /**
  * @class PhyPucchAggr
@@ -236,9 +238,15 @@ protected:
     ///< Host pinned buffer for PUCCH Format 1 UCI outputs (HARQ-ACK, SR)
     cuphy::buffer<cuphyPucchF0F1UciOut_t, cuphy::pinned_alloc> pf1OutBuffer;
     
-    ///< Tensor descriptors for PUCCH received sample data per cell
-    cuphy::tensor_desc pucch_data_rx_desc[UL_MAX_CELLS_PER_SLOT];
-    
+    ///< Tensor descriptors for PUCCH received sample data per cell (sized
+    ///< from the configured cell-group count at construction time)
+    std::vector<cuphy::tensor_desc> pucch_data_rx_desc;
+
+    ///< Owned tensor-parameter storage for received data per cell.
+    ///< ::DataIn.pTDataRx is set to point into this vector, avoiding a raw
+    ///< calloc that had no matching free.
+    std::vector<cuphyTensorPrm_t> tDataRx_storage;
+
     ///< Tensor parameter for received data (used for setup)
     cuphyTensorPrm_t                   tDataRx;
 
@@ -312,11 +320,5 @@ protected:
     
     ///< End timestamp for PUCCH reception processing (nanoseconds)
     t_ns                        end_t_rx;
-
-    ///< Maximum number of PUCCH Format 0 UCIs supported per slot (across all cells)
-    static constexpr uint MAX_PUCCH_F0_UCIS = 256U;
-    
-    ///< Maximum number of PUCCH Format 1 UCIs supported per slot (across all cells)
-    static constexpr uint MAX_PUCCH_F1_UCIS = 256U;
 };
 #endif

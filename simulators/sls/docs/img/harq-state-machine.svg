@@ -1,0 +1,75 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 430" role="img" aria-labelledby="title desc">
+  <title id="title">HARQ process lifecycle</title>
+  <desc id="desc">An idle HARQ process is reserved for a new transport block and committed after scheduling. The receiver outcome releases the process on acknowledgment, combines state and retries on negative acknowledgment, or drops the block after the retry limit.</desc>
+  <style>
+    :root { --fg:#24323a; --muted:#5b6870; --line:#73818a; --blue:#e5edff; --blue-stroke:#728bcc; --green:#def4ec; --green-stroke:#4f9a85; --orange:#fff0d8; --orange-stroke:#c98635; --gray:#eef1f3; }
+    @media (prefers-color-scheme: dark) { :root { --fg:#f2f5f6; --muted:#c0c9ce; --line:#9dabb3; --blue:#263650; --blue-stroke:#9eb6ff; --green:#173f37; --green-stroke:#80d1ba; --orange:#49351e; --orange-stroke:#efb76d; --gray:#293238; } }
+    text { fill:var(--fg); font-family:system-ui,sans-serif; font-size:16px; }
+    .small { fill:var(--muted); font-size:13px; }
+    .label { font-weight:700; }
+    .box { stroke-width:1.5; rx:9; }
+    .idle { fill:var(--gray); stroke:var(--line); }
+    .active { fill:var(--blue); stroke:var(--blue-stroke); }
+    .retry { fill:var(--orange); stroke:var(--orange-stroke); }
+    .success { fill:var(--green); stroke:var(--green-stroke); }
+    .arrow { fill:none; marker-end:url(#arrow); stroke:var(--line); stroke-width:1.7; }
+    .return { stroke-dasharray:6 5; }
+    .no-marker { marker-end:none; }
+  </style>
+  <defs><marker id="arrow" markerHeight="7" markerWidth="7" orient="auto" refX="6" refY="3.5"><path d="M0 0L7 3.5 0 7Z" fill="var(--line)"/></marker></defs>
+
+  <rect id="idle-process" class="box idle" x="30" y="165" width="190" height="86"/>
+  <text class="label" x="125" y="198" text-anchor="middle">idle process</text>
+  <text class="small" x="125" y="224" text-anchor="middle">available for new TB</text>
+  <rect id="prepare-process" class="box active" x="285" y="165" width="210" height="86"/>
+  <text class="label" x="390" y="198" text-anchor="middle">prepare + schedule</text>
+  <text class="small" x="390" y="224" text-anchor="middle">lock process · MCS · rank</text>
+  <rect id="receive-attempt" class="box active" x="560" y="165" width="210" height="86"/>
+  <text class="label" x="665" y="198" text-anchor="middle">receive attempt</text>
+  <text class="small" x="665" y="224" text-anchor="middle">PHY returns ACK/NACK</text>
+
+  <rect id="ack-outcome" class="box success" x="930" y="55" width="220" height="76"/>
+  <text class="label" x="1040" y="85" text-anchor="middle">ACK · release</text>
+  <text class="small" x="1040" y="109" text-anchor="middle">deliver TB and clear process</text>
+  <rect id="retry-outcome" class="box retry" x="930" y="165" width="220" height="76"/>
+  <text class="label" x="1040" y="195" text-anchor="middle">NACK · combine</text>
+  <text class="small" x="1040" y="219" text-anchor="middle">Chase sum or IR history</text>
+  <rect id="drop-outcome" class="box idle" x="930" y="300" width="220" height="76"/>
+  <text class="label" x="1040" y="330" text-anchor="middle">retry limit · drop</text>
+  <text class="small" x="1040" y="354" text-anchor="middle">release without delivery</text>
+
+  <path class="arrow" d="M220 208H283"/>
+  <path class="arrow" d="M495 208H558"/>
+  <path class="arrow" d="M770 185H850V93H928"/>
+  <path id="nack-retry-branch" class="arrow" d="M770 208H928"/>
+  <path id="nack-limit-branch" class="arrow" d="M770 231H850V338H928"/>
+  <text class="small" x="850" y="81" text-anchor="middle">ACK</text>
+  <text id="nack-retries-label" class="small" x="850" y="201" text-anchor="middle">NACK · retries remain</text>
+  <text id="nack-limit-label" class="small" x="840" y="301" text-anchor="end">
+    <tspan x="840" y="301">NACK · limit</tspan><tspan x="840" y="317">reached</tspan>
+  </text>
+  <path id="ack-return" class="arrow return" d="M1040 55V25H125V163"/>
+  <path id="retry-return-origin" class="arrow return no-marker" d="M1150 203H1165V275H858"/>
+  <path id="retry-return" class="arrow return" d="M842 275H390V253"/>
+  <text id="retry-caption" class="small" x="610" y="289" text-anchor="middle">
+    <tspan x="610" y="289">preserved state receives</tspan><tspan x="610" y="306">retransmission priority in a later slot</tspan>
+  </text>
+  <path id="drop-return" class="arrow return" d="M1040 376V405H125V253"/>
+</svg>

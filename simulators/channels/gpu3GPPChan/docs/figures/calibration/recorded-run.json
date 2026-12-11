@@ -1,0 +1,404 @@
+{
+  "hardware": {
+    "cpu_architecture": "aarch64",
+    "cpu": "NVIDIA Grace",
+    "cpu_logical_count": 72,
+    "host_memory_gib": 573,
+    "gpu": "NVIDIA GH200 480GB",
+    "gpu_memory_mib": 97871
+  },
+  "software": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "driver": "610.57.04",
+    "cuda_toolkit": "13.5.37",
+    "default_cuda_driver_api_version": 13030,
+    "compute_sanitizer": "2026.4.0.0",
+    "python": "3.12.3",
+    "numpy": "2.4.4",
+    "scipy": "1.18.0",
+    "matplotlib": "3.10.8",
+    "h5py": "3.16.0"
+  },
+  "seed_ranges": {
+    "uma": [
+      0,
+      4
+    ],
+    "isac": [
+      0,
+      49
+    ]
+  },
+  "builds": {
+    "rel19": {
+      "type": "SDK Release",
+      "cuda_code": [
+        "sm_80",
+        "sm_90"
+      ]
+    },
+    "rel18": {
+      "type": "standalone Release",
+      "cuda_architectures": "native"
+    },
+    "build_jobs": 8
+  },
+  "ks_thresholds_sha256": "f4d3ca79b392789e5299efcc8e8f6d5652e2419005e2f46996464bad8df0e8be",
+  "calibration_result": "PASS",
+  "calibration_wall_seconds": null,
+  "calibration_case_wall_sum_seconds": 1503.65,
+  "calibration_launcher_exit_code": 143,
+  "calibration_gate_exit_code": 0,
+  "calibration_metrics": [
+    {
+      "case": "uma_phase1",
+      "metric": "Coupling Loss",
+      "ks": 0.0244,
+      "p_value": 1.0,
+      "threshold": 0.1164,
+      "status": "PASS"
+    },
+    {
+      "case": "uma_phase1",
+      "metric": "SINR",
+      "ks": 0.0441,
+      "p_value": 0.9938,
+      "threshold": 0.1038,
+      "status": "PASS"
+    },
+    {
+      "case": "uma_phase1",
+      "metric": "SIR",
+      "ks": 0.0834,
+      "p_value": 0.5684,
+      "threshold": 0.1986,
+      "status": "PASS"
+    },
+    {
+      "case": "uma_phase2",
+      "metric": "ASA",
+      "ks": 0.0686,
+      "p_value": 0.7207,
+      "threshold": 0.0969,
+      "status": "PASS"
+    },
+    {
+      "case": "uma_phase2",
+      "metric": "ASD",
+      "ks": 0.0788,
+      "p_value": 0.5518,
+      "threshold": 0.0956,
+      "status": "PASS"
+    },
+    {
+      "case": "uma_phase2",
+      "metric": "Coupling Loss",
+      "ks": 0.0255,
+      "p_value": 1.0,
+      "threshold": 0.0358,
+      "status": "PASS"
+    },
+    {
+      "case": "uma_phase2",
+      "metric": "DS",
+      "ks": 0.0954,
+      "p_value": 0.3162,
+      "threshold": 0.1632,
+      "status": "PASS"
+    },
+    {
+      "case": "uma_phase2",
+      "metric": "SIR",
+      "ks": 0.0655,
+      "p_value": 0.8275,
+      "threshold": 0.1421,
+      "status": "PASS"
+    },
+    {
+      "case": "uma_phase2",
+      "metric": "ZSA",
+      "ks": 0.2646,
+      "p_value": 0.0,
+      "threshold": 0.4058,
+      "status": "PASS"
+    },
+    {
+      "case": "uma_phase2",
+      "metric": "ZSD",
+      "ks": 0.0369,
+      "p_value": 0.9987,
+      "threshold": 0.0489,
+      "status": "PASS"
+    },
+    {
+      "case": "isac_phase1_background",
+      "metric": "Coupling Loss",
+      "ks": 0.1281,
+      "p_value": 0.2474,
+      "threshold": 0.1748,
+      "status": "PASS"
+    },
+    {
+      "case": "isac_phase1_target",
+      "metric": "Coupling Loss",
+      "ks": 0.1451,
+      "p_value": 0.4271,
+      "threshold": 0.2779,
+      "status": "PASS"
+    },
+    {
+      "case": "isac_phase2_background",
+      "metric": "ASA",
+      "ks": 0.4048,
+      "p_value": 0.0,
+      "threshold": 0.6081,
+      "status": "PASS"
+    },
+    {
+      "case": "isac_phase2_background",
+      "metric": "ASD",
+      "ks": 0.4576,
+      "p_value": 0.0,
+      "threshold": 0.6972,
+      "status": "PASS"
+    },
+    {
+      "case": "isac_phase2_background",
+      "metric": "Coupling Loss",
+      "ks": 0.0586,
+      "p_value": 0.9991,
+      "threshold": 0.1919,
+      "status": "PASS"
+    },
+    {
+      "case": "isac_phase2_background",
+      "metric": "DS",
+      "ks": 0.1397,
+      "p_value": 0.168,
+      "threshold": 0.2192,
+      "status": "PASS"
+    },
+    {
+      "case": "isac_phase2_background",
+      "metric": "ZSA",
+      "ks": 0.182,
+      "p_value": 0.0312,
+      "threshold": 0.1904,
+      "status": "PASS"
+    },
+    {
+      "case": "isac_phase2_background",
+      "metric": "ZSD",
+      "ks": 0.3273,
+      "p_value": 0.0,
+      "threshold": 0.3657,
+      "status": "PASS"
+    },
+    {
+      "case": "isac_phase2_target",
+      "metric": "ASA",
+      "ks": 0.3638,
+      "p_value": 0.0002,
+      "threshold": 0.5011,
+      "status": "PASS"
+    },
+    {
+      "case": "isac_phase2_target",
+      "metric": "ASD",
+      "ks": 0.3933,
+      "p_value": 0.0,
+      "threshold": 0.546,
+      "status": "PASS"
+    },
+    {
+      "case": "isac_phase2_target",
+      "metric": "Coupling Loss",
+      "ks": 0.1257,
+      "p_value": 0.6042,
+      "threshold": 0.1622,
+      "status": "PASS"
+    },
+    {
+      "case": "isac_phase2_target",
+      "metric": "DS",
+      "ks": 0.1861,
+      "p_value": 0.1627,
+      "threshold": 0.3951,
+      "status": "PASS"
+    },
+    {
+      "case": "isac_phase2_target",
+      "metric": "ZSA",
+      "ks": 0.2927,
+      "p_value": 0.0052,
+      "threshold": 0.4125,
+      "status": "PASS"
+    },
+    {
+      "case": "isac_phase2_target",
+      "metric": "ZSD",
+      "ks": 0.3224,
+      "p_value": 0.0015,
+      "threshold": 0.4152,
+      "status": "PASS"
+    }
+  ],
+  "calibration_runtime": [
+    {
+      "case": "uma_phase1",
+      "wall_seconds": 65.7,
+      "gpu_mean_ms_per_tti": 2.378,
+      "cpu_mean_ms_per_tti": 54.04,
+      "max_device_used_snapshot_mib": 29453.88
+    },
+    {
+      "case": "uma_phase2",
+      "wall_seconds": 179.117,
+      "gpu_mean_ms_per_tti": 229.342,
+      "cpu_mean_ms_per_tti": 250.086,
+      "max_device_used_snapshot_mib": 34011.19
+    },
+    {
+      "case": "isac_phase1_background",
+      "wall_seconds": 312.173,
+      "gpu_mean_ms_per_tti": null,
+      "cpu_mean_ms_per_tti": 1.912,
+      "max_device_used_snapshot_mib": null
+    },
+    {
+      "case": "isac_phase1_target",
+      "wall_seconds": 311.956,
+      "gpu_mean_ms_per_tti": null,
+      "cpu_mean_ms_per_tti": 1.918,
+      "max_device_used_snapshot_mib": null
+    },
+    {
+      "case": "isac_phase2_background",
+      "wall_seconds": 319.637,
+      "gpu_mean_ms_per_tti": null,
+      "cpu_mean_ms_per_tti": 8.037,
+      "max_device_used_snapshot_mib": null
+    },
+    {
+      "case": "isac_phase2_target",
+      "wall_seconds": 315.067,
+      "gpu_mean_ms_per_tti": null,
+      "cpu_mean_ms_per_tti": 0.593,
+      "max_device_used_snapshot_mib": null
+    }
+  ],
+  "figures": [
+    {
+      "file": "figures/calibration/uma-phase1-coupling-loss.png",
+      "sha256": "2153ca1d190fce5d6ae32d03bc62f350b9d1836558977694c39448ca5f49dd72"
+    },
+    {
+      "file": "figures/calibration/uma-phase1-sir.png",
+      "sha256": "d6e484911655f0dd4850e4d9700fb67d1cee9b863942fc9ec020d97cb12668d0"
+    },
+    {
+      "file": "figures/calibration/uma-phase1-sinr.png",
+      "sha256": "d026412f3e4c6052c4a821d7c08233399292c4a5aa55cca9d8def9c6a1657117"
+    },
+    {
+      "file": "figures/calibration/uma-phase2-sinr.png",
+      "sha256": "8b1a243b1a8f8d0f4ed504803e2945100fbcbaec6f29d2a12a032abd31667d89"
+    },
+    {
+      "file": "figures/calibration/uma-phase2-largest-singular-value.png",
+      "sha256": "76a106eb82bca8b40ceece0850f472d94295f6cc78672eaad60561c6f7298788"
+    },
+    {
+      "file": "figures/calibration/uma-phase2-sir.png",
+      "sha256": "fc787150ad4d3d5c9568a5e288f52fd9f3a6829244a83cc2fc28ba02179e8919"
+    },
+    {
+      "file": "figures/calibration/uma-phase2-asd.png",
+      "sha256": "3046034eb459113065e064df26f2cfb03f3345b4ce320cc539aad8fa33899fd0"
+    },
+    {
+      "file": "figures/calibration/uma-phase2-delay-spread.png",
+      "sha256": "d5d55592ba6b955a1284ad2e7add9fa2f0d9c4ab1f6f7b9ec613d62d524de4ab"
+    },
+    {
+      "file": "figures/calibration/uma-phase2-zsd.png",
+      "sha256": "268b97ebae795862c9c305c47bf94013d564b1d50e973282194579fa654462cd"
+    },
+    {
+      "file": "figures/calibration/uma-phase2-coupling-loss.png",
+      "sha256": "b3359ac92e1582a1ec86a2fc8120afa012703ebadf3b2ddd21d2615184de9d1f"
+    },
+    {
+      "file": "figures/calibration/uma-phase2-asa.png",
+      "sha256": "6c7bac13a01d38b5a6dafd2a3a56fd8af55b29be549aad7f754121ac5671b37b"
+    },
+    {
+      "file": "figures/calibration/uma-phase2-zsa.png",
+      "sha256": "090a17945d9803bebc2ec3eb6a4090f173c67c1e8194c394c7e217487f3d9aed"
+    },
+    {
+      "file": "figures/calibration/uma-phase2-singular-value-ratio.png",
+      "sha256": "6c54c4cdb85e34ba39de178dedb354fca72bd6f63b79c76b0add08e8064aa72b"
+    },
+    {
+      "file": "figures/calibration/uma-phase2-smallest-singular-value.png",
+      "sha256": "166bbc5f5203de97bd6ec6e3c82f53f4e8755e8182de76c01daa8d2d15a998f1"
+    },
+    {
+      "file": "figures/calibration/isac-phase1-background-coupling-loss.png",
+      "sha256": "7cb592d2d0b882413d4f4a5ff6d5d6269c8d6ce1cf39c11d49c4111c8d853ae5"
+    },
+    {
+      "file": "figures/calibration/isac-phase1-target-coupling-loss.png",
+      "sha256": "d50193c1c994924234d4972958cc3bc393f2f13aeddf8ca74bb5734518a0fdcf"
+    },
+    {
+      "file": "figures/calibration/isac-phase2-background-asa.png",
+      "sha256": "a7946850d020c2cfaf851d5dd838aa241b066a961eaa1df8fb649c4ee3f2df81"
+    },
+    {
+      "file": "figures/calibration/isac-phase2-background-zsd.png",
+      "sha256": "15d098f52135e0879e116b97aca904242e5d4ba87b8e9b43002b07464b5a56eb"
+    },
+    {
+      "file": "figures/calibration/isac-phase2-background-delay-spread.png",
+      "sha256": "57319595695bf560ca5356790b46699322484664a80344d81e30fc558b05d3ee"
+    },
+    {
+      "file": "figures/calibration/isac-phase2-background-zsa.png",
+      "sha256": "3413eb66669dd717e18537e9acae76a543db1cf3711261fb1d22c939f9a9b4fb"
+    },
+    {
+      "file": "figures/calibration/isac-phase2-background-asd.png",
+      "sha256": "ff94c19a82ca13fa7719f5e02288ab108d4354fcfda5e901d81d8463cf728ecd"
+    },
+    {
+      "file": "figures/calibration/isac-phase2-background-coupling-loss.png",
+      "sha256": "7b072dfab9c683ae437f5ba7b2e59f30cb0aa4b3872dc2b90c947820c0df7133"
+    },
+    {
+      "file": "figures/calibration/isac-phase2-target-zsa.png",
+      "sha256": "1c196b94fb02789798e0f6c395e819cdac8e25111b6dfcc06ad35379946e9334"
+    },
+    {
+      "file": "figures/calibration/isac-phase2-target-asd.png",
+      "sha256": "a9daf3874d7db9240c9f8d599d2ac66e7690614be4999c18e416af84915d694e"
+    },
+    {
+      "file": "figures/calibration/isac-phase2-target-delay-spread.png",
+      "sha256": "37221074597ca85a87c1d44f5b150dbac1f1e1f1f57c03370b6f53ece0baa39f"
+    },
+    {
+      "file": "figures/calibration/isac-phase2-target-coupling-loss.png",
+      "sha256": "a2cb384b2b6c3d9b3d1e99ec4fd7a70bbb305bd92afc024cc370727f3df36fec"
+    },
+    {
+      "file": "figures/calibration/isac-phase2-target-zsd.png",
+      "sha256": "3c9fbbeca2121a0c1ce3c428aef066f2ba6afa9f5a443dd33242ae873a68e408"
+    },
+    {
+      "file": "figures/calibration/isac-phase2-target-asa.png",
+      "sha256": "636ac48560320ec3ed256cc9ab70d60faef9d6f5a9c07315b038a830f8e1b2a2"
+    }
+  ]
+}

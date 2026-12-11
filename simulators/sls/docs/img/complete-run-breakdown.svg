@@ -1,0 +1,95 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 335" role="img" aria-labelledby="title desc" data-seconds-max="70">
+  <title id="title">Complete-run timing breakdown</title>
+  <desc id="desc">Two stacked bars share a zero-to-70-second scale. The post-MR 292 server completes the run in 15.64 seconds; the laptop retains its earlier 58.96-second measurement pending a matching rerun. Exact component times remain in the table below the figure.</desc>
+  <style>
+    :root { --fg:#24323a; --muted:#5b6870; --track:#e7ebed; --s1:#5274b8; --s2:#7992c8; --s3:#4f9a85; --s4:#8bb8aa; --s5:#c98635; --s6:#aeb7bc; --s1-text:#fff; --s3-text:#142820; --s5-text:#2b1d0d; }
+    @media (prefers-color-scheme: dark) { :root { --fg:#f2f5f6; --muted:#c0c9ce; --track:#293238; --s1:#7897d9; --s2:#9eb6e8; --s3:#65b49e; --s4:#94cbbb; --s5:#d99a4c; --s6:#75838b; --s1-text:#17212a; --s3-text:#10231e; --s5-text:#2b1d0d; } }
+    text { fill:var(--fg); font-family:system-ui,sans-serif; font-size:15px; font-weight:400; }
+    .small { fill:var(--muted); font-size:13px; }
+    .label { font-weight:500; }
+    .inside { font-size:13px; font-weight:500; }
+    .inside-drop { fill:var(--s1-text); }
+    .inside-channel { fill:var(--s3-text); }
+    .inside-scheduler { fill:var(--s3-text); }
+    .inside-receiver { fill:var(--s5-text); }
+    .track { fill:var(--track); }
+    .drop { fill:var(--s1); }
+    .init { fill:var(--s2); }
+    .scheduler { fill:var(--s3); }
+    .channel { fill:var(--s4); }
+    .receiver { fill:var(--s5); }
+    .other { fill:var(--s6); }
+    .axis { stroke:var(--muted); stroke-width:1; }
+  </style>
+
+  <text class="label" x="30" y="77">Server</text>
+  <text class="small" x="30" y="101">15.64 s total</text>
+  <rect class="track" x="230" y="55" width="900" height="64" rx="6"/>
+  <g data-machine="reference">
+    <rect class="drop" data-component="drop" data-seconds="6.16" x="230.0000" y="55" width="79.2000" height="64"/>
+    <rect class="init" data-component="initialization" data-seconds="1.51" x="309.2000" y="55" width="19.4143" height="64"/>
+    <rect class="scheduler" data-component="scheduler" data-seconds="5.33" x="328.6143" y="55" width="68.5286" height="64"/>
+    <rect class="channel" data-component="channel" data-seconds="0.55" x="397.1429" y="55" width="7.0714" height="64"/>
+    <rect class="receiver" data-component="receiver" data-seconds="1.47" x="404.2143" y="55" width="18.9000" height="64"/>
+    <rect class="other" data-component="other" data-seconds="0.62" x="423.1143" y="55" width="7.9714" height="64"/>
+  </g>
+  <text class="inside inside-drop" x="269.6000" y="93" text-anchor="middle">drop</text>
+  <text class="inside inside-scheduler" x="362.8786" y="93" text-anchor="middle">sched.</text>
+  <path class="axis" d="M413.6643 120V126"/>
+  <text id="server-receiver-label" class="small" x="413.6643" y="141" text-anchor="middle">Receiver</text>
+  <text class="label" x="443.0857" y="93">15.64 s</text>
+
+  <text class="label" x="30" y="177">Laptop</text>
+  <text class="small" x="30" y="201">58.96 s total</text>
+  <rect class="track" x="230" y="155" width="900" height="64" rx="6"/>
+  <g data-machine="laptop">
+    <rect class="drop" data-component="drop" data-seconds="19.60" x="230.0000" y="155" width="252.0000" height="64"/>
+    <rect class="init" data-component="initialization" data-seconds="3.15" x="482.0000" y="155" width="40.5000" height="64"/>
+    <rect class="scheduler" data-component="scheduler" data-seconds="11.58" x="522.5000" y="155" width="148.8857" height="64"/>
+    <rect class="channel" data-component="channel" data-seconds="6.15" x="671.3857" y="155" width="79.0714" height="64"/>
+    <rect class="receiver" data-component="receiver" data-seconds="16.45" x="750.4571" y="155" width="211.5000" height="64"/>
+    <rect class="other" data-component="other" data-seconds="2.03" x="961.9571" y="155" width="26.1000" height="64"/>
+  </g>
+  <text class="inside inside-drop" x="356.0000" y="193" text-anchor="middle">drop · 19.60 s</text>
+  <text id="laptop-channel-label" class="inside inside-channel" x="710.9214" y="181" text-anchor="middle"><tspan x="710.9214">channel</tspan><tspan x="710.9214" dy="18">6.15 s</tspan></text>
+  <text class="inside inside-receiver" x="856.2071" y="193" text-anchor="middle">receiver · 16.45 s</text>
+  <text class="label" x="1000.0571" y="193">58.96 s</text>
+
+  <path class="axis" d="M230 238H1130"/>
+  <path class="axis" d="M230.0000 238V245M358.5714 238V245M487.1429 238V245M615.7143 238V245M744.2857 238V245M872.8571 238V245M1001.4286 238V245M1130.0000 238V245"/>
+  <text class="small" x="230.0000" y="260" text-anchor="middle">0</text>
+  <text class="small" x="358.5714" y="260" text-anchor="middle">10</text>
+  <text class="small" x="487.1429" y="260" text-anchor="middle">20</text>
+  <text class="small" x="615.7143" y="260" text-anchor="middle">30</text>
+  <text class="small" x="744.2857" y="260" text-anchor="middle">40</text>
+  <text class="small" x="872.8571" y="260" text-anchor="middle">50</text>
+  <text class="small" x="1001.4286" y="260" text-anchor="middle">60</text>
+  <text class="small" x="1130.0000" y="260" text-anchor="middle">70</text>
+  <text class="small" data-axis="x" x="680" y="280" text-anchor="middle">Time (seconds)</text>
+
+  <g id="timing-legend">
+    <rect class="drop" x="230" y="300" width="18" height="18"/><text x="258" y="314">Drop generation</text>
+    <rect class="init" x="390" y="300" width="18" height="18"/><text x="418" y="314">Initialization</text>
+    <rect class="scheduler" x="520" y="300" width="18" height="18"/><text x="548" y="314">Scheduler</text>
+    <rect class="channel" x="650" y="300" width="18" height="18"/><text x="678" y="314">Channel</text>
+    <rect class="receiver" x="755" y="300" width="18" height="18"/><text x="783" y="314">Receiver and CSI</text>
+    <rect class="other" x="935" y="300" width="18" height="18"/><text x="963" y="314">Other</text>
+  </g>
+</svg>

@@ -1,0 +1,74 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 360" role="img" aria-labelledby="title desc">
+  <title id="title">CSI feedback report lifecycle</title>
+  <desc id="desc">Warmup creates the initial persistent report at update slot minus one. Due CSI-RS or SRS occasions replace the report after measurement, and later scheduling slots reuse the latest report until the next successful occasion.</desc>
+  <style>
+    :root { --fg:#24323a; --muted:#5b6870; --line:#73818a; --blue:#e5edff; --blue-stroke:#728bcc; --green:#def4ec; --green-stroke:#4f9a85; --orange:#fff0d8; --orange-stroke:#c98635; --gray:#eef1f3; }
+    @media (prefers-color-scheme: dark) { :root { --fg:#f2f5f6; --muted:#c0c9ce; --line:#9dabb3; --blue:#263650; --blue-stroke:#9eb6ff; --green:#173f37; --green-stroke:#80d1ba; --orange:#49351e; --orange-stroke:#efb76d; --gray:#293238; } }
+    text { fill:var(--fg); font-family:system-ui,sans-serif; font-size:15px; }
+    .small { fill:var(--muted); font-size:12px; }
+    .label { font-weight:700; }
+    .box { stroke-width:1.5; rx:9; }
+    .measure { fill:var(--blue); stroke:var(--blue-stroke); }
+    .state { fill:var(--green); stroke:var(--green-stroke); }
+    .consume { fill:var(--orange); stroke:var(--orange-stroke); }
+    .slot { fill:var(--gray); stroke:var(--line); stroke-width:1.3; rx:7; }
+    .arrow { fill:none; marker-end:url(#arrow); stroke:var(--line); stroke-width:1.7; }
+    .persist { stroke-dasharray:6 5; }
+  </style>
+  <defs><marker id="arrow" markerHeight="7" markerWidth="7" orient="auto" refX="6" refY="3.5"><path d="M0 0L7 3.5 0 7Z" fill="var(--line)"/></marker></defs>
+
+  <rect class="box measure" x="25" y="42" width="190" height="76"/>
+  <text class="label" x="120" y="71" text-anchor="middle">warmup</text>
+  <text class="small" x="120" y="94" text-anchor="middle">initial report · slot −1</text>
+  <rect class="box state" x="270" y="42" width="220" height="76"/>
+  <text class="label" x="380" y="71" text-anchor="middle">FeedbackState</text>
+  <text class="small" x="380" y="94" text-anchor="middle">latest report by source</text>
+  <rect class="box consume" x="545" y="42" width="210" height="76"/>
+  <text class="label" x="650" y="71" text-anchor="middle">scheduler adapter</text>
+  <text class="small" x="650" y="94" text-anchor="middle">short-lived directional view</text>
+  <rect class="box consume" x="810" y="42" width="220" height="76"/>
+  <text class="label" x="920" y="71" text-anchor="middle">schedule later slot</text>
+  <text class="small" x="920" y="94" text-anchor="middle">rank · SINR · beam data</text>
+  <path class="arrow" d="M215 80H268"/><path class="arrow" d="M490 80H543"/><path class="arrow" d="M755 80H808"/>
+  <path id="reuse-loop" class="arrow persist" d="M920 120V150H380V120"/>
+  <text id="reuse-caption" class="small" x="650" y="138" text-anchor="middle">reuse until a new report is available</text>
+
+  <line id="slot-baseline" x1="136" y1="218" x2="940" y2="218" stroke="var(--line)" stroke-width="1.5"/>
+  <g id="tdd-timeline">
+    <rect class="slot" x="156" y="190" width="92" height="56"/>
+    <text class="label" x="202" y="213" text-anchor="middle">slot 0</text><text class="small" x="202" y="235" text-anchor="middle">(D)</text>
+    <rect class="slot" x="268" y="190" width="92" height="56"/>
+    <text class="label" x="314" y="213" text-anchor="middle">slot 1</text><text class="small" x="314" y="235" text-anchor="middle">(D)</text>
+    <rect class="slot" x="380" y="190" width="92" height="56"/>
+    <text class="label" x="426" y="213" text-anchor="middle">slot 2</text><text class="small" x="426" y="235" text-anchor="middle">(U)</text>
+    <rect class="slot" x="492" y="190" width="92" height="56"/>
+    <text class="label" x="538" y="213" text-anchor="middle">slot 3</text><text class="small" x="538" y="235" text-anchor="middle">(S)</text>
+    <rect class="slot" x="604" y="190" width="92" height="56"/>
+    <text class="label" x="650" y="213" text-anchor="middle">slot 4</text><text class="small" x="650" y="235" text-anchor="middle">(D)</text>
+    <rect class="slot" x="716" y="190" width="92" height="56"/>
+    <text class="label" x="762" y="213" text-anchor="middle">slot 5</text><text class="small" x="762" y="235" text-anchor="middle">(U)</text>
+    <rect class="slot" x="828" y="190" width="92" height="56"/>
+    <text class="label" x="874" y="213" text-anchor="middle">slot 6</text><text class="small" x="874" y="235" text-anchor="middle">(D)</text>
+  </g>
+  <path class="arrow" d="M314 248V292"/><text class="small" x="314" y="318" text-anchor="middle">CSI-RS due</text>
+  <path class="arrow" d="M762 248V292"/><text class="small" x="762" y="318" text-anchor="middle">SRS due</text>
+  <path class="arrow" d="M650 188V150"/><text id="slot-four-caption" class="small" x="666" y="174" text-anchor="start">uses CSI-RS from slot 1</text>
+  <text class="small" x="530" y="344" text-anchor="middle">each process has its own period, phase, eligible slot types, and persisted report</text>
+</svg>

@@ -168,8 +168,8 @@ def test_fused_rm_mod(cuda_stream, pdsch_config, csi_rs_config, test_case_number
     num_ues = len(input_file["ue_pars"])
 
     # Reference output Tx buffer.
-    ref_buffer = np.array(input_file["Xtf"])
-    ref_buffer = ref_buffer["re"] + 1j * ref_buffer["im"]
+    xtf_ds = np.array(input_file["Xtf"])
+    ref_buffer = np.array(xtf_ds["re"], dtype=np.float32) + 1j * np.array(xtf_ds["im"], dtype=np.float32)
     if ref_buffer.ndim == 2:
         ref_buffer = ref_buffer[None]
     ref_buffer = ref_buffer.transpose(2, 1, 0).astype(np.complex64)

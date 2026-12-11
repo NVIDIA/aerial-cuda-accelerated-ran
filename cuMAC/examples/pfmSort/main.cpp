@@ -23,7 +23,7 @@
 void usage() {
     printf("cuMAC PFM sorting test with [Arguments]\n");
     printf("Arguments:\n");
-    printf("  -g  [GPU device index (default 0)]\n");
+    printf("  -g  [GPU device index (overrides GPU_DEVICE_IDX in the config file, default 0)]\n");
     printf("  -c  [Configuration file name (default config.yaml)]\n");
     printf("  -t  [Indication for creating HDF5 TV file(s): 0 - not creating, 1 - create a single TV at the last slot, 2 - create TVs for all slots (default 0)]\n");
     printf("  -v  [Verification mode - runs unit test and exits]\n");
@@ -37,6 +37,7 @@ int main(int argc, char* argv[])
     std::string configFileName;
     uint8_t createHdf5TvInd = 0;
     uint16_t deviceIdx = 0;
+    bool deviceIdxFromArg = false;
     bool verifyMode = false;
 
     while(iArg < argc) {
@@ -48,6 +49,7 @@ int main(int argc, char* argv[])
                         exit(1);
                     } else {
                         deviceIdx = static_cast<uint16_t>(atoi(argv[iArg++]));
+                        deviceIdxFromArg = true;
                     }
                     break;
                 case 'c': // set configuration file name
@@ -100,6 +102,18 @@ int main(int argc, char* argv[])
     get_full_path_file(config_yaml_path, NULL, configFileName.c_str(), CONFIG_CUBB_ROOT_DIR_RELATIVE_NUM);
     printf("config_yaml=%s\n", config_yaml_path);
     std::string configFilePathStr = std::string(config_yaml_path);
+
+    if (!deviceIdxFromArg) {
+        try {
+            const YAML::Node gpuNode = YAML::LoadFile(configFilePathStr)["GPU_DEVICE_IDX"];
+            if (gpuNode) {
+                deviceIdx = gpuNode.as<uint16_t>();
+            }
+        } catch (const YAML::Exception& e) {
+            fprintf(stderr, "ERROR: Failed to read GPU_DEVICE_IDX from %s: %s\n", configFilePathStr.c_str(), e.what());
+            exit(1);
+        }
+    }
 
     // set GPU device with fallback mechanism
     int deviceCount{};

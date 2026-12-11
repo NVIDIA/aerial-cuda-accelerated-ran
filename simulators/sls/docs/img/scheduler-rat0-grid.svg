@@ -1,0 +1,48 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 430" role="img" aria-labelledby="title desc">
+  <title id="title">RAT 0 frequency-space allocation</title>
+  <desc id="desc">Four PRBG rows and four spatial-layer columns show user 5 occupying non-adjacent PRBGs, which is allowed by resource-allocation Type 0.</desc>
+  <style>
+    :root { --fg:#24323a; --muted:#5b6870; --grid:#7b878e; --u1:#e5edff; --u2:#def4ec; --u3:#fff0d8; --empty:#f4f5f6; }
+    @media (prefers-color-scheme: dark) { :root { --fg:#f2f5f6; --muted:#c0c9ce; --grid:#9dabb3; --u1:#263650; --u2:#173f37; --u3:#49351e; --empty:#252d32; } }
+    text { fill:var(--fg); font-family:system-ui,sans-serif; font-size:15px; }
+    .small { fill:var(--muted); font-size:12px; }
+    .label { font-weight:700; }
+    .cell { stroke:var(--grid); stroke-width:1.2; }
+    .u1 { fill:var(--u1); }.u2 { fill:var(--u2); }.u3 { fill:var(--u3); }.empty { fill:var(--empty); }
+  </style>
+  <text class="label" x="470" y="34" text-anchor="middle">spatial layers</text>
+  <text class="label" x="32" y="230" text-anchor="middle" transform="rotate(-90 32 230)">frequency allocations</text>
+  <text class="small" x="245" y="65" text-anchor="middle">0</text><text class="small" x="405" y="65" text-anchor="middle">1</text><text class="small" x="565" y="65" text-anchor="middle">2</text><text class="small" x="725" y="65" text-anchor="middle">3</text>
+
+  <text x="135" y="126" text-anchor="end">PRBG 0</text><text x="135" y="206" text-anchor="end">PRBG 1</text><text x="135" y="286" text-anchor="end">PRBG 2</text><text x="135" y="366" text-anchor="end">PRBG 3</text>
+
+  <rect class="cell u1" x="165" y="80" width="160" height="80"/><rect class="cell u2" x="325" y="80" width="160" height="80"/><rect class="cell empty" x="485" y="80" width="160" height="80"/><rect class="cell empty" x="645" y="80" width="160" height="80"/>
+  <rect class="cell u3" x="165" y="160" width="160" height="80"/><rect class="cell empty" x="325" y="160" width="160" height="80"/><rect class="cell empty" x="485" y="160" width="160" height="80"/><rect class="cell empty" x="645" y="160" width="160" height="80"/>
+  <rect class="cell u1" x="165" y="240" width="160" height="80"/><rect class="cell u2" x="325" y="240" width="160" height="80"/><rect class="cell empty" x="485" y="240" width="160" height="80"/><rect class="cell empty" x="645" y="240" width="160" height="80"/>
+  <rect class="cell u2" x="165" y="320" width="160" height="80"/><rect class="cell u3" x="325" y="320" width="160" height="80"/><rect class="cell empty" x="485" y="320" width="160" height="80"/><rect class="cell empty" x="645" y="320" width="160" height="80"/>
+
+  <text class="label" x="245" y="113" text-anchor="middle">UE 5 · R1</text><text class="label" x="405" y="113" text-anchor="middle">UE 9 · R1</text>
+  <text class="label" x="245" y="193" text-anchor="middle">UE 3 · R1</text>
+  <text class="label" x="245" y="273" text-anchor="middle">UE 5 · R1</text><text class="label" x="405" y="273" text-anchor="middle">UE 9 · R1</text>
+  <text class="label" x="245" y="353" text-anchor="middle">UE 9 · R1</text><text class="label" x="405" y="353" text-anchor="middle">UE 3 · R1</text>
+
+  <path d="M825 100h28v190h-28" fill="none" stroke="var(--grid)" stroke-width="1.5"/>
+  <text class="small" x="862" y="180">UE 5 reappears</text><text class="small" x="862" y="201">non-contiguously</text><text class="small" x="862" y="222">in RAT 0</text>
+</svg>

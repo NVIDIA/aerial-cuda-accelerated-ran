@@ -355,7 +355,28 @@ void test_mac::start(bool enable_uplink, bool enable_downlink) {
         return;
     }
 
+    if (_configs->get_fapi_tb_loc() == test_mac_configs::FAPI_TB_LOC_GPU_DATA &&
+        ipc_config.ipc_transport != NV_IPC_TRANSPORT_SHM)
+    {
+        NVLOGE_FMT(TAG, AERIAL_INVALID_PARAM_EVENT,
+                   "fapi_tb_loc=3 (GPU_DATA) requires NV_IPC_TRANSPORT_SHM (got ipc_transport={})",
+                   static_cast<int>(ipc_config.ipc_transport));
+        return;
+    }
+
     if (!_transport) {
+        if (_configs->get_fapi_tb_loc() == test_mac_configs::FAPI_TB_LOC_GPU_DATA &&
+            ipc_config.ipc_transport == NV_IPC_TRANSPORT_SHM)
+        {
+            // Match L2A primary pool defaults used by phase4 --gpu-tb=1 (test_mac_configs.hpp).
+            // Do not use get_max_data_size() here — it is still the ctor seed (10 MiB) until
+            // transport queries below; that would desync secondary vs L2A gpu_data.buf_size.
+            // Same CUDA ordinal as cuphycontroller / the L2 adapter (multi-GPU hosts).
+            ipc_config.transport_config.shm.cuda_device_id = _configs->get_cuda_device_id();
+            nv_ipc_mempool_size_t& gpu_pool = ipc_config.transport_config.shm.mempool_size[NV_IPC_MEMPOOL_GPU_DATA];
+            gpu_pool.buf_size = test_mac_configs::GPU_TB_DEFAULT_BUF_SIZE;
+            gpu_pool.pool_len = test_mac_configs::GPU_TB_POOL_LEN_PER_CELL * _lp->get_cell_num();
+        }
         _transport = std::make_unique<phy_mac_transport>(ipc_config, _lp->get_cell_num());
     }
     _fapi_handler->set_transport(_transport.get());
@@ -373,15 +394,15 @@ void test_mac::start(bool enable_uplink, bool enable_downlink) {
             msg_sz, _configs->get_max_msg_size());
     }
     // TB data-pool sizing: 0/1 -> CPU_DATA, 2 -> CPU_LARGE, 3 -> GPU_DATA.
-    nv_ipc_mempool_id_t data_pool = NV_IPC_MEMPOOL_CPU_DATA;
-    if (_configs->get_fapi_tb_loc() == 2)
+    const int data_pool_id =
+        nvipc_data_pool_for_fapi_tb_loc(_configs->get_fapi_tb_loc());
+    if (data_pool_id < 0)
     {
-        data_pool = NV_IPC_MEMPOOL_CPU_LARGE;
+        NVLOGF_FMT(TAG, AERIAL_INVALID_PARAM_EVENT,
+                   "unsupported fapi_tb_loc={} (expected 0..3)", _configs->get_fapi_tb_loc());
+        return;
     }
-    else if (_configs->get_fapi_tb_loc() == 3)
-    {
-        data_pool = NV_IPC_MEMPOOL_GPU_DATA;
-    }
+    const nv_ipc_mempool_id_t data_pool = static_cast<nv_ipc_mempool_id_t>(data_pool_id);
     int data_sz = nv_ipc_get_buf_size(ipc_cfg, data_pool);
     if (data_sz > 0)
     {

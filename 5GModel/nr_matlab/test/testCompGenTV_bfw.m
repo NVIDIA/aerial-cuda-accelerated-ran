@@ -13,7 +13,10 @@
 % See the License for the specific language governing permissions and
 % limitations under the License.
 
-function [nCompChecks, nCompErrs, nTvGen, detErr] = testCompGenTV_bfw(caseSet, compTvMode, subSetMod, relNum)
+function [nCompChecks, nCompErrs, nTvGen, detErr] = testCompGenTV_bfw(caseSet, compTvMode, subSetMod, relNum, targetSnrDb)
+% targetSnrDb is optional: [] omits SNR, a scalar applies to every DL UE,
+% and a vector follows each DL group's stable RNTI order. FAPI represents
+% -64..63 dB in 0.5 dB steps; the model adapter clips to -10..40 dB.
 
 tic;
 if nargin == 0
@@ -30,6 +33,15 @@ elseif nargin == 2
     relNum = 10000;
 elseif nargin == 3
     relNum = 10000;
+end
+
+if nargin < 5
+    targetSnrDb = [];
+end
+if ~isempty(targetSnrDb)
+    validateattributes(targetSnrDb, {'numeric'}, ...
+        {'real', 'vector', 'finite', '>=', -64, '<=', 63}, ...
+        mfilename, 'targetSnrDb', 5);
 end
 
 switch compTvMode
@@ -860,6 +872,11 @@ UE_GRPS_CFG = {...
    466         12          249       64     8         [ 14 15 16 17 18 19 20 21]  [0 0 0 0 0 0 0 0]
    467         37          236       64     8         [ 6  7  8  9 10 11 12 13]  [0 0 0 0 0 0 0 0]
    468         12          261       64     8         [ 14 15 16 17 18 19 20 21]  [0 0 0 0 0 0 0 0]
+   % MLBF groups: explicit UE-major layer maps for BFW-1..4.
+   469         0           273       64     16        repelem(0:7, 2)  repmat(0:1, 1, 8)
+   470         0           273       64     32        repelem(0:15, 2) repmat(0:1, 1, 16)
+   471         0           273       64     12        [0 1 1 2 3 3 4 5 5 6 7 7] [0 0 1 0 0 1 0 0 1 0 0 1]
+   472         0           273       64     24        repelem(0:7, [4 4 4 4 2 2 2 2]) [repmat(0:3, 1, 4), repmat(0:1, 1, 4)]
    };
 
 CFG = {...
@@ -1006,15 +1023,15 @@ CFG = {...
   9276    4       [92 93 94 95] 20         0           -30       2               2    %  DL 4 UE Groups, all diff layers
   9277    8       [98 116 118 117 110 111 112 119] 20 0 -30      2               2    %  UL 8 UE groups
   9278    8       [120 96 97 98 99 100 101 102] 20 0   -30       2               2    %  DL 8 UE groups
-  9279    2       [126 127]   20           0           -30       2               2    %  ULMIX 3 UE groups (2 dynamic BF)
+  9279    2       [126 127]   20           0           -30       2               2    %  ULMIX 3 UE groups, slot 4 (2 dynamic BF)
   9280    2       [121 122]   20           0           -30       2               2    %  DLMIX 3 UE groups (2 dynamic BF)
   9281    2       [129 127]   20           0           -30       2               2    %  ULMIX 2 UE groups
   9282    2       [124 125]   20           0           -30       2               2    %  DLMIX 2 UE groups
-  9283    1       [129]       20           0           -30       2               2    %  ULMIX 1 UE groups
+  9283    1       [129]       20           0           -30       2               2    %  ULMIX 1 UE, PUSCH 0764 RNTI 1
   9284    1       [124]       20           0           -30       2               2    %  DLMIX 1 UE groups
-  9285    1       [132]       20           0           -30       2               2    %  ULMIX 1 UE groups
+  9285    1       [132]       20           0           -30       2               2    %  ULMIX 2 UE, PUSCH 0784 RNTI 121 122
   9286    1       [131]       20           0           -30       2               2    %  DLMIX 1 UE groups
-  9287    1       [129]       20           0            -30       2               2    %  ULMIX 1 UE groups (1 UE x 2 layer)
+  9287    1       [129]       20           0            -30       2               2    %  ULMIX 1 UE, PUSCH 0804 RNTI 241
   9288    1       [169]       20           0            -30       2               2    %  DLMIX 1 UE groups (8 UE x 1 layer)
   %
   9290    1       [170]       23           0            -30       2               2    %  DLMIX 1 UE group (8 UE x 1 layer)
@@ -1281,8 +1298,33 @@ CFG = {...
   9818    1       [290]       27          0            -30       2               2    %  32 layers
   9819    1       [291]       26          0            -30       2               2    %  Test case with two SRS TVs (main)
   9820    1       [292:294]   26          0            -30       2               2    %  Test case with two SRS TVs (loadOnly)
+  9821    2       [126 127]   20          0            -30       2               2    %  ULMIX 3 UE groups, slot 5 (2 dynamic BF)
+  9823    2       [126 127]   20          0            -30       2               2    %  ULMIX 3 UE groups, slot 14 (2 dynamic BF)
+  9825    2       [126 127]   20          0            -30       2               2    %  ULMIX 3 UE groups, slot 15 (2 dynamic BF)
+  9827    1       [129]       20          0            -30       2               2    %  ULMIX 1 UE, PUSCH 0765 RNTI 7
+  9829    1       [129]       20          0            -30       2               2    %  ULMIX 1 UE, PUSCH 0774 RNTI 61
+  9831    1       [129]       20          0            -30       2               2    %  ULMIX 1 UE, PUSCH 0775 RNTI 67
+  9833    1       [132]       20          0            -30       2               2    %  ULMIX 2 UE, PUSCH 0785 RNTI 127 128
+  9835    1       [132]       20          0            -30       2               2    %  ULMIX 2 UE, PUSCH 0794 RNTI 181 182
+  9837    1       [132]       20          0            -30       2               2    %  ULMIX 2 UE, PUSCH 0795 RNTI 187 188
+  9839    1       [129]       20          0            -30       2               2    %  ULMIX 1 UE, PUSCH 0805 RNTI 247
+  9841    1       [129]       20          0            -30       2               2    %  ULMIX 1 UE, PUSCH 0814 RNTI 301
+  9843    1       [129]       20          0            -30       2               2    %  ULMIX 1 UE, PUSCH 0815 RNTI 307
+  % ML-based DL BFW: reserve IDs in the main table (137 PRGs, 64 antennas).
+  9890    1       469         29          0            -30       2               2    % BFW-1: 8x2, SNR clipping, FUSED 8x2
+  9892    1       470         29          0            -30       2               2    % BFW-2: 16x2, FUSED 16x2
+  9894    1       471         29          0            -30       2               2    % BFW-3: mixed rank 1/2, CANVAS 16x2
+  9896    1       472         30          0            -30       2               2    % BFW-4: mixed rank 4/2, CANVAS 8x4
+  9898    1       469         29          0            -30       2               2    % BFW-5: 8x2 without target SNR, whole-invocation rZF fallback
 }; 
 
+% ML-based DL BFW Phase 3 suite (BFW-1..5), including rZF fallback coverage.
+% BFW-1..4 supply default targets in stable UE order. BFW-5 deliberately
+% omits target SNR: its empty entry forces rZF even with a caller override.
+mlBfwCaseIds = [9890 9892 9894 9896 9898];
+mlBfwSnrDb = {[-20 -10 0 10 20 30 40 50], ...
+              [-10 -5 0 5 10 15 20 25 30 35 40 -10 0 10 20 30], ...
+              [-10 0 10 20 30 40 5 15], [-10 0 10 20 30 40 5 15], []};
 % SRS BFW TV lookup table: [SRS_TV, non_loadOnly_TV, loadOnly_TVs, prgSize, N_ID_CELL]
 % Structure: Each row represents a group, where:
 %   Column 1: SRS TV number(s) - can be a single number or cell array of numbers for multiple SRS TVs
@@ -1315,10 +1357,10 @@ SRS_BFW_TV_LOOKUP = {
     8550,   9274,   {9273},                                 [],      [];
     8552,   9276,   {9275},                                 [],      [];
     8555,   9278,   {9277, 9294},                           [],      [];
-    743,    9280,   {9279},                                 [],      [];
-    763,    9284,   {9283},                                 [],      [];
-    783,    9286,   {9285},                                 [],      [];
-    803,    9288,   {9287},                                 [],      [];
+    743,    9280,   {9279, 9821, 9823, 9825},               [],      [];
+    763,    9284,   {9283, 9827, 9829, 9831},               [],      [];
+    783,    9286,   {9285, 9833, 9835, 9837},               [],      [];
+    803,    9288,   {9287, 9839, 9841, 9843},               [],      [];
     823,    9292,   {9290, 9350, 9352, 9354, 9358, 9360, 9362}, [],  [];
     8558,   9306,   {9307},                                 [],      [];
     21203,  9310,   {9309},                                 [],      41;
@@ -1455,7 +1497,7 @@ parfor n = 1:NallTest
     idxSet  = n;
     caseNum = CFG{idxSet, 1};
     if ismember(caseNum, TcToTest) && (mod(caseNum, subSetMod(2)) == subSetMod(1))
-        rng(caseNum);
+        rng(caseNum, 'threefry');
         nUeGrps        = CFG{idxSet, 2};
         ueGrpIdxs      = CFG{idxSet, 3};
         chEstBufIdx    = CFG{idxSet, 4};
@@ -1485,6 +1527,7 @@ parfor n = 1:NallTest
             SysPar.SimCtrl.genTV.slotIdx = 0;
             SysPar.SimCtrl.N_slot_run    = 1;
             SysPar.SimCtrl.genTV.enable  = 1;
+            SysPar.SimCtrl.genTV.genYamlCfg = 0;
             SysPar.SimCtrl.genTV.TVname  = sprintf('TVnr_%04d', caseNum);
             if ismember(caseNum, disabled_TC)
                 SysPar.SimCtrl.genTV.TVname = sprintf('disabled_TVnr_%04d', caseNum);
@@ -1629,6 +1672,44 @@ parfor n = 1:NallTest
             end
         end
         
+        % nrSim 90608 reuses the same SRS channel-estimate buffers for four
+        % UL slots, while each slot has a distinct set of PUSCH C-RNTIs.
+        bfwRntiByUeIdx = [];
+        switch caseNum
+            case 9279
+                bfwRntiByUeIdx = 265:269;
+            case 9821
+                bfwRntiByUeIdx = 271:275;
+            case 9823
+                bfwRntiByUeIdx = 325:329;
+            case 9825
+                bfwRntiByUeIdx = 331:335;
+            % nrSim 90609/90610/90611. PUSCH C-RNTI is cfg + 6*(tv-764).
+            % The BFW PDU is consumed by the next slot's PUSCH.
+            case 9285
+                bfwRntiByUeIdx = [121 122]; % PUSCH 0784
+            case 9287
+                bfwRntiByUeIdx = 241;       % PUSCH 0804
+            case 9827
+                bfwRntiByUeIdx = 7;         % PUSCH 0765
+            case 9829
+                bfwRntiByUeIdx = 61;        % PUSCH 0774
+            case 9831
+                bfwRntiByUeIdx = 67;        % PUSCH 0775
+            case 9833
+                bfwRntiByUeIdx = [127 128]; % PUSCH 0785
+            case 9835
+                bfwRntiByUeIdx = [181 182]; % PUSCH 0794
+            case 9837
+                bfwRntiByUeIdx = [187 188]; % PUSCH 0795
+            case 9839
+                bfwRntiByUeIdx = 247;       % PUSCH 0805
+            case 9841
+                bfwRntiByUeIdx = 301;       % PUSCH 0814
+            case 9843
+                bfwRntiByUeIdx = 307;       % PUSCH 0815
+        end
+
         % Configure ue grp paramaters:
         SysPar.SimCtrl.bf.N_UE_GRP = nUeGrps;
         for i = 0 : (nUeGrps - 1)
@@ -1642,11 +1723,39 @@ parfor n = 1:NallTest
             SysPar.bfw{i + 1}.ueLayersIdxs = UE_GRPS_CFG{ueGrpCfgIdx, 7};
             SysPar.bfw{i + 1}.lambda       = lambda;
             SysPar.bfw{i + 1}.coefBufIdx   = i;
+            if ~isempty(bfwRntiByUeIdx)
+                SysPar.bfw{i + 1}.rntiByUeIdx = bfwRntiByUeIdx;
+            end
             SysPar.bfw{i + 1}.bfwUL        = mod(caseNum,2); 
             if ismember(caseNum, [9800, 9801])
                 SysPar.bfw{i + 1}.bfwUL = 0;
             elseif ismember(caseNum, [9802:9804])
                 SysPar.bfw{i + 1}.bfwUL = 1;
+            end
+
+            % Phase 4 testMAC takes DL target SNR from the FAPI TV, not YAML.
+            % Use caller-supplied targets in the PDU's stable RNTI order.
+            % Omitted targets stay absent except for the dedicated MLBF cases;
+            % UL never includes target SNR.
+            caseTargetSnrDb = targetSnrDb;
+            mlCase = find(mlBfwCaseIds == caseNum, 1);
+            if ~isempty(mlCase) && isempty(mlBfwSnrDb{mlCase})
+                % BFW-5 must omit SNR even when the caller supplies a global override.
+                caseTargetSnrDb = [];
+            elseif isempty(caseTargetSnrDb) && ~isempty(mlCase)
+                caseTargetSnrDb = mlBfwSnrDb{mlCase};
+            end
+            if ~SysPar.bfw{i + 1}.bfwUL && ~isempty(caseTargetSnrDb)
+                nBfwUes = numel(unique(SysPar.bfw{i + 1}.ueIdxs, 'stable'));
+                if isscalar(caseTargetSnrDb)
+                    SysPar.bfw{i + 1}.snrDb = repmat(single(caseTargetSnrDb), nBfwUes, 1);
+                elseif numel(caseTargetSnrDb) == nBfwUes
+                    SysPar.bfw{i + 1}.snrDb = single(caseTargetSnrDb(:));
+                else
+                    error('testCompGenTV_bfw:InvalidTargetSnrCount', ...
+                        'Case %d DL BFW group %d requires %d target SNR values; got %d.', ...
+                        caseNum, i + 1, nBfwUes, numel(caseTargetSnrDb));
+                end
             end
 
             SysPar.bfw{i + 1}.prbGrpSize  = bfwPrbGrpSize;
@@ -1719,6 +1828,15 @@ parfor n = 1:NallTest
 %             slotIdx =  SysPar.SimCtrl.genTV.slotIdx;
 %             genSingleSlotLPFile(LPFileName, caseNum, slotIdx);
 %         end
+
+        % save final SysPar passed to nrSimulator into Cfg_<TC#>.yaml
+        if SysPar.SimCtrl.genTV.genYamlCfg
+            fileName = sprintf('Cfg_%04d.yaml', caseNum);
+            tvDirName = 'GPU_test_input';
+            [status,msg] = mkdir(tvDirName);
+            fileName = [tvDirName filesep fileName];
+            WriteYaml(fileName, SysPar);
+        end
 
         % run NR simulator:
         [SysPar, UE, gNB] = nrSimulator(SysPar);  

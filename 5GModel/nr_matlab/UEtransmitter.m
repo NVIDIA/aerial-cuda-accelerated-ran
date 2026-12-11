@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -318,21 +318,21 @@ switch pduType
                 mcs_table = puschTable.McsTable2;
             case 2
                 mcs_table = puschTable.McsTable3;
-            case 3
-                mcs_table = puschTable.McsTable4;
             case 4
                 mcs_table = puschTable.McsTable5;
+            case 5
+                mcs_table = puschTable.McsTable6;
         end
         if mcs == 100
             qam = 2;
             codeRate = 1024;
-        elseif (ismember(mcsTable, [1, 3, 4]) && mcs > 27) || ...
+        elseif (ismember(mcsTable, [1, 4, 5]) && mcs > 27) || ...
                 (ismember(mcsTable, [0, 2]) && mcs > 28)
             qam = pusch.qamModOrder;
             codeRate = pusch.targetCodeRate/10;
         else
-            if pusch.pi2BPSK && ((mcsTable == 3 && mcs <= 1) || ...
-                    (mcsTable == 4 && mcs <= 5))
+            if pusch.pi2BPSK && ((mcsTable == 4 && mcs <= 1) || ...
+                    (mcsTable == 5 && mcs <= 5))
                 factor = 2;
             else
                 factor = 1;
@@ -391,7 +391,7 @@ switch pduType
             end
         end
         pdu.TBSize = ceil(TBS/8);
-        if (ismember(mcsTable, [1, 3, 4]) && mcs > 27) || ...
+        if (ismember(mcsTable, [1, 4, 5]) && mcs > 27) || ...
                 (ismember(mcsTable, [0, 2]) && mcs > 28)
             pdu.TBSize = pusch.TBSize;
         end
@@ -451,11 +451,11 @@ switch pduType
         else
             if (pusch.seed > 0) || isempty(pusch.payload)
                 if SimCtrl.genTV.enable && (SimCtrl.enable_freeze_tx==0) && (SimCtrl.enable_freeze_tx_and_channel==0)
-                    rng(pusch.seed); % random seed for input data
+                    rng(pusch.seed, 'threefry'); % random seed for input data
                 end
                 pdu.payload = round(rand(1, pdu.TBSize*8));
                 if SimCtrl.puschHARQ.EnableAutoHARQ
-                    rng(pusch.seed + idxSlotInFrame); % random seed for AWGN noise generation in HARQ test cases
+                    rng(pusch.seed + idxSlotInFrame, 'threefry'); % random seed for AWGN noise generation in HARQ test cases
                 end
             else
                 if (length(pusch.payload) == pdu.TBSize*8)

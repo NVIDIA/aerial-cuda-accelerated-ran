@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -161,9 +161,11 @@ private:
                 m_chEstLaunchCfg.nCfgs = 0;
             }
         }
-        void setEarlyHarqModeEnabled(const bool earlyHarqModeEnabled) final {
-            m_earlyHarqModeEnabled = earlyHarqModeEnabled;
-        }
+        /**
+         * Access the full-slot channel-estimation pre-launch index.
+         * @return Reference to the full-slot pre-launch index; the returned value must be checked because the function is [[nodiscard]].
+         */
+        [[nodiscard]] uint32_t& fullSlotPreLaunchIdx() noexcept { return m_fullSlotPreLaunchIdx; }
         void addKernelNodeToGraph(CUgraph                   graph,
                                   std::vector<CUgraphNode>& currNodeDeps,
                                   std::vector<CUgraphNode>& nextNodeDeps,
@@ -175,13 +177,12 @@ private:
         void setNodeStatus(ch_est::ChestCudaUtils::DisableAllNodes disableAllNodes, CUgraphExec graphExec) final;
         void setSecondaryNodeStatus(ch_est::ChestCudaUtils::DisableAllNodes disableAllNodes, CUgraphExec graphExec) final;
         [[nodiscard]] const auto &chEstFirstLaunchCfgs() const noexcept { return m_chEstLaunchCfgs[0]; }
-        void disableNodes0Slot(CUgraphExec graphExec) final;
     private:
         const ChestPrePostEnqueueTensorConversion::puschPrePostTensorConversionLaunchCfg_t& m_preConvertCfg;
         const ChestPrePostEnqueueTensorConversion::puschPrePostTensorConversionLaunchCfg_t& m_postConvertCfg;
         const cuphyPuschChEstAlgoType_t                                                     m_chEstAlgo{};
         gsl_lite::span<cuphyPuschRxChEstLaunchCfgs_t>                                            m_chEstLaunchCfgs;
-        bool                                                                                m_earlyHarqModeEnabled{};
+        uint32_t                                                                            m_fullSlotPreLaunchIdx{CH_EST_PRE_INVALID_LAUNCH_IDX};
         std::uint32_t                                                                       m_nMaxChEstHetCfgs{};
         CUgraphNode                                                                         m_chEstNodes[CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST][CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS]{};
         std::array<CUgraphNode, 3>                                                          m_chEstSecondNodes{};
@@ -230,9 +231,13 @@ private:
         [[nodiscard]] auto& asEarlyHarq() { return m_chestEarlyHarqNodes; }
         [[nodiscard]] auto& asFrontDmrs() { return m_chestFrontDmrsNodes; }
 
-        void setEarlyHarqModeEnabled(const bool earlyHarqModeEnabled)
+        /**
+         * Access the full-slot channel-estimation pre-launch index.
+         * @return Reference to the full-slot pre-launch index; the returned value must be checked because the function is [[nodiscard]].
+         */
+        [[nodiscard]] uint32_t& fullSlotPreLaunchIdx() noexcept
         {
-            m_chestNodes.setEarlyHarqModeEnabled(earlyHarqModeEnabled);
+            return m_chestNodes.fullSlotPreLaunchIdx();
         }
         [[nodiscard]] auto getLaunchCfgs() {
             return gsl_lite::span(m_chEstLaunchCfgs);
@@ -252,15 +257,25 @@ private:
      */
     class TrtEngineChestStream final : public IChestStream {
     public:
+        /**
+         * Construct a TrtEngine channel-estimation stream launcher.
+         * @param[in] chEstLaunchCfgs non-owning view to the Kernel Launch configs of Channel Estimate
+         * @param[in] earlyHarqModeEnabled true/false for Early HARQ mode; not used to select launches
+         * @param[in] chEstAlgo The current configured channel estimate
+         * @param[in] pEng TrtEngine run as the secondary phase; it must outlive this object
+         * @param[in] fullSlotPreLaunchIdx full-slot fused pre launch index, owned by the graph manager and
+         *            selected during setup; it must outlive this object
+         */
         explicit TrtEngineChestStream(const gsl_lite::span<const cuphyPuschRxChEstLaunchCfgs_t> chEstLaunchCfgs,
-                                      // TODO FIXME do we need this (early Harq, chestAlgo) in trt use-case?
                                       const bool earlyHarqModeEnabled,
                                       const cuphyPuschChEstAlgoType_t chEstAlgo,
-                                      trt_engine::trtEngine *const pEng) :
+                                      trt_engine::trtEngine *const pEng,
+                                      const uint32_t& fullSlotPreLaunchIdx) :
                 m_chEstLaunchCfgs(chEstLaunchCfgs),
                 m_earlyHarqModeEnabled(earlyHarqModeEnabled),
                 m_chEstAlgo(chEstAlgo),
-                m_trtEngine(pEng) {}
+                m_trtEngine(pEng),
+                m_fullSlotPreLaunchIdx(fullSlotPreLaunchIdx) {}
         void launchKernels(cudaStream_t stream) final;
         void launchKernels0Slot(cudaStream_t stream) final;
 
@@ -276,6 +291,7 @@ private:
         bool m_earlyHarqModeEnabled{};
         cuphyPuschChEstAlgoType_t m_chEstAlgo{};
         trt_engine::trtEngine *m_trtEngine{};
+        const uint32_t& m_fullSlotPreLaunchIdx;
     };
 
     // Class implementation of the channel estimation component

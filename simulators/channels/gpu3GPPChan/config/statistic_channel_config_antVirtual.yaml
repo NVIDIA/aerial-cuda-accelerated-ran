@@ -1,0 +1,109 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Minimal run-mode-3 antenna-virtualization smoke configuration.  The physical
+# BS has 64 elements and exports 8 virtual ports; the UE remains physical.
+system_level:
+  scenario: "UMa"
+  # ISD in meters: UMA/UMI [200, 500]; RMA [1000, 5000].
+  # -1 or omitted selects defaults: UMA 500, UMI 200, RMA 1732.
+  # Non-nominal values warn (UMA != 500, UMI != 200, RMA not 1732/5000) and are honored.
+  isd: 500.0
+  n_site: 1
+  n_sector_per_site: 1
+  n_ut: 1
+  optional_pl_ind: 0
+  # RMa accepts only 0 or 1; settings 2 and 3 are rejected (TR 38.901 clause 7.4.3.1).
+  o2i_building_penetr_loss_ind: 2
+  o2i_car_penetr_loss_ind: 0
+  enable_near_field_effect: 0
+  enable_non_stationarity: 0
+  force_indoor_ratio: -1
+  force_los_prob: [-1, -1]
+  force_ut_speed: [-1, -1]
+  disable_pl_shadowing: 0
+  disable_small_scale_fading: 0
+  enable_per_tti_lsp: 0
+  # Each additional level-2 floor costs n_site * L * nx * ny * 4 bytes; L=6 (7 with propagation delay).
+  # nx, ny cover the full map at 1 m spacing; see README.md for layout costs.
+  spatial_consistency_level: 2  # 0=cached links, 1=shared floors, 2=independent full-map floors
+  crn_fft_memory_budget_gib: 32  # GPU FFT buffers/scratch budget in GiB; retained fields are additional
+  enable_propagation_delay: 0
+
+link_level:
+  fast_fading_type: 0
+  delay_profile: "A"
+  delay_spread: 30.0
+  velocity: [0, 0, 0]
+  num_ray: 0
+  cfo_hz: 0.0
+  delay: 0.0
+
+simulation:
+  link_sim_ind: 0
+  center_freq_hz: 6e9
+  bandwidth_hz: 20e6
+  sc_spacing_hz: 15000
+  fft_size: 2048
+  n_prb: 4
+  n_prbg: 2
+  n_snapshot_per_slot: 1
+  run_mode: 3
+  internal_memory_mode: 2
+  freq_convert_type: 1
+  sc_sampling: 1
+  proc_sig_freq: 0
+  optional_cfr_dim: 0
+  cpu_only_mode: 0
+  h5_dump_level: 0
+
+antenna_panels:
+  panel_0:
+    n_ant: 64
+    ant_size: [1, 1, 8, 4, 2]
+    ant_spacing: [0, 0, 0.5, 0.5]
+    ant_theta: []
+    ant_phi: []
+    ant_polar_angles: [45, -45]
+    mechanical_downtilt_deg: 0.0  # Panel mounting angle; positive down, negative up
+    ant_model: 1
+    antenna_virtual_enable: true
+    # [M_g, N_g, m, n, P]: only M/N are virtualized; the result is 8 ports.
+    antenna_virtual_size: [1, 1, 2, 2, 2]
+    # [elevation_down_deg, azimuth_deg] adds
+    # local elevation-down/azimuth steering; 0 deg is the panel-local horizontal
+    # direction. Mechanical orientation is already accounted for when the
+    # propagation ray is transformed into panel LCS: BS orientation[0] is
+    # downtilt from horizontal (0 deg horizontal), terrestrial UE orientation[0]
+    # is absolute zenith (90 deg horizontal).
+    antenna_virtual_steering_deg: [12.0, 0.0]
+    # -1 derives normalized row-major conjugate steering weights from these angles.
+    antenna_virtual_coe: -1
+  panel_1:
+    n_ant: 2
+    ant_size: [1, 1, 1, 1, 2]
+    ant_spacing: [0, 0, 0.5, 0.5]
+    ant_theta: []
+    ant_phi: []
+    ant_polar_angles: [0, 90]
+    ant_model: 0
+    antenna_virtual_enable: false
+
+test_bench:
+  n_tti: 1
+  continuous_fading: 0
+  rand_seed: 19
+  enable_half_precision: false
+  enable_swap_tx_rx: false

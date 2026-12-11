@@ -88,6 +88,7 @@ struct pdu_info
     uint64_t freqDomainResource;
     uint8_t scid;
     std::vector<uint8_t> flow_indices;
+    int pduIndex = 0; // HDF5 PDU{n} index; used to name X_tf_prach_{n}_fp16
 };
 
 struct tv_info
@@ -588,6 +589,7 @@ public:
     int load_num_antenna_from_nr_prach_tv(hdf5hpp::hdf5_file& hdf5file, std::string dset);
     void load_ul_qams(hdf5hpp::hdf5_file& hdf5file, ul_tv_object& tv_object, ul_tv_info& tv_info, std::string& tv_name);
     void load_ul_qams_prach(hdf5hpp::hdf5_file& hdf5file, ul_tv_object& tv_object, ul_tv_info& tv_info, std::string& tv_name);
+    void load_ul_qams_srs(hdf5hpp::hdf5_file& hdf5file, ul_tv_object& tv_object, ul_tv_info& tv_info, const std::string& tv_name);
     Dataset load_tv_datasets_single(hdf5hpp::hdf5_file& hdf5file, std::string const& file, std::string const dataset);
     Slot dataset_to_slot(Dataset d, size_t num_ante, size_t start_symbol, size_t num_symbols, size_t prb_sz, size_t tv_prbs_per_symbol, size_t start_prb);
     Slot dataset_to_slot_prach(Dataset d_1,Dataset d_2,Dataset d_3,Dataset d_4, size_t num_ante, size_t start_symbol, size_t num_symbols, size_t prb_sz, size_t tv_prbs_per_symbol, size_t start_prb);

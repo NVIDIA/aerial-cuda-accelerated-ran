@@ -21,6 +21,8 @@
 #include <aerial/casts/casts.hpp>
 #include <algorithm>
 #include <cmath>
+#include <iterator>
+#include <utility>
 
 #define TAG (NVLOG_TAG_BASE_SCF_L2_ADAPTER + 4) // "SCF.SLOTCMD"
 
@@ -102,6 +104,33 @@ void update_new_csirs_pm(const scf_fapi_csi_rsi_pdu_t& msg_csirs,
     }
 }
 
+/**
+ * Whether one more CSI-RS PDU fits every slot-command list it is added to:
+ * the PDSCH-side CSI-RS parameters when the slot has PDSCH, and the CSI-RS
+ * parameter list unless the CSI-RS is zero-power.
+ *
+ * @param[in,out] cell_grp_cmd    Cell-group slot command being built.
+ * @param[in]     csi_type        CSI-RS type of the PDU.
+ * @param[in]     has_pdsch_pdus  True when the slot carries PDSCH.
+ * @return True when the PDU fits. Return value must be checked.
+ */
+[[nodiscard]] bool csirs_pdu_fits(slot_command_api::cell_group_command& cell_grp_cmd,
+                                  const cuphyCsiType_t                  csi_type,
+                                  const bool                            has_pdsch_pdus) noexcept
+{
+    if (has_pdsch_pdus)
+    {
+        const auto* const pdsch_params = cell_grp_cmd.get_pdsch_params();
+        if (std::cmp_greater_equal(pdsch_params->num_csirs_info, std::size(pdsch_params->csirs_info)))
+        {
+            return false;
+        }
+    }
+    const auto* const csirs_params = cell_grp_cmd.csirs.get();
+    return (csi_type == cuphyCsiType_t::ZP_CSI_RS) || (csirs_params == nullptr) ||
+           std::cmp_less(csirs_params->nCsirsRrcDynPrm, std::size(csirs_params->csirsList));
+}
+
 } // namespace
 
 void fill_csirs_rrc_dyn_from_fapi(const scf_fapi_csi_rsi_pdu_t& msg,
@@ -146,6 +175,20 @@ void apply_csirs_fapi_pdu_to_slot_command(slot_command_api::cell_group_command& 
     {
         NVLOGD_FMT(TAG,
                    "apply_csirs: ZP CSI-RS & no PDSCH — skip");
+        return;
+    }
+
+    // A PDU that no longer fits is dropped whole, so the PDSCH-side and CSI-RS
+    // parameter lists stay consistent.
+    if (!csirs_pdu_fits(cell_grp_cmd, csi_type, has_pdsch_pdus)) [[unlikely]]
+    {
+        NVLOGE_FMT(TAG,
+                   AERIAL_L2ADAPTER_EVENT,
+                   "{}: CSI-RS parameter list full, dropping CSI-RS PDU: cell_index={} csi_type={} has_pdsch={}",
+                   __FUNCTION__,
+                   cell_index,
+                   +csi_type,
+                   has_pdsch_pdus);
         return;
     }
 

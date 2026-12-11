@@ -108,9 +108,26 @@ public:
      * SNR values, and timeout status for each cell. Provides results to upper layers (e.g., L2 scheduler).
      *
      * @param[in] srs_order_cell_timeout_list - Per-cell timeout status from packet ordering stage
+     * @param[in] aborted - Send a null indication without reading GPU output
      * @return 0 on success
      */
-    int callback(const std::array<bool,UL_MAX_CELLS_PER_SLOT>& srs_order_cell_timeout_list);
+    int callback(const std::array<bool,UL_MAX_CELLS_PER_SLOT>& srs_order_cell_timeout_list,
+                 bool aborted = false);
+
+    enum class Submission : uint8_t { Pending, NoEvent, Recorded };
+
+    void finishSubmission(bool completion_recorded)
+    {
+        submission_.store(completion_recorded ? Submission::Recorded : Submission::NoEvent, std::memory_order_release);
+    }
+    [[nodiscard]] Submission submission() const { return submission_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool outputReady()
+    {
+        return getSetupStatus() == CH_SETUP_DONE_NO_ERROR && getRunStatus() == CH_RUN_DONE_NO_ERROR;
+    }
+
+    // Called after the submitting task ends. Returns false if GPU access cannot be ruled out.
+    [[nodiscard]] bool flushAborted(bool gpu_completed);
     
     /**
      * @brief Update physical cell ID mapping
@@ -249,6 +266,10 @@ protected:
     cuphySrsStatDbgPrms_t          srsStatDbgPrms;                                  ///< Static debug parameters (setup-time HDF5 dump control)
     cuphySrsDynDbgPrms_t            srsDynDbgPrms;                                  ///< Dynamic debug parameters (per-slot HDF5 API logging control)
     cuphySrsRkhsPrms_t              srsRkhsPrms;                                    ///< RKHS algorithm parameters (grid sizes, eigenvalue settings)
+private:
+    std::atomic<Submission> submission_{Submission::Pending};
+    std::array<CVSrsChestBuff*, slot_command_api::MAX_SRS_UE_PER_TTI * slot_command_api::MAX_CELLS_PER_CELL_GROUP> chest_reservations_;
+    std::size_t num_chest_reservations_{};
 };
 
 #endif

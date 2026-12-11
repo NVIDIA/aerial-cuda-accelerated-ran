@@ -18,6 +18,8 @@
 #if !defined(TESTBENCH_COMMON_HPP_INCLUDED_)
 #define TESTBENCH_COMMON_HPP_INCLUDED_
 
+#include "testbench_preparation.hpp"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <iostream>
@@ -99,12 +101,14 @@ enum testWrkrCmdMsgType
     CUPHY_TEST_WRKR_CMD_MSG_SSB_SETUP     = 28,
     CUPHY_TEST_WRKR_CMD_MSG_CSIRS_INIT    = 29,
     CUPHY_TEST_WRKR_CMD_MSG_CSIRS_SETUP   = 30,
+    CUPHY_TEST_WRKR_CMD_MSG_PREPARE       = 31,
     // cuMAC command messages
-    CUMAC_TEST_WRKR_CMD_MSG_MAC_INIT      = 31,
-    CUMAC_TEST_WRKR_CMD_MSG_MAC_SETUP     = 32,
-    CUMAC_TEST_WRKR_CMD_MSG_MAC_RUN       = 33,
+    CUMAC_TEST_WRKR_CMD_MSG_MAC_INIT      = 32,
+    CUMAC_TEST_WRKR_CMD_MSG_MAC_SETUP     = 33,
+    CUMAC_TEST_WRKR_CMD_MSG_MAC_RUN       = 34,
+    CUMAC_TEST_WRKR_CMD_MSG_CLOSE_TIMELINE = 35,
     // total number of messages
-    N_TEST_WRKR_CMD_MSGS                  = 34,
+    N_TEST_WRKR_CMD_MSGS                  = 36,
     TEST_WRKR_CMD_MSG_INVALID             = N_TEST_WRKR_CMD_MSGS
 };
 
@@ -143,9 +147,11 @@ static constexpr std::array<const char*, N_TEST_WRKR_CMD_MSGS> TEST_WRKR_CMD_MSG
     "CUPHY_TEST_WRKR_CMD_MSG_SSB_SETUP",
     "CUPHY_TEST_WRKR_CMD_MSG_CSIRS_INIT",
     "CUPHY_TEST_WRKR_CMD_MSG_CSIRS_SETUP",
+    "CUPHY_TEST_WRKR_CMD_MSG_PREPARE",
     "CUMAC_TEST_WRKR_CMD_MSG_MAC_INIT",   
     "CUMAC_TEST_WRKR_CMD_MSG_MAC_SETUP",    
-    "CUMAC_TEST_WRKR_CMD_MSG_MAC_RUN"
+    "CUMAC_TEST_WRKR_CMD_MSG_MAC_RUN",
+    "CUMAC_TEST_WRKR_CMD_MSG_CLOSE_TIMELINE"
     };
 
 enum testWrkrRspMsgType
@@ -183,12 +189,14 @@ enum testWrkrRspMsgType
     CUPHY_TEST_WRKR_RSP_MSG_SSB_SETUP     = 28,
     CUPHY_TEST_WRKR_RSP_MSG_CSIRS_INIT    = 29,
     CUPHY_TEST_WRKR_RSP_MSG_CSIRS_SETUP   = 30,
+    CUPHY_TEST_WRKR_RSP_MSG_PREPARE       = 31,
     // cuMAC response messages
-    CUMAC_TEST_WRKR_RSP_MSG_MAC_INIT      = 31,
-    CUMAC_TEST_WRKR_RSP_MSG_MAC_SETUP     = 32,
-    CUMAC_TEST_WRKR_RSP_MSG_MAC_RUN       = 33,
+    CUMAC_TEST_WRKR_RSP_MSG_MAC_INIT      = 32,
+    CUMAC_TEST_WRKR_RSP_MSG_MAC_SETUP     = 33,
+    CUMAC_TEST_WRKR_RSP_MSG_MAC_RUN       = 34,
+    CUMAC_TEST_WRKR_RSP_MSG_CLOSE_TIMELINE = 35,
     // total number of response messages
-    N_TEST_WRKR_RSP_MSGS                  = 34,
+    N_TEST_WRKR_RSP_MSGS                  = 36,
     TEST_WRKR_RSP_MSG_INVALID             = N_TEST_WRKR_RSP_MSGS
 };
 
@@ -225,9 +233,11 @@ static constexpr std::array<const char*, N_TEST_WRKR_RSP_MSGS> TEST_WRKR_RSP_MSG
         "CUPHY_TEST_WRKR_RSP_MSG_SSB_SETUP",
         "CUPHY_TEST_WRKR_RSP_MSG_CSIRS_INIT",
         "CUPHY_TEST_WRKR_RSP_MSG_CSIRS_SETUP",
+        "CUPHY_TEST_WRKR_RSP_MSG_PREPARE",
         "CUMAC_TEST_WRKR_RSP_MSG_MAC_INIT",   
         "CUMAC_TEST_WRKR_RSP_MSG_MAC_SETUP",    
-        "CUMAC_TEST_WRKR_RSP_MSG_MAC_RUN"
+        "CUMAC_TEST_WRKR_RSP_MSG_MAC_RUN",
+        "CUMAC_TEST_WRKR_RSP_MSG_CLOSE_TIMELINE"
     };
 
 //----------------------------------------------------------------------------------------------------------
@@ -390,6 +400,7 @@ private:
 // COMMON_TEST_WRKR_CMD_MSG_INIT payload
 struct commnTestInitMsgPayload
 {
+    int replay_level = 2; // Legacy numeric adapter: 0 reuse, 1 restore buffers, 2 full setup
     bool                                                          rsp;
     std::vector<std::string>                                      inFileNames;
     std::shared_ptr<cuphy::buffer<uint32_t, cuphy::pinned_alloc>> shPtrCpuGpuSyncFlag;
@@ -402,6 +413,7 @@ struct commnTestEvalMsgPayload
     bool rsp;
     bool cbErrors;
     bool isPschTxRx;
+    std::optional<uint64_t> timeline_origin_ns;
 };
 
 // COMMON_TEST_WRKR_CMD_MSG_PRINT payload
@@ -504,6 +516,13 @@ public:
 
     ~testWorker();
 
+    /**
+     * Return the device buffer containing physical SM ID samples.
+     *
+     * Samples are physical SM IDs, not indices into the client's visible SMs.
+     * @param[out] nSmIds Number of samples in the returned device buffer.
+     * @return Device pointer to the worker-owned SM ID samples.
+     */
     uint32_t* getSmIdsGpu(uint32_t& nSmIds)
     {
         nSmIds = m_nSmIds;
@@ -526,7 +545,8 @@ public:
     };
 
     void print(bool cbErrors = false, bool isPschTxRx = false, bool waitRsp = true);
-    void eval(bool cbErrors = false, bool isPschTxRx = false, bool waitRsp = true);
+    void eval(bool cbErrors = false, bool isPschTxRx = false, bool waitRsp = true,
+              std::optional<uint64_t> timelineOriginNs = std::nullopt);
     void resetEvalBuffers(bool cbErrors = false, bool waitRsp = true);
     void setWaitVal(uint32_t syncFlagVal, bool waitRsp = true);
     void readSmIds();
@@ -760,7 +780,7 @@ struct tv_override_cfg
         uint8_t eq_coefficient_algorithm_index = 0;
         
         bool has_open_ran_functional_split = false;
-        uint8_t open_ran_functional_split = 0;  // 0=7.2a, 1=7.2e
+        uint8_t open_ran_functional_split = 0;  // 0=7.2a, 1=ULPIA
         bool has_kernel_sel_option = false;
         uint8_t kernel_sel_option = 0;  // 0=PUSCH_ALL, 1=PUSCH_NO_FEC, 2=PUSCH_NO_DERATE_MATCHING_FEC, 3=PUSCH_NO_SD_DERATE_MATCHING_FEC
         bool has_uci_kernel_sel_option = false;

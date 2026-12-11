@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -44,19 +44,6 @@ struct c2v_cache_shared
     static const int BG = BG_;
     //------------------------------------------------------------------
     // c2v_cache_shared()
-    __device__
-    c2v_cache_shared(char*                     smem,
-                     const LDPC_kernel_params& params)
-
-    {
-        //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-        // Determine the address of C2V data in shared memory (for this
-        // thread).
-        c2v_storage_ = get_thread_c2v_address(smem, params.Z_var_szelem);
-        //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-        // Initialize shared memory with "zero" C2V data
-        init_shared_c2v(params.num_parity_nodes, params.Z);
-    }
     __device__
     c2v_cache_shared(char*                              smem,
                      const cuphyLDPCDecodeConfigDesc_t& params)

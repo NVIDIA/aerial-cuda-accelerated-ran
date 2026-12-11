@@ -525,7 +525,6 @@ void dbg_print(PdcchParams* h_coreset_params, cuphyPdcchDciPrm_t* h_dci_params, 
         int num_DCIs = params->num_dl_dci;
         for(int i = 0; i < num_DCIs; i++)
         {
-            //PdcchDciParams dci_params = params->pDciParams[i];
             cuphyPdcchDciPrm_t dci_params                    = h_dci_params[i + params->dciStartIdx];
             uint32_t           used_bundle_map[N_bundle_phy] = {0};
             for(int j = 0; j < dci_params.aggr_level; j++)

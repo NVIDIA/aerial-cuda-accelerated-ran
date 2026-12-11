@@ -1146,7 +1146,7 @@ void mMimoNetwork::genNetTopology()
 
 void mMimoNetwork::genLSFading()
 {
-    std::lognormal_distribution<float> ln_distribution(0.0, netData->sfStd);
+    std::normal_distribution<float> sfDistribution(0.0, netData->sfStd);
 
     // for testing
     std::vector<std::vector<float>> snrDBAssoc(netData->numCell);
@@ -1181,7 +1181,7 @@ void mMimoNetwork::genLSFading()
             float antGain = netData->GEmax + antAtten;
             // pathloss + shadow fading
             float PL = 32.4+20.0*log10(netData->carrierFreq)+30.0*log10(distanceBsUe_3D);
-            float SF=10.0*log10(ln_distribution(randomEngine));
+            float SF = sfDistribution(randomEngine);
 
             netData->chanGainDB[cIdx*m_nActiveUe + uIdx] = antGain - PL + SF;
 

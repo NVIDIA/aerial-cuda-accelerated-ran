@@ -1,0 +1,174 @@
+{
+ "uma_reduced": {
+  "train": [
+   {
+    "path": "uma",
+    "mode": "simo",
+    "seed": 101,
+    "sample_range": [0, 80000]
+   },
+   {
+    "path": "uma",
+    "mode": "cdm",
+    "seed": 102,
+    "sample_range": [0, 80000]
+   },
+   {
+    "path": "uma",
+    "mode": "fdm",
+    "seed": 103,
+    "sample_range": [0, 80000]
+   }
+  ],
+  "val": [
+   {
+    "path": "uma",
+    "mode": "simo",
+    "seed": 201,
+    "sample_range": [1250000, 1265000],
+    "shuffle": false,
+    "resample": false
+   }
+  ],
+  "test": [
+   {
+    "path": "uma",
+    "mode": "simo",
+    "seed": 301,
+    "sample_range": [1265000, 1273000],
+    "shuffle": false,
+    "resample": false
+   },
+   {
+    "path": "uma",
+    "mode": "cdm",
+    "seed": 302,
+    "sample_range": [1265000, 1273000],
+    "shuffle": false,
+    "resample": false
+   },
+   {
+    "path": "uma",
+    "mode": "fdm",
+    "seed": 303,
+    "sample_range": [1265000, 1273000],
+    "shuffle": false,
+    "resample": false
+   }
+  ]
+ },
+ "uma_test_simo": {
+  "test": [
+   {
+    "path": "uma",
+    "mode": "simo",
+    "seed": 301,
+    "sample_range": [1265000, 1273000],
+    "shuffle": false,
+    "resample": false
+   }
+  ]
+ },
+ "uma_test_cdm": {
+  "test": [
+   {
+    "path": "uma",
+    "mode": "cdm",
+    "seed": 302,
+    "sample_range": [1265000, 1273000],
+    "shuffle": false,
+    "resample": false
+   }
+  ]
+ },
+ "uma_test_fdm": {
+  "test": [
+   {
+    "path": "uma",
+    "mode": "fdm",
+    "seed": 303,
+    "sample_range": [1265000, 1273000],
+    "shuffle": false,
+    "resample": false
+   }
+  ]
+ },
+ "synth_eval_a_simo": {
+  "test": [
+   {
+    "path": "uma_eval_a",
+    "mode": "simo",
+    "seed": 42421,
+    "sample_range": [0, 8192],
+    "shuffle": false,
+    "resample": false,
+    "snr_db": [-10, 30]
+   }
+  ]
+ },
+ "synth_eval_a_cdm": {
+  "test": [
+   {
+    "path": "uma_eval_a",
+    "mode": "cdm",
+    "seed": 42422,
+    "sample_range": [0, 8192],
+    "shuffle": false,
+    "resample": false,
+    "snr_db": [-13.0, 27.0]
+   }
+  ]
+ },
+ "synth_eval_a_fdm": {
+  "test": [
+   {
+    "path": "uma_eval_a",
+    "mode": "fdm",
+    "seed": 42423,
+    "sample_range": [0, 8192],
+    "shuffle": false,
+    "resample": false,
+    "snr_db": [-13.0, 27.0]
+   }
+  ]
+ },
+ "synth_eval_b_simo": {
+  "test": [
+   {
+    "path": "uma_eval_b",
+    "mode": "simo",
+    "seed": 7771,
+    "sample_range": [0, 8192],
+    "shuffle": false,
+    "resample": false,
+    "snr_db": [-10, 30]
+   }
+  ]
+ },
+ "synth_eval_b_cdm": {
+  "test": [
+   {
+    "path": "uma_eval_b",
+    "mode": "cdm",
+    "seed": 7772,
+    "sample_range": [0, 8192],
+    "shuffle": false,
+    "resample": false,
+    "snr_db": [-13.0, 27.0]
+   }
+  ]
+ },
+ "synth_eval_b_fdm": {
+  "test": [
+   {
+    "path": "uma_eval_b",
+    "mode": "fdm",
+    "seed": 7773,
+    "sample_range": [0, 8192],
+    "shuffle": false,
+    "resample": false,
+    "snr_db": [-13.0, 27.0]
+   }
+  ]
+ }
+}

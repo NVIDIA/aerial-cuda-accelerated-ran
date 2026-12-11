@@ -38,3 +38,4 @@ target_compile_options(test_roundRobinScheduler PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
 )
 add_test(NAME test_roundRobinScheduler COMMAND test_roundRobinScheduler)
+set_tests_properties(test_roundRobinScheduler PROPERTIES LABELS requires-gpu)

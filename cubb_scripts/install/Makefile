@@ -29,7 +29,8 @@
 #   DRYRUN=1          - Show commands without executing
 #   VERBOSE=1         - Print commands before executing
 #   ASSUME_YES=1      - Accept installer confirmations for non-interactive use
-#   ISOLCPUS=LIST     - CPU list for kernel isolation (e.g. 4, 4-15, 2,4,5,7,8). Default: 4-19
+#   ISOLCPUS=LIST     - CPU list for kernel isolation (e.g. 4, 4-15, 2,4,5,7,8). Default: set per platform in
+#                       cuPHY-CP/container/versions.sh (4-64 on the Supermicro Grace Hopper, 4-19 on DGX Spark)
 #
 # Example:
 #   make all DRYRUN=1   - Preview full installation
@@ -67,6 +68,9 @@ endif
 ENV_VARS :=
 ifdef ASSUME_YES
 	ENV_VARS += ASSUME_YES=$(ASSUME_YES)
+endif
+ifdef AERIAL_BF3_COUNT
+	ENV_VARS += AERIAL_BF3_COUNT=$(AERIAL_BF3_COUNT)
 endif
 ifdef PTP_INTERFACE
 	ENV_VARS += PTP_INTERFACE=$(PTP_INTERFACE)
@@ -155,7 +159,6 @@ $(STAMP_DRIVERS): $(SCRIPT_DIR)install_drivers.sh $(SCRIPT_DIR)install_nic_fw.sh
 	@echo "  - PTP settings"
 	@echo "  - VLAN on RU and gNB interfaces"
 	@echo "  - Peer MAC address on RU"
-	@echo "  - Docker login if necessary"
 	@echo "Without these the gNB will not deploy properly."
 	@echo ""
 	@if [[ "$(ASSUME_YES)" != "1" ]]; then \
@@ -275,7 +278,10 @@ help:
 	@echo "  DRYRUN=1              - Show commands without executing"
 	@echo "  VERBOSE=1             - Print commands before executing"
 	@echo "  ASSUME_YES=1          - Accept confirmations for non-interactive use"
-	@echo "  ISOLCPUS=LIST         - CPU list for isolation (e.g. 4, 4-15, 2,4,5,7,8); default 4-19"
+	@echo "  AERIAL_BF3_COUNT=1|2  - BF3 card count on SMC Grace Hopper; default 2"
+	@echo "                         Choose before provisioning; changing it later requires"
+	@echo "                         removing relevant .stamps/<target> files (see below)."
+	@echo "  ISOLCPUS=LIST         - CPU list for isolation (e.g. 4, 4-15, 2,4,5,7,8); default: per platform, see versions.sh"
 	@echo "  PTP_INTERFACE=name    - Use one PTP interface instead of traffic detection"
 	@echo "  PTP_ROLE=client|master - PTP role; default client (external grandmaster/LLS-C3)"
 	@echo "  RU_MAC=aa:bb:cc:dd:ee:ff - Set RU MAC address for gNB"

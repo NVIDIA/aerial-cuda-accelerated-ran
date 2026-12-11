@@ -39,3 +39,16 @@ target_include_directories(${TARGET} PUBLIC
 )
 
 target_link_libraries(${TARGET} PUBLIC nvlog CURL::libcurl httplib::httplib OpenSSL::SSL OpenSSL::Crypto)
+
+if(ENABLE_TESTS)
+    add_executable(test_ptp_syslog_timestamp tests/test_ptp_syslog_timestamp.cpp)
+    target_link_libraries(test_ptp_syslog_timestamp PRIVATE sdk::options sdk::warnings app_utils)
+    target_link_system_libraries(test_ptp_syslog_timestamp PRIVATE GTest::gtest_main)
+    include(GoogleTest)
+    # PRE_TEST: do not exec the binary at POST_BUILD. tsan-arm-debug instruments
+    # this target, and TSan on aarch64 aborts under ASLR when CMake runs
+    # --gtest_list_tests at link time.
+    gtest_discover_tests(test_ptp_syslog_timestamp
+        DISCOVERY_MODE PRE_TEST
+        PROPERTIES LABELS cuphy-cp)
+endif()

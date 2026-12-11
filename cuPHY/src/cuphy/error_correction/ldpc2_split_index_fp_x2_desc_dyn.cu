@@ -206,91 +206,9 @@ namespace
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc2_BG1_split_index_fp_x2_desc_dyn()
-// Kernel for base graph 1 (legacy tensor interface)
-extern "C"
-__global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG1_split_index_fp_x2_desc_dyn(LDPC_kernel_params params, app_loc_t<1>::bg_desc_t bgdesc)
-{
-    // Shared memory is allocated dynamically
-    extern __shared__ char smem[];
-
-    //------------------------------------------------------------------
-    // Kernel configuration template
-    typedef ldpc2_split_index_fp_x2_desc_dyn_kernel_config<1,                                          // BG
-                                                           ldpc2::LDPC_kernel_params> kernel_config_t; // params struct
-
-    //------------------------------------------------------------------
-    // Load LLR data from global to shared memory
-    kernel_config_t::llr_loader_t::load_sync(smem, params, blockIdx.x);
-
-    //------------------------------------------------------------------
-    // Perform iterations
-    kernel_config_t::sched_t sched(smem,
-                                   params,
-                                   bgdesc,
-                                   static_cast<int>(__cvta_generic_to_shared(smem)),
-                                   threadIdx.x);
-    for(int iter = 0; iter < params.max_iterations; ++iter)
-    {
-        sched.do_iteration();
-        //thread0_dump_app(reinterpret_cast<__half2*>(smem), params.Z_var);
-    }
-
-    //------------------------------------------------------------------
-    // Write hard output based on APP values
-    //ldpc_dec_output_variable(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    ldpc_dec_output_variable_loop(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    //------------------------------------------------------------------
-    // Write soft outputs if the caller provided a buffer
-    if(params.soft_out != nullptr)
-    {
-        ldpc_dec_soft_output(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    }
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc2_BG2_split_index_fp_x2_desc_dyn()
-// Kernel for base graph 1 (legacy tensor interface)
-extern "C"
-__global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG2_split_index_fp_x2_desc_dyn(LDPC_kernel_params params, app_loc_t<2>::bg_desc_t bgdesc)
-{
-    // Shared memory is allocated dynamically
-    extern __shared__ char smem[];
-
-    //------------------------------------------------------------------
-    // Kernel configuration template
-    typedef ldpc2_split_index_fp_x2_desc_dyn_kernel_config<2,                                          // BG
-                                                           ldpc2::LDPC_kernel_params> kernel_config_t; // params struct
-
-    //------------------------------------------------------------------
-    // Load LLR data from global to shared memory
-    kernel_config_t::llr_loader_t::load_sync(smem, params, blockIdx.x);
-
-    //------------------------------------------------------------------
-    // Perform iterations
-    kernel_config_t::sched_t sched(smem,
-                                   params,
-                                   bgdesc,
-                                   static_cast<int>(__cvta_generic_to_shared(smem)),
-                                   threadIdx.x);
-    for(int iter = 0; iter < params.max_iterations; ++iter)
-    {
-        sched.do_iteration();
-    }
-
-    //------------------------------------------------------------------
-    // Write hard output based on APP values
-    ldpc_dec_output_variable(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    // No loop needed for BG2 with Z>= 32
-    //ldpc_dec_output_variable_loop(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    //------------------------------------------------------------------
-    // Write soft outputs if the caller provided a buffer
-    if(params.soft_out != nullptr)
-    {
-        ldpc_dec_soft_output(params, reinterpret_cast<const kernel_config_t::app_buf_t*>(smem));
-    }
-}
 
 ////////////////////////////////////////////////////////////////////////
 // ldpc2_BG1_split_index_fp_x2_desc_dyn_tb()
@@ -404,7 +322,7 @@ void ldpc2_BG1_split_index_fp_x2_desc_dyn_tb(const __grid_constant__ cuphyLDPCDe
 
 extern "C"
 __global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG1_split_index_fp_x2_desc_dyn_tb_no_accessories(const __grid_constant__ cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<1>::bg_desc_t bgdesc)
+void ldpc2_BG1_split_index_fp_x2_desc_dyn_tb_core(const __grid_constant__ cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<1>::bg_desc_t bgdesc)
 {
     ldpc2_BG1_split_index_fp_x2_desc_dyn_tb_impl<false, false>(decodeDesc, bgdesc);
 }
@@ -524,7 +442,7 @@ void ldpc2_BG2_split_index_fp_x2_desc_dyn_tb(const __grid_constant__ cuphyLDPCDe
 
 extern "C"
 __global__ __launch_bounds__(MAX_THREADS_PER_CTA, MIN_CTA_PER_SM)
-void ldpc2_BG2_split_index_fp_x2_desc_dyn_tb_no_accessories(const __grid_constant__ cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<2>::bg_desc_t bgdesc)
+void ldpc2_BG2_split_index_fp_x2_desc_dyn_tb_core(const __grid_constant__ cuphyLDPCDecodeDesc_t decodeDesc, app_loc_t<2>::bg_desc_t bgdesc)
 {
     ldpc2_BG2_split_index_fp_x2_desc_dyn_tb_impl<false, false>(decodeDesc, bgdesc);
 }
@@ -558,90 +476,6 @@ namespace ldpc2
 
 ////////////////////////////////////////////////////////////////////////
 // split_index_fp_x2_desc_dyn::decode()
-cuphyStatus_t split_index_fp_x2_desc_dyn::decode(ldpc::decoder&                     dec,
-                                                 LDPC_output_t&                     tDst,
-                                                 const_tensor_pair&                 tLLR,
-                                                 const cuphy_optional<tensor_pair>& optSoftOutputs,
-                                                 const cuphyLDPCDecodeConfigDesc_t& config,
-                                                 cudaStream_t                       strm)
-{
-    DEBUG_PRINTF("ldpc::decode_ldpc2_split_index_fp_x2_desc_dyn()\n");
-    //------------------------------------------------------------------
-    cuphyDataType_t llrType = tLLR.first.get().type();
-    const int       NUM_CW  = tLLR.first.get().layout().dimensions[1];
-    //------------------------------------------------------------------
-    dim3 grdDim(div_round_up(NUM_CW, 2));
-    // We need to be mindful of the blockDim not being a multiple of 32.
-    // The hard decision output writes 32-bit words. We may need to
-    // revisit the output function to allow us to truncate the threads
-    // that write to the next lowest multiple of 32, but that  may also
-    // mean that we need to then have the output function LOOP.
-    //dim3 blkDim(((config.Z + 31) / 32) * 32);
-    dim3 blkDim(config.Z);
-
-    //------------------------------------------------------------------
-    // Initialize the kernel params struct
-    LDPC_kernel_params params(config, tLLR, tDst, optSoftOutputs);
-
-    cuphyStatus_t s = CUPHY_STATUS_NOT_SUPPORTED;
-
-    //------------------------------------------------------------------
-    // Determine the dynamic amount of shared memory
-    const uint32_t SHMEM_SIZE = get_shmem_required(config.BG,
-                                                   config.num_parity_nodes,
-                                                   config.Z);
-
-    if(llrType == CUPHY_R_16F)
-    {
-        switch(config.BG)
-        {
-        case 1:
-            {
-                //------------------------------------------------------------------
-                // Retrieve the base graph descriptor
-                const app_loc_t<1>::bg_desc_t* bgdesc = app_loc_t<1>::get_bg_desc(params.Z);
-                if(!bgdesc) break;
-
-                DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_split_index_fp_x2_desc_dyn, blkDim, SHMEM_SIZE);
-
-                //------------------------------------------------------------------
-                // Launch the kernel
-                ldpc2_BG1_split_index_fp_x2_desc_dyn<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params, *bgdesc);
-                s = CUPHY_STATUS_SUCCESS;
-            }
-            break;
-        case 2:
-            {
-                //------------------------------------------------------------------
-                // Retrieve the base graph descriptor
-                const app_loc_t<2>::bg_desc_t* bgdesc = app_loc_t<2>::get_bg_desc(params.Z);
-                if(!bgdesc) break;
-
-                DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG2_split_index_fp_x2_desc_dyn, blkDim, SHMEM_SIZE);
-
-                //------------------------------------------------------------------
-                // Launch the kernel
-                ldpc2_BG2_split_index_fp_x2_desc_dyn<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(params, *bgdesc);
-                s = CUPHY_STATUS_SUCCESS;
-            }
-            break;
-        default:
-            break;
-        }
-    }
-
-    if(CUPHY_STATUS_SUCCESS != s)
-    {
-        return s;
-    }
-
-#if CUPHY_DEBUG
-    cudaDeviceSynchronize();
-#endif
-    cudaError_t e = cudaGetLastError();
-    DEBUG_PRINTF("CUDA STATUS (%s:%i): %s\n", __FILE__, __LINE__, cudaGetErrorString(e));
-    return (e == cudaSuccess) ? CUPHY_STATUS_SUCCESS : CUPHY_STATUS_INTERNAL_ERROR;
-}
 
 ////////////////////////////////////////////////////////////////////////
 // split_index_fp_x2_desc_dyn::decode_tb()
@@ -704,16 +538,15 @@ cuphyStatus_t split_index_fp_x2_desc_dyn::decode_tb(ldpc::decoder&              
                     }
                     // Dump requested: launch the ET-free dump twin.
                     DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_split_index_fp_x2_desc_dyn_tb_dumpApp, blkDim, SHMEM_SIZE);
-                    ldpc2_BG1_split_index_fp_x2_desc_dyn_tb_dumpApp<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(decodeDesc, *bgdesc);
+                    s = launch_kernel_driver(ldpc2_BG1_split_index_fp_x2_desc_dyn_tb_dumpApp, grdDim, blkDim, SHMEM_SIZE, strm, decodeDesc, *bgdesc);
                 }
                 else
 #endif
                 {
                     DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG1_split_index_fp_x2_desc_dyn_tb, blkDim, SHMEM_SIZE);
-                    LDPC_LAUNCH_TB_KERNEL_X2(ldpc2_BG1_split_index_fp_x2_desc_dyn_tb, decodeDesc.config.flags,
+                    s = LDPC_LAUNCH_TB_KERNEL_X2(ldpc2_BG1_split_index_fp_x2_desc_dyn_tb, decodeDesc.config.flags,
                         grdDim, blkDim, SHMEM_SIZE, strm, decodeDesc, *bgdesc);
                 }
-                s = CUPHY_STATUS_SUCCESS;
             }
             break;
         case 2:
@@ -734,33 +567,22 @@ cuphyStatus_t split_index_fp_x2_desc_dyn::decode_tb(ldpc::decoder&              
                     }
                     // Dump requested: launch the ET-free dump twin.
                     DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG2_split_index_fp_x2_desc_dyn_tb_dumpApp, blkDim, SHMEM_SIZE);
-                    ldpc2_BG2_split_index_fp_x2_desc_dyn_tb_dumpApp<<<grdDim, blkDim, SHMEM_SIZE, strm>>>(decodeDesc, *bgdesc);
+                    s = launch_kernel_driver(ldpc2_BG2_split_index_fp_x2_desc_dyn_tb_dumpApp, grdDim, blkDim, SHMEM_SIZE, strm, decodeDesc, *bgdesc);
                 }
                 else
 #endif
                 {
                     DEBUG_PRINT_FUNC_MAX_BLOCKS(ldpc2_BG2_split_index_fp_x2_desc_dyn_tb, blkDim, SHMEM_SIZE);
-                    LDPC_LAUNCH_TB_KERNEL_X2(ldpc2_BG2_split_index_fp_x2_desc_dyn_tb, decodeDesc.config.flags,
+                    s = LDPC_LAUNCH_TB_KERNEL_X2(ldpc2_BG2_split_index_fp_x2_desc_dyn_tb, decodeDesc.config.flags,
                         grdDim, blkDim, SHMEM_SIZE, strm, decodeDesc, *bgdesc);
                 }
-                s = CUPHY_STATUS_SUCCESS;
             }
             break;
         default:
             break;
         }
     }
-    if(CUPHY_STATUS_SUCCESS != s)
-    {
-        return s;
-    }
-
-#if CUPHY_DEBUG
-    cudaDeviceSynchronize();
-#endif
-    cudaError_t e = cudaGetLastError();
-    DEBUG_PRINTF("CUDA STATUS (%s:%i): %s\n", __FILE__, __LINE__, cudaGetErrorString(e));
-    return (e == cudaSuccess) ? CUPHY_STATUS_SUCCESS : CUPHY_STATUS_INTERNAL_ERROR;
+    return LDPC_DEBUG_SYNC(s);
 }
 ////////////////////////////////////////////////////////////////////////
 // split_index_fp_x2_desc_dyn::get_workspace_size()
@@ -789,14 +611,12 @@ split_index_fp_x2_desc_dyn::split_index_fp_x2_desc_dyn(ldpc::decoder& dec)
     //------------------------------------------------------------------
     // For each kernel, set the maximum dynamic shared memory size
     typedef std::pair<const void*, int> func_attr_t;
-    std::array<func_attr_t, 6 + (CUPHY_LDPC_SPLIT_DUMP_KERNELS ? 2 : 0)> func_attrs =
+    std::array<func_attr_t, 4 + (CUPHY_LDPC_SPLIT_DUMP_KERNELS ? 2 : 0)> func_attrs =
     {
-        func_attr_t((const void*)ldpc2_BG1_split_index_fp_x2_desc_dyn,    std::min(MAX_BG1_SHMEM_SIZE, MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG2_split_index_fp_x2_desc_dyn,    std::min(MAX_BG2_SHMEM_SIZE, MAX_SHMEM)),
         func_attr_t((const void*)ldpc2_BG1_split_index_fp_x2_desc_dyn_tb, std::min(MAX_BG1_SHMEM_SIZE, MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG1_split_index_fp_x2_desc_dyn_tb_no_accessories, std::min(MAX_BG1_SHMEM_SIZE, MAX_SHMEM)),
+        func_attr_t((const void*)ldpc2_BG1_split_index_fp_x2_desc_dyn_tb_core, std::min(MAX_BG1_SHMEM_SIZE, MAX_SHMEM)),
         func_attr_t((const void*)ldpc2_BG2_split_index_fp_x2_desc_dyn_tb, std::min(MAX_BG2_SHMEM_SIZE, MAX_SHMEM)),
-        func_attr_t((const void*)ldpc2_BG2_split_index_fp_x2_desc_dyn_tb_no_accessories, std::min(MAX_BG2_SHMEM_SIZE, MAX_SHMEM))
+        func_attr_t((const void*)ldpc2_BG2_split_index_fp_x2_desc_dyn_tb_core, std::min(MAX_BG2_SHMEM_SIZE, MAX_SHMEM))
 #if CUPHY_LDPC_SPLIT_DUMP_KERNELS
        ,func_attr_t((const void*)ldpc2_BG1_split_index_fp_x2_desc_dyn_tb_dumpApp, std::min(MAX_BG1_SHMEM_SIZE, MAX_SHMEM))
        ,func_attr_t((const void*)ldpc2_BG2_split_index_fp_x2_desc_dyn_tb_dumpApp, std::min(MAX_BG2_SHMEM_SIZE, MAX_SHMEM))
@@ -813,8 +633,6 @@ split_index_fp_x2_desc_dyn::split_index_fp_x2_desc_dyn(ldpc::decoder& dec)
         }
     }
     //------------------------------------------------------------------
-    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_split_index_fp_x2_desc_dyn);
-    DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG2_split_index_fp_x2_desc_dyn);
     DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG1_split_index_fp_x2_desc_dyn_tb);
     DEBUG_PRINT_FUNC_ATTRIBUTES(ldpc2_BG2_split_index_fp_x2_desc_dyn_tb);
 }

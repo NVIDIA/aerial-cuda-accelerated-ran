@@ -47,7 +47,7 @@ ueAntSizeConst: [1, 1, 2, 2, 1]
 ueAntSpacingConst: [1.0, 1.0, 0.5, 0.5]
 ueAntPolarAnglesConst: [0.0, 90.0]
 ueAntPatternConst: 0                            # 0: isotropic; 1: 38.901
-vDirectionConst: [90.0, 0.0]                    # [RxA; RxZ]
+vDirectionConst: [90.0, 0.0]                    # [zenith, azimuth] in degrees
 
 # PRB grouping
 nPrbsPerGrpConst: 4

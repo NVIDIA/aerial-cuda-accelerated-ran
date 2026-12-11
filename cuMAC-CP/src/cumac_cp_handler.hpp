@@ -323,8 +323,11 @@ public:
      *
      * @param[in] msg IPC message containing TTI scheduling request
      * @param[in,out] task cuMAC task to process the request
+     * @return 0 when the request was accepted and copied into the task.
+     * @retval -1 The request failed validation and must not be scheduled; the
+     *         caller must abort the whole task before any GPU setup.
      */
-    void on_sch_tti_request(nv_ipc_msg_t& msg, cumac_task* task);
+    [[nodiscard]] int on_sch_tti_request(nv_ipc_msg_t& msg, cumac_task* task);
 
     /**
      * Copy cell data from message to task
@@ -542,6 +545,7 @@ private:
 
     uint32_t group_buf_size{}; //!< Size of contiguous group buffer (bytes)
     uint32_t configured_cell_num{}; //!< Number of configured cells
+    bool config_rejected{false}; //!< Set when the cell configurations are inconsistent (CONFIG.req rejected)
     std::vector<cumac_cell_configs_t> cell_configs{}; //!< Per-cell configurations
     float* blerTargetActUe{nullptr}; //!< BLER target for active UEs (size: nActiveUe)
 

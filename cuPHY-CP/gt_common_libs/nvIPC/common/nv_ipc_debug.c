@@ -52,7 +52,7 @@
  * 1. Update the version number if NVIPC has significant change which requires L2 sync NVIPC accordingly.
  * 2. If partner L2 doesn't sync the same nvipc version, will see "NVIPC lib version doesn't match" log at NVIPC initialization.
  */
-#define LIBRARY_VERSION (2610) // 26.1.0
+#define LIBRARY_VERSION (2611) // 26.1.1: array_queue header layout changed (cache-line split)
 
 #define CONFIG_LOG_ALLOCATE_TIME 1
 #define CONFIG_LOG_SEND_TIME 1
@@ -82,6 +82,9 @@
 #define SCF_FAPI_RESV_1_END 0x7F
 #define SCF_FAPI_RESV_2_START 0x8A
 #define SCF_FAPI_RESV_2_END 0xFF
+// Vendor-specific messages in the reserved range that have NO SFN/slot in their body.
+#define CV_MEM_BANK_CONFIG_REQUEST 0x92
+#define CV_MEM_BANK_CONFIG_RESPONSE 0x93
 
 // INVALID SFN/SLOT for non slot messages like CONFIG.req
 #define SFN_SLOT_INVALID 0xFFFFFFFF
@@ -270,21 +273,54 @@ static int32_t parse_fapi_id(uint8_t* fapi_buf)
     }
 }
 
-static int32_t parse_fapi_length(uint8_t* fapi_buf, int32_t max_data_size)
+/**
+ * Walk the SCF FAPI headers in fapi_buf and return the total FAPI length.
+ *
+ * The message_count and every body->length are read from a buffer that is
+ * shared across a trust boundary, so the walk is bounded by buf_len, the number
+ * of readable bytes in fapi_buf.
+ *
+ * @param[in] fapi_buf FAPI buffer.
+ * @param[in] buf_len  Readable byte count in fapi_buf.
+ * @return Total FAPI length on success.
+ * @retval -1 The headers are truncated or claim more data than buf_len.
+ */
+static int32_t parse_fapi_length(const uint8_t* fapi_buf, int32_t buf_len)
 {
     int32_t fapi_len = 0; // The FAPI payload length, included in FAPI header
 
     if(fapi_type == SCF_FAPI)
     {
-        scf_fapi_header_t* scf_fapi = (scf_fapi_header_t*)fapi_buf;
-        fapi_len                    = sizeof(scf_fapi_header_t);
-        int offset                  = 0;
-        for(int i = 0; i < scf_fapi->message_count; i++)
+        const int64_t hdr_size      = sizeof(scf_fapi_header_t);
+        const int64_t body_hdr_size = sizeof(scf_fapi_body_header_t);
+
+        if(fapi_buf == NULL || buf_len < hdr_size)
         {
-            scf_fapi_body_header_t* body = (scf_fapi_body_header_t*)(scf_fapi->payload + offset);
-            fapi_len += sizeof(scf_fapi_body_header_t) + body->length;
-            offset += sizeof(scf_fapi_body_header_t) + body->length;
+            NVLOGW(TAG, "%s: buffer too small for FAPI header: buf_len=%d", __func__, buf_len);
+            return -1;
         }
+
+        const scf_fapi_header_t* scf_fapi = (const scf_fapi_header_t*)fapi_buf;
+        const int                msg_count = scf_fapi->message_count;
+        int64_t                  total     = hdr_size; // Never exceeds buf_len, so it fits in int32_t
+        for(int i = 0; i < msg_count; i++)
+        {
+            if(total + body_hdr_size > buf_len)
+            {
+                NVLOGW(TAG, "%s: truncated FAPI body header: msg %d/%d total=%ld buf_len=%d", __func__, i, msg_count, (long)total, buf_len);
+                return -1;
+            }
+
+            const scf_fapi_body_header_t* body = (const scf_fapi_body_header_t*)(fapi_buf + total);
+            uint32_t                      body_len = body->length; // Copy: packed field
+            if(body_len > (uint64_t)(buf_len - total - body_hdr_size))
+            {
+                NVLOGW(TAG, "%s: FAPI body length overruns buffer: msg %d/%d body_len=%u total=%ld buf_len=%d", __func__, i, msg_count, body_len, (long)total, buf_len);
+                return -1;
+            }
+            total += body_hdr_size + body_len;
+        }
+        fapi_len = (int32_t)total;
     }
     else
     {
@@ -408,15 +444,23 @@ int pcap_write_common_headers(record_t* record, int32_t fapi_len)
 
 static int pcap_write_record(record_t* record, int max_data_size)
 {
-    int32_t msg_id  = record->flags & 0xFFFF;
+    int32_t msg_id = record->flags & 0xFFFF;
+
+    // Reject truncated or overrunning FAPI records before parsing the ID or writing the payload: the record
+    // buffer is filled from a trust boundary, so a short record must not reach parse_fapi_id() or fwrite().
+    int32_t fapi_len = parse_fapi_length((const uint8_t*)record->buf, record->buf_size);
+    if(fapi_len < 0)
+    {
+        NVLOGW(TAG, "%s: invalid FAPI record, skip PCAP write: msg_id=0x%02X record.buf_size=%d", __func__, msg_id, record->buf_size);
+        return -1;
+    }
+
     int32_t fapi_id = parse_fapi_id((uint8_t*)record->buf);
     if(msg_id != fapi_id)
     {
         NVLOGW(TAG, "%s: msg_id not match: msg_id=0x%02X fapi_id=0x%02X", __func__, msg_id, fapi_id);
     }
 
-    // The FAPI payload length, included in FAPI header
-    int32_t fapi_len = parse_fapi_length((uint8_t*)record->buf, max_data_size);
     int32_t record_packet_size = fapi_len + (record->data_len > max_data_size ? max_data_size : record->data_len);
 
     if(record_packet_size != record->buf_size)
@@ -501,7 +545,20 @@ static int convert_pcap(FILE* record_file, FILE* pcap_file, long start, long end
 
     NVLOGC(TAG, "%s: start=0x%lX end=0x%lX", __func__, start, end);
 
-    int32_t max_record_size = sizeof(record_t) + max_msg_size + max_data_size + 4;
+    // max_msg_size and max_data_size can come from untrusted shared memory. Compute the limit in 64 bits
+    // (no overflow, no unsigned wrap-around) and never allow a record larger than the allocated buffer,
+    // whatever the configuration says.
+    const int64_t max_payload_size = MAX_SHMLOG_BUF_SIZE - (int64_t)sizeof(record_t) - (int64_t)sizeof(record->buf_size);
+    int64_t       max_record_calc  = (int64_t)sizeof(record_t) + (int64_t)max_msg_size + (int64_t)max_data_size + 4;
+    if(max_record_calc > MAX_SHMLOG_BUF_SIZE)
+    {
+        max_record_calc = MAX_SHMLOG_BUF_SIZE;
+    }
+    else if(max_record_calc < (int64_t)sizeof(record_t) + 4)
+    {
+        max_record_calc = (int64_t)sizeof(record_t) + 4;
+    }
+    const int32_t max_record_size = (int32_t)max_record_calc;
 
     long pos_forward = start;
     while(pos_forward + sizeof(record_t) < end)
@@ -530,7 +587,7 @@ static int convert_pcap(FILE* record_file, FILE* pcap_file, long start, long end
         }
 
         // Error check
-        if(record->buf_size <= 0 || record->buf_size > max_record_size - sizeof(record_t) - 4)
+        if(record->buf_size <= 0 || (int64_t)record->buf_size > (int64_t)max_record_size - (int64_t)sizeof(record_t) - 4 || (int64_t)record->buf_size > max_payload_size)
         {
             NVLOGC(TAG, "%s: error record: pos_forward=0x%lX record->buf_size=0x%X", __func__, pos_forward, record->buf_size);
             ret = -1;
@@ -1350,9 +1407,26 @@ static int ipc_debug_alloc_hook(nv_ipc_debug_t* ipc_debug, nv_ipc_msg_t* msg, in
     return 0;
 }
 
+// True if the FAPI message body starts with an SFN/slot field (slot messages and ERROR.ind).
+// CV_MEM_BANK_CONFIG.req/.resp are above SCF_FAPI_RESV_1_END but are not slot messages: their body
+// starts with numUes / error_code, so reading an SFN/slot there returns payload bytes.
+static int fapi_msg_has_sfn_slot(int32_t msg_id)
+{
+    switch (msg_id)
+    {
+        case CV_MEM_BANK_CONFIG_REQUEST:
+        case CV_MEM_BANK_CONFIG_RESPONSE:
+            return 0;
+        case SCF_FAPI_ERROR_INDICATION:
+            return 1;
+        default:
+            return msg_id > SCF_FAPI_RESV_1_END;
+    }
+}
+
 sfn_slot_t nv_ipc_get_sfn_slot(nv_ipc_msg_t* msg)
 {
-    if(fapi_type == SCF_FAPI && (msg->msg_id > SCF_FAPI_RESV_1_END || msg->msg_id == SCF_FAPI_ERROR_INDICATION))
+    if(fapi_type == SCF_FAPI && fapi_msg_has_sfn_slot(msg->msg_id))
     {
         scf_fapi_slot_header_t* header = msg->msg_buf;
         return header->sfn_slot;
@@ -1458,7 +1532,13 @@ static void save_ipc_msg(nv_ipc_debug_t* ipc_debug, nv_ipc_msg_t* msg, int32_t f
             fapi_msg = msg->msg_buf;
             ipc_len  = msg->msg_len;
         }
-        int32_t fapi_len = parse_fapi_length(fapi_msg, ipc_debug->debug_configs.pcap_max_data_size);
+        // Bound the FAPI header walk by the real buffer length; the FAPI headers are untrusted.
+        int32_t fapi_len = parse_fapi_length((const uint8_t*)fapi_msg, ipc_len);
+        if(fapi_len <= 0)
+        {
+            NVLOGW(TAG, "%s: invalid FAPI message, skip PCAP save: msg_id=0x%02X ipc_len=%d", __func__, msg->msg_id, ipc_len);
+            return;
+        }
         shmlogger_save_buffer(ipc_debug->shmlogger, (const char*)fapi_msg, fapi_len, flags);
 #if 0 // Do not call to improve performance
         int32_t fapi_id = parse_fapi_id(fapi_msg);

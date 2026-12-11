@@ -36,24 +36,25 @@ function(pyaerial_add_python_env_targets
          pycuphy_pkg_dir
          clean_staged_libs_script
          gpu3gppchan_wheel_stamp
-         gpu3gppchan_wheel_dir
-         gpu3gppchan_python_venv)
+         gpu3gppchan_wheel_dir)
     set(PYAERIAL_EXTENSION_STAMP "${extension_stamp}")
     set(PYAERIAL_PYCUPHY_PKG_DIR "${pycuphy_pkg_dir}")
     set(PYAERIAL_CLEAN_STAGED_LIBS_SCRIPT "${clean_staged_libs_script}")
     set(PYAERIAL_GPU3GPPCHAN_WHEEL_STAMP "${gpu3gppchan_wheel_stamp}")
     set(PYAERIAL_GPU3GPPCHAN_WHEEL_DIR "${gpu3gppchan_wheel_dir}")
-    set(PYAERIAL_GPU3GPPCHAN_PYTHON_VENV "${gpu3gppchan_python_venv}")
     # Custom targets (cmake --build --target …):
     #   pyaerial_setup        — stage _pycuphy, then venv + editable install
     #   pyaerial_lint         — static analysis
     #   pyaerial_test         — pytest suite
     #   pyaerial_all          — lint + test
     #   pyaerial_clean_venv   — remove pyaerial/.venv
+    #   pyaerial_wheel        — standalone packaging (defined in ../CMakeLists.txt)
     #
     # CTest tests (ctest --preset pyaerial-x86|pyaerial-arm, label pyaerial):
     #   pyaerial_build_setup  — fixture: runs pyaerial_setup
     #   pyaerial_lint / pyaerial_test
+    #   pyaerial_wheel_checks — CPU-only wheel-tool regression tests
+    #   pyaerial_result_lifetime — CPU-only ABI and ownership checks with a build fixture
     #
     # See pyaerial/README.md for full documentation.
 
@@ -77,6 +78,7 @@ function(pyaerial_add_python_env_targets
         OUTPUT "${PYAERIAL_VENV_STAMP}"
         COMMAND "${CMAKE_COMMAND}" -E env
             PYAERIAL_ARCH=${PYAERIAL_ARCH}
+            PYAERIAL_PYTHON_EXECUTABLE=${Python_EXECUTABLE}
             GPU3GPPCHAN_WHEEL_DIR=${PYAERIAL_GPU3GPPCHAN_WHEEL_DIR}
             bash "${PYAERIAL_SOURCE_DIR}/scripts/setup_venv.sh"
         COMMAND "${CMAKE_COMMAND}" -E touch "${PYAERIAL_VENV_STAMP}"
@@ -112,14 +114,9 @@ function(pyaerial_add_python_env_targets
             CUDA_MODULE_LOADING=LAZY
             PYTHONUNBUFFERED=1
             bash "${PYAERIAL_SOURCE_DIR}/scripts/run_unit_tests.sh" pytest
-        COMMAND "${CMAKE_COMMAND}" -E env
-            CUDA_MODULE_LOADING=LAZY
-            PYTHONUNBUFFERED=1
-            PYTHON_BIN=${PYAERIAL_GPU3GPPCHAN_PYTHON_VENV}/bin/python
-            bash "${PYAERIAL_SOURCE_DIR}/../testBenches/gpu3GPPChan/test/run_python_tests.sh"
         WORKING_DIRECTORY "${PYAERIAL_SOURCE_DIR}"
         COMMENT "Running pyAerial unit tests"
-        DEPENDS pyaerial_setup gpu3gppchan_python_setup
+        DEPENDS pyaerial_setup
     )
     pyaerial_set_uses_terminal(pyaerial_test)
 
@@ -129,11 +126,16 @@ function(pyaerial_add_python_env_targets
     )
 
     if(ENABLE_TESTS)
+        add_test(NAME pyaerial_wheel_checks
+            COMMAND "${Python_EXECUTABLE}"
+                -m unittest discover -s "${PYAERIAL_SOURCE_DIR}/scripts/tests" -p "test_*.py"
+        )
+        set_tests_properties(pyaerial_wheel_checks PROPERTIES LABELS "pyaerial")
         add_test(NAME pyaerial_build_setup
             COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target pyaerial_setup
         )
         set_tests_properties(pyaerial_build_setup
-            PROPERTIES FIXTURES_SETUP pyaerial_env LABELS "pyaerial"
+            PROPERTIES FIXTURES_SETUP pyaerial_env LABELS "pyaerial" RESOURCE_LOCK pyaerial_build
         )
 
         add_test(NAME pyaerial_lint

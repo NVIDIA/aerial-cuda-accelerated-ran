@@ -248,6 +248,7 @@ template <>           int8_t        CUDA_BOTH_INLINE type_convert(double d)
 ////////////////////////////////////////////////////////////////////////
 // Type conversions from cuDoubleComplex (fp64 complex)
 template <typename T> T               CUDA_BOTH_INLINE type_convert(cuDoubleComplex d);
+template <>           __half2         CUDA_BOTH_INLINE type_convert(cuDoubleComplex d) { return __halves2half2(static_cast<__half>(d.x), static_cast<__half>(d.y)); }
 template <>           cuDoubleComplex CUDA_BOTH_INLINE type_convert(cuDoubleComplex d) { return d; }
 template <>           cuComplex       CUDA_BOTH_INLINE type_convert(cuDoubleComplex d) { return cuComplexDoubleToFloat(d); }
 

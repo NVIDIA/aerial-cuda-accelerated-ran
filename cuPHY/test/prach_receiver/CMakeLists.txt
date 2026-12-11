@@ -23,6 +23,7 @@ target_compile_options(test_prach_receiver PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:
                        -lineinfo
                        >)
 add_test(NAME test_prach_receiver COMMAND test_prach_receiver)
+cuphy_label_gpu_tests(test_prach_receiver)
 
 #                        --keep
 

@@ -194,6 +194,35 @@ private:
     cuphyPucchStatPrms_t         m_cuphyPucchStatPrms;
     cuphyPucchCellGrpDynPrm_t    m_cuphyPucchCellGrpDynPrm;
 
+    // Configured aggregate max PUCCH F0 UCI groups per slot (from
+    // cuphyPucchStatPrms_t::nMaxF0UciGrps; 0 = F0 disabled). Shared pool across
+    // all cells of the group; NOT derived from cell count. Bounds the F0
+    // descriptor capacity, the per-slot overflow guard in pucchF0Rx::setup(),
+    // the H2D copy size, and the F0 UCI output buffer sizing.
+    uint16_t                     m_nF0MaxGrps{0};
+
+    // Configured aggregate max PUCCH F1 UCI groups per slot (from
+    // cuphyPucchStatPrms_t::nMaxF1UciGrps; 0 = F1 disabled). Shared pool across
+    // all cells of the group; NOT derived from cell count. Bounds the F1
+    // descriptor capacity, the per-slot overflow guard in pucchF1Rx::setup(),
+    // the H2D copy size, and the F1 UCI output buffer sizing.
+    uint16_t                     m_nF1MaxGrps{0};
+
+    // Configured aggregate max PUCCH F2 UCIs per slot (from
+    // cuphyPucchStatPrms_t::nMaxF2Ucis; 0 = F2 disabled). Shared pool across
+    // all cells of the group; NOT derived from cell count. Bounds the F2
+    // descriptor capacity, the per-slot overflow guard in pucchF2Rx::setup(),
+    // the H2D copy size, and the F2 scratch/output buffer sizing.
+    uint16_t                     m_nF2MaxUcis{0};
+
+    // Configured aggregate max PUCCH F3 UCIs per slot (from
+    // cuphyPucchStatPrms_t::nMaxF3Ucis; 0 = F3 disabled). Shared pool across
+    // all cells of the group; NOT derived from cell count. Bounds the F3
+    // descriptor capacity, the per-slot overflow guard in pucchF3Rx::setup(),
+    // the H2D copy size, and the F3 scratch/output sizing. (F4 has its own
+    // nMaxF4Ucis; it does not reuse F3 capacity.)
+    uint16_t                     m_nF3MaxUcis{0};
+
     cuphyCellStatPrm_t*&         m_pCellStatPrms = m_cuphyPucchStatPrms.pCellStatPrms;
     cuphyPucchCellDynPrm_t*&     m_pCellDynPrms  = m_cuphyPucchCellGrpDynPrm.pCellPrms;
     uint16_t&                    m_nF0Ucis       = m_cuphyPucchCellGrpDynPrm.nF0Ucis;

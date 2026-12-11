@@ -166,6 +166,7 @@ config:
 
   # --- Feature toggles (booleans) ---
   graph: true                                       # Use CUDA graphs instead of streams (passed to --graph), recommend to set to true for lower latency
+  setup_level: 1                              # Preparation: 0=reuse, 1=reset buffers, 2=full setup
   save_buffers: true                                # Save intermediate buffers instead of erasing (passed to --save_buffers)
   test: false                                       # Enable test mode (passed to --test). Test mode will on provide yaml file and CLI options to C++ testbench, not run the testbench.
   measure_power: false                              # Run power measurement mode (passed to --measure_power)
@@ -175,7 +176,6 @@ config:
   enable_nvprof: false                              # Enable profiler start/stop inside cubb_gpu_test_bench (passed to --enable_nvprof)
   enable_gpu_metric: false                          # Add --gpu-metrics-devices to nsys (passed to --enable_gpu_metric)
   # gpu_metric_set: /path/to/metrics.config          # GPU metrics config file for nsys --gpu-metrics-set (passed to --gpu_metric_set)
-  setup_once: false                                 # Skip per-pattern re-setup; reuse first pattern's TVs for all iterations (passed to --setup_once). Faster latency sweeps but functional results reflect only pattern 0's TVs.
   enable_sqlite: false                              # Export sqlite file in nsys (passed to --enable_sqlite)
   debug: false                                      # Enable debug mode (passed to --debug), for trace capture
   debug_mode: nsys                                  # Debug mode: nsys/ncu/nsys_simple (passed to --debug_mode)
@@ -268,7 +268,7 @@ override_test_vectors:
     enable_per_prg_channel_estimation: -1           # Per-PRG channel estimation enable (0/1)
     eq_coefficient_algorithm_index: -1              # Equalizer coefficient algorithm selector
     list_length: -1                                 # Polar decoder list size
-    open_ran_functional_split: -1                   # PUSCH O-RAN split (0=7.2a, 1=7.2e)
+    open_ran_functional_split: -1                   # PUSCH O-RAN split (0=7.2a, 1=ULPIA)
     kernel_sel_option: -1                           # PUSCH kernel selection (0=PUSCH_ALL, 1=PUSCH_NO_FEC, 2=PUSCH_NO_DERATE_MATCHING_FEC, 3=PUSCH_NO_SD_DERATE_MATCHING_FEC)
     uci_kernel_sel_option: -1                       # PUSCH UCI kernel selection (0=PUSCH_UCI_ALL, 1=PUSCH_UCI_NO_POLAR, 2=PUSCH_UCI_NO_UCI_WITH_SEG, 3=PUSCH_UCI_NO_UCI)
     delay_us: -1                                    # PUSCH full-slot delay in us (offload latency proxy; applies only when kernel_sel_option != ALL; -1=TV default)

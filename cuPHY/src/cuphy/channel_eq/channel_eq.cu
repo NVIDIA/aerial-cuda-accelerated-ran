@@ -58,7 +58,6 @@ namespace channel_eq
 #endif
 
 #define LEGACY_LLR_SCALE
-#define MAX_LAYERS_PER_SPLIT_72E_SOFT_DEMAP_LAYER_GROUP (2)
 #define EQ_COEF_COMP_H_MIMO_VER (2)
 // Set 0 to use the explicit demapper, 1 to use the texture based demapper, 2 to use the simplified soft demapper
 // note: if EQ_SOFT_DEMAP_USE_TEX is set to 0, i.e. using legacy demapper, it works only for single symbol per slot (ENABLE_MULTI_SYMBS_PER_THRD_BLK = 0)
@@ -66,6 +65,25 @@ namespace channel_eq
 #define MAX_ERROR_PRECISION 10000
 #define MAX_BIAS_LIMIT 10
 #undef LOOP_DRMS_EQ
+
+// Fused equalizer + soft-demap block geometry. The single sizing knob is the PRB group size
+// (PRBs per thread block, eqSdPrbGroupSize); the tone span (eqSdBlockTones), block/grid dims and
+// shared coefficient tile all derive from it. A group of 8 PRBs spans 96 tones =
+// LCM(CUPHY_N_TONES_PER_PRB, warpSize), so every warp covers 32 contiguous tones of one data
+// symbol -- fully coalesced received-sample / LLR accesses instead of warps straddling partial
+// 12-tone rows. > 8R (16R) uses a smaller group to avoid using > 48 KB of shared memory.
+// Each thread block has eqSdSymRows(nBsAnts) symbol rows in threadIdx.y, and each thread strides the data symbols by
+// that count -- fewer rows means more per-thread coefficient reuse but a smaller block.
+constexpr uint32_t EQ_SD_SYM_ROWS_LE8 = 4;
+constexpr uint32_t EQ_SD_SYM_ROWS_16R = 2;
+constexpr uint32_t eqSdSymRows(uint32_t nBsAnts) { return nBsAnts <= 8 ? EQ_SD_SYM_ROWS_LE8 : EQ_SD_SYM_ROWS_16R; }
+constexpr uint32_t eqSdPrbGroupSize(uint32_t nBsAnts) { return nBsAnts <= 8 ? 8 : 1; }
+constexpr uint32_t eqSdBlockTones(uint32_t nBsAnts)   { return eqSdPrbGroupSize(nBsAnts) * CUPHY_N_TONES_PER_PRB; }
+
+// After-DFT demap uses the same 8-PRB / 96-tone tile as fused EQ+demap so a warp covers 32
+// contiguous tones instead of a 12-tone PRB row (ASLO PUSCH GPU-run loop1 tiling idea).
+constexpr uint32_t DFT_SD_PRBS_PER_BLK = 8;
+constexpr uint32_t DFT_SD_TONES_PER_BLK = DFT_SD_PRBS_PER_BLK * CUPHY_N_TONES_PER_PRB;
 
 template <typename TStorageIn,
           typename TCompute,
@@ -3450,13 +3468,16 @@ __device__ void ch_eq_soft_demapper(const int                                   
 
 ////////////////////////////////////////////////////////////////////////
 // ch_eq_simplified_soft_demapper()
+// Optional llrCdm1: when non-null (CDM1 path), write the same LLRs a second
+// time without recomputing symbol_to_LLR_group.
 template <typename TStorageOut,
           typename TCompute>
 __device__ void ch_eq_simplified_soft_demapper(const int                                    PER_LAYER_THRD_IDX,
                                         int32_t                                             nPamBits,
                                         TCompute                                            noiseInv,
                                         const typename complex_from_scalar<TCompute>::type& softEst,
-                                        TStorageOut*                                        llr)
+                                        TStorageOut*                                        llr,
+                                        TStorageOut*                                        llrCdm1 = nullptr)
 {
     // Only 1 thread performs soft demapping
     // TODO: Refactor calling kernel to have per-thread dot product + soft demapping
@@ -3500,6 +3521,10 @@ __device__ void ch_eq_simplified_soft_demapper(const int                        
         // Write to output (global) memory. Note that as written below, this writes
         // all 8 values, whether valid for the given QAM or not.
         grp.write(llr);
+        if(llrCdm1)
+        {
+            grp.write(llrCdm1);
+        }
     }
 } // ch_eq_simplified_soft_demapper
 
@@ -3508,6 +3533,8 @@ __device__ void ch_eq_simplified_soft_demapper(const int                        
 // ch_eq_soft_demapper_tex()
 // Soft demapper implementation using the GPU texture unit (for some
 // QAMs)
+// Optional llrCdm1: when non-null (CDM1 path), write the same LLRs a second
+// time without recomputing symbol_to_LLR_group.
 template <typename TStorageOut,
           typename TCompute>
 __device__ void ch_eq_soft_demapper_tex(const int                                           PER_LAYER_THRD_IDX,
@@ -3515,7 +3542,8 @@ __device__ void ch_eq_soft_demapper_tex(const int                               
                                         TCompute                                            noiseInv,
                                         const typename complex_from_scalar<TCompute>::type& softEst,
                                         TStorageOut*                                        llr,
-                                        cudaTextureObject_t                                 texObj)
+                                        cudaTextureObject_t                                 texObj,
+                                        TStorageOut*                                        llrCdm1 = nullptr)
 {
     // Only 1 thread performs soft demapping
     // TODO: Refactor calling kernel to have per-thread dot product + soft demapping
@@ -3561,14 +3589,19 @@ __device__ void ch_eq_soft_demapper_tex(const int                               
         // Write to output (global) memory. Note that as written below, this writes
         // all 8 values, whether valid for the given QAM or not.
         grp.write(llr);
+        if(llrCdm1)
+        {
+            grp.write(llrCdm1);
+        }
     }
 }
 
-// Per PRB equalizer coefficient application fused with soft demap
-// Inputs and outputs assumed to be column major
-// dimBlock: (N_PRB_TONES, BLK_DATA_SYMBS)
-// dimGrid : (N_PRB, N_LAYERS, N_UE_GRPS)
-// Note: NF = N_PRB_TONES * N_PRB
+// Fused equalizer-coefficient application + soft demap for N_BS_ANTS <= 16. One block geometry,
+// parameterized at compile time by the PRB group size eqSdPrbGroupSize(N_BS_ANTS): each block
+// spans eqSdBlockTones(N_BS_ANTS) = group * N_PRB_TONES contiguous tones in threadIdx.x and
+// eqSdSymRows(N_BS_ANTS) symbol rows in threadIdx.y, striding the data symbols by that count so
+// per-thread coefficients are reused across symbols. <= 8R uses a group of 8 (96 warp-aligned
+// tones); 16R uses 1 (per-PRB) so the shared coefficient tile fits. Inputs/outputs column major.
 template <typename TStorageIn,
           typename TDataRx,
           typename TStorageOut,
@@ -3583,16 +3616,24 @@ __device__ void
 eqMmseSoftDemapKernel_v4(const puschRxChEqStatDescr_t *pStatDescr,
                          const cuphyPuschRxUeGrpPrms_t& drvdUeGrpPrms,
                          bool (&smem_is_dmrs_symbol)[OFDM_SYMBOLS_PER_SLOT],
-                         int (&smem_llr_addr_offset)[OFDM_SYMBOLS_PER_SLOT],
-                         typename complex_from_scalar<TCompute>::type (&sC)[N_BS_ANTS][N_MAX_DMRS_SYMS][CUPHY_N_TONES_PER_PRB + 1])
+                         int  (&smem_llr_addr_offset)[OFDM_SYMBOLS_PER_SLOT],
+                         typename complex_from_scalar<TCompute>::type* eqSdScRaw)
 {
-    // Early exit check
-    // The grid is sized to process the max # of PRBs in a given heterogenous config. Exit if the PRB to be
-    // processed by this thread block does not exist in the UE group
-    const uint32_t PRB_IDX  = blockIdx.x;
+    // The smem scratch arrays and eqSdScRaw (the geometry-sized coefficient tile) are owned by the
+    // entry point (eqMmseSoftDemapKernel) and passed in, so each is allocated once per launch
+    // rather than once per TF/TDI/CFO instantiation. Alias eqSdScRaw to the geometry shape here.
+    constexpr uint32_t PRBS     = eqSdPrbGroupSize(N_BS_ANTS);
+    constexpr uint32_t TONES    = eqSdBlockTones(N_BS_ANTS);
+    constexpr uint32_t SYM_ROWS = eqSdSymRows(N_BS_ANTS);
+    auto& sC = *reinterpret_cast<typename complex_from_scalar<TCompute>::type (*)[N_MAX_DMRS_SYMS][N_BS_ANTS][TONES]>(eqSdScRaw);
 
-    const uint16_t nPrb = drvdUeGrpPrms.nPrb;
-    if(PRB_IDX >= nPrb) return;
+    // Early exit check
+    // The grid is sized to the max dimensions in a heterogeneous config. Exit if the
+    // full CTA is out-of-range for this UE group.
+    const uint16_t nPrb        = drvdUeGrpPrms.nPrb;
+    const uint32_t nAllocTones = static_cast<uint32_t>(nPrb) * CUPHY_N_TONES_PER_PRB;
+    const uint32_t blkTone0    = blockIdx.x * TONES;
+    if(blkTone0 >= nAllocTones) return;
     const uint32_t N_LAYERS = drvdUeGrpPrms.nLayers;
     const uint32_t layerIdx = blockIdx.y;
     if (layerIdx >= N_LAYERS) return;
@@ -3615,18 +3656,18 @@ eqMmseSoftDemapKernel_v4(const puschRxChEqStatDescr_t *pStatDescr,
 
     // clang-format off
     uint16_t startPrb           = drvdUeGrpPrms.startPrb;
-    const uint8_t *dataSymLoc         = drvdUeGrpPrms.dataSymLoc;
-    const uint8_t *dmrsSymLoc         = drvdUeGrpPrms.dmrsSymLoc;
-    const uint8_t *qam                = drvdUeGrpPrms.qam;
-    const uint8_t *pUeGrpLayerToUeIdx = drvdUeGrpPrms.ueGrpLayerToUeIdx;
+    const uint8_t* __restrict__ dataSymLoc         = drvdUeGrpPrms.dataSymLoc;
+    const uint8_t* __restrict__ dmrsSymLoc         = drvdUeGrpPrms.dmrsSymLoc;
+    const uint8_t* __restrict__ qam                = drvdUeGrpPrms.qam;
+    const uint8_t* __restrict__ pUeGrpLayerToUeIdx = drvdUeGrpPrms.ueGrpLayerToUeIdx;
 
     const int3 tDataRxStrides = make_int3(
         drvdUeGrpPrms.tInfoDataRx.strides[0],
         drvdUeGrpPrms.tInfoDataRx.strides[1],
         drvdUeGrpPrms.tInfoDataRx.strides[2]);
 
-    tensor_ref<const TComplexStorageIn> tCoef       (drvdUeGrpPrms.tInfoEqCoef.pAddr         , drvdUeGrpPrms.tInfoEqCoef.strides         ); // (N_LAYERS, N_BS_ANTS, NF, NH)
-    tensor_ref<const TStorageIn>        tReeDiagInv (drvdUeGrpPrms.tInfoReeDiagInv.pAddr     , drvdUeGrpPrms.tInfoReeDiagInv.strides     ); // (N_LAYERS, NF, NH)
+    tensor_ref<const TComplexStorageIn> tCoef       (drvdUeGrpPrms.tInfoEqCoef.pAddr         , drvdUeGrpPrms.tInfoEqCoef.strides         ); // (N_BS_ANTS, N_PRB_TONES, N_LAYERS, N_PRB, NH)
+    tensor_ref<const TStorageIn>        tReeDiagInv (drvdUeGrpPrms.tInfoReeDiagInv.pAddr     , drvdUeGrpPrms.tInfoReeDiagInv.strides     ); // (N_PRB_TONES, N_LAYERS, N_PRB, NH)
     tensor_ref<const TComplexDataRx>    tDataRx     (drvdUeGrpPrms.tInfoDataRx.pAddr         , drvdUeGrpPrms.tInfoDataRx.strides         ); // (NF, ND, N_BS_ANTS)
     tensor_ref<TStorageOut>             tLlr        (drvdUeGrpPrms.tInfoLLR.pAddr            , drvdUeGrpPrms.tInfoLLR.strides            ); // (N_LLR, N_LAYERS, NF, ND)
     tensor_ref<TStorageOut>             tLlrCdm1    (drvdUeGrpPrms.tInfoLLRCdm1.pAddr        , drvdUeGrpPrms.tInfoLLRCdm1.strides        ); // (N_LLR, N_LAYERS, NF, ND)
@@ -3635,12 +3676,12 @@ eqMmseSoftDemapKernel_v4(const puschRxChEqStatDescr_t *pStatDescr,
 #endif
     // clang-format on
 
-    thread_block const& thisThrdBlk = this_thread_block();
+    const uint32_t tid = threadIdx.y * TONES + threadIdx.x;
+
     if constexpr (!enableTfPrcd)
     {
         if ((nDataSym > 0) && (nDmrsCdmGrpsNoData==1)) {
             constexpr uint32_t WARP_SIZE = 32;
-            const uint32_t tid = thisThrdBlk.thread_rank();
             const uint32_t warp_id = tid / WARP_SIZE;
 
             if (warp_id == 0) {
@@ -3679,274 +3720,284 @@ eqMmseSoftDemapKernel_v4(const puschRxChEqStatDescr_t *pStatDescr,
         }
     }
 
-    //--------------------------------------------------------------------------------------------------------
-
-    const uint32_t FREQ_IDX = threadIdx.x;
-    const uint32_t DATA_SYMB_ABS_IDX = threadIdx.y;
-
-    if (DATA_SYMB_ABS_IDX >= nDataSym) return;
-
-    const uint32_t GMEM_WR_FREQ_IDX = FREQ_IDX;
-
-    // PRB index processed by this thread
-    const uint32_t THRD_BLK_ABS_START_FREQ_IDX = PRB_IDX * CUPHY_N_TONES_PER_PRB;
-
-    // Subcarrier sample location in global memory
-    const uint32_t GMEM_ABS_WR_FREQ_IDX = THRD_BLK_ABS_START_FREQ_IDX + GMEM_WR_FREQ_IDX;
-    const uint32_t GMEM_ABS_RD_FREQ_IDX = GMEM_ABS_WR_FREQ_IDX + 12 * startPrb;
-
-    // Cache commonly used index once
-    const uint8_t symIdx = dataSymLoc[DATA_SYMB_ABS_IDX];
-
-    if((SYMBOL_BITMASK==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK) || (SYMBOL_BITMASK==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK_MMIMO_EXTRA_DMRS))
-    {
-        if(!((SYMBOL_BITMASK>>symIdx)&1))
-        {
-            return;
-        }
-    }
-
-    static_assert(EQ_SOFT_DEMAP_USE_TEX == 1 || EQ_SOFT_DEMAP_USE_TEX == 2, "v4 soft demapper kernel assumes EQ_SOFT_DEMAP_USE_TEX == 1 or 2");
-
-    //--------------------------------------------------------------------------------------------------------
-    // Compute interpolated equalizer coefficients
-    TCompute alpha1;
-    TCompute alpha2;
-    uint32_t dmrsIdx = 1;
-
     if constexpr (enableTdi)
     {
-         while ((dmrsIdx<(nDmrsSym-1))&&(dmrsSymLoc[(dmrsIdx+1) * dmrsMaxLen-1] < symIdx))
-         {
-             dmrsIdx++;
-         }
-
-        alpha1 = (dmrsSymLoc[dmrsIdx*dmrsMaxLen] - static_cast<uint8_t>(symIdx)) / static_cast<TCompute>(dmrsSymLoc[dmrsIdx*dmrsMaxLen] - dmrsSymLoc[(dmrsIdx-1)*dmrsMaxLen]);
-        alpha2 = (static_cast<uint8_t>(symIdx) - dmrsSymLoc[(dmrsIdx-1)*dmrsMaxLen]) / static_cast<TCompute>(dmrsSymLoc[dmrsIdx*dmrsMaxLen] - dmrsSymLoc[(dmrsIdx-1)*dmrsMaxLen]);
+        // TDI path: cooperatively stage the equalizer coefficients for this block's tone span
+        // (all DMRS time instances) into shared memory with fully coalesced global reads.
+        // Coefficient memory is antenna-fastest, so consecutive threads map to consecutive
+        // elements within each (PRB, layer, instance) chunk.
+        const uint32_t     prb0          = blockIdx.x * PRBS;
+        constexpr uint32_t elemsPerPrb   = N_BS_ANTS * CUPHY_N_TONES_PER_PRB;
+        constexpr uint32_t elemsPerPlane = elemsPerPrb * PRBS;
+        constexpr uint32_t nThrds        = TONES * SYM_ROWS;
+        const uint32_t     totalElems    = elemsPerPlane * nDmrsSym;
+        const int32_t      strideH       = tCoef.strides[4];
+        for (uint32_t t = tid; t < totalElems; t += nThrds)
+        {
+            const uint32_t h      = t / elemsPerPlane;
+            const uint32_t r      = t - h * elemsPerPlane;
+            const uint32_t prb    = r / elemsPerPrb;
+            const uint32_t e      = r - prb * elemsPerPrb;
+            const uint32_t prbAbs = prb0 + prb;
+            if (prbAbs < nPrb)
+            {
+                const uint32_t ant  = e % N_BS_ANTS;
+                const uint32_t tone = e / N_BS_ANTS;
+                const int32_t  off  = tCoef.offset(ant, tone, layerIdx, prbAbs) + h * strideH;
+                // Same coefficients not consumed by other threads, so use evict-first load.
+                sC[h][ant][prb * CUPHY_N_TONES_PER_PRB + tone] = type_convert<TComplexCompute>(__ldcs(tCoef.addr + off));
+            }
+        }
+        __syncthreads();
     }
 
     //--------------------------------------------------------------------------------------------------------
-    // Process
+
+    // No further block-wide barriers are issued, so out-of-range tones may exit.
+    const uint32_t TONE_IDX = blkTone0 + threadIdx.x;
+    if (TONE_IDX >= nAllocTones) return;
+
+    const uint32_t PRB_IDX  = TONE_IDX / CUPHY_N_TONES_PER_PRB;
+    const uint32_t FREQ_IDX = TONE_IDX - PRB_IDX * CUPHY_N_TONES_PER_PRB;
+
+    // Subcarrier sample location in global memory
+    const uint32_t GMEM_ABS_WR_FREQ_IDX = TONE_IDX;
+    const uint32_t GMEM_ABS_RD_FREQ_IDX = GMEM_ABS_WR_FREQ_IDX + CUPHY_N_TONES_PER_PRB * startPrb;
+
+    static_assert(EQ_SOFT_DEMAP_USE_TEX == 1 || EQ_SOFT_DEMAP_USE_TEX == 2, "v4 soft demapper kernel assumes EQ_SOFT_DEMAP_USE_TEX == 1 or 2");
 
     // Load QAM info for each layer
     const uint8_t pamBitLen = qam[layerIdx] / 2;
 
-    TComplexCompute softEst = cuGet<TComplexCompute>(0.f);
-
-    // cache tCoef into shared mem to avoid repeated access to gmem
-
-    if constexpr (enableTdi)
+    TComplexCompute C_reg[N_BS_ANTS];
+    if constexpr (!enableTdi)
     {
-        // TDI path -------------------------------------------------------------------
-        // Cooperatively load into shared mem
-        // Store all dIdx planes so each thread can use its own dmrsIdx
-        if (threadIdx.y < nDmrsSym)
+        // non-TDI path: coefficients are symbol-invariant; load them once per thread and
+        // reuse across the symbol loop.
+        const int coefBase   = tCoef.offset(0, FREQ_IDX, layerIdx, PRB_IDX);
+        const int coefStride = tCoef.strides[0];
+        #pragma unroll
+        for (int ant = 0; ant < (int)N_BS_ANTS; ant++) {
+            // Same coefficients not consumed by other threads, so use evict-first load.
+            C_reg[ant] = type_convert<TComplexCompute>(__ldcs(tCoef.addr + coefBase + ant * coefStride));
+        }
+    }
+
+    // Scalarize per-thread loop-invariant tensor bases and strides into registers
+
+    // Received samples: address = rxBase + symIdx * rxSymStride + ant * rxAntStride
+    const TComplexDataRx* __restrict__ const rxBase      = tDataRx.addr + GMEM_ABS_RD_FREQ_IDX * tDataRxStrides.x;
+    const int32_t                            rxSymStride = tDataRxStrides.y;
+    const int32_t                            rxAntStride = tDataRxStrides.z;
+
+    // Noise inverse: address = reeBase + h * reeHStride
+    const TStorageIn* __restrict__ const reeBase    = tReeDiagInv.addr + tReeDiagInv.offset(FREQ_IDX, layerIdx, PRB_IDX, 0);
+    const int32_t                        reeHStride = tReeDiagInv.strides[3];
+
+    // LLR output: address = llrBase + s * llrSymStride
+    TStorageOut* const llrBase      = tLlr.addr + tLlr.offset(0, layerIdx, GMEM_ABS_WR_FREQ_IDX, 0);
+    const int32_t      llrSymStride = tLlr.strides[3];
+
+    // LLR CDM1 output (nDmrsCdmGrpsNoData==1): address = cdm1Base + smem_llr_addr_offset[symIdx]
+    // with a data-symbol/dmrs-symbol specific per-tone offset folded into the base.
+    TStorageOut* cdm1BaseData = nullptr;
+    TStorageOut* cdm1BaseDmrs = nullptr;
+    if constexpr (!enableTfPrcd)
+    {
+        if (nDmrsCdmGrpsNoData == 1)
         {
-            const int32_t strideAnt = tCoef.strides[0];
-            const int32_t strideH   = tCoef.strides[4];
-            const int dIdx  = threadIdx.y;
-            int32_t coefOff = tCoef.offset(0, FREQ_IDX, layerIdx, PRB_IDX) + dIdx * strideH;
-
-            #pragma unroll
-            for (int ant = 0; ant < (int)N_BS_ANTS; ++ant)
-            {
-                sC[ant][dIdx][FREQ_IDX] = type_convert<TComplexCompute>(tCoef.addr[coefOff]);
-                coefOff += strideAnt;
-            }
-        }
-        __syncthreads();
-
-        if constexpr (N_BS_ANTS <= 4) {
-            // For small antenna counts, use per-antenna registers to increase ILP
-            TComplexDataRx Y_reg[N_BS_ANTS];
-            TComplexCompute C_reg[N_BS_ANTS];
-
-            const int rxOffset = GMEM_ABS_RD_FREQ_IDX * tDataRxStrides.x + symIdx * tDataRxStrides.y;
-            const int rxStride = tDataRxStrides.z;
-            #pragma unroll
-            for (int ant = 0; ant < N_BS_ANTS; ant++) {
-                C_reg[ant] = (sC[ant][dmrsIdx - 1][FREQ_IDX] * alpha1 + sC[ant][dmrsIdx][FREQ_IDX] * alpha2);
-                Y_reg[ant] = tDataRx.addr[rxOffset + ant * rxStride];
-            }
-
-            // We see better performance with this loop not merged into the previous loop.
-            // We want the loads followed by compute rather than to have the two intermixed.
-            #pragma unroll
-            for (int ant = 0; ant < N_BS_ANTS; ant++) {
-                softEst = cuCma(C_reg[ant], type_convert<TComplexCompute>(Y_reg[ant]), softEst);
-            }
-        } else {
-            TComplexCompute Cnext;
-            TComplexCompute Ynext;
-
-            // prefetch; Each thread uses its own dmrsIdx
-            Cnext = (sC[0][dmrsIdx - 1][FREQ_IDX] * alpha1 + sC[0][dmrsIdx][FREQ_IDX] * alpha2);
-            const int rxOffset = GMEM_ABS_RD_FREQ_IDX * tDataRxStrides.x + symIdx * tDataRxStrides.y;
-            Ynext = type_convert<TComplexCompute>(tDataRx.addr[rxOffset]);
-
-            #pragma unroll
-            for (int ant = 0; ant + 1 < (int)N_BS_ANTS; ant++) {
-                softEst = cuCma(Cnext, Ynext, softEst);
-                // prefetch next
-                Cnext = (sC[ant + 1][dmrsIdx - 1][FREQ_IDX] * alpha1 + sC[ant + 1][dmrsIdx][FREQ_IDX] * alpha2);
-                Ynext = type_convert<TComplexCompute>(tDataRx.addr[rxOffset + (ant + 1) * tDataRxStrides.z]);
-            }
-            // tail
-            softEst = cuCma(Cnext, Ynext, softEst);
+            const int32_t llrS1 = tLlr.strides[1];
+            const int32_t llrS2 = tLlr.strides[2];
+            cdm1BaseData = tLlrCdm1.addr + llrS1 * layerIdx + llrS2 * GMEM_ABS_WR_FREQ_IDX;
+            cdm1BaseDmrs = tLlrCdm1.addr + llrS1 * layerIdx + llrS2 * (GMEM_ABS_WR_FREQ_IDX >> 1);
         }
     }
-    else
-    {
-        // non-TDI path ---------------------------------------------------------------
-        if constexpr (N_BS_ANTS <= 4) {
-            // For small antenna counts, avoid the use of shared memory and load directly
-            // into registers. Use per-antenna registers to increase ILP.
-            TComplexDataRx Y_reg[N_BS_ANTS];
-            TComplexCompute C_reg[N_BS_ANTS];
+    const bool oddTone = (GMEM_ABS_WR_FREQ_IDX & 1);
 
-            const int rxOffset = GMEM_ABS_RD_FREQ_IDX * tDataRxStrides.x + symIdx * tDataRxStrides.y;
-            const int coefBase = tCoef.offset(0, FREQ_IDX, layerIdx, PRB_IDX);
-            const int coefStride = tCoef.strides[0];
-            const int rxStride = tDataRx.strides[2];
-            #pragma unroll
-            for (int ant = 0; ant < N_BS_ANTS; ant++) {
-                C_reg[ant] = type_convert<TComplexCompute>(tCoef.addr[coefBase + ant * coefStride]);
-                Y_reg[ant] = tDataRx.addr[rxOffset + ant * rxStride];
-            }
-
-            // We see better performance with this loop not merged into the previous loop.
-            // We want the loads followed by compute rather than to have the two intermixed.
-            #pragma unroll
-            for (int ant = 0; ant < N_BS_ANTS; ant++) {
-                softEst = cuCma(C_reg[ant], type_convert<TComplexCompute>(Y_reg[ant]), softEst);
-            }
-        } else {
-            // Load once for DATA_SYMB_ABS_IDX = 0 (threadIdx.y==0) into shared and reuse
-            if (0 == threadIdx.y) {
-                #pragma unroll 1
-                for (int ant = 0; ant < N_BS_ANTS; ant++) {
-                    const int32_t coefOff = tCoef.offset(ant, FREQ_IDX, layerIdx, PRB_IDX);
-                    sC[ant][0][FREQ_IDX] = type_convert<TComplexCompute>(tCoef.addr[coefOff]);
-                }
-            }
-            __syncthreads();
-
-            // prefetch
-            TComplexCompute Cnext = sC[0][0][FREQ_IDX];
-            const int rxOffset = GMEM_ABS_RD_FREQ_IDX * tDataRxStrides.x + symIdx * tDataRxStrides.y;
-            TComplexCompute Ynext = type_convert<TComplexCompute>(tDataRx.addr[rxOffset]);
-
-            #pragma unroll
-            for (int ant = 0; ant + 1 < (int)N_BS_ANTS; ant++) {
-                softEst = cuCma(Cnext, Ynext, softEst);
-                // prefetch next
-                Cnext = sC[ant + 1][0][FREQ_IDX];
-                Ynext = type_convert<TComplexCompute>(tDataRx.addr[rxOffset + (ant + 1) * tDataRxStrides.z]);
-            }
-            // tail
-            softEst = cuCma(Cnext, Ynext, softEst);
-        }
-    }
-
+    // CFO estimate: address = cfoBase + symIdx * cfoSymStride
+    const TComplexStorageIn* __restrict__ cfoBase      = nullptr;
+    int32_t                               cfoSymStride = 0;
     if constexpr (enableCfoCorrection)
     {
         tensor_ref<const TComplexStorageIn> tCfoEst(drvdUeGrpPrms.tInfoCfoEst.pAddr, drvdUeGrpPrms.tInfoCfoEst.strides); // (MAX_ND_SUPPORTED, N_LAYERS)
-        softEst = cuCmul(softEst, type_convert<TComplexCompute>(tCfoEst(symIdx, pUeGrpLayerToUeIdx[layerIdx])));
+        cfoBase      = tCfoEst.addr + tCfoEst.offset(0, pUeGrpLayerToUeIdx[layerIdx]);
+        cfoSymStride = tCfoEst.strides[0];
     }
 
+    // TF-precoded equalized-sample output: address = dftBase + s * dftSymStride
+    TComplexCompute* dftBase      = nullptr;
+    int32_t          dftSymStride = 0;
+    if constexpr (enableTfPrcd)
+    {
+        tensor_ref<TComplexCompute> tDataEqDft(drvdUeGrpPrms.tInfoDataEqDft.pAddr, drvdUeGrpPrms.tInfoDataEqDft.strides); // (NF*ND)
+        dftBase      = tDataEqDft.addr + tDataEqDft.offset(GMEM_ABS_WR_FREQ_IDX);
+        dftSymStride = tDataEqDft.strides[0] * nAllocTones;
+    }
+
+    // Debug equalized-sample output: address = dbgBase + s * dbgSymStride
+    TComplexStorageOut* dbgBase      = nullptr;
+    int32_t             dbgSymStride = 0;
+    if constexpr (enableDebugEqOutput)
+    {
+        tensor_ref<TComplexStorageOut> tDataEq(drvdUeGrpPrms.tInfoDataEq.pAddr, drvdUeGrpPrms.tInfoDataEq.strides); // (N_LAYERS, NF, ND)
+        dbgBase      = tDataEq.addr + tDataEq.offset(layerIdx, GMEM_ABS_WR_FREQ_IDX, 0);
+        dbgSymStride = tDataEq.strides[2];
+    }
+
+    // TDI interpolation inputs: the last DMRS symbol of the first time instance
+    uint8_t lastDmrsFirstInst = 0;
+    if constexpr (enableTdi)
+    {
+        lastDmrsFirstInst = dmrsSymLoc[dmrsMaxLen - 1];
+    }
+
+    // Noise inverse: the h==0 plane is loop-invariant. With exactly two DMRS time
+    // instances the interpolation index is always 1, so the late-symbol plane is
+    // loop-invariant too and no per-symbol load remains; other instance counts use
+    // the general per-symbol load below.
+    // ree values are consumed only on the non-transform-precoded LLR path (the
+    // `if constexpr (!enableTfPrcd)` block below). Gate the loads on that same condition to
+    // make the dependence explicit rather than relying on dead-code elimination.
+    TCompute ree0;
+    TCompute reeLate;
     if constexpr (!enableTfPrcd)
     {
-        // Determine the output LLR address
-        TStorageOut* LLRdst = tLlr.addr + tLlr.offset(0,
-                                                      layerIdx,
-                                                      GMEM_ABS_WR_FREQ_IDX,
-                                                      DATA_SYMB_ABS_IDX);
-        // Perform the soft demapping operation
-        TStorageOut* LLRCdm1dst;
-        uint8_t write_flag = 0;
-        if(nDmrsCdmGrpsNoData==1)
+        // Evict-first load for ree values; unique values used by a single thread.
+        ree0    = type_convert<TCompute>(__ldcs(reeBase));
+        reeLate = ree0;
+        if constexpr (enableTdi)
         {
-            const uint8_t dmrs_flag = smem_is_dmrs_symbol[dataSymLoc[DATA_SYMB_ABS_IDX]];
-            int addr_offset = smem_llr_addr_offset[dataSymLoc[DATA_SYMB_ABS_IDX]];
-
-            if(dmrs_flag)
+            if (nDmrsSym == 2)
             {
-                if(GMEM_ABS_WR_FREQ_IDX%2)
+                reeLate = type_convert<TCompute>(__ldcs(reeBase + reeHStride));
+            }
+        }
+    }
+
+    //--------------------------------------------------------------------------------------------------------
+    // Process all data symbols assigned to this thread's symbol row
+
+    for (uint32_t s = threadIdx.y; s < nDataSym; s += SYM_ROWS)
+    {
+        // Cache commonly used index once
+        const uint8_t symIdx = dataSymLoc[s];
+
+        if((SYMBOL_BITMASK==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK) || (SYMBOL_BITMASK==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK_MMIMO_EXTRA_DMRS))
+        {
+            if(!((SYMBOL_BITMASK>>symIdx)&1))
+            {
+                continue;
+            }
+        }
+
+        // Load received samples; warps read 32 contiguous tones of one symbol per antenna.
+        TComplexDataRx Y_cur[N_BS_ANTS];
+        const TComplexDataRx* __restrict__ const rxSym = rxBase + symIdx * rxSymStride;
+        #pragma unroll
+        for (int ant = 0; ant < (int)N_BS_ANTS; ant++) {
+            Y_cur[ant] = rxSym[ant * rxAntStride];
+        }
+
+        //----------------------------------------------------------------------------------------------------
+        // Apply the (interpolated) equalizer coefficients to the received samples
+        uint32_t dmrsIdx = 1;
+        TComplexCompute softEst = cuGet<TComplexCompute>(0.f);
+
+        if constexpr (enableTdi)
+        {
+            while ((dmrsIdx<(nDmrsSym-1))&&(dmrsSymLoc[(dmrsIdx+1) * dmrsMaxLen-1] < symIdx))
+            {
+                dmrsIdx++;
+            }
+
+            const TCompute alpha1 = (dmrsSymLoc[dmrsIdx*dmrsMaxLen] - static_cast<uint8_t>(symIdx)) / static_cast<TCompute>(dmrsSymLoc[dmrsIdx*dmrsMaxLen] - dmrsSymLoc[(dmrsIdx-1)*dmrsMaxLen]);
+            const TCompute alpha2 = (static_cast<uint8_t>(symIdx) - dmrsSymLoc[(dmrsIdx-1)*dmrsMaxLen]) / static_cast<TCompute>(dmrsSymLoc[dmrsIdx*dmrsMaxLen] - dmrsSymLoc[(dmrsIdx-1)*dmrsMaxLen]);
+
+            #pragma unroll
+            for (int ant = 0; ant < (int)N_BS_ANTS; ant++) {
+                const TComplexCompute C_use = (sC[dmrsIdx - 1][ant][threadIdx.x] * alpha1 + sC[dmrsIdx][ant][threadIdx.x] * alpha2);
+                softEst = cuCma(C_use, type_convert<TComplexCompute>(Y_cur[ant]), softEst);
+            }
+        }
+        else
+        {
+            #pragma unroll
+            for (int ant = 0; ant < (int)N_BS_ANTS; ant++) {
+                softEst = cuCma(C_reg[ant], type_convert<TComplexCompute>(Y_cur[ant]), softEst);
+            }
+        }
+
+        if constexpr (enableCfoCorrection)
+        {
+            softEst = cuCmul(softEst, type_convert<TComplexCompute>(cfoBase[symIdx * cfoSymStride]));
+        }
+
+        if constexpr (!enableTfPrcd)
+        {
+            // Determine the output LLR address
+            TStorageOut* LLRdst = llrBase + s * llrSymStride;
+
+            // Perform the soft demapping operation
+            TStorageOut* LLRCdm1dst = nullptr;
+            uint8_t write_flag = 0;
+            if(nDmrsCdmGrpsNoData==1)
+            {
+                const uint8_t dmrs_flag = smem_is_dmrs_symbol[symIdx];
+                const int addr_offset = smem_llr_addr_offset[symIdx];
+
+                if(dmrs_flag)
                 {
-                    addr_offset += (tLlr.strides[1]*layerIdx+tLlr.strides[2]*(GMEM_ABS_WR_FREQ_IDX>>1));
-                    write_flag = 1;
+                    write_flag = oddTone;
+                    LLRCdm1dst = cdm1BaseDmrs + addr_offset;
                 }
                 else
                 {
-                    write_flag = 0;
+                    write_flag = 1;
+                    LLRCdm1dst = cdm1BaseData + addr_offset;
                 }
             }
-            else
-            {
-                addr_offset += (tLlr.strides[1]*layerIdx+tLlr.strides[2]*GMEM_ABS_WR_FREQ_IDX);
-                write_flag = 1;
-            }
-            LLRCdm1dst = tLlrCdm1.addr + addr_offset;
-        }
 
-        // Load noiseInv for each layer
-        TCompute reeDiagInv;
-        if (enableTdi && symIdx > dmrsSymLoc[dmrsMaxLen - 1]) {
-            reeDiagInv = type_convert<TCompute>(tReeDiagInv(FREQ_IDX, layerIdx, PRB_IDX, dmrsIdx));
-        } else {
-            reeDiagInv = type_convert<TCompute>(tReeDiagInv(FREQ_IDX, layerIdx, PRB_IDX, 0));
-        }
+            // Load noiseInv for each layer
+            TCompute reeDiagInv;
+            if (enableTdi && symIdx > lastDmrsFirstInst) {
+                reeDiagInv = (nDmrsSym == 2) ? reeLate : type_convert<TCompute>(__ldcs(reeBase + dmrsIdx * reeHStride));
+            } else {
+                reeDiagInv = ree0;
+            }
 
 #if(EQ_SOFT_DEMAP_USE_TEX == 2)
-        ch_eq_simplified_soft_demapper<TStorageOut, TCompute>(0,        // PER_LAYER_THRD_IDX
-                                                              pamBitLen,                 // nPamBits
-                                                              reeDiagInv,                // noiseInv
-                                                              softEst,                   // softEst
-                                                              LLRdst);                   // LLR_output address
-
-        if(write_flag)
-        {
-            ch_eq_simplified_soft_demapper<TStorageOut, TCompute>(0,     // PER_LAYER_THRD_IDX
-                                                                  pamBitLen,              // nPamBits
-                                                                  reeDiagInv,             // noiseInv
-                                                                  softEst,                // softEst
-                                                                  LLRCdm1dst);            // LLR_output address
-        }
+            // CDM1: compute LLRs once; optionally also write to LLRCdm1dst
+            ch_eq_simplified_soft_demapper<TStorageOut, TCompute>(0,        // PER_LAYER_THRD_IDX
+                                                                  pamBitLen,                 // nPamBits
+                                                                  reeDiagInv,                // noiseInv
+                                                                  softEst,                   // softEst
+                                                                  LLRdst,                    // LLR_output address
+                                                                  write_flag ? LLRCdm1dst : nullptr);
 #elif(EQ_SOFT_DEMAP_USE_TEX == 1)
 
-        ch_eq_soft_demapper_tex<TStorageOut, TCompute>(0,        // PER_LAYER_THRD_IDX
-                                                       pamBitLen,              // nPamBits
-                                                       reeDiagInv,             // noiseInv
-                                                       softEst,                   // softEst
-                                                       LLRdst,                    // LLR_output address
-                                                       statDescr->demapper_tex); // texture object
-
-        if(write_flag)
-        {
             ch_eq_soft_demapper_tex<TStorageOut, TCompute>(0,        // PER_LAYER_THRD_IDX
                                                            pamBitLen,              // nPamBits
                                                            reeDiagInv,             // noiseInv
                                                            softEst,                   // softEst
-                                                           LLRCdm1dst,                // LLR_output address
-                                                           statDescr->demapper_tex); // texture object
-        }
+                                                           LLRdst,                    // LLR_output address
+                                                           pStatDescr->demapper_tex, // texture object
+                                                           write_flag ? LLRCdm1dst : nullptr);
 #else
     #error "Unsupported EQ_SOFT_DEMAP_USE_TEX value"
 #endif
 
 
-    }
-    else
-    {
-        tensor_ref<TComplexCompute>         tDataEqDft  (drvdUeGrpPrms.tInfoDataEqDft.pAddr      , drvdUeGrpPrms.tInfoDataEqDft.strides); // (NF*ND)
-        tDataEqDft(GMEM_ABS_WR_FREQ_IDX + DATA_SYMB_ABS_IDX*nPrb*CUPHY_N_TONES_PER_PRB) = softEst;
-    }
+        }
+        else
+        {
+            dftBase[s * dftSymStride] = softEst;
+        }
 
-    // FixMe update comments related to enableDebugEqOutput
-    if constexpr (enableDebugEqOutput) {
-        // Pick one of the N_BS_ANTS threads to store the resulting soft estimate
-        tensor_ref<TComplexStorageOut> tDataEq(drvdUeGrpPrms.tInfoDataEq.pAddr, drvdUeGrpPrms.tInfoDataEq.strides); // (N_LAYERS, NF, ND)
-        tDataEq(layerIdx, GMEM_ABS_WR_FREQ_IDX, DATA_SYMB_ABS_IDX) = type_convert<TComplexStorageOut>(softEst);
+        // FixMe update comments related to enableDebugEqOutput
+        if constexpr (enableDebugEqOutput) {
+            // Pick one of the N_BS_ANTS threads to store the resulting soft estimate
+            dbgBase[s * dbgSymStride] = type_convert<TComplexStorageOut>(softEst);
+        }
     }
 
 } //eqMmseSoftDemapKernel_v4
@@ -4154,42 +4205,40 @@ eqMmseEqualizationKernel_v4(const puschRxChEqStatDescr_t *pStatDescr, const pusc
 } //eqMmseEqualizationKernel_v4
 
 
-// Per PRB equalizer coefficient application fused with soft demap
-// Inputs and outputs assumed to be column major
-// dimBlock: (N_PRB_TONES, BLK_DATA_SYMBS)
-// dimGrid : (N_PRB, N_LAYERS, N_UE_GRPS)
-// Note: NF = N_PRB_TONES * N_PRB
+// ULPIA soft demap only (equalization is external). Same wide-block geometry as
+// eqMmseSoftDemapKernel_v4 / after-DFT demap: each block spans DFT_SD_TONES_PER_BLK
+// contiguous tones so warps cover 32-tone rows, and EQ_SD_SYM_ROWS_LE8 symbol rows
+// stride the data-symbol loop. Layers live in grid.y (no per-CTA layer packing).
+// Inputs/outputs column major. Note: NF = N_PRB_TONES * N_PRB.
 template <typename TStorageIn,
           typename TDataRx,
           typename TStorageOut,
           typename TCompute,
-          uint32_t N_BS_ANTS,            // # of BS antenna (# of cols of C matrix) [difficult to remove as this is used by cooperative groups.]
-          uint16_t SYMBOL_BITMASK>
+          uint32_t N_BS_ANTS,            // kept to match the 7.2a kernel template family
+          uint16_t SYMBOL_BITMASK,
+          bool enableTfPrcd,
+          bool enableTdi>
 __device__ void
-eqMmseSoftDemap72eKernel_v4(const puschRxChEqStatDescr_t *pStatDescr, const puschRxChEqSoftDemapDynDescr_t &dynDescr)
+eqMmseSoftDemapULPIAKernel(const puschRxChEqStatDescr_t *pStatDescr,
+                            const cuphyPuschRxUeGrpPrms_t& drvdUeGrpPrms,
+                            bool (&smem_is_dmrs_symbol)[OFDM_SYMBOLS_PER_SLOT],
+                            int  (&smem_llr_addr_offset)[OFDM_SYMBOLS_PER_SLOT])
 {
-    // In 7.2e split, equalization is performed externally (by the O-RU or a
-    // preceding pipeline stage), so tDataEq and tReeDiagInv are externally
-    // provided (pTX_72e / pTReeInv_72e).  Their layouts differ from the
-    // internally-allocated 7.2a tensors:
-    //   tDataEq:      (NF_cell, ND, N_LAYERS) full-cell frequency axis,
-    //                  indexed with cell-global subcarrier offset.
-    //   tReeDiagInv:  (N_SC, N_LAYERS, N_PRB_cell, NH) cell-global PRB
-    //                  dimension, hence accessed as (PRB_IDX + startPrb).
-    // Early exit check
-    // The grid is sized to process the max # of PRBs in a given heterogenous config. Exit if the PRB to be
-    // processed by this thread block does not exist in the UE group
-    const uint32_t PRB_IDX  = blockIdx.x;
+    static_assert(N_BS_ANTS >= 1, "N_BS_ANTS is part of the kernel template family");
+    // Externally provided tensors (pTX_ULPIA / pTReeInv_ULPIA):
+    //   tDataEq:      (NF_cell, ND, N_LAYERS) cell-global frequency axis.
+    //   tReeDiagInv:  (N_SC, N_LAYERS, N_PRB_cell, NH) cell-global PRB axis
+    //                 (index as PRB_IDX + startPrb).
+    constexpr uint32_t TONES    = DFT_SD_TONES_PER_BLK;
+    constexpr uint32_t SYM_ROWS = EQ_SD_SYM_ROWS_LE8;
 
-    const uint32_t UE_GRP_IDX = dynDescr.hetCfgUeGrpMap[blockIdx.z];
-
-    cuphyPuschRxUeGrpPrms_t& drvdUeGrpPrms = dynDescr.pDrvdUeGrpPrms[UE_GRP_IDX];
-    const uint16_t nPrb = drvdUeGrpPrms.nPrb;
-    if(PRB_IDX >= nPrb) return;
+    const uint16_t nPrb        = drvdUeGrpPrms.nPrb;
+    const uint32_t nAllocTones = static_cast<uint32_t>(nPrb) * CUPHY_N_TONES_PER_PRB;
+    const uint32_t blkTone0    = blockIdx.x * TONES;
+    if(blkTone0 >= nAllocTones) return;
     const uint32_t N_LAYERS = drvdUeGrpPrms.nLayers;
-    const uint32_t layerIdx = blockIdx.y * blockDim.y + threadIdx.y;
+    const uint32_t layerIdx = blockIdx.y;
     if (layerIdx >= N_LAYERS) return;
-    const uint8_t enableTfPrcd        = drvdUeGrpPrms.enableTfPrcd;
 
     uint16_t nDataSym = drvdUeGrpPrms.nDataSym;
     const uint8_t nDmrsCdmGrpsNoData = drvdUeGrpPrms.nDmrsCdmGrpsNoData;
@@ -4201,136 +4250,207 @@ eqMmseSoftDemap72eKernel_v4(const puschRxChEqStatDescr_t *pStatDescr, const pusc
     const uint16_t dmrsMaxLen  = drvdUeGrpPrms.dmrsMaxLen;
     const uint16_t nDmrsSym    = drvdUeGrpPrms.nDmrsSyms / dmrsMaxLen;
 
-    //--------------------------------------------------------------------------------------------------------
-    typedef typename complex_from_scalar<TCompute>::type    TComplexCompute;
-    typedef typename complex_from_scalar<TDataRx>::type     TComplexDataRx;
-    typedef typename complex_from_scalar<TStorageIn>::type  TComplexStorageIn;
-    typedef typename complex_from_scalar<TStorageOut>::type TComplexStorageOut;
+    typedef typename complex_from_scalar<TCompute>::type TComplexCompute;
+    typedef typename complex_from_scalar<TDataRx>::type  TComplexDataRx;
 
-    bool enableCfoCorrection = (0 != drvdUeGrpPrms.enableCfoCorrection);
-    bool enableTdi = (0 != drvdUeGrpPrms.enablePuschTdi) && nDmrsSym > 1;
-    if constexpr ((SYMBOL_BITMASK==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK) || (SYMBOL_BITMASK==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK_MMIMO_EXTRA_DMRS))
+    const uint16_t startPrb                          = drvdUeGrpPrms.startPrb;
+    const uint8_t* __restrict__ dataSymLoc           = drvdUeGrpPrms.dataSymLoc;
+    const uint8_t* __restrict__ dmrsSymLoc           = drvdUeGrpPrms.dmrsSymLoc;
+    const uint8_t* __restrict__ qam                  = drvdUeGrpPrms.qam;
+
+    tensor_ref<const TStorageIn>        tReeDiagInv (drvdUeGrpPrms.tInfoReeDiagInv.pAddr     , drvdUeGrpPrms.tInfoReeDiagInv.strides     );
+    tensor_ref<const TComplexDataRx>    tDataEq     (drvdUeGrpPrms.tInfoDataEq.pAddr         , drvdUeGrpPrms.tInfoDataEq.strides         );
+    tensor_ref<TStorageOut>             tLlr        (drvdUeGrpPrms.tInfoLLR.pAddr            , drvdUeGrpPrms.tInfoLLR.strides            );
+    tensor_ref<TStorageOut>             tLlrCdm1    (drvdUeGrpPrms.tInfoLLRCdm1.pAddr        , drvdUeGrpPrms.tInfoLLRCdm1.strides        );
+
+    const uint32_t tid = threadIdx.y * TONES + threadIdx.x;
+
+    if constexpr (!enableTfPrcd)
     {
-        enableCfoCorrection = false;
-        enableTdi = false;
-    }
+        if ((nDataSym > 0) && (nDmrsCdmGrpsNoData==1)) {
+            constexpr uint32_t WARP_SIZE = 32;
+            const uint32_t warp_id = tid / WARP_SIZE;
 
-    // clang-format off
-    uint16_t startPrb           = drvdUeGrpPrms.startPrb;
-    uint8_t *dataSymLoc         = drvdUeGrpPrms.dataSymLoc;
-    uint8_t *dmrsSymLoc         = drvdUeGrpPrms.dmrsSymLoc;
-    uint8_t *qam                = drvdUeGrpPrms.qam;
-    //uint8_t *pUeGrpLayerToUeIdx = drvdUeGrpPrms.ueGrpLayerToUeIdx;
+            if (warp_id == 0) {
+                for (uint32_t t = tid; t < OFDM_SYMBOLS_PER_SLOT; t += WARP_SIZE) {
+                    smem_is_dmrs_symbol[t] = false;
+                    smem_llr_addr_offset[t] = 0;
+                }
 
+                __syncwarp();
 
-    // 7.2e uses externally-provided tensors (pTReeInv_72e / pTX_72e) with different
-    // layouts than the internally-allocated 7.2a tensors:
-    //  - tReeDiagInv: (N_SC, N_LAYERS, N_PRB_cell, NH) with cell-global PRB indexing,
-    //    so accesses use (PRB_IDX + startPrb) rather than local PRB_IDX.
-    //  - tDataEq: (NF_cell, ND, N_LAYERS) NF spans the full cell BW, read via
-    //    GMEM_ABS_RD_FREQ_IDX = local_freq + 12 * startPrb.
-    tensor_ref<const TStorageIn>        tReeDiagInv (drvdUeGrpPrms.tInfoReeDiagInv.pAddr     , drvdUeGrpPrms.tInfoReeDiagInv.strides     ); // (N_SC, N_LAYERS, N_PRB_cell, NH) cell-global PRB dim
-    tensor_ref<const TComplexDataRx>    tDataEq     (drvdUeGrpPrms.tInfoDataEq.pAddr         , drvdUeGrpPrms.tInfoDataEq.strides         ); // (NF_cell, ND, N_LAYERS)
-    tensor_ref<TStorageOut>             tLlr        (drvdUeGrpPrms.tInfoLLR.pAddr            , drvdUeGrpPrms.tInfoLLR.strides            ); // (N_LLR, N_LAYERS, NF, ND)
+                for (uint8_t dmrs_idx=tid; dmrs_idx<drvdUeGrpPrms.nDmrsSyms; dmrs_idx += WARP_SIZE) {
+                    smem_is_dmrs_symbol[dmrsSymLoc[dmrs_idx]] = true;
+                }
 
-    // Cache tReeDiagInv strides in registers to hoist common base offset above TDI branch.
-    const int32_t reeDiagInvStride0 = drvdUeGrpPrms.tInfoReeDiagInv.strides[0];
-    const int32_t reeDiagInvStride1 = drvdUeGrpPrms.tInfoReeDiagInv.strides[1];
-    const int32_t reeDiagInvStride2 = drvdUeGrpPrms.tInfoReeDiagInv.strides[2];
-    const int32_t reeDiagInvStride3 = drvdUeGrpPrms.tInfoReeDiagInv.strides[3];
+                __syncwarp();
 
-    //--------------------------------------------------------------------------------------------------------
+                const int addr_accum_per_data_sym = tLlr.strides[3];
+                const int addr_accum_per_dmrs_sym = (tLlr.strides[3]>>1);
+                for (uint32_t t = dataSymLoc[0]+1+tid; t < OFDM_SYMBOLS_PER_SLOT; t += WARP_SIZE) {
+                    smem_llr_addr_offset[t] = (smem_is_dmrs_symbol[t-1] ? addr_accum_per_dmrs_sym : addr_accum_per_data_sym);
+                }
 
-    const uint32_t FREQ_IDX = threadIdx.x;
-    const uint32_t DATA_SYMB_ABS_IDX = threadIdx.z;
+                __syncwarp();
 
-    if (DATA_SYMB_ABS_IDX >= nDataSym) return;
+                if (tid == 0) {
+                    for (int i = dataSymLoc[0]+1; i < OFDM_SYMBOLS_PER_SLOT; i++) {
+                        smem_llr_addr_offset[i] += smem_llr_addr_offset[i-1];
+                    }
+                }
+            }
 
-    const uint32_t GMEM_WR_FREQ_IDX = FREQ_IDX;
-
-    // PRB index processed by this thread
-    const uint32_t THRD_BLK_ABS_START_FREQ_IDX = PRB_IDX * CUPHY_N_TONES_PER_PRB;
-
-    // Subcarrier sample location in global memory
-    const uint32_t GMEM_ABS_WR_FREQ_IDX = THRD_BLK_ABS_START_FREQ_IDX + GMEM_WR_FREQ_IDX;
-    const uint32_t GMEM_ABS_RD_FREQ_IDX = GMEM_ABS_WR_FREQ_IDX + 12 * startPrb;
-
-    // tDataEq is laid out as (NF_cell, ND, N_LAYERS): read with cell-global freq index.
-    TComplexCompute softEst = type_convert<TComplexCompute>(tDataEq(GMEM_ABS_RD_FREQ_IDX, DATA_SYMB_ABS_IDX, layerIdx));
-
-    // Hoist symIdx-independent computations to overlap with softEst GMEM latency
-    const uint8_t pamBitLen = qam[layerIdx] / 2;
-    TStorageOut* LLRdst = tLlr.addr + tLlr.offset(0,
-                                                  layerIdx,
-                                                  GMEM_ABS_WR_FREQ_IDX,
-                                                  DATA_SYMB_ABS_IDX);
-    // tReeDiagInv uses cell-global PRB indexing (PRB_IDX + startPrb) because
-    // pTReeInv_72e is provided over the full cell bandwidth, not per-UE-group.
-    const int32_t reeDiagInvBaseOff = reeDiagInvStride0 * FREQ_IDX
-                                    + reeDiagInvStride1 * layerIdx
-                                    + reeDiagInvStride2 * (PRB_IDX + startPrb);
-
-    // Cache commonly used index once
-    const uint8_t symIdx = dataSymLoc[DATA_SYMB_ABS_IDX];
-
-    if constexpr ((SYMBOL_BITMASK==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK) || (SYMBOL_BITMASK==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK_MMIMO_EXTRA_DMRS))
-    {
-        if(!((SYMBOL_BITMASK>>symIdx)&1))
-        {
-            return;
+            __syncthreads();
         }
     }
+
+    const uint32_t TONE_IDX = blkTone0 + threadIdx.x;
+    if (TONE_IDX >= nAllocTones) return;
+
+    const uint32_t PRB_IDX  = TONE_IDX / CUPHY_N_TONES_PER_PRB;
+    const uint32_t FREQ_IDX = TONE_IDX - PRB_IDX * CUPHY_N_TONES_PER_PRB;
+
+    const uint32_t GMEM_ABS_WR_FREQ_IDX = TONE_IDX;
+    const uint32_t GMEM_ABS_RD_FREQ_IDX = GMEM_ABS_WR_FREQ_IDX + CUPHY_N_TONES_PER_PRB * startPrb;
 
     static_assert(EQ_SOFT_DEMAP_USE_TEX == 1 || EQ_SOFT_DEMAP_USE_TEX == 2, "v4 soft demapper kernel assumes EQ_SOFT_DEMAP_USE_TEX == 1 or 2");
 
-    uint32_t dmrsIdx = 1;
+    const uint8_t pamBitLen = qam[layerIdx] / 2;
 
-    if (enableTdi)
+    const TComplexDataRx* __restrict__ const eqBase      = tDataEq.addr + GMEM_ABS_RD_FREQ_IDX * tDataEq.strides[0]
+                                                                         + layerIdx * tDataEq.strides[2];
+    const int32_t                            eqSymStride = tDataEq.strides[1];
+
+    const TStorageIn* __restrict__ const reeBase    = tReeDiagInv.addr + tReeDiagInv.offset(FREQ_IDX, layerIdx, PRB_IDX + startPrb, 0);
+    const int32_t                        reeHStride = tReeDiagInv.strides[3];
+
+    TStorageOut* const llrBase      = tLlr.addr + tLlr.offset(0, layerIdx, GMEM_ABS_WR_FREQ_IDX, 0);
+    const int32_t      llrSymStride = tLlr.strides[3];
+
+    TStorageOut* cdm1BaseData = nullptr;
+    TStorageOut* cdm1BaseDmrs = nullptr;
+    if constexpr (!enableTfPrcd)
     {
-         while ((dmrsIdx<(nDmrsSym-1))&&(dmrsSymLoc[(dmrsIdx+1) * dmrsMaxLen-1] < symIdx))
-         {
-             dmrsIdx++;
-         }
+        if (nDmrsCdmGrpsNoData == 1)
+        {
+            const int32_t llrS1 = tLlr.strides[1];
+            const int32_t llrS2 = tLlr.strides[2];
+            cdm1BaseData = tLlrCdm1.addr + llrS1 * layerIdx + llrS2 * GMEM_ABS_WR_FREQ_IDX;
+            cdm1BaseDmrs = tLlrCdm1.addr + llrS1 * layerIdx + llrS2 * (GMEM_ABS_WR_FREQ_IDX >> 1);
+        }
+    }
+    const bool oddTone = (GMEM_ABS_WR_FREQ_IDX & 1);
+
+    TComplexCompute* dftBase      = nullptr;
+    int32_t          dftSymStride = 0;
+    if constexpr (enableTfPrcd)
+    {
+        tensor_ref<TComplexCompute> tDataEqDft(drvdUeGrpPrms.tInfoDataEqDft.pAddr, drvdUeGrpPrms.tInfoDataEqDft.strides);
+        dftBase      = tDataEqDft.addr + tDataEqDft.offset(GMEM_ABS_WR_FREQ_IDX);
+        dftSymStride = tDataEqDft.strides[0] * nAllocTones;
     }
 
-    if(!enableTfPrcd)
+    uint8_t lastDmrsFirstInst = 0;
+    if constexpr (enableTdi)
     {
-        // Load noiseInv for each layer
-        TCompute reeDiagInv;
-        if (enableTdi && symIdx > dmrsSymLoc[dmrsMaxLen - 1]) {
-            reeDiagInv = type_convert<TCompute>(tReeDiagInv.addr[reeDiagInvBaseOff + reeDiagInvStride3 * dmrsIdx]);
-        } else {
-            reeDiagInv = type_convert<TCompute>(tReeDiagInv.addr[reeDiagInvBaseOff]);
+        lastDmrsFirstInst = dmrsSymLoc[dmrsMaxLen - 1];
+    }
+
+    TCompute ree0{};
+    TCompute reeLate{};
+    if constexpr (!enableTfPrcd)
+    {
+        ree0    = type_convert<TCompute>(__ldcs(reeBase));
+        reeLate = ree0;
+        if constexpr (enableTdi)
+        {
+            if (nDmrsSym == 2)
+            {
+                reeLate = type_convert<TCompute>(__ldcs(reeBase + reeHStride));
+            }
+        }
+    }
+
+    for (uint32_t s = threadIdx.y; s < nDataSym; s += SYM_ROWS)
+    {
+        const uint8_t symIdx = dataSymLoc[s];
+
+        if((SYMBOL_BITMASK==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK) || (SYMBOL_BITMASK==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK_MMIMO_EXTRA_DMRS))
+        {
+            if(!((SYMBOL_BITMASK>>symIdx)&1))
+            {
+                continue;
+            }
         }
 
-#if(EQ_SOFT_DEMAP_USE_TEX == 2)
-        ch_eq_simplified_soft_demapper<TStorageOut, TCompute>(0,        // PER_LAYER_THRD_IDX
-                                                              pamBitLen,                 // nPamBits
-                                                              reeDiagInv,                // noiseInv
-                                                              softEst,                   // softEst
-                                                              LLRdst);                   // LLR_output address
-#elif(EQ_SOFT_DEMAP_USE_TEX == 1)
+        const TComplexCompute softEst = type_convert<TComplexCompute>(__ldcs(eqBase + s * eqSymStride));
 
-        ch_eq_soft_demapper_tex<TStorageOut, TCompute>(0,        // PER_LAYER_THRD_IDX
-                                                       pamBitLen,              // nPamBits
-                                                       reeDiagInv,             // noiseInv
-                                                       softEst,                   // softEst
-                                                       LLRdst,                    // LLR_output address
-                                                       statDescr->demapper_tex); // texture object
+        if constexpr (!enableTfPrcd)
+        {
+            TStorageOut* LLRdst = llrBase + s * llrSymStride;
+
+            TStorageOut* LLRCdm1dst = nullptr;
+            uint8_t write_flag = 0;
+            if(nDmrsCdmGrpsNoData==1)
+            {
+                const uint8_t dmrs_flag = smem_is_dmrs_symbol[symIdx];
+                const int addr_offset = smem_llr_addr_offset[symIdx];
+
+                if(dmrs_flag)
+                {
+                    write_flag = oddTone;
+                    LLRCdm1dst = cdm1BaseDmrs + addr_offset;
+                }
+                else
+                {
+                    write_flag = 1;
+                    LLRCdm1dst = cdm1BaseData + addr_offset;
+                }
+            }
+
+            uint32_t dmrsIdx = 1;
+            if constexpr (enableTdi)
+            {
+                while ((dmrsIdx<(nDmrsSym-1))&&(dmrsSymLoc[(dmrsIdx+1) * dmrsMaxLen-1] < symIdx))
+                {
+                    dmrsIdx++;
+                }
+            }
+
+            TCompute reeDiagInv;
+            if (enableTdi && symIdx > lastDmrsFirstInst) {
+                reeDiagInv = (nDmrsSym == 2) ? reeLate : type_convert<TCompute>(__ldcs(reeBase + dmrsIdx * reeHStride));
+            } else {
+                reeDiagInv = ree0;
+            }
+
+#if(EQ_SOFT_DEMAP_USE_TEX == 2)
+            ch_eq_simplified_soft_demapper<TStorageOut, TCompute>(0,
+                                                                  pamBitLen,
+                                                                  reeDiagInv,
+                                                                  softEst,
+                                                                  LLRdst,
+                                                                  write_flag ? LLRCdm1dst : nullptr);
+#elif(EQ_SOFT_DEMAP_USE_TEX == 1)
+            ch_eq_soft_demapper_tex<TStorageOut, TCompute>(0,
+                                                           pamBitLen,
+                                                           reeDiagInv,
+                                                           softEst,
+                                                           LLRdst,
+                                                           pStatDescr->demapper_tex,
+                                                           write_flag ? LLRCdm1dst : nullptr);
 #else
     #error "Unsupported EQ_SOFT_DEMAP_USE_TEX value"
 #endif
-
-
-    }
-    else
-    {
-        if (layerIdx != 0) return;
-        tensor_ref<TComplexCompute>         tDataEqDft  (drvdUeGrpPrms.tInfoDataEqDft.pAddr      , drvdUeGrpPrms.tInfoDataEqDft.strides); // (NF*ND)
-        tDataEqDft(GMEM_ABS_WR_FREQ_IDX + DATA_SYMB_ABS_IDX*nPrb*CUPHY_N_TONES_PER_PRB) = softEst;
+        }
+        else
+        {
+            if (layerIdx != 0) return;
+            dftBase[s * dftSymStride] = softEst;
+        }
     }
 
-} //eqMmseSoftDemap72eKernel_v4
+} //eqMmseSoftDemapULPIAKernel
 
 // Device copies of host DFT-s-OFDM tables. Host constexpr storage is not safe to index from
 // kernels; populate via Driver API (cuMemcpyHtoD) before IDFT / workspace init (per CUDA device).
@@ -4494,8 +4614,15 @@ __global__ void bluestein_Idft_kernel(puschRxChEqIdftStatDescr_t* pIdftStatDescr
 
     extern __shared__ unsigned char shared_mem[];
     typedef typename complex_from_scalar<TCompute>::type    TComplexCompute;
-    tensor_ref<TComplexCompute>         tDftBluesteinWorkspaceTime  (idftStatDescr.tInfoDftBluesteinWorkspaceTime.pAddr, idftStatDescr.tInfoDftBluesteinWorkspaceTime.strides);
-    tensor_ref<TComplexCompute>         tDftBluesteinWorkspaceFreq  (idftStatDescr.tInfoDftBluesteinWorkspaceFreq.pAddr, idftStatDescr.tInfoDftBluesteinWorkspaceFreq.strides);
+    // Workspace rows hold contiguous FFT bins (pitch = bluesteinWorkspaceFftWidth), so consecutive
+    // threads walking the Bluestein index read consecutive addresses. Indexing the tensor as
+    // (row, bin) instead would stride bins by nRows and serialize these loads.
+    const size_t wsRowBase = static_cast<size_t>(locBluesteinWorkspace) *
+                             static_cast<size_t>(idftStatDescr.bluesteinWorkspaceFftWidth);
+    TComplexCompute* const timeRow =
+        static_cast<TComplexCompute*>(idftStatDescr.tInfoDftBluesteinWorkspaceTime.pAddr) + wsRowBase;
+    TComplexCompute* const freqRow =
+        static_cast<TComplexCompute*>(idftStatDescr.tInfoDftBluesteinWorkspaceFreq.pAddr) + wsRowBase;
     tensor_ref<TComplexCompute>         tDataEqDft                  (drvdUeGrpPrms.tInfoDataEqDft.pAddr, drvdUeGrpPrms.tInfoDataEqDft.strides);                                 //(NF*ND)
 
     using complex_type = typename FFT::value_type;
@@ -4515,7 +4642,7 @@ __global__ void bluestein_Idft_kernel(puschRxChEqIdftStatDescr_t* pIdftStatDescr
     for (int i = 0; i < FFT::elements_per_thread; ++i){
 
       if((threadIdx.x + i * stride) < DFTSize) {
-        const auto chirp = tDftBluesteinWorkspaceTime(locBluesteinWorkspace, indexWorkspaceTime);
+        const auto chirp = __ldg(timeRow + indexWorkspaceTime);
         chirpTime[i].x = chirp.x;
         chirpTime[i].y = chirp.y;
         // swap real<->imag for inverse FFT
@@ -4537,7 +4664,7 @@ __global__ void bluestein_Idft_kernel(puschRxChEqIdftStatDescr_t* pIdftStatDescr
     int indexWorkspaceFreq = threadIdx.x;
 #pragma unroll
     for (unsigned int i = 0; i < FFT::elements_per_thread; ++i) {
-        input[i] *= tDftBluesteinWorkspaceFreq(locBluesteinWorkspace, indexWorkspaceFreq);
+        input[i] *= __ldg(freqRow + indexWorkspaceFreq);
         input[i].y = -input[i].y; // conjugate
         indexWorkspaceFreq += stride;
     }
@@ -4575,10 +4702,9 @@ __global__ void bluestein_Idft_kernel(puschRxChEqIdftStatDescr_t* pIdftStatDescr
 
 }
 
-// Per PRB equalizer coefficient application fused with soft demap
-// Inputs and outputs assumed to be column major
-// dimBlock: (N_BS_ANTS*N_PRB_TONES, N_THRD_BLK_DATA_SYMBS)
-// dimGrid : (N_PRB, N_DATA_SYMBS/N_THRD_BLK_DATA_SYMBS, N_UE_GRPS)
+// Per-PRB after-DFT soft demap. Equalizer coefficients were already applied before the IDFT.
+// dimBlock: (DFT_SD_TONES_PER_BLK, N_THRD_BLK_DATA_SYMBS)
+// dimGrid : (ceil(N_PRB/DFT_SD_PRBS_PER_BLK), N_DATA_SYMBS/N_THRD_BLK_DATA_SYMBS, N_UE_GRPS)
 // Note: NF = N_PRB_TONES * N_PRB
 template <typename TStorageIn,
           typename TDataRx,
@@ -4598,7 +4724,8 @@ eqMmseSoftDemapAfterDftKernel_v2(puschRxChEqStatDescr_t* pStatDescr, puschRxChEq
     // Early exit check
     // The grid is sized to process the max # of PRBs in a given heterogenous config. Exit if the PRB to be
     // processed by this thread block does not exist in the UE group
-    const uint32_t PRB_IDX  = blockIdx.x;
+    const uint32_t LOCAL_PRB = threadIdx.x / CUPHY_N_TONES_PER_PRB;
+    const uint32_t PRB_IDX  = blockIdx.x * DFT_SD_PRBS_PER_BLK + LOCAL_PRB;
     const uint32_t UE_GRP_IDX = dynDescr.hetCfgUeGrpMap[blockIdx.z];
 
     cuphyPuschRxUeGrpPrms_t& drvdUeGrpPrms = dynDescr.pDrvdUeGrpPrms[UE_GRP_IDX];
@@ -4657,7 +4784,7 @@ eqMmseSoftDemapAfterDftKernel_v2(puschRxChEqStatDescr_t* pStatDescr, puschRxChEq
     const uint32_t GMEM_RD_FREQ_IDX    = threadIdx.x % CUPHY_N_TONES_PER_PRB;
 
     // Indices used for kernel shared memory access and writing to global memory: BB port first, frequency next
-    const uint32_t FREQ_IDX    = threadIdx.x;
+    const uint32_t FREQ_IDX    = GMEM_RD_FREQ_IDX;
 
     const uint32_t GMEM_WR_FREQ_IDX = FREQ_IDX;
 
@@ -5039,7 +5166,7 @@ template <typename TStorageIn,
           uint32_t N_BS_ANTS,            // # of BS antenna (# of cols of C matrix)
           uint16_t SYMBOL_BITMASK,
           bool enableDebugEqOutput>
-__launch_bounds__(CUPHY_N_TONES_PER_PRB * OFDM_SYMBOLS_PER_SLOT)
+__launch_bounds__(eqSdBlockTones(N_BS_ANTS) * eqSdSymRows(N_BS_ANTS), 3)
 __global__ void
 eqMmseSoftDemapKernel(puschRxChEqStatDescr_t *pStatDescr, const __grid_constant__ puschRxChEqSoftDemapDynDescr_t dynDescr)
 {
@@ -5050,11 +5177,16 @@ eqMmseSoftDemapKernel(puschRxChEqStatDescr_t *pStatDescr, const __grid_constant_
                            N_BS_ANTS);
     const uint32_t UE_GRP_IDX = dynDescr.hetCfgUeGrpMap[blockIdx.z];
     const cuphyPuschRxUeGrpPrms_t& drvdUeGrpPrms = dynDescr.pDrvdUeGrpPrms[UE_GRP_IDX];
-    using TComplexCompute = typename complex_from_scalar<TCompute>::type;
+    const bool enableTfPrcd = (0 != drvdUeGrpPrms.enableTfPrcd);
+
+    // Single shared coefficient tile, sized for the active geometry and handed to the merged
+    // soft-demap kernel. Declaring it in the entry (not in each if-constexpr branch of the device
+    // function) lets ptxas reserve exactly the taken geometry's footprint -- at 16R the wide tile
+    // is 48 KB, so reserving both would overflow.
     __shared__ bool smem_is_dmrs_symbol[OFDM_SYMBOLS_PER_SLOT];
     __shared__ int  smem_llr_addr_offset[OFDM_SYMBOLS_PER_SLOT];
-    __shared__ __align__(16) TComplexCompute sC[N_BS_ANTS][N_MAX_DMRS_SYMS][CUPHY_N_TONES_PER_PRB + 1];
-    const bool enableTfPrcd = (0 != drvdUeGrpPrms.enableTfPrcd);
+    constexpr uint32_t EQ_SD_SC_ELEMS = N_MAX_DMRS_SYMS * N_BS_ANTS * eqSdBlockTones(N_BS_ANTS);
+    __shared__ __align__(16) typename complex_from_scalar<TCompute>::type eqSdScRaw[EQ_SD_SC_ELEMS];
 
     #define CALL_SOFT_DEMAP_V4(ENABLE_TF_PRCD, ENABLE_TDI, ENABLE_CFO_CORRECTION) \
         do { \
@@ -5065,7 +5197,7 @@ eqMmseSoftDemapKernel(puschRxChEqStatDescr_t *pStatDescr, const __grid_constant_
                 N_BS_ANTS, \
                 SYMBOL_BITMASK, \
                 enableDebugEqOutput, \
-                ENABLE_TF_PRCD, ENABLE_TDI, ENABLE_CFO_CORRECTION>(pStatDescr, drvdUeGrpPrms, smem_is_dmrs_symbol, smem_llr_addr_offset, sC); \
+                ENABLE_TF_PRCD, ENABLE_TDI, ENABLE_CFO_CORRECTION>(pStatDescr, drvdUeGrpPrms, smem_is_dmrs_symbol, smem_llr_addr_offset, eqSdScRaw); \
         } while (0);
 
     if constexpr ((SYMBOL_BITMASK==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK) || (SYMBOL_BITMASK==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK_MMIMO_EXTRA_DMRS))
@@ -5163,21 +5295,67 @@ template <typename TStorageIn,
           typename TCompute,
           uint32_t N_BS_ANTS,            // # of BS antenna (# of cols of C matrix)
           uint16_t SYMBOL_BITMASK>
-__launch_bounds__(CUPHY_N_TONES_PER_PRB * MAX_LAYERS_PER_SPLIT_72E_SOFT_DEMAP_LAYER_GROUP * OFDM_SYMBOLS_PER_SLOT)
+__launch_bounds__(DFT_SD_TONES_PER_BLK * EQ_SD_SYM_ROWS_LE8, 3)
 __global__ void
-eqMmseSoftDemap72eKernel(puschRxChEqStatDescr_t *pStatDescr, const __grid_constant__ puschRxChEqSoftDemapDynDescr_t dynDescr)
+eqMmseSoftDemapULPIAKernel(puschRxChEqStatDescr_t *pStatDescr, const __grid_constant__ puschRxChEqSoftDemapDynDescr_t dynDescr)
 {
     KERNEL_PRINT_GRID_ONCE("%s\n grid = (%u %u %u), block = (%u %u %u), N_BS_ANTS = %u\n",
                            __PRETTY_FUNCTION__,
                            gridDim.x, gridDim.y, gridDim.z,
                            blockDim.x, blockDim.y, blockDim.z,
                            N_BS_ANTS);
-    eqMmseSoftDemap72eKernel_v4<TStorageIn,
-                             TDataRx,
-                             TStorageOut,
-                             TCompute,
-                             N_BS_ANTS,
-                             SYMBOL_BITMASK>(pStatDescr, dynDescr);
+    const uint32_t UE_GRP_IDX = dynDescr.hetCfgUeGrpMap[blockIdx.z];
+    const cuphyPuschRxUeGrpPrms_t& drvdUeGrpPrms = dynDescr.pDrvdUeGrpPrms[UE_GRP_IDX];
+    const bool enableTfPrcd = (0 != drvdUeGrpPrms.enableTfPrcd);
+
+    __shared__ bool smem_is_dmrs_symbol[OFDM_SYMBOLS_PER_SLOT];
+    __shared__ int  smem_llr_addr_offset[OFDM_SYMBOLS_PER_SLOT];
+
+    #define CALL_SOFT_DEMAP_ULPIA(ENABLE_TF_PRCD, ENABLE_TDI) \
+        do { \
+            eqMmseSoftDemapULPIAKernel<TStorageIn, \
+                TDataRx, \
+                TStorageOut, \
+                TCompute, \
+                N_BS_ANTS, \
+                SYMBOL_BITMASK, \
+                ENABLE_TF_PRCD, ENABLE_TDI>(pStatDescr, drvdUeGrpPrms, smem_is_dmrs_symbol, smem_llr_addr_offset); \
+        } while (0);
+
+    if constexpr ((SYMBOL_BITMASK==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK) || (SYMBOL_BITMASK==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK_MMIMO_EXTRA_DMRS))
+    {
+        constexpr bool ENABLE_TDI = false;
+        if (enableTfPrcd) {
+            constexpr bool ENABLE_TF_PRCD = true;
+            CALL_SOFT_DEMAP_ULPIA(ENABLE_TF_PRCD, ENABLE_TDI);
+        } else {
+            constexpr bool ENABLE_TF_PRCD = false;
+            CALL_SOFT_DEMAP_ULPIA(ENABLE_TF_PRCD, ENABLE_TDI);
+        }
+    } else {
+        const bool nDmrsSymGt1 = drvdUeGrpPrms.nDmrsSyms >= 2 * drvdUeGrpPrms.dmrsMaxLen;
+        const bool enableTdi = (0 != drvdUeGrpPrms.enablePuschTdi) && nDmrsSymGt1;
+        if (enableTfPrcd) {
+            constexpr bool ENABLE_TF_PRCD = true;
+            if (enableTdi) {
+                constexpr bool ENABLE_TDI = true;
+                CALL_SOFT_DEMAP_ULPIA(ENABLE_TF_PRCD, ENABLE_TDI);
+            } else {
+                constexpr bool ENABLE_TDI = false;
+                CALL_SOFT_DEMAP_ULPIA(ENABLE_TF_PRCD, ENABLE_TDI);
+            }
+        } else {
+            constexpr bool ENABLE_TF_PRCD = false;
+            if (enableTdi) {
+                constexpr bool ENABLE_TDI = true;
+                CALL_SOFT_DEMAP_ULPIA(ENABLE_TF_PRCD, ENABLE_TDI);
+            } else {
+                constexpr bool ENABLE_TDI = false;
+                CALL_SOFT_DEMAP_ULPIA(ENABLE_TF_PRCD, ENABLE_TDI);
+            }
+        }
+    }
+    #undef CALL_SOFT_DEMAP_ULPIA
 }
 
 
@@ -5433,24 +5611,41 @@ void puschRxChEq::softDemapKernelLaunchGeo(uint8_t  Nd,
                                            uint16_t nLayers,
                                            uint16_t nUeGrps,
                                            uint8_t  openRanFunctionalSplitOption,
+                                           uint16_t nBSAnts,
+                                           uint8_t  kernelSelOption,
                                            dim3&    gridDim,
                                            dim3&    blockDim)
 {
-    if(openRanFunctionalSplitOption!=PUSCH_7_2_E)
+    if(openRanFunctionalSplitOption!=PUSCH_ULPIA)
     {
-        gridDim = dim3(nPrb, nLayers, nUeGrps);
-        blockDim = dim3(CUPHY_N_TONES_PER_PRB, Nd);
+        if(kernelSelOption != PUSCH_NO_SD_DERATE_MATCHING_FEC)
+        {
+            // Wide-block geometry (see eqMmseSoftDemapKernel_v4): each block spans
+            // eqSdPrbGroupSize(nBSAnts) PRBs so warps issue coalesced frequency-contiguous
+            // accesses; symbol rows iterate over the data symbols with stride eqSdSymRows(nBSAnts).
+            const uint32_t groupTones = eqSdBlockTones(nBSAnts);
+            const uint32_t nTones     = static_cast<uint32_t>(nPrb) * CUPHY_N_TONES_PER_PRB;
+            gridDim  = dim3((nTones + groupTones - 1) / groupTones, nLayers, nUeGrps);
+            blockDim = dim3(groupTones, eqSdSymRows(nBSAnts));
+        }
+        else
+        {
+            // eqMmseEqualizationKernel maps threads to (tone, symbol) and iterates antennas in
+            // registers, so this geometry intentionally ignores nBSAnts.
+            gridDim = dim3(nPrb, nLayers, nUeGrps);
+            blockDim = dim3(CUPHY_N_TONES_PER_PRB, Nd);
+        }
     }
     else
     {
-        if(Nd > OFDM_SYMBOLS_PER_SLOT)
-        {
-            NVLOGF_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "{}: 7.2e soft-demap Nd ({}) exceeds OFDM_SYMBOLS_PER_SLOT ({}), would violate kernel launch bounds", __FUNCTION__, Nd,  OFDM_SYMBOLS_PER_SLOT);
-        }
-        const uint16_t maxLayersPerCta = (nLayers >= MAX_LAYERS_PER_SPLIT_72E_SOFT_DEMAP_LAYER_GROUP) ? MAX_LAYERS_PER_SPLIT_72E_SOFT_DEMAP_LAYER_GROUP : nLayers;
-        const uint16_t layerGroups = (nLayers + maxLayersPerCta - 1) / maxLayersPerCta;
-        gridDim = dim3(nPrb, layerGroups, nUeGrps);
-        blockDim = dim3(CUPHY_N_TONES_PER_PRB, maxLayersPerCta, Nd);
+        (void)Nd;
+        (void)kernelSelOption;
+        // Match eqMmseSoftDemapKernel_v4 / after-DFT 96-tone tiles. ULPIA has no
+        // coefficient shared tile, so the group is independent of nBSAnts.
+        const uint32_t groupTones = DFT_SD_TONES_PER_BLK;
+        const uint32_t nTones     = static_cast<uint32_t>(nPrb) * CUPHY_N_TONES_PER_PRB;
+        gridDim  = dim3((nTones + groupTones - 1) / groupTones, nLayers, nUeGrps);
+        blockDim = dim3(groupTones, EQ_SD_SYM_ROWS_LE8);
     }
 
 #ifdef ENABLE_DEBUG
@@ -5466,14 +5661,16 @@ void puschRxChEq::softDemapAfterDftKernelLaunchGeo(uint8_t  Nd,
                                            dim3&    gridDim,
                                            dim3&    blockDim)
 {
-    // Number of frequency bins processed by a thread block
-    constexpr uint32_t N_FREQ_BINS_PER_THRD_BLK = CUPHY_N_TONES_PER_PRB;
+    // Number of frequency bins processed by a thread block (8 PRBs → 96 tones, warp-aligned)
+    constexpr uint32_t N_FREQ_BINS_PER_THRD_BLK = DFT_SD_TONES_PER_BLK;
     // Ensure max(N_BS_ANTS, N_LAYERS) threads exist per PRB tone
     constexpr uint32_t N_XTHRDS_PER_THRD_BLK = N_FREQ_BINS_PER_THRD_BLK;
     // Ensure total number of threads remains less than/equal to 1024
     static_assert((N_SYMBS_PER_THRD_BLK * N_XTHRDS_PER_THRD_BLK) <= 1024,"invalid launch configuration for soft demapper kernel");
 
-    gridDim  = dim3(nPrb, (Nd + N_SYMBS_PER_THRD_BLK - 1) / N_SYMBS_PER_THRD_BLK, nUeGrps);
+    gridDim  = dim3((nPrb + DFT_SD_PRBS_PER_BLK - 1) / DFT_SD_PRBS_PER_BLK,
+                    (Nd + N_SYMBS_PER_THRD_BLK - 1) / N_SYMBS_PER_THRD_BLK,
+                    nUeGrps);
     blockDim = dim3(N_XTHRDS_PER_THRD_BLK, N_SYMBS_PER_THRD_BLK);
 
 #ifdef ENABLE_DEBUG
@@ -5544,7 +5741,7 @@ puschRxChEq::eqMmseSoftDemap(uint8_t                      Nd,
             } \
         } while (0);
 
-    if(openRanFunctionalSplitOption!=PUSCH_7_2_E)
+    if(openRanFunctionalSplitOption!=PUSCH_ULPIA)
     {
         if(kernelSelOption!=PUSCH_NO_SD_DERATE_MATCHING_FEC)
         {
@@ -5608,13 +5805,13 @@ puschRxChEq::eqMmseSoftDemap(uint8_t                      Nd,
     {
         if(this->m_enableDebugEqOutput)
         {
-            NVLOGW_FMT(NVLOG_PUSCH, "WARNING: enableDebugEqOutput is set but 7.2e soft-demap kernel does not support debug EQ output; debug output will be skipped.");
+            NVLOGW_FMT(NVLOG_PUSCH, "WARNING: enableDebugEqOutput is set but ULPIA soft-demap kernel does not support debug EQ output; debug output will be skipped.");
         }
 
         if(symbolBitmask==CUPHY_PUSCH_RX_SOFT_DEMAPPER_FULL_SLOT_SYMBOL_BITMASK)
         {
             static constexpr uint16_t SYMBOL_BITMASK    = CUPHY_PUSCH_RX_SOFT_DEMAPPER_FULL_SLOT_SYMBOL_BITMASK;
-            void* kernelFunc = reinterpret_cast<void*>(eqMmseSoftDemap72eKernel<TStorageIn,
+            void* kernelFunc = reinterpret_cast<void*>(eqMmseSoftDemapULPIAKernel<TStorageIn,
                                                                              TDataRx,
                                                                              TStorageOut,
                                                                              TCompute,
@@ -5626,7 +5823,7 @@ puschRxChEq::eqMmseSoftDemap(uint8_t                      Nd,
         else if(symbolBitmask==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK)
         {
             static constexpr uint16_t SYMBOL_BITMASK    = CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK;
-            void* kernelFunc = reinterpret_cast<void*>(eqMmseSoftDemap72eKernel<TStorageIn,
+            void* kernelFunc = reinterpret_cast<void*>(eqMmseSoftDemapULPIAKernel<TStorageIn,
                                                                              TDataRx,
                                                                              TStorageOut,
                                                                              TCompute,
@@ -5638,7 +5835,7 @@ puschRxChEq::eqMmseSoftDemap(uint8_t                      Nd,
         else if(symbolBitmask==CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK_MMIMO_EXTRA_DMRS)
         {
             static constexpr uint16_t SYMBOL_BITMASK    = CUPHY_PUSCH_RX_SOFT_DEMAPPER_EARLY_HARQ_SYMBOL_BITMASK_MMIMO_EXTRA_DMRS;
-            void* kernelFunc = reinterpret_cast<void*>(eqMmseSoftDemap72eKernel<TStorageIn,
+            void* kernelFunc = reinterpret_cast<void*>(eqMmseSoftDemapULPIAKernel<TStorageIn,
                                                                              TDataRx,
                                                                              TStorageOut,
                                                                              TCompute,
@@ -5653,7 +5850,7 @@ puschRxChEq::eqMmseSoftDemap(uint8_t                      Nd,
     #undef SOFT_DEMAP_KERNEL_SELECTION_INNER
 
     dim3 blockDim, gridDim;
-    softDemapKernelLaunchGeo(Nd, nPrb, nLayers, nUeGrps, openRanFunctionalSplitOption, gridDim, blockDim);
+    softDemapKernelLaunchGeo(Nd, nPrb, nLayers, nUeGrps, openRanFunctionalSplitOption, static_cast<uint16_t>(N_BS_ANTS), kernelSelOption, gridDim, blockDim);
 
     kernelNodeParamsDriver.blockDimX = blockDim.x;
     kernelNodeParamsDriver.blockDimY = blockDim.y;
@@ -7215,8 +7412,14 @@ __global__ void bluestein_workspace_kernel(puschRxChEqIdftStatDescr_t* pIdftStat
     extern __shared__ unsigned char shared_mem[];
 
     typedef typename complex_from_scalar<TCompute>::type    TComplexCompute;
-      tensor_ref<TComplexCompute>         tDftBluesteinWorkspaceTime  (idftStatDescr.tInfoDftBluesteinWorkspaceTime.pAddr, idftStatDescr.tInfoDftBluesteinWorkspaceTime.strides);
-      tensor_ref<TComplexCompute>         tDftBluesteinWorkspaceFreq  (idftStatDescr.tInfoDftBluesteinWorkspaceFreq.pAddr, idftStatDescr.tInfoDftBluesteinWorkspaceFreq.strides);
+      // Row pitch is bluesteinWorkspaceFftWidth so each row is a contiguous run of FFT bins; the
+      // consumer (bluestein_Idft_kernel) relies on that packing for coalesced chirp loads.
+      const size_t wsRowBase = static_cast<size_t>(locBluesteinWorkspace) *
+                               static_cast<size_t>(idftStatDescr.bluesteinWorkspaceFftWidth);
+      TComplexCompute* const timeRow =
+          static_cast<TComplexCompute*>(idftStatDescr.tInfoDftBluesteinWorkspaceTime.pAddr) + wsRowBase;
+      TComplexCompute* const freqRow =
+          static_cast<TComplexCompute*>(idftStatDescr.tInfoDftBluesteinWorkspaceFreq.pAddr) + wsRowBase;
 
       /////////////////////////////blue workspace/////////////////////////////////////////////////////////////////////////////
       using blue_complex_type = typename FFT::value_type;
@@ -7247,7 +7450,7 @@ __global__ void bluestein_workspace_kernel(puschRxChEqIdftStatDescr_t* pIdftStat
         // Store conjugated value in w_time
 	input[i]      = b_n;
         b_n.y         = -b_n.y;
-        tDftBluesteinWorkspaceTime(locBluesteinWorkspace, index) = (TComplexCompute){TCompute(b_n.x), TCompute(b_n.y)};
+        timeRow[index] = (TComplexCompute){TCompute(b_n.x), TCompute(b_n.y)};
         index += stride;
         compute_index = index;
       }
@@ -7258,7 +7461,7 @@ __global__ void bluestein_workspace_kernel(puschRxChEqIdftStatDescr_t* pIdftStat
       // Store w_freq
       index = threadIdx.x;
       for (unsigned int i = 0; i < FFT::elements_per_thread; i++) {
-	tDftBluesteinWorkspaceFreq(locBluesteinWorkspace, index) = (TComplexCompute){TCompute(input[i].x), TCompute(input[i].y)};
+	freqRow[index] = (TComplexCompute){TCompute(input[i].x), TCompute(input[i].y)};
 	index += stride;
       }
 }
@@ -7348,10 +7551,10 @@ cuphyStatus_t puschRxChEq::init(cuphyContext_t          hctx,
             idftStatDescrCpu.bluesteinWorkspaceFftWidth = FFT8192;
         }
 
-        // The workspace-init kernels write row r at column [0, fftWidth) of the caller's tensor, so
-        // an inconsistent (rows, fftWidth) pair means writing outside the allocation. Reject it here
-        // rather than corrupting device memory: both fields must describe the same tensor the caller
-        // allocated with getDftSOfdmBluesteinWorkspaceDims().
+        // Workspace kernels pack each row as contiguous FFT bins with pitch bluesteinWorkspaceFftWidth
+        // (coalesced loads in bluestein_Idft_kernel). An inconsistent (rows, fftWidth) pair would
+        // write outside the allocation. Reject it here rather than corrupting device memory: both
+        // fields must describe the same tensor the caller allocated with getDftSOfdmBluesteinWorkspaceDims().
         const uint16_t nWorkspaceRows    = idftStatDescrCpu.nBluesteinWorkspaceRows;
         const uint16_t workspaceFftWidth = idftStatDescrCpu.bluesteinWorkspaceFftWidth;
         if((nWorkspaceRows == 0U) || (nWorkspaceRows > cuphy::CUPHY_PUSCH_DFT_S_OFDM_NUM_BLUESTEIN_ROWS) ||

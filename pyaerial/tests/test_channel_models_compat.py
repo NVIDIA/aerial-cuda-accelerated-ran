@@ -190,3 +190,29 @@ def test_channel_model_facade_runs_fading_channel(
 
     assert rx_signal.shape == (1, 1, 1, n_symbol_slot, n_sc)
     assert np.all(np.isfinite(rx_signal))
+
+
+@REQUIRES_GPU
+def test_channel_model_facade_runs_uma_channel() -> None:
+    """A one-link UMa snapshot must work through the pyAerial import path."""
+    sim = aerial_channel_models.SimConfig(
+        center_freq_hz=3.5e9, bandwidth_hz=100e6, run_mode=0,
+    )
+    sim.internal_memory_mode = 1
+    system = aerial_channel_models.SystemLevelConfig(
+        scenario=aerial_channel_models.Scenario.UMa,
+        n_site=1, n_sector_per_site=1, n_ut=1,
+    )
+    system.spatial_consistency_level = 0
+    channel = aerial_channel_models.StatisticalChannel(
+        sim_config=sim,
+        system_level_config=system,
+        link_level_config=aerial_channel_models.LinkLevelConfig(),
+        external_config=aerial_channel_models.ExternalConfig(),
+        rand_seed=0,
+    )
+    channel.run(ref_time=0.0, active_cell=[0], active_ut=[[0]])
+    links = channel.get_link_params_host()
+
+    assert len(links) == 1
+    assert np.isfinite(links[0].pathloss)

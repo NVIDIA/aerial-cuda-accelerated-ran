@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -39,15 +39,11 @@ if alg == 1
     cC2V = zeros(4, Zc); 
     V2C1 = V2C(:,1:nNeighbors,1).';
     V2C2 = V2C(:,1:nNeighbors,2).';
-    [min1, min1_idx] = min(V2C1);
-    for i = 1:Zc
-        V2C1(min1_idx(i), i) = Inf;
-    end
+    [min1, min1_idx] = min(V2C1,[],1);
+    minimumLinearIndices = sub2ind(size(V2C1),min1_idx,1:Zc);
+    V2C1(minimumLinearIndices) = Inf;
     [min2] = min(V2C1);
-    sgnPrb = ones(1, Zc);
-    for i = 1 : nNeighbors
-        sgnPrb = sgnPrb.*V2C2(i,:);
-    end
+    sgnPrb = prod(V2C2,1);
     cC2V(1,:) = min1;
     cC2V(2,:) = min2;
     cC2V(3,:) = sgnPrb;

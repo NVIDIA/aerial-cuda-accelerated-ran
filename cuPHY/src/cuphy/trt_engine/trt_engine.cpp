@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,12 +22,44 @@
 #include <fstream>
 #include <iterator>
 #include <NvInfer.h>
+#include <dlfcn.h>
+#include <cstdio>
 #include "cuphy.h"
 #include "cuphy.hpp"
 #include "tensor_desc.hpp"
 #include "trt_engine.hpp"
 
 namespace {
+
+// The TensorRT headers route createInferRuntime through this versioned C factory.
+using CreateRuntime = decltype(&createInferRuntime_INTERNAL);
+
+/** Load the optional runtime during initialization and retain it for process life.
+ * @return Runtime factory, or nullptr when the library/symbol is unavailable.
+ */
+[[nodiscard]] CreateRuntime loadRuntimeFactory() {
+    static const CreateRuntime factory = []() -> CreateRuntime {
+        const auto libraryName = std::string{"libnvinfer.so."} + std::to_string(NV_TENSORRT_MAJOR);
+        void* library = dlopen(libraryName.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!library) {
+            const char* error = dlerror();
+            std::fprintf(stderr, "TensorRT: could not load %s: %s\n",
+                         libraryName.c_str(), error ? error : "unknown loader error");
+            return nullptr;
+        }
+        const auto createRuntime = reinterpret_cast<CreateRuntime>(dlsym(library, "createInferRuntime_INTERNAL"));
+        if (!createRuntime) {
+            const char* error = dlerror();
+            std::fprintf(stderr, "TensorRT: could not resolve createInferRuntime_INTERNAL in %s: %s\n",
+                         libraryName.c_str(), error ? error : "unknown loader error");
+            dlclose(library);
+        }
+        // Keep a successful load resident while engines retain TensorRT vtables.
+        return createRuntime;
+    }();
+    return factory;
+}
+
 
 /**
  * @brief Given maxBatchSize, and I/O tensor parameters, compute the total required buffer size.
@@ -220,8 +252,15 @@ cuphyStatus_t trtEngine::init(const char* const trtModelPath) {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
 
-    m_runtime = std::unique_ptr<nvinfer1::IRuntime>(nvinfer1::createInferRuntime(m_logger));
+    const auto createRuntime = loadRuntimeFactory();
+    if (!createRuntime) {
+        return CUPHY_STATUS_NOT_SUPPORTED;
+    }
+    m_runtime.reset(static_cast<nvinfer1::IRuntime*>(
+        createRuntime(static_cast<nvinfer1::ILogger*>(&m_logger), NV_TENSORRT_VERSION)));
     if (!m_runtime) {
+        std::fprintf(stderr, "TensorRT: runtime creation failed with header version %ld\n",
+                     static_cast<long>(NV_TENSORRT_VERSION));
         return CUPHY_STATUS_INTERNAL_ERROR;
     }
     m_engine = std::unique_ptr<nvinfer1::ICudaEngine>(m_runtime->deserializeCudaEngine(engineData.data(), engineData.size()));

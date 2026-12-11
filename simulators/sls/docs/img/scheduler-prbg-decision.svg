@@ -1,0 +1,76 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 470" role="img" aria-labelledby="title desc">
+  <title id="title">One greedy PRBG decision</title>
+  <desc id="desc">A seeded group evaluates remaining user candidates. Candidates fail a conditioning gate, a supported-MCS gate, or the summed proportional-fair improvement test. The best passing candidate is committed and the loop repeats.</desc>
+  <style>
+    :root { --fg:#24323a; --muted:#5b6870; --line:#7b878e; --base:#e5edff; --base-stroke:#728bcc; --ok:#def4ec; --ok-stroke:#4f9a85; --bad:#ffe7e4; --bad-stroke:#ce756a; --neutral:#eef1f3; }
+    @media (prefers-color-scheme: dark) { :root { --fg:#f2f5f6; --muted:#c0c9ce; --line:#9dabb3; --base:#263650; --base-stroke:#9eb6ff; --ok:#173f37; --ok-stroke:#80d1ba; --bad:#4b2928; --bad-stroke:#f1a29a; --neutral:#293238; } }
+    text { fill:var(--fg); font-family:system-ui,sans-serif; font-size:15px; }
+    .small { fill:var(--muted); font-size:12px; }
+    .label { font-weight:700; }
+    .box { stroke-width:1.5; rx:9; }
+    .base { fill:var(--base); stroke:var(--base-stroke); }
+    .ok { fill:var(--ok); stroke:var(--ok-stroke); }
+    .bad { fill:var(--bad); stroke:var(--bad-stroke); }
+    .neutral { fill:var(--neutral); stroke:var(--line); }
+    .arrow { fill:none; marker-end:url(#arrow); stroke:var(--line); stroke-width:1.7; }
+  </style>
+  <defs><marker id="arrow" markerHeight="7" markerWidth="7" orient="auto" refX="6" refY="3.5"><path d="M0 0L7 3.5 0 7Z" fill="var(--line)"/></marker></defs>
+
+  <text class="label" x="50" y="40">current group</text>
+  <rect class="box base" x="50" y="62" width="220" height="92"/>
+  <text class="label" x="160" y="92" text-anchor="middle">UE 5 · rank 2</text>
+  <text class="small" x="160" y="116" text-anchor="middle">seeded by due HARQ or best PF</text>
+  <text class="small" x="160" y="137" text-anchor="middle">current ΣPF = 8.1</text>
+
+  <text class="label" x="350" y="40">remaining candidates</text>
+  <rect class="box bad" x="350" y="62" width="180" height="92"/>
+  <text class="label" x="440" y="92" text-anchor="middle">UE 2</text>
+  <text class="small" x="440" y="116" text-anchor="middle">reject: ill-conditioned</text>
+  <text class="small" x="440" y="137" text-anchor="middle">rcond &lt; threshold</text>
+
+  <rect class="box bad" x="560" y="62" width="180" height="92"/>
+  <text class="label" x="650" y="92" text-anchor="middle">UE 7</text>
+  <text class="small" x="650" y="116" text-anchor="middle">reject: no usable rate</text>
+  <text class="small" x="650" y="137" text-anchor="middle">selected MCS = -1</text>
+
+  <rect class="box bad" x="770" y="62" width="180" height="92"/>
+  <text class="label" x="860" y="92" text-anchor="middle">UE 3</text>
+  <text class="small" x="860" y="116" text-anchor="middle">reject: ΣPF = 7.8</text>
+  <text class="small" x="860" y="137" text-anchor="middle">does not improve 8.1</text>
+
+  <rect class="box ok" x="350" y="190" width="600" height="90"/>
+  <text class="label" x="650" y="220" text-anchor="middle">UE 9 passes all gates · candidate ΣPF = 9.4</text>
+  <text class="small" x="650" y="246" text-anchor="middle">joint effective channel → RZF → post-BF SINR → EESM/ILLA → TBS → PF metric</text>
+
+  <path class="arrow" d="M270 108H330V235H348"/>
+  <path class="arrow" d="M440 154V188"/><path class="arrow" d="M650 154V188"/>
+  <path class="arrow" d="M860 154V188"/>
+
+  <rect class="box ok" x="350" y="325" width="600" height="92"/>
+  <text class="label" x="650" y="356" text-anchor="middle">commit UE 9</text>
+  <text class="small" x="650" y="381" text-anchor="middle">store winning channel, SINR, MCS, TBS, and layer map</text>
+  <text class="small" x="650" y="402" text-anchor="middle">then evaluate the next addition against ΣPF = 9.4</text>
+  <path class="arrow" d="M650 280V323"/>
+
+  <rect class="box neutral" x="50" y="325" width="220" height="92"/>
+  <text class="label" x="160" y="356" text-anchor="middle">three gates</text>
+  <text class="small" x="160" y="380" text-anchor="middle">1 · stable joint channel</text>
+  <text class="small" x="160" y="400" text-anchor="middle">2 · valid MCS · 3 · higher ΣPF</text>
+</svg>

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -126,6 +126,52 @@ struct __align__(32) rkhsComputeBlockPrms_t
     uint16_t scOffsetIntoChEstBuff;    // sc output offset into chEst buffer
 };
 
+//--------------------------------------------------------------------------------------------------
+// Channel-estimation pre-kernel work list
+//
+// The pre-kernel used to be launched over a rectangular (max PRB clusters) x (max BS antennas) x
+// (UE groups) grid, i.e. the product of three independent per-heterogeneous-config maxima, while the
+// work it actually has to do is the ragged union of the per UE group extents. Every block outside
+// that union still had to read a handful of scalars to discover it had nothing to do.
+//
+// Instead the launch now enumerates the exact set of work entries. One entry per thread block of the
+// grid's x dimension describes which UE group and which group of PRB-cluster work units that block
+// owns, so no block is created for work that does not exist. The packed-field codec is private to
+// the builder/kernel implementation.
+//
+// Work units (one PRB cluster of one populated DMRS comb) handled by one pre-kernel thread block.
+inline constexpr uint32_t CH_EST_PRE_N_WORK_UNITS_PER_BLOCK = 4u;
+// Maximum populated DMRS combs per PRB for the currently supported DMRS type 1.
+inline constexpr uint32_t CH_EST_PRE_MAX_DMRS_COMBS = 2u;
+
+// Worst-case work-list length: every UE group spans at most MAX_N_PRBS_SUPPORTED PRBs, the smallest
+// PRB cluster the pre-kernel uses is CUPHY_PUSCH_RX_CH_EST_NON_PRG_DELAY_EST_PRB_CLUSTER_SIZE PRBs
+// wide and the kernel only supports DMRS type 1 (two combs), so a UE group needs at most
+// ceil(ceil(273/4) * 2 / CH_EST_PRE_N_WORK_UNITS_PER_BLOCK) work-entry CTAs.
+inline constexpr uint32_t CH_EST_PRE_MAX_PRB_CLUSTERS_PER_UE_GRP =
+    (MAX_N_PRBS_SUPPORTED + CUPHY_PUSCH_RX_CH_EST_NON_PRG_DELAY_EST_PRB_CLUSTER_SIZE - 1u) /
+    CUPHY_PUSCH_RX_CH_EST_NON_PRG_DELAY_EST_PRB_CLUSTER_SIZE;
+inline constexpr uint32_t CH_EST_PRE_MAX_WORK_UNITS_PER_UE_GRP =
+    CH_EST_PRE_MAX_PRB_CLUSTERS_PER_UE_GRP * CH_EST_PRE_MAX_DMRS_COMBS;
+inline constexpr uint32_t CH_EST_PRE_MAX_WORK_GROUPS_PER_UE_GRP =
+    (CH_EST_PRE_MAX_WORK_UNITS_PER_UE_GRP + CH_EST_PRE_N_WORK_UNITS_PER_BLOCK - 1u) /
+    CH_EST_PRE_N_WORK_UNITS_PER_BLOCK;
+inline constexpr uint32_t CH_EST_PRE_MAX_WORK_ENTRIES =
+    MAX_N_USER_GROUPS_SUPPORTED * CH_EST_PRE_MAX_WORK_GROUPS_PER_UE_GRP;
+
+// A slot needs either one full-slot launch, or a time-zero sub-slot launch followed by a
+// full-slot-remainder launch.
+inline constexpr uint32_t CH_EST_PRE_MAX_N_FUSED_LAUNCHES = 2;
+static_assert(CH_EST_PRE_MAX_N_FUSED_LAUNCHES <= CUPHY_PUSCH_RX_MAX_N_TIME_CH_EST,
+              "ChEst pre-kernel fused launch bound exceeds the supported time instances");
+
+// Maximum heterogeneous-config count among the algorithms that use the dedicated Pre launch path.
+// Legacy MMSE and RKHS use their established descriptors and never index the Pre-only storage.
+inline constexpr uint32_t CH_EST_PRE_N_MAX_HET_CFGS =
+    CUPHY_PUSCH_RX_CH_EST_MULTISTAGE_MMSE_N_MAX_HET_CFGS;
+static_assert(CH_EST_PRE_N_MAX_HET_CFGS <= CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS,
+              "ChEst pre-kernel heterogeneous-config bound exceeds the shared ChEst bound");
+
 // Channel estimator dynamic descriptor
 struct puschRxChEstDynDescr_t final
 {
@@ -144,18 +190,27 @@ struct puschRxChEstDynDescr_t final
     uint8_t                   nSymPostSubSlotWaitKernel; // the number of OFDM symbols to wait in post-sub-slot-processing wait kernel
 };
 
-// Channel estimator kernel arguments (supplied via descriptors)
+// Channel estimator kernel arguments shared by the non-Pre channel-estimation kernels.
 typedef struct _puschRxChEstKernelArgs
 {
-    // puschRxDescrs_t const* pPuschRxDescrs;
-    // puschRxChEstStatDescr_t const* pStatDescr;
     puschRxChEstStatDescr_t* pStatDescr; // pointer to an array of static descriptors (1 to CUPHY_PUSCH_RX_CH_EST_N_HOM_CFG)
     puschRxChEstDynDescr_t*  pDynDescr;  // pointer to an array of CUPHY_PUSCH_RX_CH_EST_N_HOM_CFG dynamic descriptors
 } puschRxChEstKernelArgs_t;
 
+// Pre's by-value argument is deliberately independent of puschRxChEstKernelArgs_t. The ordinary,
+// sub-slot, and remainder launches select different time ranges over one shared spatial work list.
+typedef struct _puschRxChEstPreKernelArgs
+{
+    const cuphyPuschRxUeGrpPrms_t* pDrvdUeGrpPrms;
+    const uint16_t*                pWorkEntries;
+    uint8_t                        firstTimeInst;
+    uint8_t                        timeInstLimit;
+} puschRxChEstPreKernelArgs_t;
+
 // Forward declaration for launch parameters
 using puschRxChEstKernelArgsArr_t = std::array<puschRxChEstKernelArgs_t, CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS>;
 using puschRxChEstDynDescrVec_t   = std::array<puschRxChEstDynDescr_t, CUPHY_PUSCH_RX_CH_EST_ALL_ALGS_N_MAX_HET_CFGS>;
+using puschRxChEstPreKernelArgsArr_t = std::array<puschRxChEstPreKernelArgs_t, CH_EST_PRE_N_MAX_HET_CFGS>;
 
 } // namespace ch_est
 

@@ -60,6 +60,8 @@ int transport_reset_callback(void* args)
         NVLOGC_FMT(TAG, "{}: args == nullptr or reset_callback was not set", __func__);
         return -1;
     }
+    // The pools are reset after this callback returns, so handles taken before it are now stale.
+    transp->increment_reset_generation();
     transp->reset_started_cells_mask();
     transp->set_error_flag(false);
     return transp->reset_callback(transp, transp->_phy_module);
@@ -147,19 +149,27 @@ phy_mac_transport::phy_mac_transport(yaml::node node_config, nv_ipc_module_t mod
     if (node_config.has_key("phy_cells"))
     {
         yaml::node phy_cells = node_config["phy_cells"];
-        for (int mac_cell_id = 0; std::cmp_less(mac_cell_id, cell_num_in); mac_cell_id++) {
-            int phy_cell_id = phy_cells[static_cast<size_t>(mac_cell_id)];
-            if (std::find_if(phy_cell_map.begin(), phy_cell_map.end(), [phy_cell_id](auto&& p) { return p.second == phy_cell_id; }) != std::end(phy_cell_map)) {
-                NVLOGF_FMT(TAG, AERIAL_CONFIG_EVENT, "duplicated cell_id configred in phy_cells list: phy_cells[{}]={}", mac_cell_id, phy_cell_id);
+        for (std::int32_t mac_idx = 0; std::cmp_less(mac_idx, cell_num_in); mac_idx++) {
+            const auto mac_cell_id = MacCellId{mac_idx};
+            const auto phy_cell_id = PhyCellId{phy_cells[static_cast<size_t>(mac_idx)].as<std::int32_t>()};
+            if (std::find_if(phy_cell_map_.begin(), phy_cell_map_.end(),
+                            [phy_cell_id](auto&& p) { return p.second == phy_cell_id; }) != std::end(phy_cell_map_)) {
+                NVLOGF_FMT(TAG, AERIAL_CONFIG_EVENT,
+                           "duplicated cell_id configred in phy_cells list: phy_cells[{}]={}", mac_idx, phy_cell_id.get());
             }
-            phy_cell_map[mac_cell_id] = phy_cell_id;
-            mac_cell_map[phy_cell_id] = mac_cell_id;
+            phy_cell_map_.insert_or_assign(mac_cell_id, phy_cell_id);
+            mac_cell_map_.insert_or_assign(phy_cell_id, mac_cell_id);
         }
     }
 
-    NVLOGC_FMT(TAG, "{}[{}] created. phy_cell_map.size={} mac_cell_map.size={} mapped={} cell_num={}", __func__, transport_id_in, phy_cell_map.size(), mac_cell_map.size(), mapped, cell_num_in);
-    for (int mac_cell_id = 0; std::cmp_less(mac_cell_id, phy_cell_map.size()); mac_cell_id++) {
-        NVLOGI_FMT(TAG, "{}[{}] cell_id map: mac {} <-> phy {}", __func__, transport_id_in, mac_cell_id, phy_cell_map[mac_cell_id]);
+    NVLOGC_FMT(TAG, "{}[{}] created. phy_cell_map.size={} mac_cell_map.size={} mapped={} cell_num={}", __func__, transport_id_in, phy_cell_map_.size(), mac_cell_map_.size(), mapped, cell_num_in);
+    for (int mac_idx = 0; std::cmp_less(mac_idx, phy_cell_map_.size()); mac_idx++) {
+        const auto it = phy_cell_map_.find(MacCellId{mac_idx});
+        if (it == phy_cell_map_.end()) {
+            NVLOGE_FMT(TAG, AERIAL_CONFIG_EVENT, "{}[{}] cell_id map: mac {} not found in phy_cell_map", __func__, transport_id_in, mac_idx);
+        } else {
+            NVLOGI_FMT(TAG, "{}[{}] cell_id map: mac {} <-> phy {}", __func__, transport_id_in, mac_idx, it->second);
+        }
     }
 
     TI_GENERIC_ADD("Map cells");
@@ -224,7 +234,7 @@ void phy_mac_transport::tx_send(phy_mac_msg_desc& msg_desc)
 {
     if (mapped) {
         // Convert L1 cell_id to L2 cell_id
-        msg_desc.cell_id = get_mac_cell_id(msg_desc.cell_id);
+        msg_desc.cell_id = get_mac_cell_id(PhyCellId{msg_desc.cell_id}).get();
         nv_ipc_set_handle_id(&msg_desc, static_cast<uint8_t>(msg_desc.cell_id));
     }
 
@@ -309,7 +319,7 @@ int phy_mac_transport::rx_recv(phy_mac_msg_desc& msg_desc)
     }
 
     if (mapped) {
-        msg_desc.cell_id = get_phy_cell_id(msg_desc.cell_id);
+        msg_desc.cell_id = get_phy_cell_id(MacCellId{msg_desc.cell_id}).get();
         nv_ipc_set_handle_id(&msg_desc, static_cast<uint8_t>(msg_desc.cell_id));
     }
 
@@ -500,27 +510,32 @@ void phy_mac_transport_wrapper::init(yaml::node& node_config, nv_ipc_module_t mo
         transport_id_vec.resize(total_cell_num);
         for (size_t transport_id = 0; transport_id < transport_vec.size(); transport_id++)
         {
-            std::unordered_map<int32_t, int32_t>& cell_map = transport_vec[transport_id]->get_phy_cell_map();
+            mac_to_phy_cell_map& cell_map = transport_vec[transport_id]->get_phy_cell_map();
             NVLOGC_FMT(TAG, "wrapper: transport_id {} size={}", transport_id, cell_map.size());
-            for (int32_t mac_cell_id = 0; std::cmp_less(mac_cell_id, cell_map.size()); mac_cell_id++)
+            for (int32_t mac_idx = 0; std::cmp_less(mac_idx, cell_map.size()); mac_idx++)
             {
-                int32_t phy_cell_id = cell_map[mac_cell_id];
+                const auto mac_cell_id = MacCellId{mac_idx};
+                const auto it = cell_map.find(mac_cell_id);
+                if (it == cell_map.end()) {
+                    NVLOGF_FMT(TAG, AERIAL_CONFIG_EVENT, "cell_id not found in map: transport_id={} mac_idx={}", transport_id, mac_idx);
+                }
+                const auto phy_cell_id = it->second;
 
                 // Validate cell_id config: phy_cell_id < total_cell_num
-                if (phy_cell_id < 0 || std::cmp_greater_equal(phy_cell_id, total_cell_num)) {
-                    NVLOGF_FMT(TAG, AERIAL_CONFIG_EVENT, "cell_id exceeds range: transport_id={} phy_cells[{}]={} total_cell_num={}", transport_id, mac_cell_id, phy_cell_id, total_cell_num);
+                if (phy_cell_id.get() < 0 || std::cmp_greater_equal(phy_cell_id.get(), total_cell_num)) {
+                    NVLOGF_FMT(TAG, AERIAL_CONFIG_EVENT, "cell_id exceeds range: transport_id={} phy_cells[{}]={} total_cell_num={}", transport_id, mac_idx, phy_cell_id, total_cell_num);
                 }
 
                 // Validate cell_id config: non duplicate cell_id in phy_cell_maps
                 for (size_t prev_transp_id = 0; prev_transp_id < transport_id; prev_transp_id++) {
-                    std::unordered_map<int32_t, int32_t>& prev_phy_cell_map = transport_vec[prev_transp_id]->get_phy_cell_map();
+                    mac_to_phy_cell_map& prev_phy_cell_map = transport_vec[prev_transp_id]->get_phy_cell_map();
                     if (std::find_if(prev_phy_cell_map.begin(), prev_phy_cell_map.end(), [phy_cell_id](auto&& p) { return p.second == phy_cell_id; }) != std::end(prev_phy_cell_map)) {
-                        NVLOGF_FMT(TAG, AERIAL_CONFIG_EVENT, "duplicated cell_id: transport[{}].phy_cells[{}]={} already exists in transport[{}]", transport_id, mac_cell_id, phy_cell_id, prev_transp_id);
+                        NVLOGF_FMT(TAG, AERIAL_CONFIG_EVENT, "duplicated cell_id: transport[{}].phy_cells[{}]={} already exists in transport[{}]", transport_id, mac_idx, phy_cell_id, prev_transp_id);
                     }
                 }
 
-                transport_id_vec[static_cast<size_t>(phy_cell_id)] = static_cast<int32_t>(transport_id);
-                NVLOGC_FMT(TAG, "wrapper map: phy {} <-> transport {} - mac {}", phy_cell_id, transport_id, mac_cell_id);
+                transport_id_vec[static_cast<size_t>(phy_cell_id.get())] = static_cast<int32_t>(transport_id);
+                NVLOGC_FMT(TAG, "wrapper map: phy {} <-> transport {} - mac {}", phy_cell_id, transport_id, mac_idx);
             }
         }
     } else {

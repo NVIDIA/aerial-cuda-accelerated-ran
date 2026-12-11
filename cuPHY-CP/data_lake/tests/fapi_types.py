@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -804,4 +804,4 @@ class SlotConfig:
     slot: int
     total_pusch_pdus: int
     dataframe: pd.DataFrame
-    x_tf: np.ndarray  # Add field for X_tf data
+    x_tf: np.ndarray  # Slot IQ from X_tf_fp16 (float32 interleaved I/Q)

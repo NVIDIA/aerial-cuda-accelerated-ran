@@ -22,6 +22,7 @@ target_compile_options(test_pucch_F2_front_end PRIVATE $<$<COMPILE_LANGUAGE:CUDA
                        -lineinfo
                        >)
 add_test(NAME test_pucch_F2_front_end COMMAND test_pucch_F2_front_end)
+cuphy_label_gpu_tests(test_pucch_F2_front_end)
 
 #                        --keep
 

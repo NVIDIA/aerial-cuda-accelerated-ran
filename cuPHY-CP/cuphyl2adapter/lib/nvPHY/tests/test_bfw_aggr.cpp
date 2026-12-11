@@ -45,7 +45,6 @@
 #include "nv_fapi_message_storage.hpp"
 #include "nv_dl_aggr_tasks.hpp"
 #include "nv_ul_aggr_tasks.hpp"
-#include "nv_bfw_debug_cleanup.hpp"
 #include "scf_5g_fapi.h"
 
 
@@ -326,32 +325,4 @@ TEST_P(BfwDispatchTest, MaxCellsAllFieldsAndPointerIdentity)
         EXPECT_EQ(invocations[i].second->msg_id, T.lane_msg_id);
         EXPECT_EQ(invocations[i].second->cell_id, static_cast<int>(i));
     }
-}
-
-TEST(BfwDebugCleanup, FreesBusyHeaderOnly)
-{
-    uint8_t header = static_cast<uint8_t>(slot_command_api::BFW_COFF_MEM_BUSY);
-    slot_command_api::bfw_coeff_mem_info_t info{};
-    info.header = &header;
-
-    EXPECT_TRUE(nv::detail::debug_free_busy_bfw_coeff_header(&info));
-    EXPECT_EQ(header, static_cast<uint8_t>(slot_command_api::BFW_COFF_MEM_FREE));
-}
-
-TEST(BfwDebugCleanup, LeavesFreeHeaderUnchanged)
-{
-    uint8_t header = static_cast<uint8_t>(slot_command_api::BFW_COFF_MEM_FREE);
-    slot_command_api::bfw_coeff_mem_info_t info{};
-    info.header = &header;
-
-    EXPECT_FALSE(nv::detail::debug_free_busy_bfw_coeff_header(&info));
-    EXPECT_EQ(header, static_cast<uint8_t>(slot_command_api::BFW_COFF_MEM_FREE));
-}
-
-TEST(BfwDebugCleanup, NullInputsAreNoOp)
-{
-    slot_command_api::bfw_coeff_mem_info_t info{};
-
-    EXPECT_FALSE(nv::detail::debug_free_busy_bfw_coeff_header(nullptr));
-    EXPECT_FALSE(nv::detail::debug_free_busy_bfw_coeff_header(&info));
 }

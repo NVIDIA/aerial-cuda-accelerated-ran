@@ -2,12 +2,20 @@ cuPHY-CP/cuphycontroller/config/*_dyncore.yaml
 cuPHY-CP/testMAC/testMAC/*_dyncore.yaml
 cuPHY-CP/gt_common_libs/nvipc_src.20*
 core.*
+# ASLO orchestrator run directories -- workspaces/, workspaces_<tag>/,
+# workspace_<tag>/ -- which reach multiple gigabytes per run.
+agentic_workflows/aslo_tasks/*/workspace*/
+# Agent baseline run outputs.
+agentic_workflows/aslo_tasks/*/baseline/runs/
 testVectors/*.h5
+testVectors/test_tvs**
 testVectors/multi-cell/*.yaml
 .cache/
 .vscode/
 .idea/
+__pycache__/
 .venv/
+*.egg-info/
 build*/
 cmake-build-*/
 5GModel/**/__pycache__/
@@ -17,7 +25,19 @@ cmake-build-*/
 5GModel/nr_matlab/GPU_test_input/
 5GModel/nr_matlab/run/
 5GModel/nr_matlab/bin/
+5GModel/nr_matlab/CompilerSDKOutput/
 5GModel/nr_matlab/*.asv
 5GModel/nr_matlab/*/*.asv
 5GModel/nr_matlab/.vscode/*.*
 5GModel/nr_matlab/core.*
+simulators/lls/.venv*/
+simulators/lls/.pytest_cache/
+simulators/lls/GPU_test_input/
+simulators/lls/src/*.egg-info/
+simulators/lls/refPuschBler.txt
+
+# SkillEvaluator run artifacts (generated per run; not part of any skill)
+.agents/skills/*/evals/results/
+.agents/skills/*/reports/
+skills/*/evals/results/
+skills/*/reports/

@@ -199,7 +199,7 @@ inline uint32_t getDftSOfdmBluesteinNumRowsForMaxPrb(uint32_t nMaxPrb)
 /**
  * Smallest power-of-two Bluestein FFT width that covers workspace rows [0, numRows).
  *
- * Used as the second tensor dimension when sizing the Bluestein chirp tables.
+ * Used as the row pitch when packing Bluestein chirp tables (contiguous FFT bins per row).
  *
  * @param[in] numRows Number of Bluestein workspace rows to cover.
  * @return FFT width in {FFT128, FFT256, FFT512, FFT1024, FFT2048, FFT4096, FFT8192}.

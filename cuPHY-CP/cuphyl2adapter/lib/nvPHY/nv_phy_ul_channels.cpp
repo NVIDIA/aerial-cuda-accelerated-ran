@@ -32,13 +32,10 @@
 #include "nv_phy_module.hpp"
 #include "nv_fapi_pdu_utils.hpp"
 #include "nv_ul_aggr_tasks.hpp"
-#include "nv_bfw_debug_cleanup.hpp"
 #include "scf_5g_fapi_ul_slot_processor.hpp"
 #include "scf_5g_fapi_message_context.hpp"
 #include "scf_5g_slot_commands_common.hpp"
 
-#include <array>
-#include <concepts>
 #include <cstddef>
 #include <span>
 #include <type_traits>
@@ -54,21 +51,12 @@ namespace {
 constexpr std::size_t kUlBfwCviMsgMinBytes =
     sizeof(scf_fapi_header_t) + sizeof(scf_fapi_ul_bfw_cvi_request_t);
 
-/// Internal enum (anonymous namespace) identifying a UL ordering-scratch channel.
-enum class UlOrderScratchChannel : uint32_t
-{
-    Prach = 0, //!< PRACH ordering scratch
-    Pusch = 1, //!< PUSCH ordering scratch
-    Pucch = 2, //!< PUCCH ordering scratch
-    Srs   = 3, //!< SRS ordering scratch
-};
-
 /// Internal POD (anonymous namespace) referencing one ring's UL ordering-scratch state.
 struct UlOrderScratchContext final
 {
     nv::PHY_module*       owner{};    //!< Non-owning; must outlive this context.
     uint32_t              ring_idx{}; //!< Index into the ordering-scratch ring.
-    UlOrderScratchChannel channel{};  //!< Associated UL ordering-scratch channel.
+    nv::UlOrderScratchChannel channel{}; //!< Associated UL ordering-scratch channel.
 };
 
 /// Order-kernel scratch resolver: maps (@p ctx, @p cell_idx) to the per-ring,
@@ -84,31 +72,6 @@ struct UlOrderScratchContext final
     return scratch_ctx->owner->ul_order_scratch_sym_prb_info(
         scratch_ctx->ring_idx, static_cast<uint32_t>(scratch_ctx->channel), cell_idx);
 }
-
-/// Compact UL_TTI lane to messages whose store-time sidecar satisfies @p keep.
-///
-/// @param slot_store  Current ring-slot storage (sidecar source).
-/// @param filtered    Output descriptors (capacity @c MAX_CELLS_PER_SLOT).
-/// @param keep        Predicate on @c NvUlTtiPduCounts (e.g. PUSCH/PRACH/PUCCH/SRS).
-/// @return Number of entries written to @p filtered.
-template<std::predicate<const nv::NvUlTtiPduCounts&> Predicate>
-[[nodiscard]] uint16_t filter_ul_tti_messages(const nv::FapiSlotMessageStorage& slot_store,
-                                              std::array<nv::phy_mac_msg_desc, MAX_CELLS_PER_SLOT>& filtered,
-                                              Predicate&& keep)
-{
-    const nv::phy_mac_msg_desc* msgs = slot_store.ul_tti_messages();
-    const uint16_t              n    = slot_store.ul_tti_count();
-    uint16_t out = 0;
-    for (uint16_t i = 0; i < n && out < filtered.size(); ++i)
-    {
-        if (!keep(slot_store.ul_tti_pdu_counts(i)))
-        {
-            continue;
-        }
-        filtered[out++] = msgs[i];
-    }
-    return out;
-}
 } // namespace
 
 #define TAG (NVLOG_TAG_BASE_L2_ADAPTER + 14) // "L2A.UL_CHANNELS"
@@ -121,31 +84,24 @@ namespace nv {
 
 void PHY_module::process_aggr_pusch_channel(const UlAggrTaskArg& ctx)
 {
-    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx];
+    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx.get()];
 
     NVLOGD_FMT(TAG, "process_aggr_pusch: slot=0x{:08X} ring_idx={} ul_tti_msgs={}",
-               ctx.slot_u32, ctx.ring_idx, slot_store.ul_tti_count());
+               ctx.packed_slot.get(), ctx.ring_idx.get(), slot_store.ul_tti_count());
 
     const phy_mac_msg_desc* msgs = slot_store.ul_tti_messages();
     const uint16_t          n    = slot_store.ul_tti_count();
     if (msgs == nullptr && n > 0u) [[unlikely]] {
         NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                    "process_aggr_pusch: slot=0x{:08X} ring_idx={} msgs=nullptr but n={} - skipping",
-                   ctx.slot_u32, ctx.ring_idx, n);
+                   ctx.packed_slot.get(), ctx.ring_idx.get(), n);
         return;
     }
     if (n != 0u) [[likely]] {
-        std::array<phy_mac_msg_desc, MAX_CELLS_PER_SLOT> pusch_msgs{};
-        const uint16_t pusch_n = filter_ul_tti_messages(
-            slot_store, pusch_msgs,
-            [](const NvUlTtiPduCounts& c) { return c.pusch() > 0; });
-        if (pusch_n == 0u)
-        {
-            return;
-        }
-        UlOrderScratchContext order_scratch_ctx{this, ctx.ring_idx, UlOrderScratchChannel::Pusch};
+        UlOrderScratchContext order_scratch_ctx{this, ctx.ring_idx.get(), UlOrderScratchChannel::Pusch};
+        scf_5g_fapi::PhyModuleView::LimitErrors limit_errors{};
         scf_5g_fapi::PhyModuleView module_view{*this, detail::query_l1_mmimo_enabled(),
-                                               detail::query_l1_srs_enabled(), ctx.slot_cmd_idx,
+                                               detail::query_l1_srs_enabled(), ctx.slot_cmd_idx.get(), limit_errors,
                                                resolve_ul_order_scratch, &order_scratch_ctx};
         auto* grp_cmd = module_view.group_command();
         if (!grp_cmd || !grp_cmd->pusch) [[unlikely]] {
@@ -153,16 +109,19 @@ void PHY_module::process_aggr_pusch_channel(const UlAggrTaskArg& ctx)
             // solely for a non-zero PUSCH count), so a missing slot sub-command
             // here drops live PUSCH — never silent.
             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
-                       "process_aggr_pusch: slot=0x{:08X} ring_idx={} dropping {} PUSCH message(s): {}",
-                       ctx.slot_u32, ctx.ring_idx, pusch_n,
+                       "process_aggr_pusch: slot=0x{:08X} ring_idx={} dropping the PUSCH of {} UL_TTI message(s): {}",
+                       ctx.packed_slot, ctx.ring_idx, n,
                        !grp_cmd ? "group_command=nullptr"
                                 : "cell_group.pusch unset (no PUSCH slot sub-command)");
             return;
         }
 
+        // The processor skips messages without PUSCH, using the store-time counts.
         scf_5g_fapi::ULSlotProcessor<scf_5g_fapi::PhyModuleView> processor{module_view};
         if (auto const result = processor.process<UL_TTI_PDU_TYPE_PUSCH>(
-                std::span{pusch_msgs.data(), static_cast<std::size_t>(pusch_n)});
+                std::span{msgs, n},
+                std::span<const NvUlTtiPduCounts>{slot_store.ul_tti_pdu_counts_data(), n},
+                &l1_admission_[ctx.ring_idx.get()]);
             !result.has_value())
         {
             // Log-only by design: the aggregation task must still run to completion
@@ -172,63 +131,58 @@ void PHY_module::process_aggr_pusch_channel(const UlAggrTaskArg& ctx)
             const auto& err = result.error();
             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                         "process_aggr_pusch: slot=0x{:08X} ULSlotProcessor failed code={} sfn={} slot={}",
-                        ctx.slot_u32,
+                        ctx.packed_slot,
                         scf_5g_fapi::to_string(err.code),
                         err.sfn,
                         err.slot);
+            // A PUSCH channel left with no UE is dropped by publish_slot_command(),
+            // once every channel task of the slot has finished.
         }
     }
 }
 
 void PHY_module::process_aggr_prach_channel(const UlAggrTaskArg& ctx)
 {
-    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx];
+    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx.get()];
 
     NVLOGD_FMT(TAG, "process_aggr_prach: slot=0x{:08X} ring_idx={} ul_tti_msgs={}",
-               ctx.slot_u32, ctx.ring_idx, slot_store.ul_tti_count());
+               ctx.packed_slot.get(), ctx.ring_idx.get(), slot_store.ul_tti_count());
 
     const phy_mac_msg_desc* msgs = slot_store.ul_tti_messages();
     const uint16_t          n    = slot_store.ul_tti_count();
     if (msgs == nullptr && n > 0u) [[unlikely]] {
         NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                    "process_aggr_prach: slot=0x{:08X} ring_idx={} msgs=nullptr but n={} - skipping",
-                   ctx.slot_u32, ctx.ring_idx, n);
+                   ctx.packed_slot.get(), ctx.ring_idx.get(), n);
         return;
     }
     if (n != 0u) [[likely]] {
-        std::array<phy_mac_msg_desc, MAX_CELLS_PER_SLOT> prach_msgs{};
-        const uint16_t prach_n = filter_ul_tti_messages(
-            slot_store, prach_msgs,
-            [](const NvUlTtiPduCounts& c) {
-                return c.by_type[UL_TTI_NPDUS_IDX_PRACH] > 0;
-            });
-        if (prach_n == 0u)
-        {
-            return;
-        }
-
-        UlOrderScratchContext order_scratch_ctx{this, ctx.ring_idx, UlOrderScratchChannel::Prach};
+        UlOrderScratchContext order_scratch_ctx{this, ctx.ring_idx.get(), UlOrderScratchChannel::Prach};
+        scf_5g_fapi::PhyModuleView::LimitErrors limit_errors{};
         scf_5g_fapi::PhyModuleView module_view{*this, detail::query_l1_mmimo_enabled(),
-                                               detail::query_l1_srs_enabled(), ctx.slot_cmd_idx,
+                                               detail::query_l1_srs_enabled(), ctx.slot_cmd_idx.get(), limit_errors,
                                                resolve_ul_order_scratch, &order_scratch_ctx};
         auto* const grp_cmd = module_view.group_command();
         if (grp_cmd == nullptr || grp_cmd->get_prach_params() == nullptr) [[unlikely]] {
             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                        "process_aggr_prach: slot=0x{:08X} ring_idx={} no work scheduled "
                        "(group_command or prach_params unavailable)",
-                       ctx.slot_u32, ctx.ring_idx);
+                       ctx.packed_slot.get(), ctx.ring_idx.get());
             return;
         }
 
+        // The processor skips messages without PRACH, using the store-time counts.
         scf_5g_fapi::ULSlotProcessor<scf_5g_fapi::PhyModuleView> processor{module_view};
         const auto result = processor.process<UL_TTI_PDU_TYPE_PRACH>(
-            std::span{prach_msgs.data(), static_cast<std::size_t>(prach_n)});
+            std::span{msgs, n},
+            std::span<const NvUlTtiPduCounts>{slot_store.ul_tti_pdu_counts_data(), n},
+            &l1_admission_[ctx.ring_idx.get()]);
         if (!result.has_value())
         {
             const auto& err = result.error();
             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                        "process_aggr_prach: slot=0x{:08X} ULSlotProcessor failed code={} sfn={} slot={}",
-                       ctx.slot_u32,
+                       ctx.packed_slot,
                        scf_5g_fapi::to_string(err.code),
                        err.sfn,
                        err.slot);
@@ -238,35 +192,27 @@ void PHY_module::process_aggr_prach_channel(const UlAggrTaskArg& ctx)
 
 void PHY_module::process_aggr_pucch_channel(const UlAggrTaskArg& ctx)
 {
-    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx];
+    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx.get()];
     const auto* msgs = slot_store.ul_tti_messages();
     const auto  n    = slot_store.ul_tti_count();
 
     NVLOGD_FMT(TAG, "process_aggr_pucch: slot=0x{:08X} ring_idx={} ul_tti_msgs={}",
-               ctx.slot_u32, ctx.ring_idx, n);
+               ctx.packed_slot.get(), ctx.ring_idx.get(), n);
 
     if (msgs == nullptr && n > 0u) [[unlikely]]
     {
         NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                    "process_aggr_pucch: slot=0x{:08X} ring_idx={} msgs=nullptr but n={} - skipping",
-                   ctx.slot_u32, ctx.ring_idx, n);
+                   ctx.packed_slot.get(), ctx.ring_idx.get(), n);
         return;
     }
 
     if (n != 0u) [[likely]]
     {
-        std::array<phy_mac_msg_desc, MAX_CELLS_PER_SLOT> pucch_msgs{};
-        const uint16_t pucch_n = filter_ul_tti_messages(
-            slot_store, pucch_msgs,
-            [](const NvUlTtiPduCounts& c) { return c.pucch() > 0; });
-        if (pucch_n == 0u)
-        {
-            return;
-        }
-
-        UlOrderScratchContext order_scratch_ctx{this, ctx.ring_idx, UlOrderScratchChannel::Pucch};
+        UlOrderScratchContext order_scratch_ctx{this, ctx.ring_idx.get(), UlOrderScratchChannel::Pucch};
+        scf_5g_fapi::PhyModuleView::LimitErrors limit_errors{};
         scf_5g_fapi::PhyModuleView module_view{
-            *this, detail::query_l1_mmimo_enabled(), detail::query_l1_srs_enabled(), ctx.slot_cmd_idx,
+            *this, detail::query_l1_mmimo_enabled(), detail::query_l1_srs_enabled(), ctx.slot_cmd_idx.get(), limit_errors,
             resolve_ul_order_scratch, &order_scratch_ctx};
         const auto* grp_cmd = module_view.group_command();
         if (!grp_cmd)
@@ -278,7 +224,7 @@ void PHY_module::process_aggr_pucch_channel(const UlAggrTaskArg& ctx)
             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                        "process_aggr_pucch: slot=0x{:08X} ring_idx={} group_command()==nullptr "
                        "- dropping slot (invariant violation)",
-                       ctx.slot_u32, ctx.ring_idx);
+                       ctx.packed_slot.get(), ctx.ring_idx.get());
             return;
         }
 
@@ -286,46 +232,59 @@ void PHY_module::process_aggr_pucch_channel(const UlAggrTaskArg& ctx)
 
         // PUCCH F0/1 and F2/3/4 share the UL_TTI_PDU_TYPE_PUCCH wire type; PucchPduParser
         // (parse_pucch_pdu_common) handles all formats via format_type, and its expected
-        // count spans both F01+F234 sidecar lanes (NvUlTtiPduCounts::pucch()).
+        // count spans both F01+F234 sidecar lanes (NvUlTtiPduCounts::pucch()). The
+        // processor skips messages without PUCCH, using the store-time counts.
         const auto result = processor.process<UL_TTI_PDU_TYPE_PUCCH>(
-            std::span{pucch_msgs.data(), static_cast<std::size_t>(pucch_n)});
+            std::span{msgs, n},
+            std::span<const NvUlTtiPduCounts>{slot_store.ul_tti_pdu_counts_data(), n},
+            &l1_admission_[ctx.ring_idx.get()]);
         if (!result.has_value())
         {
             const auto& err = result.error();
             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                        "process_aggr_pucch: slot=0x{:08X} ULSlotProcessor failed code={} sfn={} slot={}",
-                       ctx.slot_u32, scf_5g_fapi::to_string(err.code), err.sfn, err.slot);
+                       ctx.packed_slot.get(), scf_5g_fapi::to_string(err.code), err.sfn, err.slot);
         }
     }
 }
 
 void PHY_module::process_aggr_srs_channel(const UlAggrTaskArg& ctx)
 {
-    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx];
+    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx.get()];
 
     NVLOGD_FMT(TAG, "process_aggr_srs: slot=0x{:08X} ring_idx={} ul_tti_msgs={}",
-               ctx.slot_u32, ctx.ring_idx, slot_store.ul_tti_count());
+               ctx.packed_slot.get(), ctx.ring_idx.get(), slot_store.ul_tti_count());
 
     const phy_mac_msg_desc* msgs = slot_store.ul_tti_messages();
     const uint16_t          n    = slot_store.ul_tti_count();
     if (msgs == nullptr && n > 0u) [[unlikely]] {
         NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                    "process_aggr_srs: slot=0x{:08X} ring_idx={} msgs=nullptr but n={} - skipping",
-                   ctx.slot_u32, ctx.ring_idx, n);
+                   ctx.packed_slot.get(), ctx.ring_idx.get(), n);
         return;
     }
 
     if (n != 0u) [[likely]] {
-        UlOrderScratchContext order_scratch_ctx{this, ctx.ring_idx, UlOrderScratchChannel::Srs};
+        const bool srs_enabled = detail::query_l1_srs_enabled();
+        if (!srs_enabled) [[unlikely]]
+        {
+            NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                       "process_aggr_srs: enable_srs=false but task_aggr_srs ran "
+                       "slot=0x{:08X} (scan gate bypassed) - skipping SRS processing",
+                       ctx.packed_slot.get());
+            return;
+        }
+        UlOrderScratchContext order_scratch_ctx{this, ctx.ring_idx.get(), UlOrderScratchChannel::Srs};
+        scf_5g_fapi::PhyModuleView::LimitErrors limit_errors{};
         scf_5g_fapi::PhyModuleView module_view{*this, detail::query_l1_mmimo_enabled(),
-                                               detail::query_l1_srs_enabled(), ctx.slot_cmd_idx,
+                                               srs_enabled, ctx.slot_cmd_idx.get(), limit_errors,
                                                resolve_ul_order_scratch, &order_scratch_ctx};
         auto* grp_cmd = module_view.group_command();
         if (!grp_cmd || !grp_cmd->srs) [[unlikely]] {
             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                        "process_aggr_srs: slot=0x{:08X} ring_idx={} grp_cmd_null={} srs_null={} - "
                        "invariant violation, skipping SRS UL dispatch",
-                       ctx.slot_u32, ctx.ring_idx,
+                       ctx.packed_slot, ctx.ring_idx,
                        grp_cmd == nullptr,
                        grp_cmd == nullptr || grp_cmd->srs.get() == nullptr);
             return;
@@ -334,20 +293,21 @@ void PHY_module::process_aggr_srs_channel(const UlAggrTaskArg& ctx)
         scf_5g_fapi::ULSlotProcessor<scf_5g_fapi::PhyModuleView> processor{module_view};
         if (auto const result = processor.process<UL_TTI_PDU_TYPE_SRS>(
                 std::span{msgs, n},
-                std::span<const NvUlTtiPduCounts>{slot_store.ul_tti_pdu_counts_data(), n});
+                std::span<const NvUlTtiPduCounts>{slot_store.ul_tti_pdu_counts_data(), n},
+                &l1_admission_[ctx.ring_idx.get()]);
             !result.has_value())
         {
             const auto& err = result.error();
             NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
                        "process_aggr_srs: slot=0x{:08X} ULSlotProcessor failed code={} sfn={} slot={}",
-                       ctx.slot_u32,
+                       ctx.packed_slot,
                        scf_5g_fapi::to_string(err.code),
                        err.sfn,
                        err.slot);
         }
         NVLOGD_FMT(TAG,
                    "process_aggr_srs: slot=0x{:08X} ring_idx={} ul_tti_msgs={} nCells={} nSrsUes={}",
-                   ctx.slot_u32,
+                   ctx.packed_slot,
                    ctx.ring_idx,
                    n,
                    grp_cmd->srs->cell_grp_info.nCells,
@@ -357,13 +317,13 @@ void PHY_module::process_aggr_srs_channel(const UlAggrTaskArg& ctx)
 
 void PHY_module::process_aggr_ulbfw_channel(const UlAggrTaskArg& ctx)
 {
-    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx];
+    const FapiSlotMessageStorage& slot_store = slot_message_storage_[ctx.ring_idx.get()];
 
-    auto& slot_cmd_entry = slot_command_array[ctx.slot_cmd_idx];
+    auto& slot_cmd_entry = slot_command_array[ctx.slot_cmd_idx.get()];
     auto* grp_cmd = &slot_cmd_entry.cell_groups;
 
     dispatch_ul_bfw_messages(slot_store, phy_refs_.size(),
-        [this, &slot_cmd_entry, grp_cmd, slot_u32 = ctx.slot_u32](
+        [this, &slot_cmd_entry, grp_cmd, slot_u32 = ctx.packed_slot.get(), fapi_to_cplane_direct = ctx.fapi_to_cplane_direct](
             const int cell_id, const phy_mac_msg_desc& msg) {
 
             if (msg.msg_buf == nullptr) {
@@ -406,13 +366,29 @@ void PHY_module::process_aggr_ulbfw_channel(const UlAggrTaskArg& ctx)
 
             slot_command_api::slot_indication slot_ind{req->sfn, req->slot, /*tick=*/0};
 
-            auto* const bfw_info = acquire_free_bfw_coeff_buff(
-                static_cast<uint32_t>(cell_id),
-                req->slot % MAX_BFW_COFF_STORE_INDEX);
-
             const std::size_t available_bytes =
                 static_cast<std::size_t>(msg.msg_len) - kUlBfwCviMsgMinBytes;
-            const uint8_t* data = reinterpret_cast<const uint8_t*>(req->config_pdu);
+            const uint8_t* data = aerial::casts::assume_cast<const uint8_t>(req->config_pdu);
+
+            auto* const bfw_info = acquire_free_bfw_coeff_buff(
+                BfwCoeffBuffKey{
+                    .cell_index = static_cast<uint32_t>(cell_id),
+                    .slot_store_index = static_cast<uint8_t>(req->slot % MAX_BFW_COFF_STORE_INDEX),
+                },
+                fapi_to_cplane_direct ? BfwCoeffReclaimPolicy::KeepOwner
+                                      : BfwCoeffReclaimPolicy::Force);
+            if (bfw_info == nullptr)
+            {
+                const uint32_t n_present =
+                    count_present_bfw_group_pdus(data, available_bytes, req->npdus);
+                NVLOGE_FMT(TAG, AERIAL_L2ADAPTER_EVENT,
+                           "process_aggr_ulbfw: refusing to overwrite live direct-C-plane BFW buffer "
+                           "cell_id={} sfn={} slot={} npdus={} present={}",
+                           cell_id, req->sfn, req->slot, req->npdus, n_present);
+                phy_refs_[cell_id].get().send_bfw_error_indications(
+                    req->msg_hdr.type_id, req->sfn, req->slot, n_present);
+                return;
+            }
             std::size_t offset = 0;
             uint32_t droppedPdu = 0;
 
@@ -456,17 +432,8 @@ void PHY_module::process_aggr_ulbfw_channel(const UlAggrTaskArg& ctx)
                 phy_refs_[cell_id].get().send_bfw_error_indications(
                     req->msg_hdr.type_id, req->sfn, req->slot, droppedPdu);
             }
-
-            const bool bfw_coeff_header_freed = detail::debug_free_busy_bfw_coeff_header(bfw_info);
-            if (!bfw_coeff_header_freed)
-            {
-                NVLOGW_FMT(TAG,
-                    "process_aggr_ulbfw: BFW coeff debug cleanup skipped for cell_id={} sfn={} slot={}; "
-                    "header was null or not BUSY",
-                    cell_id, req->sfn, req->slot);
-            }
         },
-        ctx.slot_u32, ctx.ring_idx);
+        ctx.packed_slot.get(), ctx.ring_idx.get());
 }
 
 } // namespace nv

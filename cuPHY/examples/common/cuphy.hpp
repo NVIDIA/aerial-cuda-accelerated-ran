@@ -29,6 +29,8 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 #include <stdexcept>
@@ -2998,9 +3000,13 @@ public:
         if(!m_valid) {
             throw std::runtime_error(std::string("Attempted copy of descriptor before initialization"));
         }
+        const size_t copySizeBytes = getSizeBytes();
+        if ((copySizeBytes > m_cpuDescrs.size()) || (copySizeBytes > m_gpuDescrs.size())) {
+            throw std::runtime_error("Descriptor size exceeds allocated CPU/GPU descriptor buffers");
+        }
         CUDA_CHECK(cudaMemcpyAsync(m_gpuDescrs.addr(),
                                    m_cpuDescrs.addr(),
-                                   m_gpuDescrs.size(),
+                                   copySizeBytes, // can be smaller than m_gpuDescrs.size(), if update() was called
                                    cudaMemcpyHostToDevice,
                                    cuStream));
     }
@@ -3795,6 +3801,87 @@ enum class batchedMemcpyDstHint
     dstIsDevice
 };
 
+/**
+ * Optional pacing of the copies issued through a cuphyBatchedMemcpyHelper.
+ *
+ * When enabled, the bytes of a batch are issued in chunks of at most chunkBytes, and a
+ * delay kernel that waits gapNs (see cuphySetCopyPacingDelayKernelNodeParams) is launched
+ * on the same stream between consecutive chunks, so each chunk starts gapNs after the
+ * previous one completes. No gap follows the last chunk of a batch. This bounds the
+ * batch's average bandwidth on the copy's path. Example: on a PCIe-attached GPU, a bulk
+ * TB copy can otherwise delay the NIC's reads of DL U-plane payload; whether pacing
+ * helps depends on the copy direction and the platform (e.g. not needed with C2C).
+ *
+ * Interaction with batched memcpy: a paced batch is issued as one cuMemcpyBatchAsync per
+ * chunk instead of a single one. Copies smaller than the chunk's remaining budget share a
+ * call; a copy that does not fit is split, and its remainder starts the next call after
+ * the gap. With chunkBytes >= the batch's total bytes, a paced batch is a single call, as
+ * without pacing.
+ */
+struct cuphyCopyPacingCfg final
+{
+    std::size_t   chunkBytes{0}; //!< Max bytes per chunk; 0 disables pacing.
+    std::uint64_t gapNs{0};      //!< Delay kernel duration between chunks in ns; 0 disables pacing.
+
+    [[nodiscard]] bool enabled() const noexcept { return (chunkBytes != 0) && (gapNs != 0); }
+};
+
+/**
+ * Chunk accounting for copy pacing (pure host logic, no CUDA calls).
+ *
+ * split() cuts one copy into pieces such that every chunk holds at most chunkBytes bytes,
+ * and reports where a gap is due. The chunk fill carries across split() calls until
+ * resetBatch(), so one chunk can hold the tail of one copy and the start of the next.
+ * cuphyBatchedMemcpyHelper uses it in both modes: batched (pieces go into sub-batches,
+ * one cuMemcpyBatchAsync per chunk) and non-batched (one cudaMemcpyAsync per piece).
+ */
+struct cuphyCopyPacingChunker final
+{
+    std::size_t chunkBytes{0};     //!< Max bytes per chunk; must be non-zero when split() is called.
+    std::size_t chunkFillBytes{0}; //!< Bytes already placed in the current chunk (possibly from several copies).
+    bool        gapDue{false};     //!< The current chunk is full: a gap goes before the next piece.
+
+    /** Start a new batch: empty chunk, no gap due. */
+    void resetBatch() noexcept
+    {
+        chunkFillBytes = 0;
+        gapDue         = false;
+    }
+
+    /** @return true if part of a batch has been placed (a chunk is partly filled or a gap is due). */
+    [[nodiscard]] bool batchInProgress() const noexcept { return (chunkFillBytes != 0) || gapDue; }
+
+    /**
+     * Split one copy of nBytes into pieces that respect the chunk budget.
+     *
+     * @param[in] nBytes  Copy size in bytes; 0 produces no piece and no gap.
+     * @param[in] onPiece Called as onPiece(offset, pieceBytes) for each piece, in order.
+     * @param[in] onGap   Called once before a piece that starts a new chunk; never after the last piece.
+     */
+    template <typename OnPiece, typename OnGap>
+    void split(std::size_t nBytes, OnPiece&& onPiece, OnGap&& onGap)
+    {
+        std::size_t offset = 0;
+        while (offset < nBytes)
+        {
+            if (gapDue)
+            {
+                onGap();
+                gapDue = false;
+            }
+            const std::size_t pieceBytes = std::min(nBytes - offset, chunkBytes - chunkFillBytes);
+            onPiece(offset, pieceBytes);
+            offset += pieceBytes;
+            chunkFillBytes += pieceBytes;
+            if (chunkFillBytes >= chunkBytes)
+            {
+                chunkFillBytes = 0;
+                gapDue         = true;
+            }
+        }
+    }
+};
+
 
 class cuphyBatchedMemcpyHelper
 {
@@ -3827,7 +3914,14 @@ public:
     */
     void updateMemcpy(void* dst_addr, void* src_addr, size_t copy_size, cudaMemcpyKind copy_kind, cudaStream_t& strm)
     {
-        if (!use_batched_memcpy) {
+        // Mark the batch as started on every path (batched or not, paced or not, even if the copy below
+        // fails) so setPacingActive() cannot switch pacing for a batch that is partly recorded or issued.
+        batch_started = true;
+        if (!use_batched_memcpy && pacing.active) {
+            // Non-batched mode with pacing active for this batch (see setPacingActive): issue the copy
+            // now as one cudaMemcpyAsync per piece, with a delay kernel wherever a chunk boundary falls.
+            issueMemcpyInPacedChunks(dst_addr, src_addr, copy_size, copy_kind, strm);
+        } else if (!use_batched_memcpy) {
             // If this is an older CUDA version, or batched memcpy is disabled, then calls to launchBatchedMemcpy will be a no-op and the updateMemcpy call itself will perform the cudaMemcpyAsync.
             // We could alternatively keep updateMemcpy method unchanged and loop over the array in launchBatchedMempcy, but that could delay a bit when individual memory copies take place.
             cudaError_t e = cudaMemcpyAsync(dst_addr, src_addr, copy_size, copy_kind, strm);
@@ -3858,6 +3952,7 @@ public:
     /* Calling launchBatchedMemcpy will:
        - be a no-op and return CUPHY_STATUS_SUCCESS, if !useBatchedMemcpy()
        - launch the batched memcpy and return CUPHY_STATUS_SUCCESS, if the cuMemcpyBatchAsync API call was successful, if useBatchedMemcpy()
+         (with pacing active, several cuMemcpyBatchAsync calls separated by delay kernels; see configurePacing())
        - return CUPHY_STATUS_INVALID_ARGUMENT if a copy is attempted with 0 number of copies or the cuMemcpyBatchAsync returns an error or there is a non-zero error_count
     */
     [[nodiscard]] cuphyStatus_t launchBatchedMemcpy(cudaStream_t& strm)
@@ -3884,30 +3979,85 @@ public:
             return CUPHY_STATUS_INVALID_ARGUMENT;
         }
 
-        cuphyStatus_t status = CUPHY_STATUS_SUCCESS;
         MemtraceDisableScope md;
-#if CUDA_VERSION >= 12080
         // updateMemcpy must have been called before, as memcpy_count cannot be zero here.
-        const auto batched_memcpy_attributes_count = 1;
-#if CUDA_VERSION >= 13000
-        CUresult batched_memcpy_status = cuMemcpyBatchAsync((CUdeviceptr*)memcpy_dst_addr.data(), (CUdeviceptr*)memcpy_src_addr.data(), memcpy_size.data(), memcpy_count, &batched_memcpy_attributes, &batched_memcpy_attr_index, batched_memcpy_attributes_count, strm);
-        if (batched_memcpy_status != CUDA_SUCCESS)
-        {
-            NVLOGE_FMT(NVLOG_TAG_BASE_CUPHY, AERIAL_CUPHY_EVENT,  "Error! cuMemcpyBatchAsync returned {}.", batched_memcpy_status);
-            status = CUPHY_STATUS_INVALID_ARGUMENT;
-        }
-#else
-        size_t fail_idx = 0;
-        CUresult batched_memcpy_status = cuMemcpyBatchAsync((CUdeviceptr*)memcpy_dst_addr.data(), (CUdeviceptr*)memcpy_src_addr.data(), memcpy_size.data(), memcpy_count, &batched_memcpy_attributes, &batched_memcpy_attr_index, batched_memcpy_attributes_count, &fail_idx, strm);
-        if (batched_memcpy_status != CUDA_SUCCESS)
-        {
-            NVLOGE_FMT(NVLOG_TAG_BASE_CUPHY, AERIAL_CUPHY_EVENT,  "Error! cuMemcpyBatchAsync returned {} and failed index {}.", batched_memcpy_status, fail_idx);
-            status = CUPHY_STATUS_INVALID_ARGUMENT;
-        }
-#endif
-#endif
+        const cuphyStatus_t status = pacing.active ?
+            launchBatchInPacedChunks(strm) :
+            launchCuMemcpyBatch(memcpy_dst_addr.data(), memcpy_src_addr.data(), memcpy_size.data(), memcpy_count, strm);
         reset();
         return status;
+    }
+
+    /**
+     * Enable optional copy pacing (see cuphyCopyPacingCfg) for this helper.
+     *
+     * Call at initialization, not on the per-slot path: it resolves the delay kernel via
+     * cuphySetCopyPacingDelayKernelNodeParams in the *current* CUDA context, which must be the context
+     * of the streams later passed to updateMemcpy / launchBatchedMemcpy, and sizes the sub-batch arrays.
+     * On success pacing is active for every batch until setPacingActive(false) is called.
+     * Batched mode: launchBatchedMemcpy issues the recorded copies as one cuMemcpyBatchAsync per chunk
+     * (a copy may straddle two chunks), with a delay kernel in between. Non-batched mode: updateMemcpy
+     * issues one cudaMemcpyAsync per piece, with a delay kernel in between, and the chunk fill carries
+     * across updateMemcpy calls until the next reset() or launchBatchedMemcpy().
+     *
+     * @param[in] cfg Chunk size and gap; a disabled cfg turns pacing off.
+     * @return true if pacing is enabled; false if cfg is disabled or the delay kernel cannot be
+     *         resolved, in which case the helper behaves exactly as without pacing.
+     */
+    [[nodiscard]] bool configurePacing(const cuphyCopyPacingCfg& cfg)
+    {
+        pacing = {};
+        if (!cfg.enabled())
+        {
+            return false;
+        }
+        CUDA_KERNEL_NODE_PARAMS gap_kernel{};
+        if ((cuphySetCopyPacingDelayKernelNodeParams(&gap_kernel, nullptr) != CUPHY_STATUS_SUCCESS) || (gap_kernel.func == nullptr))
+        {
+            NVLOGE_FMT(NVLOG_TAG_BASE_CUPHY, AERIAL_CUPHY_EVENT, "Copy pacing disabled: the pacing delay kernel could not be resolved.");
+            return false;
+        }
+        if (use_batched_memcpy)
+        {
+            // A chunk holds at most one piece of each recorded copy, so a sub-batch never exceeds max_memory_copies_count entries.
+            pacing.sub_batch_dst.resize(max_memory_copies_count);
+            pacing.sub_batch_src.resize(max_memory_copies_count);
+            pacing.sub_batch_size.resize(max_memory_copies_count);
+        }
+        pacing.cfg                = cfg;
+        pacing.gap_kernel         = gap_kernel;
+        pacing.chunker.chunkBytes = cfg.chunkBytes;
+        pacing.active             = true;
+        return true;
+    }
+
+    /**
+     * Select whether the next batch is paced, e.g. to pace only selected slots.
+     *
+     * Takes effect only between batches: if copies of the current batch are already recorded or issued
+     * (i.e. after an updateMemcpy and before launchBatchedMemcpy or reset), the call is ignored and logged,
+     * so a batch is never paced in part. No-op unless configurePacing() succeeded.
+     *
+     * @param[in] active true to pace the next batch, false to issue it unpaced.
+     */
+    void setPacingActive(bool active)
+    {
+        if (batch_started)
+        {
+            NVLOGW_FMT(NVLOG_TAG_BASE_CUPHY, "setPacingActive({}) ignored: a copy batch is in progress", active);
+            return;
+        }
+        pacing.active = active && pacingConfigured();
+    }
+
+    /**
+     * Whether configurePacing() succeeded for this helper.
+     *
+     * @return true if pacing is configured (it may still be switched off per batch by setPacingActive).
+     */
+    [[nodiscard]] bool pacingConfigured() const noexcept
+    {
+        return pacing.gap_kernel.func != nullptr;
     }
 
     [[nodiscard]] bool useBatchedMemcpy()
@@ -3923,9 +4073,11 @@ public:
     // Reminder: it is the user's responsibility to call reset() before each batch of updateMemcpy calls.
     void reset()
     {
-        copy_index   = 0;
-        memcpy_count = 0;
-        error_count  = 0;
+        copy_index        = 0;
+        memcpy_count      = 0;
+        error_count       = 0;
+        batch_started     = false;
+        pacing.chunker.resetBatch();
     }
 
     [[nodiscard]] size_t getMemcpyCount()
@@ -3939,6 +4091,121 @@ public:
     }
 
 private:
+    // Launch one cuMemcpyBatchAsync over the first count entries of the given arrays. Used for a whole
+    // unpaced batch (launchBatchedMemcpy) and for each chunk of a paced batch (launchBatchInPacedChunks).
+    [[nodiscard]] cuphyStatus_t launchCuMemcpyBatch(void** dst_addr, void** src_addr, size_t* sizes, size_t count, cudaStream_t& strm)
+    {
+        cuphyStatus_t status = CUPHY_STATUS_SUCCESS;
+#if CUDA_VERSION >= 12080
+        const auto batched_memcpy_attributes_count = 1;
+#if CUDA_VERSION >= 13000
+        CUresult batched_memcpy_status = cuMemcpyBatchAsync((CUdeviceptr*)dst_addr, (CUdeviceptr*)src_addr, sizes, count, &batched_memcpy_attributes, &batched_memcpy_attr_index, batched_memcpy_attributes_count, strm);
+        if (batched_memcpy_status != CUDA_SUCCESS)
+        {
+            NVLOGE_FMT(NVLOG_TAG_BASE_CUPHY, AERIAL_CUPHY_EVENT,  "Error! cuMemcpyBatchAsync returned {}.", batched_memcpy_status);
+            status = CUPHY_STATUS_INVALID_ARGUMENT;
+        }
+#else
+        size_t fail_idx = 0;
+        CUresult batched_memcpy_status = cuMemcpyBatchAsync((CUdeviceptr*)dst_addr, (CUdeviceptr*)src_addr, sizes, count, &batched_memcpy_attributes, &batched_memcpy_attr_index, batched_memcpy_attributes_count, &fail_idx, strm);
+        if (batched_memcpy_status != CUDA_SUCCESS)
+        {
+            NVLOGE_FMT(NVLOG_TAG_BASE_CUPHY, AERIAL_CUPHY_EVENT,  "Error! cuMemcpyBatchAsync returned {} and failed index {}.", batched_memcpy_status, fail_idx);
+            status = CUPHY_STATUS_INVALID_ARGUMENT;
+        }
+#endif
+#else
+        (void)dst_addr; (void)src_addr; (void)sizes; (void)count; (void)strm;
+#endif
+        return status;
+    }
+
+    // Launch the pacing delay kernel (one gap of pacing.cfg.gapNs) on strm. Only valid once configurePacing() succeeded.
+    [[nodiscard]] cuphyStatus_t launchPacingGapKernel(cudaStream_t& strm)
+    {
+        std::uint64_t                  gap_ns = pacing.cfg.gapNs;
+        void*                          args[] = {&gap_ns};
+        const CUDA_KERNEL_NODE_PARAMS& k      = pacing.gap_kernel;
+        MemtraceDisableScope md;
+        const CUresult e = cuLaunchKernel(k.func, k.gridDimX, k.gridDimY, k.gridDimZ, k.blockDimX, k.blockDimY, k.blockDimZ,
+                                          k.sharedMemBytes, static_cast<CUstream>(strm), args, nullptr);
+        if (e != CUDA_SUCCESS)
+        {
+            NVLOGE_FMT(NVLOG_TAG_BASE_CUPHY, AERIAL_CUPHY_EVENT, "Copy pacing delay kernel launch returned {}", static_cast<int>(e));
+            return CUPHY_STATUS_INTERNAL_ERROR;
+        }
+        return CUPHY_STATUS_SUCCESS;
+    }
+
+    // Batched mode with pacing: issue the recorded copies as one cuMemcpyBatchAsync per chunk, with a
+    // pacing gap kernel between consecutive chunks. Pieces of the current chunk accumulate in the
+    // sub_batch_* arrays and are launched when the chunker reports a gap (chunk full) or at the end.
+    [[nodiscard]] cuphyStatus_t launchBatchInPacedChunks(cudaStream_t& strm)
+    {
+        cuphyStatus_t status      = CUPHY_STATUS_SUCCESS;
+        size_t        piece_count = 0; // pieces in the current chunk's sub-batch
+        auto launch_chunk = [&]() {
+            if (piece_count == 0)
+            {
+                return;
+            }
+            if (const cuphyStatus_t st = launchCuMemcpyBatch(pacing.sub_batch_dst.data(), pacing.sub_batch_src.data(), pacing.sub_batch_size.data(), piece_count, strm);
+                st != CUPHY_STATUS_SUCCESS)
+            {
+                status = st;
+            }
+            piece_count = 0;
+        };
+        pacing.chunker.resetBatch();
+        for (size_t i = 0; i < memcpy_count; ++i)
+        {
+            auto* dst = static_cast<uint8_t*>(memcpy_dst_addr[i]);
+            auto* src = static_cast<uint8_t*>(memcpy_src_addr[i]);
+            pacing.chunker.split(
+                memcpy_size[i],
+                [&](size_t offset, size_t piece_bytes) {
+                    pacing.sub_batch_dst[piece_count]  = dst + offset;
+                    pacing.sub_batch_src[piece_count]  = src + offset;
+                    pacing.sub_batch_size[piece_count] = piece_bytes;
+                    ++piece_count;
+                },
+                [&]() {
+                    launch_chunk();
+                    if (launchPacingGapKernel(strm) != CUPHY_STATUS_SUCCESS)
+                    {
+                        status = CUPHY_STATUS_INTERNAL_ERROR;
+                    }
+                });
+        }
+        launch_chunk();
+        return status;
+    }
+
+    // Non-batched mode with pacing: issue this copy now as one cudaMemcpyAsync per piece, with a pacing
+    // gap kernel wherever a chunk boundary falls. The chunker carries the chunk fill across updateMemcpy
+    // calls of the same batch. Errors feed error_count like the unpaced non-batched path.
+    void issueMemcpyInPacedChunks(void* dst_addr, void* src_addr, size_t copy_size, cudaMemcpyKind copy_kind, cudaStream_t& strm)
+    {
+        auto*       dst = static_cast<uint8_t*>(dst_addr);
+        const auto* src = static_cast<const uint8_t*>(src_addr);
+        pacing.chunker.split(
+            copy_size,
+            [&](size_t offset, size_t piece_bytes) {
+                const cudaError_t e = cudaMemcpyAsync(dst + offset, src + offset, piece_bytes, copy_kind, strm);
+                if (e != cudaSuccess)
+                {
+                    NVLOGE_FMT(NVLOG_TAG_BASE_CUPHY, AERIAL_CUPHY_EVENT, "cudaMemcpyAsync in paced updateMemcpy() returned {}", (int)e);
+                    error_count += 1;
+                }
+            },
+            [&]() {
+                if (launchPacingGapKernel(strm) != CUPHY_STATUS_SUCCESS)
+                {
+                    error_count += 1;
+                }
+            });
+    }
+
     const bool use_batched_memcpy; // control whether batched async. memcpy will be used or if we fall back to regular async. memcpy
     const size_t max_memory_copies_count; // max. size of batched_memcpy_dst_addr, src_addr and batched_memcpy_count vectors; max. number of memory copies in the cuMemcpyBatchAsync call.
     size_t batched_memcpy_attr_index = 0; // current class implementation assumes a batch will contain a single attribute
@@ -3948,6 +4215,20 @@ private:
     size_t memcpy_count = 0; // number of copies in batched memcpy
     int copy_index = 0;  // running counter of copies in batched memcpy
     int error_count = 0; // number of errors encountered during updateMemcpy() calls before a launchBatchedMemcpy() or reset() was called.
+    bool batch_started = false; // set by every updateMemcpy() call, cleared by reset() (also called by launchBatchedMemcpy());
+                                // setPacingActive() is ignored while set, so a batch is never paced in part.
+    // Optional copy pacing state; see configurePacing().
+    struct pacingState
+    {
+        cuphyCopyPacingCfg      cfg{};          // chunk size and gap; meaningful only when configured
+        CUDA_KERNEL_NODE_PARAMS gap_kernel{};   // pacing delay kernel launch parameters; func == nullptr: not configured
+        bool                    active{false};  // pace the current batch: true after configurePacing() succeeds, changed only
+                                                // between batches by setPacingActive(); always false when not configured
+        cuphyCopyPacingChunker  chunker{};      // chunk fill and gap-due state of the current batch (both modes)
+        std::vector<void*>      sub_batch_dst;  // batched mode: dst addresses of the current chunk's pieces
+        std::vector<void*>      sub_batch_src;  // batched mode: src addresses of the current chunk's pieces
+        std::vector<size_t>     sub_batch_size; // batched mode: sizes of the current chunk's pieces
+    } pacing;
 #if CUDA_VERSION >= 12080
     CUmemcpyAttributes batched_memcpy_attributes; // batched memcpy attributes
 #endif

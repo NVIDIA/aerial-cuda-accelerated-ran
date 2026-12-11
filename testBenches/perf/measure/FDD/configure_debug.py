@@ -16,6 +16,8 @@
 from datetime import datetime
 import shlex
 
+from ..gpu_selection import client_device_environment
+
 
 def configure(
     args, designated, mig, mig_gpu, connections, command, vectors, mode, k, target
@@ -24,23 +26,37 @@ def configure(
     subs, streams, steps = designated
 
     if args.is_no_mps:
-        if args.mig is None:
-            system = f"CUDA_VISIBLE_DEVICES={args.gpu} CUDA_DEVICE_MAX_CONNECTIONS={connections}"
-        else:
-            system = (
-                f"CUDA_VISIBLE_DEVICES={mig} CUDA_DEVICE_MAX_CONNECTIONS={connections}"
-            )
+        system = f"CUDA_DEVICE_MAX_CONNECTIONS={connections}"
     else:
         if args.mig is None:
             system = f"CUDA_MPS_PIPE_DIRECTORY=. CUDA_LOG_DIRECTORY=. CUDA_MPS_ACTIVE_THREAD_PERCENTAGE={target} CUDA_DEVICE_MAX_CONNECTIONS={connections}"
         else:
             system = f"CUDA_MPS_PIPE_DIRECTORY={mig_gpu} CUDA_LOG_DIRECTORY={mig_gpu} CUDA_MPS_ACTIVE_THREAD_PERCENTAGE={target} CUDA_DEVICE_MAX_CONNECTIONS={connections}"
 
+    system = f"{client_device_environment(args, mig)} {system}"
+
     timestamp = "-".join(
         str(datetime.now()).split(".")[0].replace("-", ".").replace(":", ".").split()
     )
-    nsys_capture_range = " --capture-range=cudaProfilerApi" if args.is_enable_nvprof else ""
+    if args.is_capture_via_nvtx:
+        nsys_capture_range = " --capture-range=nvtx --nvtx-capture=CUPHY_PHY_CHANNELS"
+    elif args.is_enable_nvprof:
+        nsys_capture_range = " --capture-range=cudaProfilerApi"
+    else:
+        nsys_capture_range = ""
+    if nsys_capture_range and args.capture_range_end:
+        nsys_capture_range += f" --capture-range-end={args.capture_range_end}"
     nsys_export_sqlite = " --export sqlite" if args.is_enable_sqlite else ""
+
+    # nsys (2026.x) only honors --capture-range=nvtx triggers on *registered* NVTX
+    # strings by default. The testbench marks the scope with a plain
+    # nvtxRangePush("CUPHY_PHY_CHANNELS") (unregistered ASCII string), which is traced
+    # but ignored as a capture trigger -> nsys collects nothing and reports
+    # "No reports were generated". Disabling register-only matching makes the plain
+    # range trigger collection as intended.
+    nsys_nvtx_env = (
+        "NSYS_NVTX_PROFILER_REGISTER_ONLY=0 " if args.is_capture_via_nvtx else ""
+    )
 
     try:
         from .._debug_mode_extensions import configure as configure_extension
@@ -55,9 +71,16 @@ def configure(
     if extension_config is not None:
         system = " ".join([system, extension_config.command])
     elif args.debug_mode in ("nsys", "nsys_simple"):
+        # Absolute path, not a bare name: the profile runs under `sudo -n -E`, whose
+        # secure_path discards the caller's PATH, so a bare name resolves to the system
+        # install no matter how the caller set PATH up.
+        nsys_bin = shlex.quote(getattr(args, "nsys_bin", None) or "nsys")
         nsys_gpu_metrics = ""
         if args.is_enable_gpu_metric or args.gpu_metric_set:
-            nsys_gpu_metrics = f" --gpu-metrics-devices {args.gpu}"
+            nsys_gpu_metrics = (
+                f" --gpu-metrics-devices {args.gpu}"
+                f" --gpu-metrics-frequency {args.gpu_metrics_frequency}"
+            )
             if args.gpu_metric_set:
                 nsys_gpu_metrics += f" --gpu-metrics-set=file:{args.gpu_metric_set}"
         # nsys runs under `sudo -n -E` for GPU-metrics privilege (RmProfilingAdminOnly=1). Because the NFS
@@ -70,15 +93,17 @@ def configure(
             system = " ".join(
                 [
                     system,
-                    f"sudo -n -E nsys profile --resolve-symbols=false -o {_rep}{nsys_export_sqlite} {nsys_cuda_trace} --cuda-graph-trace node{nsys_gpu_metrics}{nsys_capture_range}",
+                    f"{nsys_nvtx_env}sudo -n -E {nsys_bin} profile --resolve-symbols=false -o {_rep}{nsys_export_sqlite} {nsys_cuda_trace} --cuda-graph-trace node{nsys_gpu_metrics}{nsys_capture_range}",
                 ]
             )
         else:
             nsys_simple_trace = "-t cuda-sw" if args.is_nsys_use_cuda_sw else "-t cuda"
+            if args.is_capture_via_nvtx:
+                nsys_simple_trace += ",nvtx"
             system = " ".join(
                 [
                     system,
-                    f"sudo -n -E nsys profile --resolve-symbols=false -o {_rep} -s none --cpuctxsw=none --cuda-event-trace=false {nsys_simple_trace}{nsys_gpu_metrics}{nsys_capture_range}",
+                    f"{nsys_nvtx_env}sudo -n -E {nsys_bin} profile --resolve-symbols=false -o {_rep} -s none --cpuctxsw=none --cuda-event-trace=false {nsys_simple_trace}{nsys_gpu_metrics}{nsys_capture_range}",
                 ]
             )
     else:
@@ -116,11 +141,14 @@ def configure(
     if getattr(args, "trt_chest_config", ""):
         system = " ".join([system, f"--E {shlex.quote(args.trt_chest_config)}"])
 
+    if getattr(args, "bfw_ml_config", ""):
+        system = " ".join([system, f"--F {shlex.quote(args.bfw_ml_config)}"])
+
     if args.is_enable_nvprof:
         system = " ".join([system, "-v"])
 
-    if args.is_setup_once:
-        system = " ".join([system, "--O"])
+    if getattr(args, "setup_level", None) is not None:
+        system = " ".join([system, f"--setup-level {args.setup_level}"])
 
     if args.is_ref_check:
         system = " ".join([system, "-k --k -b --c PUSCH,PDSCH,PDCCH,PUCCH,SSB,DLBFW,ULBFW,CSIRS,PRACH,SRS"])

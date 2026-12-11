@@ -106,7 +106,8 @@ typedef enum
     SRS_PDU_OVERFLOW_NVIPC_BUFF           = 4,  ///< NVIPC buffer overflow
     SRS_PDU_INVALID_NUM_ANT_PORTS         = 5,  ///< Invalid number of antenna ports
     SRS_PDU_INVALID_TRP_SCHEME            = 6,  ///< Invalid TRP scheme
-    SRS_PDU_L1_LIMIT_ERROR                = 7   ///< L1 limit error
+    SRS_PDU_L1_LIMIT_ERROR                = 7,  ///< L1 limit error
+    SRS_PDU_INVALID_PARAM                 = 8   ///< PDU field out of range for L1 tables/arrays
 } srs_error_code_t;
 
 /**
@@ -121,6 +122,12 @@ namespace scf_5g_fapi
 //! Highest configured cell index + 1; bounds phy::print_cell_stats() iteration.
 //! Defined in scf_5g_fapi_phy.cpp.
 extern uint32_t total_cell_num;
+
+//! Replace the DBT PDU payload captured in @p info with @p dbt_data (cleared when empty or null).
+//! Reconfig counterpart of the initial-config append; defined in scf_5g_fapi_phy.cpp.
+//! @param[in,out] info Cell config whose captured DBT payload is replaced.
+//! @param[in] dbt_data DBT PDU bytes. Empty or null clears the captured payload.
+void replace_dbt_payload(cell_phy_info& info, std::span<const uint8_t> dbt_data);
 
 //! Synthetic phyCellId values assigned per cell index when duplicating one
 //! cell's config across all cells (config_options().duplicateConfigAllCells).
@@ -359,7 +366,6 @@ public:
     void on_ul_bfw_request(scf_fapi_ul_bfw_cvi_request_t& msg, nv_ipc_msg_t& ipc_msg);
     void on_prach_pdu_info(scf_fapi_prach_pdu_t &request, slot_command_api::slot_indication& slot_ind);
     void on_ul_dci_request(scf_fapi_ul_dci_t& request, nv_ipc_msg_t& ipc_msg);
-    bool on_pusch_pdu_info(scf_fapi_pusch_pdu_t& pdu_info);
     void on_pucch_pdu_info(scf_fapi_pucch_pdu_t& pdu_info, slot_command_api::slot_indication& slot_ind);
     bool on_phy_dl_tx_request(scf_fapi_tx_data_req_t& request, nv_ipc_msg_t& ipc_msg, uint8_t* pdsch_valid_flag);
     int on_srs_pdu_info(scf_fapi_srs_pdu_t& srs_pdu, slot_command_api::slot_indication& slot_ind, size_t nvIpcAllocBuffLen, int *p_srs_ind_index, bool is_last_srs_pdu, bool is_last_non_prach_pdu);
@@ -373,25 +379,48 @@ public:
                                 const void* ant_rssi,
                                 const void* rssi,
                                 const void* interference);
+    /**
+     * Send one CRC.indication for each cell of the PUSCH slot.
+     *
+     * @param[in]     slot          SFN and slot of the indication
+     * @param[in]     params        PUSCH parameters of the slot
+     * @param[in]     out           PUSCH output (CRCs, TA, RSSI)
+     * @param[in]     puschStatPrms PUSCH static parameters
+     * @param[in,out] prealloc      UL output buffer with pre-allocated messages, or nullptr. A message
+     *                              taken from it is marked taken; with none, the function allocates.
+     * @return Number of CRC failures of the last cell sent; 0 if a message allocation fails
+     */
     uint16_t send_crc_indication(const slot_command_api::slot_indication& slot,
         const slot_command_api::pusch_params& params,
-        ::cuphyPuschDataOut_t const* out, ::cuphyPuschStatPrms_t const* puschStatPrms);
+        ::cuphyPuschDataOut_t const* out, ::cuphyPuschStatPrms_t const* puschStatPrms,
+        slot_command_api::ul_output_msg_buffer* prealloc = nullptr);
     void send_uci_indication(slot_command_api::slot_indication& slot,
                 const slot_command_api::pucch_params& params,
                 const slot_command_api::uci_output_params& outParams);
     void send_uci_indication(slot_command_api::slot_indication& slot,
                 const slot_command_api::pucch_params& params,
                 const cuphyPucchDataOut_t& out);
+    /**
+     * Send one UCI.indication for each cell of the PUSCH slot that has UCI on PUSCH.
+     *
+     * @param[in]     slot          SFN and slot of the indication
+     * @param[in]     params        PUSCH parameters of the slot
+     * @param[in]     out           PUSCH output (UCI payloads)
+     * @param[in]     puschStatPrms PUSCH static parameters
+     * @param[in,out] prealloc      UL output buffer with pre-allocated messages, or nullptr. A message
+     *                              taken from it is marked taken; with none, the function allocates.
+     */
     void send_uci_indication(const slot_command_api::slot_indication& slot,
                 const slot_command_api::pusch_params& params,
                 const cuphyPuschDataOut_t& out,
-                ::cuphyPuschStatPrms_t const* puschStatPrms);
+                ::cuphyPuschStatPrms_t const* puschStatPrms,
+                slot_command_api::ul_output_msg_buffer* prealloc = nullptr);
     void send_early_uci_indication(const slot_command_api::slot_indication& slot,
                 const slot_command_api::pusch_params& params,
                 const cuphyPuschDataOut_t& out,
                 ::cuphyPuschStatPrms_t const* puschStatPrms, nanoseconds& to_orig);
     void send_srs_indication(const slot_command_api::slot_indication& slot,
-                const slot_command_api::srs_params& params,
+                slot_command_api::srs_params& params,
                 ::cuphySrsDataOut_t const* out,
                 ::cuphySrsStatPrms_t const* srsStatPrms,
                 const std::array<bool,UL_MAX_CELLS_PER_SLOT>& srs_order_cell_timeout_list);
@@ -455,8 +484,39 @@ public:
      */
     void release_ul_tb_buffer(slot_command_api::ul_output_msg_buffer& buffer,
         const slot_command_api::pusch_params& params);
+    /**
+     * Allocate the per-cell CRC, UCI and noise-variance indication messages into @p buffer.
+     *
+     * On any failure it returns what it took and leaves none; the UL callback then allocates.
+     *
+     * @param[in,out] buffer UL output buffer that receives the messages; its cell_index_list and
+     *                       transport_generation must be set by alloc_ul_tb_buffer()
+     * @param[in]     params PUSCH parameters of the slot (cells, and UEs with UCI)
+     */
+    void prealloc_ul_ind_msgs(slot_command_api::ul_output_msg_buffer& buffer,
+        const slot_command_api::pusch_params& params);
+    /**
+     * Return the pre-allocated indication messages that no sender took.
+     *
+     * The transport of each message comes from @c buffer.cell_index_list. Messages taken before
+     * an nvIPC reset of that transport are dropped, not released.
+     *
+     * @param[in,out] buffer UL output buffer that holds the messages; left with none
+     */
+    void release_ul_ind_msgs(slot_command_api::ul_output_msg_buffer& buffer);
+    /**
+     * Send one RX_PE_NOISE_VARIANCE.indication for each cell of the PUSCH slot.
+     *
+     * @param[in]     slot          SFN and slot of the indication
+     * @param[in]     params        PUSCH parameters of the slot
+     * @param[in]     out           PUSCH output (noise variance)
+     * @param[in]     puschStatPrms PUSCH static parameters
+     * @param[in,out] prealloc      UL output buffer with pre-allocated messages, or nullptr. A message
+     *                              taken from it is marked taken; with none, the function allocates.
+     */
     void send_rx_pe_noise_var_indication(const slot_command_api::slot_indication& slot, const slot_command_api::pusch_params& params,
-        ::cuphyPuschDataOut_t const* out, ::cuphyPuschStatPrms_t const* puschStatPrms);
+        ::cuphyPuschDataOut_t const* out, ::cuphyPuschStatPrms_t const* puschStatPrms,
+        slot_command_api::ul_output_msg_buffer* prealloc = nullptr);
 
     void prepare_dl_slot_command(slot_command_api::slot_indication& slot_ind, scf_fapi_csi_rsi_pdu_t& pdu,uint32_t,bool);
     void prepare_dl_slot_command(slot_command_api::slot_indication& slot_ind, scf_fapi_pdcch_pdu_t& pdu, uint8_t testMode);
@@ -466,8 +526,9 @@ public:
      * @param slot_ind The slot information, including SFN, slot, and tick
      * @param pdu The scf_fapi_pdsch_pdu_t data structure
      * @param testMode The test mode
+     * @param[in] pdu_size PDU size from the generic PDU header, including that header
      * @return true if PDSCH accepted, false if rejected (e.g. check_bf_pc_params failed). When false, caller must set pdsch_valid_flag. */
-    bool prepare_dl_slot_command(slot_command_api::slot_indication& slot_ind, scf_fapi_pdsch_pdu_t& pdu, uint8_t testMode);
+    bool prepare_dl_slot_command(slot_command_api::slot_indication& slot_ind, scf_fapi_pdsch_pdu_t& pdu, uint8_t testMode, std::uint16_t pdu_size);
 
     void prepare_dl_slot_command(slot_command_api::slot_indication& slot_ind, scf_fapi_ssb_pdu_t& pdu);
     void prepare_ul_slot_command(slot_command_api::slot_indication& slot_ind, scf_fapi_prach_pdu_t& req);
@@ -549,6 +610,19 @@ public:
      *  @param[in] group_error Optional group L1 limit error context for extension payload.
      */
     void send_error_indication_l1(scf_fapi_message_id_e msg_id,  scf_fapi_error_codes_t error_code, uint16_t sfn, uint16_t slot, int32_t cell_idx, bool log_info = false, uint16_t total_errors=0, nv::slot_limit_cell_error_t* cell_error = nullptr, nv::slot_limit_group_error_t* group_error = nullptr);
+#ifdef ENABLE_FAPI_STORE_REPLAY
+    /**
+     * Send one ERROR.indication on this instance's carrier, with the report's
+     * error code. DL_TTI and UL_DCI reports carry the error extension:
+     * npdus_all is the dropped count, and pdu_info lists as many dropped PDUs
+     * as fit the message buffer. A failed send is logged.
+     *
+     * @param[in] report Drops of this instance's cell in one request.
+     * @param[in] sfn    SFN of the request.
+     * @param[in] slot   Slot of the request.
+     */
+    void send_l1_limit_error_indication(const L1LimitReport& report, uint16_t sfn, uint16_t slot) noexcept override;
+#endif
     void send_released_harq_buffer_error_indication(const ReleasedHarqBufferInfo &released_harq_buffer_info, const slot_command_api::pusch_params* params, uint16_t sfn, uint16_t slot);
     void update_ssb_config();
     void update_prach_addln_configs();
@@ -558,8 +632,38 @@ public:
     void update_cell_stat_prm_idx();
     void update_prach_start_ro_index(nv::PHYDriverProxy& phyDriver);
     void update_phy_driver_info_reconfig(nv::PHYDriverProxy& phyDriver, const int32_t cell_id);
+    /**
+     * Store the reconfig DBT PDUs into cell_reconfig_phy_driver_info.
+     *
+     * CPU_LARGE bytes come from @p data_buf. Inline delivery uses @p dbt_tlvs;
+     * every inline TLV is captured, matching the initial-CONFIG append-per-TLV
+     * shape. A hardware-table store failure returns an error so the caller does
+     * not arm.
+     *
+     * @param[in] cell_id  Cell whose hardware beam table is updated for a CPU_LARGE PDU.
+     * @param[in] data_pool IPC data pool of the CONFIG.request.
+     * @param[in] data_buf  IPC data buffer. Used only for NV_IPC_MEMPOOL_CPU_LARGE.
+     * @param[in] data_len  Length of @p data_buf.
+     * @param[in] dbt_tlvs  DBT TLV headers from decode_reconfig_tlvs, in message order.
+     *                      Ignored for CPU_LARGE delivery; the payload is in @p data_buf.
+     * @return SCF_ERROR_CODE_MSG_OK when the payloads are stored, or when beamforming
+     *         is off and the PDUs are left unchanged. An error otherwise.
+     */
+    [[nodiscard]] uint8_t capture_reconfig_dbt(int32_t cell_id,
+                                               int32_t data_pool,
+                                               void* data_buf,
+                                               int32_t data_len,
+                                               std::span<const scf_fapi_tl_t* const> dbt_tlvs);
     void update_cell_reconfig_params();
     void cell_update_success(nv::PHYDriverProxy& phyDriver, const int32_t cell_id);
+    /**
+     * @brief Copy this cell's CONFIG onto the other cells when duplicateConfigAllCells is set.
+     * @param[in] phyDriver PHY driver proxy. The copy runs only when a driver exists.
+     * @param[in] source_cell_id Cell index whose CONFIG is copied. That cell is not copied onto itself.
+     * @return true when the copy is skipped or every duplicate C-plane install succeeds.
+     *         false when any duplicate install fails. first_config_req is latched before the copies.
+     */
+    [[nodiscard]] bool fan_out_duplicate_config(nv::PHYDriverProxy& phyDriver, int32_t source_cell_id);
     uint8_t create_cell_l1(nv::PHYDriverProxy& phyDriver);
     uint8_t create_cell_configs();
     void copy_phy_configs_from(nv::phy_config& phy_config_origin);
@@ -620,8 +724,19 @@ public:
     // CSI2 Maps
     void copy_csi2_maps_from(uint16_t nCsi2MapsOther, uint16_t* csi2MapBufferOther, cuphyCsi2MapPrm_t * csi2MapParamsBufferOther);
     
-    // DBT PDU Table Pointer
-    int update_dbt_pdu_table_ptr(int32_t cell_id, void* dbt_pdu_table_ptr);
+    /**
+     * Store a static-beamforming DBT PDU in the fronthaul for @p cell_id and keep a view of it so
+     * duplicateConfigAllCells can store the same table for the other cells.
+     *
+     * @param[in] cell_id Carrier index of the cell
+     * @param[in] dbt_pdu DBT PDU bytes in the CONFIG.request nvIPC buffer. The view is kept until
+     *                    clear_dbt_pdu_table() and is valid only while that message is handled.
+     * @return void when stored, otherwise why not (no view is kept)
+     */
+    [[nodiscard]] tl::expected<void, nv::DbtPduFault> store_dbt_pdu_table(int32_t cell_id, std::span<const uint8_t> dbt_pdu);
+
+    /// Drop the DBT PDU view kept by store_dbt_pdu_table().
+    void clear_dbt_pdu_table() noexcept;
 
     /**
      * Live L1 cell stat parameters (read-only).
@@ -696,9 +811,9 @@ public:
      * Look up the TDD slot detail for the current slot.
      *
      * Returns a pointer into @c phy_config.tdd_table_.s_detail indexed by
-     * @c slot.slot_ modulo @c repeat_slots_int, where @c repeat_slots_int is
-     * derived from @c (1 << phy_config.ssb_config_.sub_c_common) multiplied by
-     * the TDD period in milliseconds.  Only valid when the RU type is
+     * @c slot.slot_ modulo @c phy_config.tdd_table_.slot_count. That count is
+     * the number of rows written by a successful SLOT_CONFIG parse on the
+     * initial CONFIG.request. Only valid when the RU type is
      * @c SINGLE_SECT_MODE; returns @c nullptr for all other RU types.
      *
      * @param[in]  slot  Slot indication carrying the current slot index.
@@ -708,9 +823,10 @@ public:
      *          The pointer refers into @c phy_config and must not be freed by
      *          the caller.  Return value must be checked.
      * @retval  nullptr  If @c get_ru_type() != @c SINGLE_SECT_MODE.
-     * @retval  nullptr  If the computed @c repeat_slots_int is outside
-     *                   <tt>[1, nv::NV_MAX_TDD_PERIODICITY]</tt>; a warning is
-     *                   logged in this case.
+     * @retval  nullptr  If @c slot_count is 0. The initial CONFIG.request did
+     *                   not apply SLOT_CONFIG, so leftover rows are not read.
+     * @retval  nullptr  If @c slot_count is greater than
+     *                   @c nv::NV_MAX_TDD_PERIODICITY; a warning is logged.
      *
      * @note  This function is @c noexcept; exceptions from @c get_ru_type()
      *        are swallowed internally and cause @c OTHER_MODE to be returned,
@@ -721,24 +837,32 @@ public:
     {
         auto ru = get_ru_type();
         if (ru == SINGLE_SECT_MODE) {
-            const auto repeat_slots_float =
-                static_cast<float>(1 << phy_config.ssb_config_.sub_c_common)
-                * (nv::get_duration(phy_config.tdd_table_.tdd_period_num)
-                   / std::chrono::duration<float, std::milli>(1));
-            const auto repeat_slots_int = static_cast<int>(repeat_slots_float);
-            if (repeat_slots_int <= 0 || repeat_slots_int > nv::NV_MAX_TDD_PERIODICITY) {
-                NVLOGW_FMT(detail::k_tag,
-                           "get_slot_detail: repeat_slots={} out of range [1,{}] — returning nullptr",
-                           repeat_slots_int, nv::NV_MAX_TDD_PERIODICITY);
+            const uint16_t slot_count = phy_config.tdd_table_.slot_count;
+            if (slot_count == 0 || slot_count > nv::NV_MAX_TDD_PERIODICITY) {
+                if (slot_count > nv::NV_MAX_TDD_PERIODICITY) {
+                    NVLOGW_FMT(detail::k_tag,
+                               "get_slot_detail: slot_count={} out of range [1,{}] — returning nullptr",
+                               slot_count, nv::NV_MAX_TDD_PERIODICITY);
+                }
                 return nullptr;
             }
-            const auto slot_index = slot.slot_ % repeat_slots_int;
+            const auto slot_index = slot.slot_ % slot_count;
             return &phy_config.tdd_table_.s_detail[static_cast<std::size_t>(slot_index)];
         }
         return nullptr;
     }
 
 private:
+    /**
+     * Get the cell-index-to-transport map used by scf_5g_fapi::ul_msg.
+     *
+     * @return Callable that takes a cell index and returns its nvIPC transport
+     */
+    [[nodiscard]] auto transport_for_cell()
+    {
+        return [this](const int32_t cell_index) -> nv::phy_mac_transport& { return phy_module().transport(cell_index); };
+    }
+
     int check_sfn_slot(int cell_id, int msg_id, sfn_slot_t ss_msg);
     bool can_handle_msg(uint8_t typeId);
 
@@ -793,6 +917,17 @@ private:
     const uint16_t* lmax_symbol_list;
 
     uint32_t allowed_fapi_latency;
+    /**
+     * @brief Resolve the PHY instance that owns a cell.
+     *
+     * L1 UL callbacks are bound to instance 0, so callers use this to reach the
+     * owning instance's per-cell settings. Falls back to this instance if cell_id
+     * is out of range.
+     *
+     * @param[in] cell_id Carrier index of the cell.
+     * @return Reference to the owning PHY instance, or *this on out-of-range cell_id.
+     */
+    phy& instance_for_cell(uint32_t cell_id);
     float prach_ta_offset_usec_;
     float non_prach_ta_offset_usec_;
 
@@ -805,7 +940,7 @@ private:
     cuphy::unique_pinned_ptr<uint16_t> csi2MapCpuBuffer;
     cuphy::unique_pinned_ptr<cuphyCsi2MapPrm_t> csi2MapParamsCpuBuffer;
 
-    void* dbt_pdu_table_ptr{nullptr};
+    std::span<const uint8_t> dbt_pdu_table_{}; ///< Stored DBT PDU in the CONFIG.request being handled; empty otherwise
 };
 
 } // namespace scf_5g_fapi

@@ -20,12 +20,19 @@ Checks: "*,
         -performance-enum-size,
         -readability-identifier-length,
         -boost-use-ranges,
-        -bugprone-implicit-widening-of-multiplication-result"
+        -bugprone-implicit-widening-of-multiplication-result,
+        -readability-avoid-unconditional-preprocessor-if"
 # bugprone-implicit-widening-of-multiplication-result is disabled due to a clang-tidy crash
 # (LLVM 18.x) when processing quill's bundled fmt headers. Fixed in LLVM 19+.
 # See: https://github.com/llvm/llvm-project/issues/89515
+# readability-avoid-unconditional-preprocessor-if is disabled because CMake's
+# generate_export_header() output (in the build tree) contains "#if 0" and the
+# header filter below cannot exclude build directories (clang-tidy 18 has no
+# ExcludeHeaderFilterRegex and its regex engine has no lookahead).
 WarningsAsErrors: '*'
-HeaderFilterRegex: '^.*/aerial_sdk/(aerial_common|cuPHY|cuPHY-CP|cuMAC|cuMAC-CP)/.*\.(h|hpp|hxx)$'
+# Path-independent on purpose: the checkout directory name differs between
+# developer machines and CI (for example /opt/nvidia/cuBB in the container).
+HeaderFilterRegex: '.*/(aerial_common|cuPHY|cuPHY-CP|cuMAC|cuMAC-CP)/.*\.(h|hpp|hxx)$'
 FormatStyle: none
 
 CheckOptions:

@@ -113,6 +113,7 @@ typedef struct UplaneSymbolPacketInfo {
     uint16_t  rb;                                   //!< Resource block indicator
     uint8_t   prb_size;                             //!< PRB size in bytes
     uint8_t   mod_comp_enabled;                     //!< Modulation compression enabled flag
+    uint8_t   antenna_idx;                          //!< eAxCMap[cell][ecpriPcid&0x1f] (uint8_t); cached in pre-prepare header pass so the PRB pointer pass avoids re-reading the NIC packet header
 } UplaneSymbolPacketInfo_t;
 
 /**

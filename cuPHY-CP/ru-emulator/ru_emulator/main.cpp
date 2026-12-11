@@ -81,7 +81,7 @@ int main_throw(RU_Emulator& re, int argc, char ** argv)
     re.oam_init();
 
     // Start worker threads and main processing loop
-    re.start();
+    const int start_ret = re.start();
 
     // Allow time for graceful shutdown (1 second)
     usleep(1'000'000);
@@ -95,7 +95,9 @@ int main_throw(RU_Emulator& re, int argc, char ** argv)
     // Close logging subsystem
     nvlog_fmtlog_close(bg_thread_id);
 
-    return EXIT_SUCCESS;
+    // Preserve clean join-based shutdown, but surface worker/runtime failures
+    // (e.g. receive_flow error -> set_force_quit_error) to the process exit code.
+    return start_ret == RE_OK ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 //! Global RU Emulator instance

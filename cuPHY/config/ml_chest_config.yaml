@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ML-based ChEst deployment configuration for the controller and standalone examples.
+# One runtime contains shared weights,
+# four plan-sized execution contexts, and four compile-time frequency plans. Their
+# physical PRB limits are 32/64/128/273 (192/384/768/1664 native rows), each routed up to its limit.
+---
+# Attention-only key-masked plan model: needs ACAR_ML_CHEST_PLAN_MAX_PRBS="32;64;128;273".
+# The integration capacity is currently 32; the model has a separate G4 encoding
+# bound and device-memory requirements, not a fixed 64-entry or SM-count limit.
+
+chest_factory: ml_chest
+
+# Exactly one runtime library is loaded. Its plan table is self-declared via
+# mlbasedGetModelInfo and validated against cuPHY's compile-time plan configuration.
+# The host assigns each UE group to the first plan whose effective routing ceiling covers its PRB
+# allocation; a slot may therefore use multiple non-empty plans. Built on demand
+# by the ml_chest_runtime CMake target when the model source and weights are available
+# (build with build_aerial_sdk.sh --preset perf_mlchest). An
+# externally built runtime must use the contract from the same SDK revision;
+# the ML-based ChEst contract is pre-release and its version does not guarantee backward
+# compatibility yet. Enabled Linux shared-cuPHY builds discover the runtime via
+# cuPHY's build search path or, when installed, its own lib directory. No
+# architecture-specific path or model-specific environment variable is needed.
+# Static builds or builds with the option OFF should use an explicit path or an
+# existing system loader search path. Absolute paths and paths containing '/'
+# relative to the process working directory are accepted. LD_LIBRARY_PATH may
+# override basename discovery.
+file: libml_chest_runtime.so
+
+# Slot capacity in single-symbol samples: sum(layers x DMRS occasions) over
+# all UE groups/cells. For example, 8 groups x 2 layers x 2 occasions use 32 entries.
+# It must equal MlBasedBatchAssembler::kMaxSamples, which aliases kMlBasedMaxSamples
+# in ch_est/ml_chest/ml_chest_slot_staging.hpp. Raise that constant and this value
+# together for a larger envelope (e.g. more cells). Every model receives this
+# execution/allocation capacity before load and must report the same value.
+# It is not a learned model limit.
+# Stream mode runs each non-empty plan at its active count. Graph mode captures
+# all four plans as sibling branches at fixed capacity. Wrappers skip inactive
+# entries and mark the unused suffix inactive. Model entry guards skip wholly
+# inactive work groups; the G4 worklist excludes inactive bands. Packed groups
+# containing active and inactive entries can still share computation. Empty graph
+# branches retain kernel launch, flag-check and planning overhead.
+# Valid groups outside the ML input envelope or remaining slot capacity use
+# conventional multistage MMSE automatically; missing/incompatible libraries and
+# malformed inputs remain errors. No YAML switch is needed for fallback.
+max_batch_size: 32
+
+# No tensor declarations: the contract is dense. Each model owns its window
+# buffers (FP16 planar layout frozen in ml_chest_model.h) and exposes them once
+# after load; the wrapper kernels do all cuPHY-tensor adaptation. Samples are
+# centered at ((F - PRBs * 6) / 12) * 6, rounded down to a whole-PRB pilot-row
+# boundary, repeating edge pairs for CDM and single edge rows for FDM/SIMO.
+# Padding follows the sample's DMRS-derived mode; no extra YAML setting is needed.
+# The current model requests normalization over the padded window and writes
+# only each active sample's real output band; wrapper-out crops that same span.
+inputs: []
+outputs: []
+...

@@ -23,6 +23,7 @@
 #include <exception>
 #include <algorithm>
 
+#include "scf_5g_fapi_l1_limits.hpp"
 #include "scf_5g_fapi_slot_concepts.hpp"
 #include "scf_5g_fapi_tags.hpp"
 #include "scf_5g_fapi_ul_validate.hpp"
@@ -216,6 +217,9 @@ static_assert(sizeof(scf_fapi_pucch_pdu_t) == offsetof(scf_fapi_pucch_pdu_t, pay
  * @param[in]     slot        Slot number from the parent UL_TTI.
  * @param[in]     pdu         PUCCH PDU body.  Must remain alive for the
  *                            duration of the call.
+ * @param[in,out] admission   L1-limit admission of the message's PUCCH PDUs.
+ *                            While it is disabled, the configured per-format
+ *                            capacity check applies instead.
  * @param[in]     parser_name Caller name used as a log prefix
  *                            (@c "PucchPduParser" / @c "Pucch234PduParser").
  * @return  @c true if the PDU was processed cleanly OR dropped per L1 limit
@@ -229,6 +233,7 @@ template<UlModuleView V>
                                           uint16_t sfn,
                                           uint16_t slot,
                                           const scf_fapi_pucch_pdu_t& pdu,
+                                          L1Admission<PucchL1Limit>& admission,
                                           const char* parser_name) noexcept
 {
     slot_command_api::slot_indication slot_ind{sfn, slot, 0u};
@@ -246,21 +251,6 @@ template<UlModuleView V>
     // tick assignment. Legacy update_cell_command is tick-agnostic today.
     try
     {
-#ifdef ENABLE_L2_SLT_RSP
-        // Wrapped inside try: get_group_limit_errors() and validate_pucch_pdu_l1_limits()
-        // are trivially non-throwing today but are not marked noexcept; keeping them
-        // inside the catch keeps parse_pucch_pdu_common's own noexcept contract sound
-        // without forcing legacy-side noexcept annotations.
-        auto& group_limit_errors = view.get_group_limit_errors();
-        if (validate_pucch_pdu_l1_limits(pdu, group_limit_errors.pucch_errors) != VALID_FAPI_PDU)
-        {
-            NVLOGE_FMT(k_tag, AERIAL_L2ADAPTER_EVENT,
-                       "{}: PUCCH L1 limit exceeded sfn={} slot={} carrier_id={} format={}",
-                       parser_name, sfn, slot, carrier_id, static_cast<uint16_t>(pdu.format_type));
-            return true;
-        }
-#endif
-        auto& cell_cmd = view.cell_sub_command(local_cell_idx);
         auto* group_cmd = view.group_command();
         if (group_cmd == nullptr)
         {
@@ -269,6 +259,31 @@ template<UlModuleView V>
                        parser_name, sfn, slot, carrier_id);
             return false;
         }
+        if (admission.enabled())
+        {
+            if (admission.admit(pdu) == Admission::Rejected) [[unlikely]]
+            {
+                return true;
+            }
+        }
+#ifdef ENABLE_L2_SLT_RSP
+        else
+        {
+            // Wrapped inside try: get_group_limit_errors() and validate_pucch_pdu_l1_limits()
+            // are trivially non-throwing today but are not marked noexcept; keeping them
+            // inside the catch keeps parse_pucch_pdu_common's own noexcept contract sound
+            // without forcing legacy-side noexcept annotations.
+            auto& group_limit_errors = view.get_group_limit_errors();
+            if (validate_pucch_pdu_l1_limits(pdu, group_cmd->pucch->capacity, group_limit_errors.pucch_errors) != VALID_FAPI_PDU)
+            {
+                NVLOGE_FMT(k_tag, AERIAL_L2ADAPTER_EVENT,
+                           "{}: PUCCH L1 limit exceeded sfn={} slot={} carrier_id={} format={}",
+                           parser_name, sfn, slot, carrier_id, static_cast<uint16_t>(pdu.format_type));
+                return true;
+            }
+        }
+#endif
+        auto& cell_cmd = view.cell_sub_command(local_cell_idx);
 
         const auto cell_view = view.cell_view(local_cell_idx, slot_ind);
         cell_cmd.cell = view.phy_cell_id(local_cell_idx);

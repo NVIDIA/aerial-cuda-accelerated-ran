@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "app_config.hpp"
 #include "nv_phy_group.hpp"
 #include "yaml.hpp"
 
@@ -26,6 +27,8 @@
 #include "aerial_metrics.hpp"
 #endif
 #include "signal_handler.hpp"
+
+#include <algorithm>
 
 #define TAG (NVLOG_TAG_BASE_SCF_L2_ADAPTER + 5) // "SCF.L2SA"
 
@@ -111,6 +114,8 @@ int main(int argc, const char* argv[])
             nv_assign_thread_cpu_core(low_priority_core);
         }
         NVLOGC_FMT(TAG, "low_priority_core={}", low_priority_core);
+        // Publish for threads that pin themselves to it (OAM, nonslot_lp fallback), as cuphycontroller_scf does.
+        AppConfig::getInstance().setLowPriorityCore(std::max(low_priority_core, 0));
 
 #ifdef AERIAL_METRICS
         std::string aerial_metrics_backend_addr = static_cast<std::string>(cfg_node["aerial_metrics_backend_address"]);
@@ -154,7 +159,14 @@ int main(int argc, const char* argv[])
             thread_cfg.cpu_affinity   = 4;
             thread_cfg.sched_priority = 95;
         }
-        nv::PHYDriverProxy::make(&thread_cfg, cfg_node["instances"].length());
+        const auto pucch_overrides = slot_command_api::read_pucch_capacity_overrides(cfg_node);
+        if (!pucch_overrides)
+        {
+            NVLOGE_FMT(TAG, AERIAL_CONFIG_EVENT, "Invalid PUCCH capacity configuration: {}", pucch_overrides.error());
+            return 1;
+        }
+        nv::PHYDriverProxy::make(&thread_cfg, cfg_node["instances"].length(),
+                                 PdschTbSource::DriverH2D, *pucch_overrides);
 
         //--------------------------------------------------------------
         // Initialize an L1 group from the given configuration file

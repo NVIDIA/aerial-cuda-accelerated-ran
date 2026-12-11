@@ -1,0 +1,80 @@
+{
+  "scope": "Three-language Quickstart and Gaussian-input Python TDL/CDL tutorials",
+  "cases": [
+    {
+      "case": "quickstart-cpp",
+      "other_gpu_processes_present": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.615,
+      "expected_markers": [
+        "TDL channel test done:",
+        "avg over 1 iterations"
+      ]
+    },
+    {
+      "case": "quickstart-python",
+      "other_gpu_processes_present": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 1.216,
+      "expected_markers": [
+        "(1, 1, 1, 14, 3276)",
+        "True",
+        "Input power:"
+      ],
+      "input_mean_complex_power": 1.0072523355484009
+    },
+    {
+      "case": "tutorial-python-tdl",
+      "other_gpu_processes_present": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.765,
+      "expected_markers": [
+        "(1, 1, 1, 14, 3276)",
+        "True",
+        "Input power:"
+      ],
+      "input_mean_complex_power": 1.0072523355484009
+    },
+    {
+      "case": "tutorial-python-cdl",
+      "other_gpu_processes_present": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.717,
+      "expected_markers": [
+        "(1, 1, 1, 14, 3276)",
+        "True",
+        "Input power:"
+      ],
+      "input_mean_complex_power": 1.0072523355484009
+    },
+    {
+      "case": "quickstart-octave",
+      "other_gpu_processes_present": true,
+      "status": "PASS",
+      "exit_code": 0,
+      "wall_seconds": 0.665,
+      "expected_markers": [
+        "CIR samples: 15",
+        "Finite CIR: 1"
+      ]
+    }
+  ],
+  "matlab": {
+    "status": "NOT_RUN",
+    "reason": "MATLAB runtime unavailable; MEX Quickstart executed in GNU Octave 8.4.0"
+  },
+  "code_block_sha256": {
+    "get-started.md": "53dc210a6c35526a41df5231e8dcd6a05ddf36d6dacbe01caf53d3c5c1059a61",
+    "tutorials/python-tdl.md": "371587acdd60a6b391dc6733f3f0f91b38aa32f8281f9121a26290695376109d"
+  },
+  "sequential_python_models": {
+    "status": "PASS",
+    "exit_code": 0,
+    "wall_seconds": 0.665
+  },
+  "boundaries": "Execution smoke checks; an existing GPU process was present. These process times are not isolated performance measurements."
+}

@@ -290,6 +290,8 @@ void cumac_task::print_array(const char *info, T *array, uint32_t num, uint32_t 
 
 int cumac_task::setup()
 {
+    setup_failed = false;
+
     const uint32_t requested_4t4r = taskBitMask & CUMAC_CP_TASK_MASK_4T4R;
     const uint32_t enabled_4t4r = module_bitmask & CUMAC_CP_TASK_MASK_4T4R;
     if ((requested_4t4r & ~enabled_4t4r) != 0U)
@@ -322,7 +324,13 @@ int cumac_task::setup()
 
     for (uint32_t cell_id = 0; cell_id < grpPrms.nCell; cell_id++)
     {
-        cp_handler->on_sch_tti_request(tti_reqs[cell_id], this);
+        // A rejected cell must drop the whole task: in a multi-cell MU request a valid cell can set the
+        // task bits while a rejected cell leaves its input buffer stale, so the scheduler must not run.
+        if (cp_handler->on_sch_tti_request(tti_reqs[cell_id], this) != 0)
+        {
+            setup_failed = true;
+            break;
+        }
         if (run_in_cpu != 0 || group_buf_enabled == 0)
         {
             cp_handler->cell_copy_task(tti_reqs[cell_id], this);
@@ -343,6 +351,15 @@ int cumac_task::setup()
             // Load persistent static buffers (chan_orth, srs_chan_est, srs_snr, cubb_srs) per configuration
             cp_handler->load_ue_pair_static_buffers(ss, strm);
         }
+    }
+
+    // Stop before any GPU setup when a cell was rejected. The order semaphore wait (MU: above / this block,
+    // non-MU: in run()) has already executed, so run() and callback() still issue the matching post and
+    // release the IPC buffers; they just skip the scheduler and send no response for this slot.
+    if (setup_failed)
+    {
+        NVLOGW_FMT(TAG, "SFN {}.{} setup rejected: skip GPU setup/run and drop SCH_TTI slot", ss.u16.sfn, ss.u16.slot);
+        return -1;
     }
 
     cumac_buf_num_t &buf_num = cp_handler->get_buf_num();
@@ -596,6 +613,18 @@ int cumac_task::run()
     {
         // If MU UE group is not enabled, only lock the run function
         sem_wait(order_wait_sem);
+    }
+
+    if (setup_failed)
+    {
+        // Setup rejected this slot: skip the scheduler. Keep the slot-ordering chain intact by posting here for
+        // non-MU tasks (which waited above); MU tasks post in callback(), matching their wait in setup().
+        NVLOGW_FMT(TAG, "SFN {}.{} run skipped: setup rejected", ss.u16.sfn, ss.u16.slot);
+        if (slot_concurrent_enable == 0 && !(taskBitMask & (0x1 << CUMAC_TASK_MU_UE_GRP)))
+        {
+            sem_post(order_post_sem);
+        }
+        return 0;
     }
 
     NVLOGI_FMT(TAG, "SFN {}.{} run in {}: W={} sigmaSqrd={} Pt_Rbg={} Pt_rbgAnt={} betaCoeff={} sinValThr={} corrThr={}", ss.u16.sfn, ss.u16.slot, run_in_cpu ? "CPU" : "GPU",
@@ -875,6 +904,36 @@ int cumac_task::run()
 
 int cumac_task::callback()
 {
+    if (setup_failed)
+    {
+        // Setup rejected this slot: no GPU result to read back and no response to send. Still release the IPC
+        // buffers and, for MU tasks, post the slot-ordering semaphore (non-MU tasks posted in run()).
+        NVLOGW_FMT(TAG, "SFN {}.{} callback skipped: setup rejected, releasing IPC buffers",
+                   ss.u16.sfn, ss.u16.slot);
+
+        // setup() may have already queued cudaMemcpyAsync on strm from earlier cells' IPC buffers before a
+        // later cell was rejected. Drain the stream before releasing those buffers so the pending copies
+        // cannot read from an IPC buffer that has already been handed back via rx_release().
+        if (run_in_cpu == 0)
+        {
+            CHECK_CUDA_ERR(cudaStreamSynchronize(strm));
+        }
+
+        nv::phy_mac_transport_wrapper& wrapper = cp_handler->transport_wrapper();
+        for (uint32_t cell_id = 0; cell_id < grpPrms.nCell; cell_id++)
+        {
+            wrapper.rx_release(tti_reqs[cell_id]);
+            tti_reqs[cell_id].reset();
+        }
+
+        if (slot_concurrent_enable == 0 && (taskBitMask & (0x1 << CUMAC_TASK_MU_UE_GRP)))
+        {
+            sem_post(order_post_sem);
+        }
+
+        return taskBitMask;
+    }
+
     NVLOGI_FMT(TAG, "SFN {}.{} {} in {} nCell={} numUeSchdPerCellTTI={}", ss.u16.sfn, ss.u16.slot, __func__, run_in_cpu ? "CPU" : "GPU", grpPrms.nCell, grpPrms.numUeSchdPerCellTTI);
 
     ts_callback = std::chrono::system_clock::now().time_since_epoch().count();

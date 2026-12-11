@@ -27,6 +27,7 @@
 
 #include <gsl-lite/gsl-lite.hpp>
 
+#include "scf_5g_fapi_l1_limits.hpp"
 #include "scf_5g_fapi_slot_concepts.hpp"
 #include "scf_5g_fapi_tags.hpp"
 #include "scf_5g_fapi.h"
@@ -219,6 +220,14 @@ public:
     void setup_cell(uint32_t msg_cell_id) noexcept;
 
     /**
+     * Sets the L1-limit admission of the next message's SSB PDUs. While the
+     * admission is disabled, parse() applies its own per-cell SSB limit.
+     *
+     * @param[in] admission  Admission for the message's SSB PDUs.
+     */
+    void set_l1_admission(const L1Admission<SsbL1Limit>& admission) noexcept { l1_admission_ = admission; }
+
+    /**
      * Process one SSB PDU for the given sfn/slot.
      *
      * @param[in] sfn   System Frame Number.
@@ -234,6 +243,7 @@ private:
     uint32_t logical_cell_id_{};
     uint32_t cell_index_{};
     bool cell_context_ready_{false};
+    L1Admission<SsbL1Limit> l1_admission_; //!< Disabled until set for a message.
 };
 
 template<DlModuleView V>
@@ -276,22 +286,32 @@ bool SsbPduParser<V>::parse(uint16_t sfn, uint16_t slot, const pdu_t& pdu) noexc
             return false;
         }
 
-#ifdef ENABLE_L2_SLT_RSP
-        // get_cell_limit_errors is keyed by zero-based local cell index, not by carrier_id.
-        // PDSCH (scf_5g_fapi_pdsch_pdu_parser.hpp:972) uses the same split.
-        auto& ssb_limit = view_->get_cell_limit_errors(static_cast<uint16_t>(logical_cell_id_))
-                              .ssb_pbch_errors;
-        if (ssb_limit.parsed < CUPHY_SSB_MAX_SSBS_PER_CELL_PER_SLOT)
+        if (l1_admission_.enabled())
         {
-            ++ssb_limit.parsed;
+            if (l1_admission_.admit(pdu) == Admission::Rejected) [[unlikely]]
+            {
+                return true;
+            }
         }
+#ifdef ENABLE_L2_SLT_RSP
         else
         {
-            ++ssb_limit.errors;
-            NVLOGE_FMT(detail::k_tag, AERIAL_L2ADAPTER_EVENT,
-                       "SsbPduParser: SSB/PBCH L1 limit exceeded sfn={} slot={} cell_index={}",
-                       sfn, slot, cell_index_);
-            return true;
+            // get_cell_limit_errors is keyed by zero-based local cell index, not by carrier_id.
+            // PDSCH (scf_5g_fapi_pdsch_pdu_parser.hpp:972) uses the same split.
+            auto& ssb_limit = view_->get_cell_limit_errors(static_cast<uint16_t>(logical_cell_id_))
+                                  .ssb_pbch_errors;
+            if (ssb_limit.parsed < CUPHY_SSB_MAX_SSBS_PER_CELL_PER_SLOT)
+            {
+                ++ssb_limit.parsed;
+            }
+            else
+            {
+                ++ssb_limit.errors;
+                NVLOGE_FMT(detail::k_tag, AERIAL_L2ADAPTER_EVENT,
+                           "SsbPduParser: SSB/PBCH L1 limit exceeded sfn={} slot={} cell_index={}",
+                           sfn, slot, cell_index_);
+                return true;
+            }
         }
 #endif
 

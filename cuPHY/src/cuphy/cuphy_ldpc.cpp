@@ -16,88 +16,13 @@
  */
 
 #include "cuphy.h"
+#include "alignment_check.hpp"
 #include "ldpc.hpp"
 #include "rate_matching.hpp"
 #include "crc_decode.hpp"
 #include "crc_encode.hpp"
 #include "dl_rate_matching.hpp"
 
-
-////////////////////////////////////////////////////////////////////////
-// cuphyErrorCorrectionLDPCDecode()
-cuphyStatus_t CUPHYWINAPI cuphyErrorCorrectionLDPCDecode(cuphyLDPCDecoder_t                 decoder,
-                                                         cuphyTensorDescriptor_t            tensorDescDst,
-                                                         void*                              dstAddr,
-                                                         cuphyTensorDescriptor_t            tensorDescLLR,
-                                                         const void*                        LLRAddr,
-                                                         cuphyTensorDescriptor_t            tensorDescSoftOutputs,
-                                                         void*                              softOutputsAddr,
-                                                         const cuphyLDPCDecodeConfigDesc_t* config,
-                                                         cudaStream_t                       strm)
-{
-    std::array<int, 4> BG2_Kb = {6, 8, 9, 10};
-    if(!decoder ||
-       !tensorDescDst ||
-       !dstAddr ||
-       !tensorDescLLR ||
-       !LLRAddr ||
-       !config ||
-       (config->max_iterations < 0) ||
-       (config->BG < 1) ||
-       (config->BG > 2) ||
-       ((1 == config->BG) ? (config->Kb != 22) :
-                            (BG2_Kb.end() == std::find(BG2_Kb.begin(), BG2_Kb.end(), config->Kb))) ||
-       (config->Z < 2) ||
-       (config->Z > 384) ||
-       (config->num_parity_nodes < 4) ||
-       ((1 == config->BG) ? (config->num_parity_nodes > 46) : (config->num_parity_nodes > 42)) ||
-       ((tensorDescSoftOutputs == nullptr) != (softOutputsAddr == nullptr)))
-    {
-        return CUPHY_STATUS_INVALID_ARGUMENT;
-    }
-    // clang-format off
-    ldpc::decoder&    d = static_cast<ldpc::decoder&>(*decoder);
-    tensor_pair       tDst(static_cast<const tensor_desc&>(*tensorDescDst), dstAddr);
-    const_tensor_pair tLLR(static_cast<const tensor_desc&>(*tensorDescLLR), LLRAddr);
-    // clang-format on
-    //------------------------------------------------------------------
-    // Check for LLR type mismatch
-    if(config->llr_type != tLLR.first.get().type())
-    {
-        return CUPHY_STATUS_INVALID_ARGUMENT;
-    }
-    //------------------------------------------------------------------
-    cuphy_optional<tensor_pair> softOutputs;
-    if(tensorDescSoftOutputs)
-    {
-        const tensor_desc& tdesc = static_cast<const tensor_desc&>(*tensorDescSoftOutputs) ;
-        // Check that the soft output type matches the input type, which
-        // is currently required by kernel implementations.
-        if(tdesc.type() != tLLR.first.get().type())
-        {
-            return CUPHY_STATUS_INVALID_ARGUMENT;
-        }
-        // Soft outputs address must be 4-byte aligned
-        std::uintptr_t i = reinterpret_cast<uintptr_t>(softOutputsAddr);
-        if(0 != (i % 4))
-        {
-            return CUPHY_STATUS_INVALID_ARGUMENT;
-        }
-        // Stride (in elements) must be a multiple of 2 for uint32_t stores
-        if((tdesc.layout().rank() > 1) &&
-           (tdesc.layout().dimensions[1] > 1) &&
-           (0 != (tdesc.layout().strides[1] % 2)))
-        {
-            return CUPHY_STATUS_INVALID_ARGUMENT;
-        }
-        softOutputs = tensor_pair(tdesc, softOutputsAddr);
-    }
-    return d.decode(tDst,
-                    tLLR,
-                    softOutputs,
-                    *config,
-                    strm);
-}
 
 ////////////////////////////////////////////////////////////////////////
 // cuphyErrorCorrectionLDPCTransportBlockDecode()
@@ -300,7 +225,8 @@ cuphyStatus_t CUPHYWINAPI cuphySetupPuschRxRateMatch(cuphyPuschRxRateMatchHndl_t
                                                      cuphyPuschRxRateMatchLaunchCfg_t* pLaunchCfg,
                                                      cudaStream_t                      strm)
 {
-    if(!puschRxRateMatchHndl || !pTbPrmsCpu || !pTbPrmsGpu || !pTPrmRmIn || !pTPrmCdm1RmIn || !ppRmOut || !pCpuDesc || !pGpuDesc || !pLaunchCfg || !pSchUserIdxsCpu)
+    if(!puschRxRateMatchHndl || !pTbPrmsCpu || !pTbPrmsGpu || !pTPrmRmIn || !pTPrmCdm1RmIn || !ppRmOut || !pCpuDesc || !pGpuDesc || !pLaunchCfg || !pSchUserIdxsCpu ||
+       !cuphy::is_aligned_for<PerTbParams>(pTbPrmsCpu, pTbPrmsGpu))
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }
@@ -387,7 +313,8 @@ cuphyStatus_t CUPHYWINAPI cuphySetupPuschRxCrcDecode(cuphyPuschRxCrcDecodeHndl_t
 {
     if(!puschRxCrcDecodeHndl || !pOutputCBCRCs || !pOutputTBs || !pInputCodeBlocks || !pOutputTBCRCs ||
        !pTbPrmsCpu || !pTbPrmsGpu || !pCpuDesc || !pGpuDesc || !pCbCrcLaunchCfg ||
-       !pTbCrcLaunchCfg || !pSchUserIdxsCpu) [[unlikely]]
+       !pTbCrcLaunchCfg || !pSchUserIdxsCpu ||
+       !cuphy::is_aligned_for<PerTbParams>(pTbPrmsCpu, pTbPrmsGpu)) [[unlikely]]
     {
         return CUPHY_STATUS_INVALID_ARGUMENT;
     }

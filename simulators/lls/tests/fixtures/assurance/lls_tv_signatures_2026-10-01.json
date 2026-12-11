@@ -1,0 +1,101 @@
+{
+  "cases": {
+    "5001": {
+      "prach_ue": {
+        "X_tf": {
+          "sha256": "ff017487be4d750b6ceda93fd857e5af1f5036c809f6439293873c78c53d8f6e",
+          "shape": [1668]
+        }
+      }
+    },
+    "7201": {
+      "gnb_cuphy": {
+        "datasets": {
+          "DataRx": {
+            "sha256": "8c1515dc75ec0e2b5b484e768ec804e6a7c034cb2122870abb1aedc1162a8f9a",
+            "shape": [4, 14, 3276]
+          },
+          "reference_eqOutLLRs0": {
+            "sha256": "89cddb0f12e6f3fffe9798dc2f201a21f2e9b35c62a8a10331b0de3a0c649562",
+            "shape": [13, 3276, 1, 8]
+          },
+          "tb_pars": {
+            "sha256": "ee1a3a2e2e9a4866d53219e86ed1ed67565d95da5b29dd057c963dc99ba06f1a",
+            "shape": [1]
+          }
+        },
+        "name": "TVnr_7201_PUSCH_gNB_CUPHY_s0p0.h5"
+      },
+      "gnb_fapi": {
+        "datasets": {
+          "IND1": {
+            "sha256": "f75ffad63fc61a972574656232ca5537cfa0fda4e2467220ae7e333999db833c",
+            "shape": [1]
+          },
+          "PDU1": {
+            "sha256": "0e93ed44d588f87f4d8075fa8e10e34c1176f3a9fcd21fa5ee890815d4894062",
+            "shape": [1]
+          },
+          "PDU1_payload": {
+            "sha256": "f78e2864b6bebe8fcde2dc12382ec8a5cb86cf9417d65395d720a20212270520",
+            "shape": [1, 2017]
+          }
+        },
+        "name": "TVnr_7201_gNB_FAPI_s0.h5"
+      },
+      "ue_cuphy": {
+        "name": "TVnr_7201_PUSCH_UE_CUPHY_s0p0.h5",
+        "sha256": "be9ac61e719bde74d37d8d059400689fbad1f78e11787628716403a529b8aa32"
+      }
+    },
+    "7202": {
+      "config_yaml": {
+        "name": "Cfg_7202.yaml",
+        "sha256": "43aaad24476404544ae35befa2f63bee68e45e5864f7095a73d5c4f356e9ad08"
+      },
+      "gnb_cuphy": {
+        "datasets": {
+          "DataRx": {
+            "sha256": "ef70a107cf80296a3f20d98095f8df37d24dd5e0470f4dda477ede56d558a0a5",
+            "shape": [4, 14, 3276]
+          },
+          "reference_eqOutLLRs0": {
+            "sha256": "20cc782828d87a689e1ffc6f0e5adbb977a77128fbee7c2fcd418c42ae29edec",
+            "shape": [13, 3276, 1, 8]
+          },
+          "tb_pars": {
+            "sha256": "314e268cf7de769839aba9ac27a578c5e659d55f8baf06c8de96f07bafc387f0",
+            "shape": [1]
+          }
+        },
+        "name": "TVnr_7202_PUSCH_gNB_CUPHY_s0p0.h5"
+      },
+      "gnb_fapi": {
+        "datasets": {
+          "IND1": {
+            "sha256": "02bb472c2ac6ee8c3728e72872532d51a42b6a9e8b1ef2e15b9af9cd09d006db",
+            "shape": [1]
+          },
+          "PDU1": {
+            "sha256": "6563a97b2d77ed5f1444f4f6151dcbedb6c0c1761db4cc2d67c70e99ce721752",
+            "shape": [1]
+          },
+          "PDU1_payload": {
+            "sha256": "a22022e0581ebfcda517f8f3f66328a4618cab37776be1e274e318641247c5dc",
+            "shape": [1, 29722]
+          }
+        },
+        "name": "TVnr_7202_gNB_FAPI_s0.h5"
+      },
+      "ue_cuphy": {
+        "name": "TVnr_7202_PUSCH_UE_CUPHY_s0p0.h5",
+        "sha256": "ca1d66c577be86d9c7fd201530255c1287cd7e4b2c0fa879e965465fcde5f904"
+      }
+    }
+  },
+  "schema": 1,
+  "source": {
+    "git_sha": "1eb378ac50e6f076a2c716a0669242196f67dd99",
+    "model": "LLS"
+  }
+}

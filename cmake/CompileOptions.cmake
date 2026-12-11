@@ -24,7 +24,9 @@ include(${CMAKE_CURRENT_LIST_DIR}/CompilerWarnings.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/SystemLink.cmake)
 
 # --- cppcheck ------------------------------------------------------------
-option(ENABLE_CPPCHECK "Enable cppcheck for nvphy FAPI tasks" ON)
+# OFF by default: cppcheck runs only for targets that call enable_cppcheck()
+# and only in presets that turn this option ON.
+option(ENABLE_CPPCHECK "Enable cppcheck for targets opted in with enable_cppcheck()" OFF)
 
 if(ENABLE_CPPCHECK)
     find_program(CUBB_CPPCHECK_EXECUTABLE NAMES cppcheck REQUIRED)
@@ -52,6 +54,21 @@ if(ENABLE_CPPCHECK)
         --std=c++${CMAKE_CXX_STANDARD}
         --error-exitcode=2)
 endif()
+
+# Run cppcheck on one explicitly opted-in C++ target (no-op unless
+# ENABLE_CPPCHECK is ON). Findings fail the build (--error-exitcode=2).
+function(enable_cppcheck target)
+    if(NOT ENABLE_CPPCHECK)
+        return()
+    endif()
+
+    if(NOT TARGET ${target})
+        message(FATAL_ERROR "Cannot enable cppcheck: target '${target}' does not exist")
+    endif()
+
+    set_property(TARGET ${target} PROPERTY CXX_CPPCHECK ${CUBB_CPPCHECK_COMMAND})
+    message(STATUS "Enabled target-scoped cppcheck for ${target}")
+endfunction()
 
 # --- sdk::warnings -------------------------------------------------------
 # Full aerial-framework compiler warning set. Apply to new targets only.

@@ -17,6 +17,7 @@
 
 
 #include <gtest/gtest.h>
+#include <cmath>
 #include <vector>
 #include <cstdint>
 #include <cstring>
@@ -335,6 +336,7 @@ enum class ValidationMode { SNR, Exact };
 
 static bool run_one_case(const CaseParams& cp, ValidationMode mode = ValidationMode::SNR, bool enableCpuToGpuDescrAsyncCpy = false)
 {
+    const uint16_t nMaxUcis = 24u;
     // Derive params and construct inputs
     DerivParams d = derive_params(cp.nSym, cp.nSym_dmrs);
     const uint16_t nSymUci = static_cast<uint16_t>(12 * cp.prbSize);
@@ -354,13 +356,13 @@ static bool run_one_case(const CaseParams& cp, ValidationMode mode = ValidationM
 
     // Descriptor buffers
     size_t dynDescrSizeBytes = 0, dynDescrAlignBytes = 0;
-    if(cuphyPucchF3SegLLRsGetDescrInfo(&dynDescrSizeBytes, &dynDescrAlignBytes) != CUPHY_STATUS_SUCCESS) { cudaFree(d_in); return false; }
+    if(cuphyPucchF3SegLLRsGetDescrInfo(nMaxUcis, &dynDescrSizeBytes, &dynDescrAlignBytes) != CUPHY_STATUS_SUCCESS) { cudaFree(d_in); return false; }
     cuphy::buffer<uint8_t, cuphy::pinned_alloc> dynDescrBufCpu(dynDescrSizeBytes);
     cuphy::buffer<uint8_t, cuphy::device_alloc> dynDescrBufGpu(dynDescrSizeBytes);
 
     // Create kernel object and launch cfg
     cuphyPucchF3SegLLRsHndl_t hndl;
-    if(cuphyCreatePucchF3SegLLRs(&hndl) != CUPHY_STATUS_SUCCESS) { cudaFree(d_in); return false; }
+    if(cuphyCreatePucchF3SegLLRs(&hndl, nMaxUcis) != CUPHY_STATUS_SUCCESS) { cudaFree(d_in); return false; }
 
     cuphyPucchF3SegLLRsLaunchCfg_t launchCfg{};
 
@@ -391,14 +393,14 @@ static bool run_one_case(const CaseParams& cp, ValidationMode mode = ValidationM
     // Override descriptor fields with test-specific values
     auto* pCpuDesc = reinterpret_cast<pucchF3SegLLRsDynDescr_t*>(dynDescrBufCpu.addr());
     pCpuDesc->numUcis = 1;
-    pCpuDesc->pInLLRaddrs[0] = d_in;
-    pCpuDesc->perUciPrmsArray[0].nSym       = cp.nSym;
-    pCpuDesc->perUciPrmsArray[0].nSym_data  = d.nSym_data;
-    pCpuDesc->perUciPrmsArray[0].nSym_dmrs  = cp.nSym_dmrs;
-    pCpuDesc->perUciPrmsArray[0].Qm         = cp.Qm;
-    pCpuDesc->perUciPrmsArray[0].nSymUci    = nSymUci;
-    pCpuDesc->perUciPrmsArray[0].E_seg1     = static_cast<uint16_t>(E_seg1);
-    pCpuDesc->perUciPrmsArray[0].E_seg2     = static_cast<uint16_t>(E_seg2);
+    pCpuDesc->uciEntries[0].pInLLRaddr = d_in;
+    pCpuDesc->uciEntries[0].params.nSym       = cp.nSym;
+    pCpuDesc->uciEntries[0].params.nSym_data  = d.nSym_data;
+    pCpuDesc->uciEntries[0].params.nSym_dmrs  = cp.nSym_dmrs;
+    pCpuDesc->uciEntries[0].params.Qm         = cp.Qm;
+    pCpuDesc->uciEntries[0].params.nSymUci    = nSymUci;
+    pCpuDesc->uciEntries[0].params.E_seg1     = static_cast<uint16_t>(E_seg1);
+    pCpuDesc->uciEntries[0].params.E_seg2     = static_cast<uint16_t>(E_seg2);
 
     // Copy descriptor to GPU
     err = cudaMemcpy(dynDescrBufGpu.addr(), dynDescrBufCpu.addr(), dynDescrSizeBytes, cudaMemcpyHostToDevice);
@@ -459,6 +461,7 @@ static bool run_case_with_launch_ucis(const CaseParams& cp,
                                       ValidationMode mode = ValidationMode::SNR,
                                       bool enableCpuToGpuDescrAsyncCpy = false)
 {
+    const uint16_t nMaxUcis = 24u;
     // Derive params and construct inputs for first UCI only
     DerivParams d = derive_params(cp.nSym, cp.nSym_dmrs);
     const uint16_t nSymUci = static_cast<uint16_t>(12 * cp.prbSize);
@@ -474,12 +477,12 @@ static bool run_case_with_launch_ucis(const CaseParams& cp,
     if(cudaMemcpy(d_in, inHost.data(), E_tot * sizeof(__half), cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(d_in); return false; }
 
     size_t dynDescrSizeBytes = 0, dynDescrAlignBytes = 0;
-    if(cuphyPucchF3SegLLRsGetDescrInfo(&dynDescrSizeBytes, &dynDescrAlignBytes) != CUPHY_STATUS_SUCCESS) { cudaFree(d_in); return false; }
+    if(cuphyPucchF3SegLLRsGetDescrInfo(nMaxUcis, &dynDescrSizeBytes, &dynDescrAlignBytes) != CUPHY_STATUS_SUCCESS) { cudaFree(d_in); return false; }
     cuphy::buffer<uint8_t, cuphy::pinned_alloc> dynDescrBufCpu(dynDescrSizeBytes);
     cuphy::buffer<uint8_t, cuphy::device_alloc> dynDescrBufGpu(dynDescrSizeBytes);
 
     cuphyPucchF3SegLLRsHndl_t hndl;
-    if(cuphyCreatePucchF3SegLLRs(&hndl) != CUPHY_STATUS_SUCCESS) { cudaFree(d_in); return false; }
+    if(cuphyCreatePucchF3SegLLRs(&hndl, nMaxUcis) != CUPHY_STATUS_SUCCESS) { cudaFree(d_in); return false; }
 
     cuphyPucchF3SegLLRsLaunchCfg_t launchCfg{};
 
@@ -506,14 +509,14 @@ static bool run_case_with_launch_ucis(const CaseParams& cp,
 
     auto* pCpuDesc = reinterpret_cast<pucchF3SegLLRsDynDescr_t*>(dynDescrBufCpu.addr());
     pCpuDesc->numUcis = effectiveNumUcis;
-    pCpuDesc->pInLLRaddrs[0] = d_in;
-    pCpuDesc->perUciPrmsArray[0].nSym       = cp.nSym;
-    pCpuDesc->perUciPrmsArray[0].nSym_data  = d.nSym_data;
-    pCpuDesc->perUciPrmsArray[0].nSym_dmrs  = cp.nSym_dmrs;
-    pCpuDesc->perUciPrmsArray[0].Qm         = cp.Qm;
-    pCpuDesc->perUciPrmsArray[0].nSymUci    = nSymUci;
-    pCpuDesc->perUciPrmsArray[0].E_seg1     = static_cast<uint16_t>(E_seg1);
-    pCpuDesc->perUciPrmsArray[0].E_seg2     = static_cast<uint16_t>(E_seg2);
+    pCpuDesc->uciEntries[0].pInLLRaddr = d_in;
+    pCpuDesc->uciEntries[0].params.nSym       = cp.nSym;
+    pCpuDesc->uciEntries[0].params.nSym_data  = d.nSym_data;
+    pCpuDesc->uciEntries[0].params.nSym_dmrs  = cp.nSym_dmrs;
+    pCpuDesc->uciEntries[0].params.Qm         = cp.Qm;
+    pCpuDesc->uciEntries[0].params.nSymUci    = nSymUci;
+    pCpuDesc->uciEntries[0].params.E_seg1     = static_cast<uint16_t>(E_seg1);
+    pCpuDesc->uciEntries[0].params.E_seg2     = static_cast<uint16_t>(E_seg2);
 
     if(cudaMemcpy(dynDescrBufGpu.addr(), dynDescrBufCpu.addr(), dynDescrSizeBytes, cudaMemcpyHostToDevice) != cudaSuccess) {
         cuphyDestroyPucchF3SegLLRs(hndl);
@@ -756,6 +759,237 @@ TEST(PucchF3SegLLRsTest, QPSK_nSym14_dmrs2_j1)
 TEST(PucchF3SegLLRsTest, QPSK_nSym14_dmrs2_j2)
 {
     ASSERT_TRUE(run_case_for_j(14, 2, 2, 1, 2, ValidationMode::SNR));
+}
+
+TEST(PucchF3SegLLRsTest, FrontEnd_SetsDtxWhenSinrBelowThreshold)
+{
+    cuphy::stream stream(CU_STREAM_NON_BLOCKING);
+    constexpr int nSubcarriers = 12;
+    constexpr int nSymbols = 4;
+    constexpr int nRxAnt = 1;
+    constexpr int nLlrs = 2 * nSubcarriers * (nSymbols - 1); // QPSK, one DMRS symbol
+
+    // No received signal gives a finite SINR floor below the explicit DTX threshold.
+    cuphy::tensor_device rx(CUPHY_C_16F, nSubcarriers, nSymbols, nRxAnt,
+                            cuphy::tensor_flags::align_tight);
+    ASSERT_EQ(CUDA_SUCCESS, cuMemsetD8(reinterpret_cast<CUdeviceptr>(rx.addr()), 0,
+                                       nSubcarriers * nSymbols * nRxAnt * sizeof(__half2)));
+    cuphyTensorPrm_t rxPrm{};
+    rxPrm.desc = rx.desc().handle();
+    rxPrm.pAddr = rx.addr();
+
+    cuphyPucchCellPrm_t cell{};
+    cell.nRxAnt = nRxAnt;
+    cuphyPucchUciPrm_t uci{};
+    uci.nSym = nSymbols;
+    uci.prbSize = 1;
+    uci.DTXthreshold = 0.0f;
+
+    cuphy::buffer<__half, cuphy::device_alloc> llrs(nLlrs);
+    __half* llrAddrs[] = {llrs.addr()};
+    cuphy::buffer<uint8_t, cuphy::device_alloc> dtxFlags(1);
+    cuphy::buffer<float, cuphy::device_alloc> metrics(6);
+    // Start clear so a missing DTX write cannot accidentally pass.
+    ASSERT_EQ(CUDA_SUCCESS, cuMemsetD8(reinterpret_cast<CUdeviceptr>(dtxFlags.addr()), 0, 1));
+    ASSERT_EQ(CUDA_SUCCESS, cuMemsetD8(reinterpret_cast<CUdeviceptr>(metrics.addr()), 0xff,
+                                       6 * sizeof(float)));
+
+    const uint16_t nMaxUcis = 1u;
+    size_t descrSize = 0, descrAlign = 0;
+    ASSERT_EQ(CUPHY_STATUS_SUCCESS, cuphyPucchF3RxGetDescrInfo(nMaxUcis, &descrSize, &descrAlign));
+    cuphy::buffer<uint8_t, cuphy::pinned_alloc> descrCpu(descrSize);
+    cuphy::buffer<uint8_t, cuphy::device_alloc> descrGpu(descrSize);
+
+    cuphyPucchF3RxHndl_t handle = nullptr;
+    ASSERT_EQ(CUPHY_STATUS_SUCCESS, cuphyCreatePucchF3Rx(&handle, nMaxUcis, stream.handle()));
+    std::unique_ptr<cuphyPucchF3Rx, decltype(&cuphyDestroyPucchF3Rx)>
+        receiver(handle, &cuphyDestroyPucchF3Rx);
+    cuphyPucchF3RxLaunchCfg_t launchCfg{};
+    ASSERT_EQ(CUPHY_STATUS_SUCCESS,
+              cuphySetupPucchF3Rx(receiver.get(), &rxPrm, llrAddrs, dtxFlags.addr(),
+                                  metrics.addr(), metrics.addr() + 1, metrics.addr() + 2,
+                                  metrics.addr() + 3, metrics.addr() + 4, metrics.addr() + 5,
+                                  1, 1, 0, &uci, &cell, false,
+                                  descrCpu.addr(), descrGpu.addr(), &launchCfg, stream.handle()));
+    ASSERT_EQ(CUDA_SUCCESS, cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(descrGpu.addr()),
+                                             descrCpu.addr(), descrSize, stream.handle()));
+
+    const CUDA_KERNEL_NODE_PARAMS& k = launchCfg.kernelNodeParamsDriver;
+    ASSERT_EQ(CUDA_SUCCESS, cuLaunchKernel(k.func,
+                                           k.gridDimX, k.gridDimY, k.gridDimZ,
+                                           k.blockDimX, k.blockDimY, k.blockDimZ,
+                                           k.sharedMemBytes, stream.handle(),
+                                           k.kernelParams, k.extra));
+    ASSERT_EQ(CUDA_SUCCESS, cuStreamSynchronize(stream.handle()));
+
+    float sinrDb = 0.0f;
+    uint8_t dtx = 0;
+    ASSERT_EQ(CUDA_SUCCESS, cuMemcpyDtoH(&sinrDb, reinterpret_cast<CUdeviceptr>(metrics.addr()),
+                                        sizeof(sinrDb)));
+    ASSERT_EQ(CUDA_SUCCESS, cuMemcpyDtoH(&dtx, reinterpret_cast<CUdeviceptr>(dtxFlags.addr()),
+                                        sizeof(dtx)));
+    ASSERT_TRUE(std::isfinite(sinrDb));
+    ASSERT_LT(sinrDb, uci.DTXthreshold);
+    EXPECT_EQ(dtx, uint8_t{1});
+}
+
+TEST(PucchF3SegLLRsTest, FrontEnd_RejectsPrbSizeOutsideSupportedRange)
+{
+    cuphy::stream stream(CU_STREAM_NON_BLOCKING);
+    constexpr int nUcis = 2;
+    constexpr int nSubcarriers = 12 * CUPHY_PUCCH_F3_MAX_PRBS;
+    constexpr int nSymbols = 4;
+    constexpr int nLlrs = 2 * nSubcarriers * (nSymbols - 1);
+    cuphy::tensor_device rx(CUPHY_C_16F, nSubcarriers, nSymbols, 1,
+                            cuphy::tensor_flags::align_tight);
+    cuphyTensorPrm_t rxPrm{};
+    rxPrm.desc = rx.desc().handle();
+    rxPrm.pAddr = rx.addr();
+    cuphyPucchCellPrm_t cell{};
+    cell.nRxAnt = 1;
+    cuphyPucchUciPrm_t ucis[nUcis]{};
+    for(auto& uci : ucis)
+    {
+        uci.nSym = nSymbols;
+        uci.prbSize = CUPHY_PUCCH_F3_MAX_PRBS;
+    }
+
+    cuphy::buffer<__half, cuphy::device_alloc> llrs(nUcis * nLlrs);
+    __half* llrAddrs[] = {llrs.addr(), llrs.addr() + nLlrs};
+    cuphy::buffer<uint8_t, cuphy::device_alloc> dtxFlags(nUcis);
+    cuphy::buffer<float, cuphy::device_alloc> metrics(6 * nUcis);
+    const uint16_t nMaxUcis = static_cast<uint16_t>(nUcis);
+    size_t descrSize = 0, descrAlign = 0;
+    ASSERT_EQ(CUPHY_STATUS_SUCCESS, cuphyPucchF3RxGetDescrInfo(nMaxUcis, &descrSize, &descrAlign));
+    cuphy::buffer<uint8_t, cuphy::pinned_alloc> descrCpu(descrSize);
+    cuphy::buffer<uint8_t, cuphy::device_alloc> descrGpu(descrSize);
+    std::memset(descrCpu.addr(), 0, descrSize);
+
+    cuphyPucchF3RxHndl_t handle = nullptr;
+    ASSERT_EQ(CUPHY_STATUS_SUCCESS, cuphyCreatePucchF3Rx(&handle, nMaxUcis, stream.handle()));
+    std::unique_ptr<cuphyPucchF3Rx, decltype(&cuphyDestroyPucchF3Rx)>
+        receiver(handle, &cuphyDestroyPucchF3Rx);
+    cuphyPucchF3RxLaunchCfg_t launchCfg{};
+    auto setup = [&]() {
+        return cuphySetupPucchF3Rx(receiver.get(), &rxPrm, llrAddrs, dtxFlags.addr(),
+                                   metrics.addr(), metrics.addr() + nUcis, metrics.addr() + 2 * nUcis,
+                                   metrics.addr() + 3 * nUcis, metrics.addr() + 4 * nUcis,
+                                   metrics.addr() + 5 * nUcis, 1, nUcis, 0, ucis, &cell, false,
+                                   descrCpu.addr(), descrGpu.addr(), &launchCfg, stream.handle());
+    };
+
+    // Both endpoints of the supported PRB range must remain accepted.
+    for(const uint8_t validPrbSize : {uint8_t{1}, uint8_t{CUPHY_PUCCH_F3_MAX_PRBS}})
+    {
+        ucis[0].prbSize = validPrbSize;
+        ucis[1].prbSize = validPrbSize;
+        ASSERT_EQ(CUPHY_STATUS_SUCCESS, setup());
+    }
+    const std::vector<uint8_t> originalDescr(descrCpu.addr(), descrCpu.addr() + descrSize);
+    for(const uint8_t invalidPrbSize : {uint8_t{0}, uint8_t{CUPHY_PUCCH_F3_MAX_PRBS + 1}, uint8_t{255}})
+    {
+        SCOPED_TRACE(static_cast<int>(invalidPrbSize));
+        // Validate every UCI, and reject before even the first descriptor entry is modified.
+        ucis[0].prbSize = 1;
+        ucis[1].prbSize = invalidPrbSize;
+        EXPECT_EQ(CUPHY_STATUS_INVALID_ARGUMENT, setup());
+        EXPECT_EQ(0, std::memcmp(descrCpu.addr(), originalDescr.data(), descrSize));
+    }
+}
+
+TEST(PucchF3SegLLRsTest, FrontEnd_ResidualSubcarriersContributeToRssi)
+{
+    // These sizes leave 12, 24 and 36 subcarriers after complete 48-subcarrier blocks.
+    for(const uint8_t prbSize : {uint8_t{5}, uint8_t{6}, uint8_t{15}})
+    {
+        SCOPED_TRACE(static_cast<int>(prbSize));
+        cuphy::stream stream(CU_STREAM_NON_BLOCKING);
+        constexpr int nSymbols = 5;
+        constexpr int nDmrs = 2;
+        constexpr int nRxAnt = 2;
+        const int nSubcarriers = 12 * prbSize;
+        const int fullSubcarriers = nSubcarriers - nSubcarriers % 48;
+        const int nSamples = nSubcarriers * nSymbols * nRxAnt;
+        const int nLlrs = 2 * nSubcarriers * (nSymbols - nDmrs);
+
+        cuphy::buffer<__half2, cuphy::pinned_alloc> samples(nSamples);
+        std::memset(samples.addr(), 0, nSamples * sizeof(__half2));
+        double dmrsEnergy = 0.0;
+        for(int antenna = 0; antenna < nRxAnt; ++antenna)
+        {
+            // Five-symbol F3 without hopping has DMRS in symbols 0 and 3.
+            for(const int symbol : {0, 3})
+            {
+                for(int sc = fullSubcarriers; sc < nSubcarriers; ++sc)
+                {
+                    // Exactly representable FP16 values, distinct across tones and groups.
+                    const float real = 0.125f * (sc - fullSubcarriers + 1 + 2 * antenna + symbol);
+                    const float imag = 0.25f * (antenna + 1);
+                    samples[sc + nSubcarriers * (symbol + nSymbols * antenna)] =
+                        __floats2half2_rn(real, imag);
+                    dmrsEnergy += static_cast<double>(real) * real + static_cast<double>(imag) * imag;
+                }
+            }
+        }
+        // All full-block samples are zero: omitting the residual path loses all received energy.
+        const double expectedRssiDb = 10.0 * std::log10(dmrsEnergy / nDmrs);
+
+        cuphy::tensor_device rx(CUPHY_C_16F, nSubcarriers, nSymbols, nRxAnt,
+                                cuphy::tensor_flags::align_tight);
+        ASSERT_EQ(CUDA_SUCCESS, cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(rx.addr()),
+                                                 samples.addr(), nSamples * sizeof(__half2),
+                                                 stream.handle()));
+        cuphyTensorPrm_t rxPrm{};
+        rxPrm.desc = rx.desc().handle();
+        rxPrm.pAddr = rx.addr();
+        cuphyPucchCellPrm_t cell{};
+        cell.nRxAnt = nRxAnt;
+        cuphyPucchUciPrm_t uci{};
+        uci.nSym = nSymbols;
+        uci.prbSize = prbSize;
+
+        cuphy::buffer<__half, cuphy::device_alloc> llrs(nLlrs);
+        __half* llrAddrs[] = {llrs.addr()};
+        cuphy::buffer<uint8_t, cuphy::device_alloc> dtxFlags(1);
+        cuphy::buffer<float, cuphy::device_alloc> metrics(6);
+        ASSERT_EQ(CUDA_SUCCESS, cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(metrics.addr()),
+                                               0xff, 6 * sizeof(float), stream.handle()));
+        const uint16_t nMaxUcis = 1u;
+        size_t descrSize = 0, descrAlign = 0;
+        ASSERT_EQ(CUPHY_STATUS_SUCCESS, cuphyPucchF3RxGetDescrInfo(nMaxUcis, &descrSize, &descrAlign));
+        cuphy::buffer<uint8_t, cuphy::pinned_alloc> descrCpu(descrSize);
+        cuphy::buffer<uint8_t, cuphy::device_alloc> descrGpu(descrSize);
+        cuphyPucchF3RxHndl_t handle = nullptr;
+        ASSERT_EQ(CUPHY_STATUS_SUCCESS, cuphyCreatePucchF3Rx(&handle, nMaxUcis, stream.handle()));
+        std::unique_ptr<cuphyPucchF3Rx, decltype(&cuphyDestroyPucchF3Rx)>
+            receiver(handle, &cuphyDestroyPucchF3Rx);
+        cuphyPucchF3RxLaunchCfg_t launchCfg{};
+        ASSERT_EQ(CUPHY_STATUS_SUCCESS,
+                  cuphySetupPucchF3Rx(receiver.get(), &rxPrm, llrAddrs, dtxFlags.addr(),
+                                      metrics.addr(), metrics.addr() + 1, metrics.addr() + 2,
+                                      metrics.addr() + 3, metrics.addr() + 4, metrics.addr() + 5,
+                                      1, 1, 0, &uci, &cell, false,
+                                      descrCpu.addr(), descrGpu.addr(), &launchCfg, stream.handle()));
+        ASSERT_EQ(CUDA_SUCCESS, cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(descrGpu.addr()),
+                                                 descrCpu.addr(), descrSize, stream.handle()));
+        const CUDA_KERNEL_NODE_PARAMS& k = launchCfg.kernelNodeParamsDriver;
+        ASSERT_EQ(CUDA_SUCCESS, cuLaunchKernel(k.func,
+                                               k.gridDimX, k.gridDimY, k.gridDimZ,
+                                               k.blockDimX, k.blockDimY, k.blockDimZ,
+                                               k.sharedMemBytes, stream.handle(), k.kernelParams, k.extra));
+        ASSERT_EQ(CUDA_SUCCESS, cuStreamSynchronize(stream.handle()));
+
+        float reportedMetrics[6]{};
+        ASSERT_EQ(CUDA_SUCCESS, cuMemcpyDtoH(reportedMetrics,
+                                             reinterpret_cast<CUdeviceptr>(metrics.addr()),
+                                             sizeof(reportedMetrics)));
+        for(const float metric : reportedMetrics)
+        {
+            EXPECT_TRUE(std::isfinite(metric));
+        }
+        EXPECT_NEAR(reportedMetrics[1], expectedRssiDb, 1e-3);
+        EXPECT_GT(reportedMetrics[4], 0.0f); // Nonzero residual/noise estimate.
+    }
 }
 
 int main(int argc, char* argv[])

@@ -126,6 +126,12 @@ __global__ void _kernel_receive_persistent_(
 
 
 
+__device__ __forceinline__ void rx_trace_publish(RxKernelTrace* tr, uint32_t stage)
+{
+    __threadfence_system();
+    ACCESS_ONCE(tr->stage) = stage;
+}
+
 __global__ void _kernel_receive_slot_(
     /* DOCA objects */
 	struct doca_gpu_eth_rxq **doca_rxq,
@@ -153,7 +159,8 @@ __global__ void _kernel_receive_slot_(
     uint64_t **rx_packets_ts_earliest,
     uint64_t **rx_packets_ts_latest,
     uint64_t **next_slot_rx_packets_ts,
-    uint32_t **next_slot_rx_packets_count
+    uint32_t **next_slot_rx_packets_count,
+    RxKernelTrace* rx_trace
 )
 {
     const uint64_t timeout_ns = 100000;
@@ -220,6 +227,8 @@ __global__ void _kernel_receive_slot_(
     __shared__ uint64_t rx_packets_ts_latest_sh[ORAN_ALL_SYMBOLS];
     __shared__ uint64_t next_slot_rx_packets_ts_sh[ORDER_KERNEL_MAX_PKTS_PER_OFDM_SYM*ORAN_ALL_SYMBOLS];
     __shared__ uint32_t next_slot_rx_packets_count_sh[ORAN_ALL_SYMBOLS];
+    __shared__ uint32_t trace_loop;
+    RxKernelTrace* tr = (rx_trace != nullptr) ? (rx_trace + cell_idx) : nullptr;
     if (threadIdx.x == 0)
     {
         DOCA_GPUNETIO_VOLATILE(rx_pkt_total) = 0;
@@ -262,10 +271,37 @@ __global__ void _kernel_receive_slot_(
             rx_packets_ts_earliest_sh[threadIdx.x]=0xFFFFFFFFFFFFFFFFLLU;
     }
     __syncthreads();
-    // if(threadIdx.x == 0)
-    // {
-    //     printf("Cell %d Receiving for F%uS%uS%u t0 %lu exit cond %d %p\n", cell_idx, frame_id, subframe_id, slot_id, slot_t0, DOCA_GPUNETIO_VOLATILE(*exit_cond_d_cell), exit_cond_d_cell);
-    // }
+    if (threadIdx.x == 0)
+    {
+        trace_loop = 0;
+        if (tr != nullptr)
+        {
+            tr->frame_id = static_cast<uint32_t>(frame_id);
+            tr->subframe_id = static_cast<uint32_t>(subframe_id);
+            tr->slot_id = static_cast<uint32_t>(slot_id);
+            tr->loop_iter = 0;
+            tr->recv_ret = 0;
+            tr->rx_pkt_num = 0;
+            tr->rx_buf_idx = 0;
+            tr->rxq_ptr = reinterpret_cast<uint64_t>(doca_rxq_cell);
+            tr->sem_ptr = reinterpret_cast<uint64_t>(sem_gpu_cell);
+            tr->cqe_ci = 0;
+            tr->wqe_pi = 0;
+            tr->cqe_addr = 0;
+            tr->cqe_num = 0;
+            tr->pkt_num = 0;
+            if (doca_rxq_cell != nullptr)
+            {
+                tr->cqe_ci = (uint64_t)doca_rxq_cell->cqe_ci;
+                tr->wqe_pi = (uint64_t)doca_rxq_cell->wqe_pi;
+                tr->cqe_addr = (uint64_t)doca_rxq_cell->cqe_addr;
+                tr->cqe_num = (uint32_t)doca_rxq_cell->cqe_num;
+                tr->pkt_num = (uint32_t)doca_rxq_cell->pkt_num;
+            }
+            rx_trace_publish(tr, RX_TRACE_ENTERED);
+        }
+    }
+    __syncthreads();
     while (DOCA_GPUNETIO_VOLATILE(*exit_cond_d_cell) == ORDER_KERNEL_RUNNING)
     {
         if (threadIdx.x == 0)
@@ -287,9 +323,28 @@ __global__ void _kernel_receive_slot_(
                 DOCA_GPUNETIO_VOLATILE(*exit_cond_d_cell) = ORDER_KERNEL_EXIT_TIMEOUT_NO_PKT;
                 printf("Exit from rx kernel block %d threadIdx %d rx timeout\n", blockIdx.x, threadIdx.x);
             }
-        }    
+            if (tr != nullptr)
+            {
+                tr->loop_iter = trace_loop;
+                rx_trace_publish(tr, RX_TRACE_PRE_RECV);
+            }
+        }
         ret = doca_gpu_dev_eth_rxq_recv<DOCA_GPUNETIO_ETH_EXEC_SCOPE_BLOCK,DOCA_GPUNETIO_ETH_MCST_DISABLED,DOCA_GPUNETIO_ETH_NIC_HANDLER_AUTO,DOCA_GPUNETIO_ETH_RX_ATTR_NONE>(doca_rxq_cell, max_rx_pkts, timeout_ns, &rx_buf_idx, &rx_pkt_num, nullptr);
         /* If any thread returns receive error, the whole execution stops */
+        if (threadIdx.x == 0 && tr != nullptr)
+        {
+            tr->loop_iter = trace_loop;
+            tr->recv_ret = static_cast<int32_t>(ret);
+            tr->rx_pkt_num = DOCA_GPUNETIO_VOLATILE(rx_pkt_num);
+            tr->rx_buf_idx = DOCA_GPUNETIO_VOLATILE(rx_buf_idx);
+            if (doca_rxq_cell != nullptr)
+            {
+                tr->cqe_ci = (uint64_t)doca_rxq_cell->cqe_ci;
+                tr->wqe_pi = (uint64_t)doca_rxq_cell->wqe_pi;
+            }
+            ++trace_loop;
+            rx_trace_publish(tr, RX_TRACE_POST_RECV);
+        }
         if (ret != DOCA_SUCCESS)
         {
             printf("Exit from rx kernel block %d threadIdx %d ret %d\n", blockIdx.x, threadIdx.x, ret);
@@ -302,6 +357,10 @@ __global__ void _kernel_receive_slot_(
             {
                 rx_pkt_total_thread += rx_pkt_num;
                 doca_gpu_dev_semaphore_set_packet_info(sem_gpu_cell, sem_idx_rx, DOCA_GPU_SEMAPHORE_STATUS_READY, rx_pkt_num, rx_buf_idx);
+                if (tr != nullptr)
+                {
+                    rx_trace_publish(tr, RX_TRACE_POST_SEM);
+                }
             }
 
             for(uint32_t pkt_idx=threadIdx.x;pkt_idx<rx_pkt_num;pkt_idx+=blockDim.x)
@@ -456,6 +515,10 @@ __global__ void _kernel_receive_slot_(
         DOCA_GPUNETIO_VOLATILE(*next_slot_on_time_rx_packets_cell) = next_slot_on_time_rx_packets_count_sh;
         DOCA_GPUNETIO_VOLATILE(*next_slot_late_rx_packets_cell) = next_slot_late_rx_packets_count_sh;
         DOCA_GPUNETIO_VOLATILE(*next_slot_num_prb_cell) = next_slot_num_prb_rx;
+        if (tr != nullptr)
+        {
+            rx_trace_publish(tr, RX_TRACE_PRE_EXIT);
+        }
         // printf("F%uS%uS%u Cell %d Receive kernel exit report. Received %lu pkts %u+%u=%u/%d PRBs expected early %u ontime %u late %u next slot early %u ontime %u late %u, next slot numPrb %u\n", 
         //     frame_id, subframe_id, slot_id, cell_idx, rx_pkt_total, num_prb_rx, prev_rx_prbs, num_prb_rx + prev_rx_prbs, prb_x_slot[cell_idx], early_rx_packets_count_sh, on_time_rx_packets_count_sh, late_rx_packets_count_sh,
         //     next_slot_early_rx_packets_count_sh, next_slot_on_time_rx_packets_count_sh, next_slot_late_rx_packets_count_sh, next_slot_num_prb_rx);
@@ -511,6 +574,7 @@ doca_error_t kernel_receive_slot(cudaStream_t stream, orderKernelConfigParams_t*
     uint64_t                    **p_rx_ts_late   = params->rx_packets_ts_latest;
     uint64_t                    **p_ns_rx_ts     = params->next_slot_rx_packets_ts;
     uint32_t                    **p_ns_rx_cnt    = params->next_slot_rx_packets_count;
+    RxKernelTrace                *p_rx_trace     = params->rx_trace;
 
     void* args[] = {
         &p_rxq, &p_sem, &p_exit_flag,
@@ -520,7 +584,7 @@ doca_error_t kernel_receive_slot(cudaStream_t stream, orderKernelConfigParams_t*
         &p_early, &p_on_time, &p_late,
         &p_ns_early, &p_ns_on_time, &p_ns_late, &p_ns_num_prb,
         &p_rx_ts, &p_rx_cnt, &p_rx_ts_early, &p_rx_ts_late,
-        &p_ns_rx_ts, &p_ns_rx_cnt
+        &p_ns_rx_ts, &p_ns_rx_cnt, &p_rx_trace
     };
 
     CUresult cu_res = cuLaunchKernel(s_fhgen_kernels.receive_slot,

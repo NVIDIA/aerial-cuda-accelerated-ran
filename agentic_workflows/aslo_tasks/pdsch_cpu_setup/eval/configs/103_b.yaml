@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Pattern: F08_20C_103 slot type B (4TR multichannel)
+# Source:  pattern 103 group B, SFN-odd D slot
+# Config:  20 cells, 6 UEs/cell x (46/46/46/46/46/43) PRBs x 4L, sym 1-13
+# DLMIX:   7560-7579
+# Setup:   120 TBs, 256QAM MCS27, identity precoder
+cells: 20
+slots:
+    - PDSCH:
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7560_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7561_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7562_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7563_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7564_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7565_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7566_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7567_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7568_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7569_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7570_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7571_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7572_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7573_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7574_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7575_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7576_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7577_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7578_PDSCH_gNB_CUPHY_s0p5.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_7579_PDSCH_gNB_CUPHY_s0p5.h5

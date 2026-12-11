@@ -24,21 +24,13 @@ namespace ldpc2
 {
 
 ////////////////////////////////////////////////////////////////////////
-// bg1_z256up_bp_shwin_x2
-class bg1_z256up_bp_shwin_x2 : public ldpc::decode_algo
+// bg1_z32up_bp_shwin_x2
+class bg1_z32up_bp_shwin_x2 : public ldpc::decode_algo
 {
 public:
     //------------------------------------------------------------------
     // Constructor
-    explicit bg1_z256up_bp_shwin_x2(ldpc::decoder& desc);
-    //------------------------------------------------------------------
-    // decode()
-    virtual cuphyStatus_t decode(ldpc::decoder&                     dec,
-                                 LDPC_output_t&                     tDst,
-                                 const_tensor_pair&                 tLLR,
-                                 const cuphy_optional<tensor_pair>& optSoftOutputs,
-                                 const cuphyLDPCDecodeConfigDesc_t& config,
-                                 cudaStream_t                       strm) override;
+    explicit bg1_z32up_bp_shwin_x2(ldpc::decoder& desc);
     //------------------------------------------------------------------
     // decode_tb()
     virtual cuphyStatus_t decode_tb(ldpc::decoder&               dec,

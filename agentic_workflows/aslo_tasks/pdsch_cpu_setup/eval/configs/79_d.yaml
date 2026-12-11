@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Pattern: F08_6C_79 slot type D (mMIMO MODCOMP)
+# Source:  launch_pattern_F08_6C_79.yaml, slots 6-9 (bulk DL)
+# Config:  6 cells, 16 UEs/cell x 273 PRBs (rb0-272) x 1L, sym 1-13 (full duration)
+# CFG_PDSCH: 2369-2384
+# Setup: 96 TBs (16 UEs x 6 cells), 256QAM MCS27, rate=0.926
+cells: 6
+slots:
+    - PDSCH:
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_13112_PDSCH_gNB_CUPHY_s0p15.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_13113_PDSCH_gNB_CUPHY_s0p15.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_13114_PDSCH_gNB_CUPHY_s0p15.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_13115_PDSCH_gNB_CUPHY_s0p15.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_13116_PDSCH_gNB_CUPHY_s0p15.h5
+        - /opt/nvidia/cuBB/testVectors/TVnr_DLMIX_13117_PDSCH_gNB_CUPHY_s0p15.h5

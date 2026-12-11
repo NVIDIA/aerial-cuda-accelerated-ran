@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -250,12 +250,12 @@ private:
 
     cuphy::linear_alloc<LINEAR_ALLOC_PAD_BYTES, cuphy::device_alloc> m_linearAlloc;
 
-    // TensorRT components.
+    // Keep the logger alive through TensorRT teardown.
+    trtLogger m_logger;
     std::unique_ptr<nvinfer1::IRuntime> m_runtime;
     std::unique_ptr<nvinfer1::ICudaEngine> m_engine;
     std::unique_ptr<nvinfer1::IExecutionContext> m_context;
 
-    trtLogger m_logger;
     std::unique_ptr<IPrePostTrtEngEnqueue>        m_prePostTrtEngEnqueue;
     std::unique_ptr<IPrePostEnqueueTensorConversion>  m_prePostEnqueueTensorConversion;
 };

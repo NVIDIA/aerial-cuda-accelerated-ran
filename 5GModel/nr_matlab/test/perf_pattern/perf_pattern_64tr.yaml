@@ -31,7 +31,7 @@ patterns:
 - id: 66a
   pattern: 66.1
   description: 64TR nrSim pattern 66a PUSCH-only U variant.
-  comment: '64TR nrSim pattern 66a PUSCH-only U variant. POC2 64TR_nrSim_puschOnlyU full_cells=1, compact_cells=1, config_cells=15, channel=channels_O. TV ranges: DLMIX 11252-11341;
+  comment: '64TR nrSim pattern 66a PUSCH-only U variant. POC2 64TR_nrSim_puschOnlyU full_cells=1, compact_cells=0, config_cells=15, channel=channels_O. TV ranges: DLMIX 11252-11341;
     ULMIX 833, 5431-5445; BFW 9292. has S-slot TV config. has BFW/SRS binding config.'
   genperf: true
   reuses:
@@ -50,7 +50,7 @@ patterns:
       tvs: [9292]
   config_cells: 15
   full_cells: 1
-  compact_cells: 1
+  compact_cells: 0
   pattern_type: 64TR_nrSim_puschOnlyU
   channel: channels_O
   bfw_srs_bind:
@@ -137,7 +137,7 @@ patterns:
 - id: 66c
   pattern: 66.3
   description: 64TR nrSim pattern 66c variant.
-  comment: '64TR nrSim pattern 66c variant. POC2 64TR_nrSim full_cells=15, compact_cells=15, config_cells=15, channel=channels_M. TV ranges: DLMIX 11252-11341; ULMIX 833, 5461-5580;
+  comment: '64TR nrSim pattern 66c variant. POC2 64TR_nrSim full_cells=3, compact_cells=3, config_cells=15, channel=channels_M. TV ranges: DLMIX 11252-11341; ULMIX 833, 5461-5580;
     BFW 9292. has S-slot TV config. has BFW/SRS binding config.'
   genperf: true
   reuses:
@@ -161,8 +161,8 @@ patterns:
     BFW:
       tvs: [9292]
   config_cells: 15
-  full_cells: 15
-  compact_cells: 15
+  full_cells: 3
+  compact_cells: 3
   pattern_type: 64TR_nrSim
   channel: channels_M
   s_slot:
@@ -308,7 +308,7 @@ patterns:
 - id: 67a
   pattern: 67.1
   description: 64TR nrSim pattern 67a PUSCH-only U variant.
-  comment: '64TR nrSim pattern 67a PUSCH-only U variant. POC2 64TR_nrSim_puschOnlyU full_cells=1, compact_cells=1, config_cells=15, channel=channels_O. TV ranges: DLMIX 11342-11431;
+  comment: '64TR nrSim pattern 67a PUSCH-only U variant. POC2 64TR_nrSim_puschOnlyU full_cells=1, compact_cells=0, config_cells=15, channel=channels_O. TV ranges: DLMIX 11342-11431;
     ULMIX 833, 5701-5715; BFW 9292. has S-slot TV config. has BFW/SRS binding config.'
   genperf: true
   reuses:
@@ -333,7 +333,7 @@ patterns:
       tvs: [9292]
   config_cells: 15
   full_cells: 1
-  compact_cells: 1
+  compact_cells: 0
   pattern_type: 64TR_nrSim_puschOnlyU
   channel: channels_O
   bfw_srs_bind:
@@ -364,7 +364,7 @@ patterns:
 - id: 67b
   pattern: 67.2
   description: 64TR nrSim pattern 67b PUSCH-only U variant.
-  comment: '64TR nrSim pattern 67b PUSCH-only U variant. POC2 64TR_nrSim_puschOnlyU full_cells=1, compact_cells=1, config_cells=15, channel=channels_O. TV ranges: DLMIX 11342-11431;
+  comment: '64TR nrSim pattern 67b PUSCH-only U variant. POC2 64TR_nrSim_puschOnlyU full_cells=1, compact_cells=0, config_cells=15, channel=channels_O. TV ranges: DLMIX 11342-11431;
     ULMIX 833, 5716-5730; BFW 9292. has S-slot TV config. has BFW/SRS binding config.'
   genperf: true
   reuses:
@@ -389,7 +389,7 @@ patterns:
       tvs: [9292]
   config_cells: 15
   full_cells: 1
-  compact_cells: 1
+  compact_cells: 0
   pattern_type: 64TR_nrSim_puschOnlyU
   channel: channels_O
   bfw_srs_bind:
@@ -478,7 +478,7 @@ patterns:
 - id: 67d
   pattern: 67.4
   description: 64TR nrSim pattern 67d variant.
-  comment: '64TR nrSim pattern 67d variant. POC2 64TR_nrSim full_cells=1, compact_cells=1, config_cells=15, channel=channels_M. TV ranges: DLMIX 11342-11431; ULMIX 833, 5851-5970;
+  comment: '64TR nrSim pattern 67d variant. POC2 64TR_nrSim full_cells=1, compact_cells=0, config_cells=15, channel=channels_M. TV ranges: DLMIX 11342-11431; ULMIX 833, 5851-5970;
     BFW 9292. has S-slot TV config. has BFW/SRS binding config.'
   genperf: true
   reuses:
@@ -503,7 +503,7 @@ patterns:
       tvs: [9292]
   config_cells: 15
   full_cells: 1
-  compact_cells: 1
+  compact_cells: 0
   pattern_type: 64TR_nrSim
   channel: channels_M
   s_slot:
@@ -536,7 +536,7 @@ patterns:
 - id: 67e
   pattern: 67.5
   description: Negative TV variant reusing pattern 67c.
-  comment: 'Negative TV variant reusing pattern 67c. POC2 64TR_nrSim full_cells=1, compact_cells=0, config_cells=15, channel=channels_M. TV ranges: DLMIX 11342-11431; ULMIX 833,
+  comment: 'Negative TV variant reusing pattern 67c. POC2 64TR_nrSim full_cells=3, compact_cells=0, config_cells=15, channel=channels_M. TV ranges: DLMIX 11342-11431; ULMIX 833,
     6996, 5731-5850; BFW 9292. has S-slot TV config. has BFW/SRS binding config. has override TV mapping.'
   genperf: true
   reuses:
@@ -564,7 +564,7 @@ patterns:
     BFW:
       tvs: [9292]
   config_cells: 15
-  full_cells: 1
+  full_cells: 3
   compact_cells: 0
   pattern_type: 64TR_nrSim
   channel: channels_M
@@ -647,7 +647,7 @@ patterns:
 - id: 69a
   pattern: 69.1
   description: 64TR 100 MHz column G 69a variant.
-  comment: '64TR 100 MHz column G 69a variant. POC2 64TR_nrSim_624 full_cells=3, compact_cells=3, config_cells=15, channel=channels_P. TV ranges: DLMIX 12232-12441; ULMIX 6696-6770;
+  comment: '64TR 100 MHz column G 69a variant. POC2 64TR_nrSim_624 full_cells=1, compact_cells=0, config_cells=15, channel=channels_P. TV ranges: DLMIX 12232-12441; ULMIX 6696-6770;
     BFW 9355. has S-slot TV config. has BFW/SRS binding config.'
   genperf: true
   reuses:
@@ -667,8 +667,8 @@ patterns:
     BFW:
       tvs: [9355]
   config_cells: 15
-  full_cells: 3
-  compact_cells: 3
+  full_cells: 1
+  compact_cells: 0
   pattern_type: 64TR_nrSim_624
   channel: channels_P
   s_slot:
@@ -714,7 +714,7 @@ patterns:
       tvs: [9355]
   config_cells: 15
   full_cells: 6
-  compact_cells: 6
+  compact_cells: 1
   pattern_type: 64TR_nrSim_624
   channel: channels_P
   s_slot:
@@ -739,7 +739,7 @@ patterns:
 - id: 69c
   pattern: 69.3
   description: 64TR 100 MHz column G 69c variant.
-  comment: '64TR 100 MHz column G 69c variant. POC2 64TR_nrSim_624 full_cells=3, compact_cells=3, config_cells=15, channel=channels_P. TV ranges: DLMIX 12232-12441; ULMIX 6371-6445;
+  comment: '64TR 100 MHz column G 69c variant. POC2 64TR_nrSim_624 full_cells=1, compact_cells=0, config_cells=15, channel=channels_P. TV ranges: DLMIX 12232-12441; ULMIX 6371-6445;
     BFW 9355. has S-slot TV config. has BFW/SRS binding config.'
   genperf: true
   reuses:
@@ -759,8 +759,8 @@ patterns:
     BFW:
       tvs: [9355]
   config_cells: 15
-  full_cells: 3
-  compact_cells: 3
+  full_cells: 1
+  compact_cells: 0
   pattern_type: 64TR_nrSim_624
   channel: channels_P
   s_slot:
@@ -831,7 +831,7 @@ patterns:
 - id: 69e
   pattern: 69.5
   description: 64TR 100 MHz column G early-HARQ ODC variant.
-  comment: '64TR 100 MHz column G early-HARQ ODC variant. POC2 64TR_nrSim_624 full_cells=1, compact_cells=1, config_cells=15, channel=channels_T. TV ranges: DLMIX 12232-12441; ULMIX
+  comment: '64TR 100 MHz column G early-HARQ ODC variant. POC2 64TR_nrSim_624 full_cells=1, compact_cells=0, config_cells=15, channel=channels_T. TV ranges: DLMIX 12232-12441; ULMIX
     7260-7364; BFW 9355. has S-slot TV config. has BFW/SRS binding config.'
   genperf: true
   reuses:
@@ -852,7 +852,7 @@ patterns:
       tvs: [9355]
   config_cells: 15
   full_cells: 1
-  compact_cells: 1
+  compact_cells: 0
   pattern_type: 64TR_nrSim_624
   channel: channels_T
   s_slot:
@@ -877,7 +877,7 @@ patterns:
 - id: '71'
   pattern: 71
   description: 64TR 100 MHz column H pattern.
-  comment: '64TR 100 MHz column H pattern. POC2 64TR_nrSim_624 full_cells=1, compact_cells=1, config_cells=15, channel=channels_Q. TV ranges: DLMIX 12232-12441; ULMIX 6446-6520;
+  comment: '64TR 100 MHz column H pattern. POC2 64TR_nrSim_624 full_cells=1, compact_cells=0, config_cells=15, channel=channels_Q. TV ranges: DLMIX 12232-12441; ULMIX 6446-6520;
     BFW 9365. has S-slot TV config. has BFW/SRS binding config.'
   genperf: true
   reuses:
@@ -895,7 +895,7 @@ patterns:
       tvs: [9365]
   config_cells: 15
   full_cells: 1
-  compact_cells: 1
+  compact_cells: 0
   pattern_type: 64TR_nrSim_624
   channel: channels_Q
   s_slot:
@@ -1209,7 +1209,7 @@ patterns:
 - id: 81a
   pattern: 81.1
   description: 64TR 100 MHz 25-3 column B, SRS in S slot, 4 symbols.
-  comment: '64TR 100 MHz 25-3 column B, SRS in S slot, 4 symbols. POC2 64TR_nrSim_640 full_cells=6, compact_cells=6, config_cells=15, channel=channels_S. TV ranges: DLMIX 13217-13366;
+  comment: '64TR 100 MHz 25-3 column B, SRS in S slot, 4 symbols. POC2 64TR_nrSim_640 full_cells=5, compact_cells=5, config_cells=15, channel=channels_S. TV ranges: DLMIX 13217-13366;
     ULMIX 7365-7469; BFW 9401. has S-slot TV config. has BFW/SRS binding config.'
   genperf: true
   reuses:
@@ -1227,8 +1227,8 @@ patterns:
     BFW:
       tvs: [9401]
   config_cells: 15
-  full_cells: 6
-  compact_cells: 6
+  full_cells: 5
+  compact_cells: 5
   pattern_type: 64TR_nrSim_640
   channel: channels_S
   s_slot:
@@ -1313,7 +1313,7 @@ patterns:
 - id: 81c
   pattern: 81.3
   description: 64TR 100 MHz 25-3 column B, 32-port CSI-RS variant.
-  comment: '64TR 100 MHz 25-3 column B, 32-port CSI-RS variant. POC2 64TR_nrSim_640 full_cells=6, compact_cells=6, config_cells=15, channel=channels_S. TV ranges: DLMIX 13217-13321,
+  comment: '64TR 100 MHz 25-3 column B, 32-port CSI-RS variant. POC2 64TR_nrSim_640 full_cells=5, compact_cells=1, config_cells=15, channel=channels_S. TV ranges: DLMIX 13217-13321,
     13337-13381; ULMIX 7365-7469; BFW 9401. has S-slot TV config. has BFW/SRS binding config. has override TV mapping.'
   genperf: true
   reuses:
@@ -1342,8 +1342,8 @@ patterns:
     BFW:
       tvs: [9401]
   config_cells: 15
-  full_cells: 6
-  compact_cells: 6
+  full_cells: 5
+  compact_cells: 1
   pattern_type: 64TR_nrSim_640
   channel: channels_S
   s_slot:
@@ -1883,7 +1883,7 @@ patterns:
 - id: '89'
   pattern: 89
   description: 64TR mixed 100/90/60 MHz realistic traffic pattern.
-  comment: '64TR mixed 100/90/60 MHz realistic traffic pattern. POC2 64TR_nrSim_640 full_cells=9, compact_cells=9, config_cells=9, channel=channels_S. TV ranges: DLMIX 13712-13801;
+  comment: '64TR mixed 100/90/60 MHz realistic traffic pattern. POC2 64TR_nrSim_640 full_cells=9, compact_cells=1, config_cells=9, channel=channels_S. TV ranges: DLMIX 13712-13801;
     ULMIX 7890-7952; BFW 9449, 9455, 9469, 9475, .... has S-slot TV config. has BFW/SRS binding config.'
   genperf: true
   ranges:
@@ -1897,7 +1897,7 @@ patterns:
       tvs: [9449, 9455, 9469, 9475, 9481, 9487]
   config_cells: 9
   full_cells: 9
-  compact_cells: 9
+  compact_cells: 1
   pattern_type: 64TR_nrSim_640
   channel: channels_S
   s_slot:
@@ -2109,7 +2109,7 @@ patterns:
 - id: '201'
   pattern: 201
   description: 64TR 100 MHz pattern 201.
-  comment: '64TR 100 MHz pattern 201. POC2 4TR_pusch_prach full_cells=6, compact_cells=6, config_cells=15, channel=channels_V. TV ranges: DLMIX 13952-13966; ULMIX 8652-8711.'
+  comment: '64TR 100 MHz pattern 201. POC2 4TR_pusch_prach full_cells=1, compact_cells=0, config_cells=15, channel=channels_V. TV ranges: DLMIX 13952-13966; ULMIX 8652-8711.'
   genperf: true
   ranges:
     ULMIX:
@@ -2119,7 +2119,24 @@ patterns:
       tvs:
       - main: [13952, 13966]
   config_cells: 15
-  full_cells: 6
-  compact_cells: 6
+  full_cells: 1
+  compact_cells: 0
   pattern_type: 4TR_pusch_prach
   channel: channels_V
+- id: '203'
+  pattern: 203
+  description: 64TR 100 MHz multichannel DL/UL pattern 203 (pattern 103 with mMIMO PDSCH/PUSCH).
+  comment: '64TR 100 MHz pattern 203. Pattern 103 control-channel schedule with PDSCH/PUSCH replaced by 64TR MU-MIMO and one UEG of 16 single-layer DL UEs, one UEG of 8 single-layer UL UEs, and CQI CSI-RS using 8 ports (row 6) on symbol 13. Even-cell TRS uses symbols 4,8 to avoid double-symbol DMRS with additional position 1. POC2 4TR_allChan_103 full_cells=6, compact_cells=6, config_cells=15, channel=channels_103. TV ranges: DLMIX 13967-14011; ULMIX 9016-9075.'
+  genperf: true
+  ranges:
+    ULMIX:
+      tvs:
+      - main: [9016, 9075]
+    DLMIX:
+      tvs:
+      - main: [13967, 14011]
+  config_cells: 15
+  full_cells: 6
+  compact_cells: 6
+  pattern_type: 4TR_allChan_103
+  channel: channels_103

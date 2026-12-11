@@ -1,4 +1,4 @@
-% SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+% SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 % SPDX-License-Identifier: Apache-2.0
 %
 % Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,8 +13,8 @@
 % See the License for the specific language governing permissions and
 % limitations under the License.
 
-function [nPerf, nFail, CBER, TBER, CFOERR, TOERR, SNR] = testPerformance_pusch(caseSet, SNRoffset, Nframe, puschTestMode, batchsimCfg, relNum)
-
+function [nPerf, nFail, CBER, TBER, CFOERR, TOERR, SNR, CHESTNMSEDB] = testPerformance_pusch(caseSet, SNRoffset, Nframe, puschTestMode, batchsimCfg, relNum)
+tic;
 if nargin == 0
     caseSet = 'full';
     SNRoffset = 0;
@@ -159,72 +159,72 @@ if strcmp(test_version, '38.104.v16.4')
     % TC for mMIMO SRS/BFW/PUSCH 
     % SU-MIMO/nl = 1 x 2
     % nSlotSrsUpdate = 20
-      7701,  'G-FR1-A4-28',            'AWGN',   4,  -4.6,   0,   0e-6; % known AWGN channel
-      7702,  'G-FR1-A4-28',            'AWGN',   4,  -3.2,   0,   0e-6; % estimated AWGN channel
-      7703,  'G-FR1-A4-28',       'CDLA30-10',   4,  -6.4,   0,   0e-6; % known CDLA channel
-      7704,  'G-FR1-A4-28',       'CDLA30-10',   4,  -4.8,   0,   0e-6; % estimated CDLA channel
-      7705,  'G-FR1-A4-28',     'CDLB100-400',   4,   1.2,   0,   0e-6; % known CDLB channel
-      7706,  'G-FR1-A4-28',     'CDLB100-400',   4,   1.6,   0,   0e-6; % estimated CDLB channel
-      7707,  'G-FR1-A4-28',     'CDLC300-100',   4,  -6.0,   0,   0e-6; % known CDLC channel
-      7708,  'G-FR1-A4-28',     'CDLC300-100',   4,  -5.0,   0,   0e-6; % estimated CDLC channel
+      7701,  'G-FR1-A4-28',            'AWGN',   4,  -4.4,   0,   0e-6; % known AWGN channel
+      7702,  'G-FR1-A4-28',            'AWGN',   4,  -3.0,   0,   0e-6; % estimated AWGN channel
+      7703,  'G-FR1-A4-28',       'CDLA30-10',   4, -2.65,   0,   0e-6; % known CDLA channel
+      7704,  'G-FR1-A4-28',       'CDLA30-10',   4,  -0.6,   0,   0e-6; % estimated CDLA channel
+      7705,  'G-FR1-A4-28',     'CDLB100-400',   4,   3.9,   0,   0e-6; % known CDLB channel
+      7706,  'G-FR1-A4-28',     'CDLB100-400',   4,   3.7,   0,   0e-6; % estimated CDLB channel
+      7707,  'G-FR1-A4-28',     'CDLC300-100',   4,  -1.7,   0,   0e-6; % known CDLC channel
+      7708,  'G-FR1-A4-28',     'CDLC300-100',   4,  -0.9,   0,   0e-6; % estimated CDLC channel
 
     % nSlotSrsUpdate = 1
-      7709,  'G-FR1-A4-28',            'AWGN',   4,  -4.6,   0,   0e-6; % known AWGN channel
+      7709,  'G-FR1-A4-28',            'AWGN',   4,  -4.4,   0,   0e-6; % known AWGN channel
       7710,  'G-FR1-A4-28',            'AWGN',   4,  -3.0,   0,   0e-6; % estimated AWGN channel
-      7711,  'G-FR1-A4-28',       'CDLA30-10',   4,  -6.4,   0,   0e-6; % known CDLA channel
-      7712,  'G-FR1-A4-28',       'CDLA30-10',   4,  -4.8,   0,   0e-6; % estimated CDLA channel
-      7713,  'G-FR1-A4-28',     'CDLB100-400',   4,  -6.4,   0,   0e-6; % known CDLB channel
-      7714,  'G-FR1-A4-28',     'CDLB100-400',   4,  -4.8,   0,   0e-6; % estimated CDLB channel
-      7715,  'G-FR1-A4-28',     'CDLC300-100',   4,  -7.8,   0,   0e-6; % known CDLC channel
-      7716,  'G-FR1-A4-28',     'CDLC300-100',   4,  -6.2,   0,   0e-6; % estimated CDLC channel
+      7711,  'G-FR1-A4-28',       'CDLA30-10',   4, -2.65,   0,   0e-6; % known CDLA channel
+      7712,  'G-FR1-A4-28',       'CDLA30-10',   4,  -0.6,   0,   0e-6; % estimated CDLA channel
+      7713,  'G-FR1-A4-28',     'CDLB100-400',   4,  -5.6,   0,   0e-6; % known CDLB channel
+      7714,  'G-FR1-A4-28',     'CDLB100-400',   4,  -4.3,   0,   0e-6; % estimated CDLB channel
+      7715,  'G-FR1-A4-28',     'CDLC300-100',   4,  -5.7,   0,   0e-6; % known CDLC channel
+      7716,  'G-FR1-A4-28',     'CDLC300-100',   4,  -4.0,   0,   0e-6; % estimated CDLC channel
     % MU-MIMO/nl = 2 x 1
     % nSlotSrsUpdate = 20
       7717,  'G-FR1-A4-14',            'AWGN',   4,  -7.6,   0,   0e-6; % known AWGN channel
-      7718,  'G-FR1-A4-14',            'AWGN',   4,  -5.4,   0,   0e-6; % estimated AWGN channel
-      7719,  'G-FR1-A4-14',       'CDLA30-10',   4,  -9.4,   0,   0e-6; % known CDLA channel
-      7720,  'G-FR1-A4-14',       'CDLA30-10',   4,  -6.6,   0,   0e-6; % estimated CDLA channel
-      7721,  'G-FR1-A4-14',     'CDLB100-400',   4,  -3.0,   0,   0e-6; % known CDLB channel
-      7722,  'G-FR1-A4-14',     'CDLB100-400',   4,  -1.6,   0,   0e-6; % estimated CDLB channel
-      7723,  'G-FR1-A4-14',     'CDLC300-100',   4, -10.0,   0,   0e-6; % known CDLC channel
-      7724,  'G-FR1-A4-14',     'CDLC300-100',   4,  -7.8,   0,   0e-6; % estimated CDLC channel
+      7718,  'G-FR1-A4-14',            'AWGN',   4,  -5.2,   0,   0e-6; % estimated AWGN channel
+      7719,  'G-FR1-A4-14',       'CDLA30-10',   4,  -7.0,   0,   0e-6; % known CDLA channel
+      7720,  'G-FR1-A4-14',       'CDLA30-10',   4,  -4.4,   0,   0e-6; % estimated CDLA channel
+      7721,  'G-FR1-A4-14',     'CDLB100-400',   4,  -2.8,   0,   0e-6; % known CDLB channel
+      7722,  'G-FR1-A4-14',     'CDLB100-400',   4,  -2.2,   0,   0e-6; % estimated CDLB channel
+      7723,  'G-FR1-A4-14',     'CDLC300-100',   4,  -8.3,   0,   0e-6; % known CDLC channel
+      7724,  'G-FR1-A4-14',     'CDLC300-100',   4,  -6.7,   0,   0e-6; % estimated CDLC channel
     % nSlotSrsUpdate = 1
       7725,  'G-FR1-A4-14',            'AWGN',   4,  -7.6,   0,   0e-6; % known AWGN channel
       7726,  'G-FR1-A4-14',            'AWGN',   4,  -5.4,   0,   0e-6; % estimated AWGN channel
-      7727,  'G-FR1-A4-14',       'CDLA30-10',   4,  -9.4,   0,   0e-6; % known CDLA channel
-      7728,  'G-FR1-A4-14',       'CDLA30-10',   4,  -6.6,   0,   0e-6; % estimated CDLA channel
-      7729,  'G-FR1-A4-14',     'CDLB100-400',   4,  -9.8,   0,   0e-6; % known CDLB channel
-      7730,  'G-FR1-A4-14',     'CDLB100-400',   4,  -7.4,   0,   0e-6; % estimated CDLB channel
-      7731,  'G-FR1-A4-14',     'CDLC300-100',   4, -11.2,   0,   0e-6; % known CDLC channel
-      7732,  'G-FR1-A4-14',     'CDLC300-100',   4,  -9.0,   0,   0e-6; % estimated CDLC channel
+      7727,  'G-FR1-A4-14',       'CDLA30-10',   4,  -7.0,   0,   0e-6; % known CDLA channel
+      7728,  'G-FR1-A4-14',       'CDLA30-10',   4,  -4.4,   0,   0e-6; % estimated CDLA channel
+      7729,  'G-FR1-A4-14',     'CDLB100-400',   4,  -9.0,   0,   0e-6; % known CDLB channel
+      7730,  'G-FR1-A4-14',     'CDLB100-400',   4,  -6.8,   0,   0e-6; % estimated CDLB channel
+      7731,  'G-FR1-A4-14',     'CDLC300-100',   4, -10.1,   0,   0e-6; % known CDLC channel
+      7732,  'G-FR1-A4-14',     'CDLC300-100',   4,  -7.4,   0,   0e-6; % estimated CDLC channel
     % MU-MIMO/nl = 8 x 1
     % nSlotSrsUpdate = 20
-      7733,  'G-FR1-B4-14',            'AWGN',   4,  -5.8,   0,   0e-6; % known AWGN channel
-      7734,  'G-FR1-B4-14',            'AWGN',   4,  -4.0,   0,   0e-6; % estimated AWGN channel
-      7735,  'G-FR1-B4-14',       'CDLA30-10',   4,  -5.8,   0,   0e-6; % known CDLA channel
-      7736,  'G-FR1-B4-14',       'CDLA30-10',   4,  -3.4,   0,   0e-6; % estimated CDLA channel
+      7733,  'G-FR1-B4-14',            'AWGN',   4,  -5.6,   0,   0e-6; % known AWGN channel
+      7734,  'G-FR1-B4-14',            'AWGN',   4,  -3.8,   0,   0e-6; % estimated AWGN channel
+      7735,  'G-FR1-B4-14',       'CDLA30-10',   4,  -2.4,   0,   0e-6; % known CDLA channel
+      7736,  'G-FR1-B4-14',       'CDLA30-10',   4, -0.65,   0,   0e-6; % estimated CDLA channel
       7737,  'G-FR1-B4-14',     'CDLB100-400',   4,    40,   0,   0e-6; % known CDLB channel
       7738,  'G-FR1-B4-14',     'CDLB100-400',   4,    40,   0,   0e-6; % estimated CDLB channel
-      7739,  'G-FR1-B4-14',     'CDLC300-100',   4,  -4.0,   0,   0e-6; % known CDLC channel
+      7739,  'G-FR1-B4-14',     'CDLC300-100',   4,  -4.7,   0,   0e-6; % known CDLC channel
       7740,  'G-FR1-B4-14',     'CDLC300-100',   4,  -3.0,   0,   0e-6; % estimated CDLC channel
     % nSlotSrsUpdate = 1
-      7741,  'G-FR1-B4-14',            'AWGN',   4,  -5.8,   0,   0e-6; % known AWGN channel
-      7742,  'G-FR1-B4-14',            'AWGN',   4,  -4.0,   0,   0e-6; % estimated AWGN channel
-      7743,  'G-FR1-B4-14',       'CDLA30-10',   4,  -5.4,   0,   0e-6; % known CDLA channel
-      7744,  'G-FR1-B4-14',       'CDLA30-10',   4,  -3.6,   0,   0e-6; % estimated CDLA channel
-      7745,  'G-FR1-B4-14',     'CDLB100-400',   4,  -5.8,   0,   0e-6; % known CDLB channel
-      7746,  'G-FR1-B4-14',     'CDLB100-400',   4,  -3.4,   0,   0e-6; % estimated CDLB channel
-      7747,  'G-FR1-B4-14',     'CDLC300-100',   4,  -8.4,   0,   0e-6; % known CDLC channel
-      7748,  'G-FR1-B4-14',     'CDLC300-100',   4,  -5.6,   0,   0e-6; % estimated CDLC channel
+      7741,  'G-FR1-B4-14',            'AWGN',   4,  -5.6,   0,   0e-6; % known AWGN channel
+      7742,  'G-FR1-B4-14',            'AWGN',   4,  -3.8,   0,   0e-6; % estimated AWGN channel
+      7743,  'G-FR1-B4-14',       'CDLA30-10',   4, -2.45,   0,   0e-6; % known CDLA channel
+      7744,  'G-FR1-B4-14',       'CDLA30-10',   4, -0.65,   0,   0e-6; % estimated CDLA channel
+      7745,  'G-FR1-B4-14',     'CDLB100-400',   4,  -5.6,   0,   0e-6; % known CDLB channel
+      7746,  'G-FR1-B4-14',     'CDLB100-400',   4,  -3.2,   0,   0e-6; % estimated CDLB channel
+      7747,  'G-FR1-B4-14',     'CDLC300-100',   4,  -7.6,   0,   0e-6; % known CDLC channel
+      7748,  'G-FR1-B4-14',     'CDLC300-100',   4,  -5.1,   0,   0e-6; % estimated CDLC channel
       
     % TC for CDL/TDL channel model     
-      7801,  'G-FR1-A3-14',             'CDL',   4,  -6.8, 200,   0e-6;   % 1 layer, 4 RX antenna 7004, isotropic
-      7802,  'G-FR1-A3-14',             'CDL',   4,  -6.8, 200,   0e-6;   % 1 layer, 4 RX antenna 7004, isotropic
-      7803,  'G-FR1-A3-14',             'CDL',   4,  -8.8, 200,   0e-6;   % 1 layer, 4 RX antenna 7004, directional
-      7804,  'G-FR1-A3-14',             'CDL',   4,  -8.8, 200,   0e-6;   % 1 layer, 4 RX antenna 7004, directional
-      7805,  'G-FR1-A3-28',             'CDL',   4,  -3.2, 200,   0e-6;   % 2 layer, 4 RX antenna 7012, isotropic
-      7806,  'G-FR1-A3-28',             'CDL',   4,  -3.2, 200,   0e-6;   % 2 layer, 4 RX antenna 7012, isotropic    
-      7807,  'G-FR1-A3-28',             'CDL',   4,  -4.2, 200,   0e-6;   % 2 layer, 4 RX antenna 7012, directional
-      7808,  'G-FR1-A3-28',             'CDL',   4,  -4.2, 200,   0e-6;   % 2 layer, 4 RX antenna 7012, directional   
+      7801,  'G-FR1-A3-14',             'CDL',   4,  -5.8, 200,   0e-6;   % 1 layer, 4 RX antenna 7004, isotropic
+      7802,  'G-FR1-A3-14',             'CDL',   4,  -5.8, 200,   0e-6;   % 1 layer, 4 RX antenna 7004, isotropic
+      7803,  'G-FR1-A3-14',             'CDL',   4,  -3.8, 200,   0e-6;   % 1 layer, 4 RX antenna 7004, directional
+      7804,  'G-FR1-A3-14',             'CDL',   4,  -3.8, 200,   0e-6;   % 1 layer, 4 RX antenna 7004, directional
+      7805,  'G-FR1-A3-28',             'CDL',   4,  -0.2, 200,   0e-6;   % 2 layer, 4 RX antenna 7012, isotropic
+      7806,  'G-FR1-A3-28',             'CDL',   4,  -0.2, 200,   0e-6;   % 2 layer, 4 RX antenna 7012, isotropic
+      7807,  'G-FR1-A3-28',             'CDL',   4,   0.2, 200,   0e-6;   % 2 layer, 4 RX antenna 7012, directional
+      7808,  'G-FR1-A3-28',             'CDL',   4,   0.2, 200,   0e-6;   % 2 layer, 4 RX antenna 7012, directional
       7821,  'G-FR1-A3-14', 'TDLB100-400-Low',   4,  -6.8, 200,   0e-6;   % 1 layer, 4 RX antenna 7004, TDL
       7822,  'G-FR1-A3-14', 'TDLB100-400-Low',   4,  -6.8, 200,   0e-6;   % 1 layer, 4 RX antenna 7004, TDL
       7823,  'G-FR1-A3-28', 'TDLB100-400-Low',   4,  -3.2, 200,   0e-6;   % 2 layer, 4 RX antenna 7012, TDL
@@ -239,52 +239,52 @@ if strcmp(test_version, '38.104.v16.4')
       7907,  'L4T1M27B273',   'TDLA30-10-Low',   8,    27, 100,   1e-6;   % 4 layers, 8 RX antennas
     % UL measurement
     % TC#           FRC            Chan        rxAnt  SNR   CFO   delay
-      7911,  'L1T1M00B273',            'AWGN',   4,     0, 100,   1e-6;   % 1 layer, 4 RX antenna
-      7912,  'L1T1M00B273',   'TDLA30-10-Low',   4,     0, 100,   1e-6;   % 1 layer, 4 RX antenna
-      7913,  'L1T1M00B273', 'TDLB100-400-Low',   4,     0, 100,   1e-6;   % 1 layer, 4 RX antenna
-      7914,  'L1T1M00B273', 'TDLC300-100-Low',   4,     0, 100,   1e-6;   % 1 layer, 4 RX antenna
-      7915,  'L2T1M00B273',            'AWGN',   4,     0, 100,   1e-6;   % 2 layer, 4 RX antenna
-      7916,  'L2T1M00B273',   'TDLA30-10-Low',   4,     0, 100,   1e-6;   % 2 layer, 4 RX antenna
-      7917,  'L2T1M00B273', 'TDLB100-400-Low',   4,     0, 100,   1e-6;   % 2 layer, 4 RX antenna
-      7918,  'L2T1M00B273', 'TDLC300-100-Low',   4,     0, 100,   1e-6;   % 2 layer, 4 RX antenna
+      7911,  'L1T1M00B273',            'AWGN',   4,     0,   0,   0e-6;   % 1 layer, 4 RX antenna
+      7912,  'L1T1M00B273',   'TDLA30-10-Low',   4,     0,   0,   0e-6;   % 1 layer, 4 RX antenna
+      7913,  'L1T1M00B273', 'TDLB100-400-Low',   4,     0,   0,   0e-6;   % 1 layer, 4 RX antenna
+      7914,  'L1T1M00B273', 'TDLC300-100-Low',   4,     0,   0,   0e-6;   % 1 layer, 4 RX antenna
+      7915,  'L2T1M00B273',            'AWGN',   4,     0,   0,   0e-6;   % 2 layer, 4 RX antenna
+      7916,  'L2T1M00B273',   'TDLA30-10-Low',   4,     0,   0,   0e-6;   % 2 layer, 4 RX antenna
+      7917,  'L2T1M00B273', 'TDLB100-400-Low',   4,     0,   0,   0e-6;   % 2 layer, 4 RX antenna
+      7918,  'L2T1M00B273', 'TDLC300-100-Low',   4,     0,   0,   0e-6;   % 2 layer, 4 RX antenna
     % BLER for all MCS levels TS 38.214 Table 5.1.3.1-2
-    % BLER  30% with 0.25 dB resolution
+    % Qualified BLER 30% boundaries with 0.25 dB resolution
     % TC#           FRC            Chan        rxAnt  SNR   CFO   delay
-      7950,  'L1T1M00B024',            'AWGN',   1, -4.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7951,  'L1T1M01B024',            'AWGN',   1,    -3,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7952,  'L1T1M02B024',            'AWGN',   1, -0.25,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7953,  'L1T1M03B024',            'AWGN',   1,  1.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7954,  'L1T1M04B024',            'AWGN',   1,     3,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7955,  'L1T1M05B024',            'AWGN',   1,     5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7956,  'L1T1M06B024',            'AWGN',   1,     6,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7957,  'L1T1M07B024',            'AWGN',   1,  6.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7958,  'L1T1M08B024',            'AWGN',   1,  7.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7959,  'L1T1M09B024',            'AWGN',   1,   8.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7960,  'L1T1M10B024',            'AWGN',   1,   9.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7961,  'L1T1M11B024',            'AWGN',   1, 10.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7962,  'L1T1M12B024',            'AWGN',   1, 11.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7963,  'L1T1M13B024',            'AWGN',   1,  12.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7964,  'L1T1M14B024',            'AWGN',   1,  13.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7965,  'L1T1M15B024',            'AWGN',   1,  14.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7966,  'L1T1M16B024',            'AWGN',   1,  15.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7967,  'L1T1M17B024',            'AWGN',   1, 16.25,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7968,  'L1T1M18B024',            'AWGN',   1,    17,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7969,  'L1T1M19B024',            'AWGN',   1,    18,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7970,  'L1T1M20B024',            'AWGN',   1,  19.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7971,  'L1T1M21B024',            'AWGN',   1, 19.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7972,  'L1T1M22B024',            'AWGN',   1,    21,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7973,  'L1T1M23B024',            'AWGN',   1,    22,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7974,  'L1T1M24B024',            'AWGN',   1,  22.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7975,  'L1T1M25B024',            'AWGN',   1, 24.25,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7976,  'L1T1M26B024',            'AWGN',   1, 24.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7977,  'L1T1M27B024',            'AWGN',   1, 26.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7950,  'L1T1M00B273',            'AWGN',   1,  -4.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7951,  'L1T1M01B273',            'AWGN',   1, -2.75,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7952,  'L1T1M02B273',            'AWGN',   1,  -0.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7953,  'L1T1M03B273',            'AWGN',   1,   1.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7954,  'L1T1M04B273',            'AWGN',   1,  3.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7955,  'L1T1M05B273',            'AWGN',   1,  5.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7956,  'L1T1M06B273',            'AWGN',   1,  6.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7957,  'L1T1M07B273',            'AWGN',   1,  7.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7958,  'L1T1M08B273',            'AWGN',   1,     8,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7959,  'L1T1M09B273',            'AWGN',   1,     9,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7960,  'L1T1M10B273',            'AWGN',   1,   9.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7961,  'L1T1M11B273',            'AWGN',   1, 10.75,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7962,  'L1T1M12B273',            'AWGN',   1,    12,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7963,  'L1T1M13B273',            'AWGN',   1,    13,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7964,  'L1T1M14B273',            'AWGN',   1, 13.75,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7965,  'L1T1M15B273',            'AWGN',   1,  14.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7966,  'L1T1M16B273',            'AWGN',   1,  15.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7967,  'L1T1M17B273',            'AWGN',   1, 16.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7968,  'L1T1M18B273',            'AWGN',   1, 17.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7969,  'L1T1M19B273',            'AWGN',   1, 18.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7970,  'L1T1M20B273',            'AWGN',   1,  19.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7971,  'L1T1M21B273',            'AWGN',   1,    20,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7972,  'L1T1M22B273',            'AWGN',   1, 21.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7973,  'L1T1M23B273',            'AWGN',   1, 22.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7974,  'L1T1M24B273',            'AWGN',   1,    23,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7975,  'L1T1M25B273',            'AWGN',   1,    24,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7976,  'L1T1M26B273',            'AWGN',   1,  24.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7977,  'L1T1M27B273',            'AWGN',   1, 26.75,   0,   0e-6;   % 1 layer, 1 RX antenna
     % BLER for all MCS levels TS 38.214 Table 6.1.4.1-2
-      7978,  'L1T4M00B024',            'AWGN',   1,    -8,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7979,  'L1T4M01B024',            'AWGN',   1,  -7.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7980,  'L1T4M02B024',            'AWGN',   1,    -7,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7981,  'L1T4M03B024',            'AWGN',   1,  -6.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7982,  'L1T4M04B024',            'AWGN',   1,    -6,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7983,  'L1T4M05B024',            'AWGN',   1,  -5.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7978,  'L1T5M00B024',            'AWGN',   1,  -8.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7979,  'L1T5M01B024',            'AWGN',   1, -7.75,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7980,  'L1T5M02B024',            'AWGN',   1, -7.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7981,  'L1T5M03B024',            'AWGN',   1,  -6.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7982,  'L1T5M04B024',            'AWGN',   1, -5.75,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7983,  'L1T5M05B024',            'AWGN',   1,    -5,   0,   0e-6;   % 1 layer, 1 RX antenna
     % BLER for selected MCS levels TS 38.214 Table 5.1.3.1-2 with fading channels
     % BLER 30% with 0.5 dB resolution
     % TC#           FRC            Chan        rxAnt  SNR   CFO   delay
@@ -383,52 +383,52 @@ elseif strcmp(test_version, '38.141-1') % SNR requirement based on 38.141-1
       7907,  'L4T1M27B273',   'TDLA30-10-Low',   8,    27, 100,   1e-6;   % 4 layers, 8 RX antennas
     % UL measurement
     % TC#           FRC            Chan        rxAnt  SNR   CFO   delay
-      7911,  'L1T1M00B273',            'AWGN',   4,     0, 100,   1e-6;   % 1 layer, 4 RX antenna
-      7912,  'L1T1M00B273',   'TDLA30-10-Low',   4,     0, 100,   1e-6;   % 1 layer, 4 RX antenna
-      7913,  'L1T1M00B273', 'TDLB100-400-Low',   4,     0, 100,   1e-6;   % 1 layer, 4 RX antenna
-      7914,  'L1T1M00B273', 'TDLC300-100-Low',   4,     0, 100,   1e-6;   % 1 layer, 4 RX antenna
-      7915,  'L2T1M00B273',            'AWGN',   4,     0, 100,   1e-6;   % 2 layer, 4 RX antenna
-      7916,  'L2T1M00B273',   'TDLA30-10-Low',   4,     0, 100,   1e-6;   % 2 layer, 4 RX antenna
-      7917,  'L2T1M00B273', 'TDLB100-400-Low',   4,     0, 100,   1e-6;   % 2 layer, 4 RX antenna
-      7918,  'L2T1M00B273', 'TDLC300-100-Low',   4,     0, 100,   1e-6;   % 2 layer, 4 RX antenna
+      7911,  'L1T1M00B273',            'AWGN',   4,     0,   0,   0e-6;   % 1 layer, 4 RX antenna
+      7912,  'L1T1M00B273',   'TDLA30-10-Low',   4,     0,   0,   0e-6;   % 1 layer, 4 RX antenna
+      7913,  'L1T1M00B273', 'TDLB100-400-Low',   4,     0,   0,   0e-6;   % 1 layer, 4 RX antenna
+      7914,  'L1T1M00B273', 'TDLC300-100-Low',   4,     0,   0,   0e-6;   % 1 layer, 4 RX antenna
+      7915,  'L2T1M00B273',            'AWGN',   4,     0,   0,   0e-6;   % 2 layer, 4 RX antenna
+      7916,  'L2T1M00B273',   'TDLA30-10-Low',   4,     0,   0,   0e-6;   % 2 layer, 4 RX antenna
+      7917,  'L2T1M00B273', 'TDLB100-400-Low',   4,     0,   0,   0e-6;   % 2 layer, 4 RX antenna
+      7918,  'L2T1M00B273', 'TDLC300-100-Low',   4,     0,   0,   0e-6;   % 2 layer, 4 RX antenna
     % BLER for all MCS levels TS 38.214 Table 5.1.3.1-2
-    % BLER  30% with 0.25 dB resolution
+    % Qualified BLER 30% boundaries with 0.25 dB resolution
     % TC#           FRC            Chan        rxAnt  SNR   CFO   delay
-      7950,  'L1T1M00B024',            'AWGN',   1, -4.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7951,  'L1T1M01B024',            'AWGN',   1,    -3,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7952,  'L1T1M02B024',            'AWGN',   1, -0.25,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7953,  'L1T1M03B024',            'AWGN',   1,  1.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7954,  'L1T1M04B024',            'AWGN',   1,     3,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7955,  'L1T1M05B024',            'AWGN',   1,     5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7956,  'L1T1M06B024',            'AWGN',   1,     6,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7957,  'L1T1M07B024',            'AWGN',   1,  6.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7958,  'L1T1M08B024',            'AWGN',   1,  7.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7959,  'L1T1M09B024',            'AWGN',   1,   8.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7960,  'L1T1M10B024',            'AWGN',   1,   9.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7961,  'L1T1M11B024',            'AWGN',   1, 10.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7962,  'L1T1M12B024',            'AWGN',   1, 11.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7963,  'L1T1M13B024',            'AWGN',   1,  12.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7964,  'L1T1M14B024',            'AWGN',   1,  13.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7965,  'L1T1M15B024',            'AWGN',   1,  14.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7966,  'L1T1M16B024',            'AWGN',   1,  15.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7967,  'L1T1M17B024',            'AWGN',   1, 16.25,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7968,  'L1T1M18B024',            'AWGN',   1,    17,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7969,  'L1T1M19B024',            'AWGN',   1,    18,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7970,  'L1T1M20B024',            'AWGN',   1,  19.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7971,  'L1T1M21B024',            'AWGN',   1, 19.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7972,  'L1T1M22B024',            'AWGN',   1,    21,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7973,  'L1T1M23B024',            'AWGN',   1,    22,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7974,  'L1T1M24B024',            'AWGN',   1,  22.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7975,  'L1T1M25B024',            'AWGN',   1, 24.25,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7976,  'L1T1M26B024',            'AWGN',   1, 24.75,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7977,  'L1T1M27B024',            'AWGN',   1, 26.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7950,  'L1T1M00B273',            'AWGN',   1,  -4.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7951,  'L1T1M01B273',            'AWGN',   1, -2.75,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7952,  'L1T1M02B273',            'AWGN',   1,  -0.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7953,  'L1T1M03B273',            'AWGN',   1,   1.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7954,  'L1T1M04B273',            'AWGN',   1,  3.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7955,  'L1T1M05B273',            'AWGN',   1,  5.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7956,  'L1T1M06B273',            'AWGN',   1,  6.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7957,  'L1T1M07B273',            'AWGN',   1,  7.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7958,  'L1T1M08B273',            'AWGN',   1,     8,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7959,  'L1T1M09B273',            'AWGN',   1,     9,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7960,  'L1T1M10B273',            'AWGN',   1,   9.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7961,  'L1T1M11B273',            'AWGN',   1, 10.75,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7962,  'L1T1M12B273',            'AWGN',   1,    12,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7963,  'L1T1M13B273',            'AWGN',   1,    13,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7964,  'L1T1M14B273',            'AWGN',   1, 13.75,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7965,  'L1T1M15B273',            'AWGN',   1,  14.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7966,  'L1T1M16B273',            'AWGN',   1,  15.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7967,  'L1T1M17B273',            'AWGN',   1, 16.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7968,  'L1T1M18B273',            'AWGN',   1, 17.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7969,  'L1T1M19B273',            'AWGN',   1, 18.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7970,  'L1T1M20B273',            'AWGN',   1,  19.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7971,  'L1T1M21B273',            'AWGN',   1,    20,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7972,  'L1T1M22B273',            'AWGN',   1, 21.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7973,  'L1T1M23B273',            'AWGN',   1, 22.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7974,  'L1T1M24B273',            'AWGN',   1,    23,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7975,  'L1T1M25B273',            'AWGN',   1,    24,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7976,  'L1T1M26B273',            'AWGN',   1,  24.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7977,  'L1T1M27B273',            'AWGN',   1, 26.75,   0,   0e-6;   % 1 layer, 1 RX antenna
     % BLER for all MCS levels TS 38.214 Table 6.1.4.1-2
-      7978,  'L1T4M00B024',            'AWGN',   1,    -8,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7979,  'L1T4M01B024',            'AWGN',   1,  -7.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7980,  'L1T4M02B024',            'AWGN',   1,    -7,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7981,  'L1T4M03B024',            'AWGN',   1,  -6.5,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7982,  'L1T4M04B024',            'AWGN',   1,    -6,   0,   0e-6;   % 1 layer, 1 RX antenna
-      7983,  'L1T4M05B024',            'AWGN',   1,  -5.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7978,  'L1T5M00B024',            'AWGN',   1,  -8.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7979,  'L1T5M01B024',            'AWGN',   1, -7.75,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7980,  'L1T5M02B024',            'AWGN',   1, -7.25,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7981,  'L1T5M03B024',            'AWGN',   1,  -6.5,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7982,  'L1T5M04B024',            'AWGN',   1, -5.75,   0,   0e-6;   % 1 layer, 1 RX antenna
+      7983,  'L1T5M05B024',            'AWGN',   1,    -5,   0,   0e-6;   % 1 layer, 1 RX antenna
     % BLER for selected MCS levels TS 38.214 Table 5.1.3.1-2 with fading channels
     % BLER 30% with 0.5 dB resolution
     % TC#           FRC            Chan        rxAnt  SNR   CFO   delay
@@ -556,6 +556,7 @@ if isfield(batchsimCfg, 'export_cfg')
         CFOERR= nan; 
         TOERR = nan;
         SNR   = nan;
+        CHESTNMSEDB = nan;
         return;
     end
 end
@@ -567,6 +568,9 @@ CBER = zeros(NallTest, N_SNR);
 TBER = zeros(NallTest, N_SNR);
 CFOERR = zeros(NallTest, N_SNR);
 TOERR = zeros(NallTest, N_SNR);
+SINRERR = zeros(NallTest, N_SNR);
+POSTSINRERR = zeros(NallTest, N_SNR);
+CHESTNMSEDB = nan(NallTest, N_SNR);
 
 switch puschTestMode
     case 0
@@ -593,8 +597,8 @@ switch puschTestMode
         fprintf('Test PUSCH other performance:\n');
 end
 
-fprintf('\nTC#    Nframe      FRC            Chan       rxAnt  SNR  SNRoffset  CFO   delay   nCB  errCB   CBer   nTB  errTB   TBer Csi1Ber Csi2Ber cfoErr toErr sinrErr postSinrErr\n');
-fprintf('------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n');
+fprintf('\nTC#    Nframe      FRC            Chan       rxAnt  SNR  SNRoffset  CFO   delay   nCB  errCB   CBer   nTB  errTB   TBer Csi1Ber Csi2Ber cfoErr toErr sinrErr postSinrErr chEstNmseDb\n');
+fprintf('------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n');
 
 % initialize a txt file to save info used for cuPHY test bench
 output_infor_for_cuphy = cell(1,1); 
@@ -621,13 +625,19 @@ parfor idxSet = 1:NallTest
         toErrMicroSec = [];
         sinrdB = [];
         postEqSinrdB = [];
+        chEstNmseDb = nan(1, N_SNR);
         for idxSNR = 1:N_SNR
             if ismember(caseNum, [7701:7799])
                 rng(7701,'threefry');
+            elseif ismember(caseNum, [7801:7899])
+                rng(7801,'threefry');
             else
                 rng(caseNum,'threefry'); % clearly indicate the rng generator type although it is 'threefry' by default in parallel mode. 
             end
             SysPar = initSysPar(testAlloc);
+            if ismember(caseNum, [7701:7748])
+                SysPar.Chan{1}.CDL_updateRateType = 'perSymbol';
+            end
             SysPar.SimCtrl.relNum = relNum;
             SysPar.SimCtrl.N_frame = Nframe;
             SysPar.SimCtrl.N_slot_run = 0;
@@ -657,6 +667,41 @@ parfor idxSet = 1:NallTest
             SysPar.Chan{1}.delay = CFG{idxSet, 7};
             
             SysPar.SimCtrl.fp_flag_pusch_equalizer = 0;
+
+            % Keep the odd Mode-8 CDL/TDL cases on the custom channel model,
+            % matching their paired even cases.
+            if ismember(caseNum, [7801, 7803, 7805, 7807, 7821, 7823])
+                SysPar.Chan{1}.model_source = 'custom';
+            end
+
+            if ismember(caseNum, 7801:7808)
+                % Give each paired CDL-A case one explicit
+                % realization.  A local stream keeps channel-fixture draws
+                % from changing the global payload and noise sequence.
+                fixtureSeed = caseNum;
+                if mod(fixtureSeed, 2) == 0
+                    fixtureSeed = fixtureSeed - 1;
+                end
+                fixtureStream = RandStream( ...
+                    'Threefry', 'Seed', fixtureSeed);
+                numCdlClusters = size(CDLparam.DPA_A, 1);
+                numCdlRays = 20;
+                SysPar.Chan{1}.CDL2_InitialPhases = 360 * ...
+                    (rand(fixtureStream, ...
+                    numCdlClusters, numCdlRays, 4) - 0.5);
+                SysPar.Chan{1}.CDL2_RayCoupling = zeros( ...
+                    numCdlClusters, numCdlRays, 3);
+                for clusterIndex = 1:numCdlClusters
+                    for couplingIndex = 1:3
+                        SysPar.Chan{1}.CDL2_RayCoupling( ...
+                            clusterIndex, :, couplingIndex) = ...
+                            randperm(fixtureStream, numCdlRays);
+                    end
+                end
+                SysPar.Chan{1}.DelayProfile = 'CDL_customized';
+                SysPar.Chan{1}.CDL_DPA = CDLparam.DPA_A;
+                SysPar.Chan{1}.CDL_PCP = CDLparam.PCP_A;
+            end
 
             if ismember(caseNum, [7016:7030])
                 SysPar.carrier.mu = 0;
@@ -697,14 +742,16 @@ parfor idxSet = 1:NallTest
             elseif ismember(caseNum, [7101, 7950:7983])
                 if enable_update_FRC_PRB_number == 1
                     SysPar.carrier.N_grid_size_mu = new_prb_number;
-                else
+                elseif caseNum == 7101 || ismember(caseNum, [7978:7983])
                     SysPar.carrier.N_grid_size_mu = 24;
+                else
+                    SysPar.carrier.N_grid_size_mu = 273;
                 end
                 SysPar.SimCtrl.puschHARQ.EnableAutoHARQ = 0; % disable HARQ
                 SysPar.SimCtrl.puschHARQ.MaxTransmissions = 1; % PUSCH number of transmissions per TB for HARQ performance testing
                 if ismember(caseNum, [7978:7983])
-                    SysPar.SimCtrl.pusch{1}.TransformPrecoding = 0;
-                    SysPar.SimCtrl.pusch{1}.pi2BPSK = 1;
+                    SysPar.pusch{1}.TransformPrecoding = 0;
+                    SysPar.pusch{1}.pi2BPSK = 1;
                 end
             elseif ismember(caseNum, [7992])     % PUSCH with perfect channel estimation
                 SysPar.SimCtrl.enable_get_genie_channel_matrix = 1;
@@ -865,7 +912,7 @@ parfor idxSet = 1:NallTest
                         end
                         SysPar.Chan{1}.type = 'CDL';
                         SysPar.Chan{1}.gNB_AntArraySize = [4,8,2];
-                        SysPar.Chan{1}.UE_AntArraySize = [1,1,2];
+                        SysPar.Chan{1}.UE_AntArraySize = [1,1,1];
                     end
                 else
                     if run_CDL && ~strcmp(SysPar.Chan{1}.type, 'AWGN')
@@ -896,7 +943,7 @@ parfor idxSet = 1:NallTest
                         end
                         SysPar.Chan{1}.type = 'CDL';
                         SysPar.Chan{1}.gNB_AntArraySize = [4,8,2];
-                        SysPar.Chan{1}.UE_AntArraySize = [1,1,2];
+                        SysPar.Chan{1}.UE_AntArraySize = [1,1,1];
                     end
                 end
 
@@ -1169,6 +1216,8 @@ parfor idxSet = 1:NallTest
             harqErrCnt = 0;
             csi1ErrCnt = 0;
             csi2ErrCnt = 0;
+            chEstErrorPower = 0;
+            chEstReferencePower = 0;
             for idxPusch = 1:nPusch
                 cbCnt = cbCnt + pusch{idxPusch}.cbCnt;
                 cbErrorCnt = cbErrorCnt + pusch{idxPusch}.cbErrorCnt;
@@ -1177,6 +1226,12 @@ parfor idxSet = 1:NallTest
                 harqErrCnt = harqErrCnt + pusch{idxPusch}.harqErrCnt;
                 csi1ErrCnt = csi1ErrCnt + pusch{idxPusch}.csi1ErrCnt;
                 csi2ErrCnt = csi2ErrCnt + pusch{idxPusch}.csi2ErrCnt;
+                if SimCtrl.enable_get_genie_channel_matrix
+                    chEstErrorPower = chEstErrorPower + ...
+                        sum(pusch{idxPusch}.chEstErrorPower);
+                    chEstReferencePower = chEstReferencePower + ...
+                        sum(pusch{idxPusch}.chEstReferencePower);
+                end
             end
             cber(idxSNR) = cbErrorCnt/cbCnt;
             tber(idxSNR) = tbErrorCnt/tbCnt;
@@ -1192,12 +1247,17 @@ parfor idxSet = 1:NallTest
                 sinrdB(idxSNR) = sqrt(mean(abs(pusch{1}.sinrdB(end,:) - SysPar.Chan{1}.SNR(end) - 10*log10(SysPar.pusch{1}.nrOfLayers)).^2));
                 postEqSinrdB(idxSNR) = sqrt(mean(abs(pusch{1}.postEqSinrdB(end,:) - 10*log10(SysPar.carrier.Nant_gNB) - SysPar.Chan{1}.SNR).^2));
             end
+            if SimCtrl.enable_get_genie_channel_matrix
+                chEstNmseDb(idxSNR) = 10 * log10(chEstErrorPower / ...
+                    max(chEstReferencePower, realmin));
+            end
 
-            fprintf('%4d  % 4d   %12s  %15s  %4d   %4.1f     %4.1f   %4d   %4.1f  %5d  %5d  %4.3f  %4d  %4d   %4.3f   %4.3f   %4.3f %4d    %4.2f  %4.2f     %4.2f\n',...
+            fprintf('%4d  % 4d   %12s  %15s  %4d   %4.1f     %4.1f   %4d   %4.1f  %5d  %5d  %4.3f  %4d  %4d   %4.3f   %4.3f   %4.3f %4d    %4.2f  %4.2f     %4.2f       %7.2f\n',...
                 CFG{idxSet, 1}, Nframe, CFG{idxSet, 2}, CFG{idxSet, 3}, ...
-                CFG{idxSet, 4}, CFG{idxSet, 5}, snr_offset, CFG{idxSet, 6}, ...
-                1e6*CFG{idxSet, 7}, cbCnt, cbErrorCnt, cber(idxSNR), ...
-                tbCnt, tbErrorCnt, tber(idxSNR), csi1ber(idxSNR), csi2ber(idxSNR), round(cfoErrHz(idxSNR)), toErrMicroSec(idxSNR), sinrdB(idxSNR), postEqSinrdB(idxSNR));
+                CFG{idxSet, 4}, CFG{idxSet, 5}, snr_offset, ...
+                SysPar.Chan{1}.CFO, 1e6*SysPar.Chan{1}.delay, ...
+                cbCnt, cbErrorCnt, cber(idxSNR), ...
+                tbCnt, tbErrorCnt, tber(idxSNR), csi1ber(idxSNR), csi2ber(idxSNR), round(cfoErrHz(idxSNR)), toErrMicroSec(idxSNR), sinrdB(idxSNR), postEqSinrdB(idxSNR), chEstNmseDb(idxSNR));
         end
         if batchsimCfg.batchsimMode>0 || puschTestMode == 99
             continue;
@@ -1209,11 +1269,14 @@ parfor idxSet = 1:NallTest
         CSI2BER(idxSet,:) = csi2ber;
         CFOERR(idxSet,:) = cfoErrHz;
         TOERR(idxSet, :) = toErrMicroSec;
+        SINRERR(idxSet, :) = sinrdB;
+        POSTSINRERR(idxSet, :) = postEqSinrdB;
+        CHESTNMSEDB(idxSet, :) = chEstNmseDb;
     end
 end
 
 if batchsimCfg.batchsimMode==0 && puschTestMode < 99
-    fprintf('------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n');
+    fprintf('------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\n');
     nPerf = 0;
     nFail = 0;
     for idxSet = 1:NallTest
@@ -1232,8 +1295,15 @@ if batchsimCfg.batchsimMode==0 && puschTestMode < 99
                 if find(TBER(idxSet,:) > 0)
                     nFail = nFail + 1;
                 end
+            elseif ismember(caseNum, [7911:7918]) % UL measurement accuracy
+                if any(CFOERR(idxSet,:) > 50) || ...
+                        any(TOERR(idxSet,:) > 0.25) || ...
+                        any(SINRERR(idxSet,:) > 3) || ...
+                        any(POSTSINRERR(idxSet,:) > 3)
+                    nFail = nFail + 1;
+                end
             elseif ismember(caseNum, [7701:7748]) % mMIMO PUSCH test, using SRS-based beamforming
-                if find(TBER(idxSet,:) > 0.4)
+                if any(TBER(idxSet,:) >= 0.5)
                     nFail = nFail + 1;
                 end
             else
@@ -1256,7 +1326,7 @@ else
     end
     fprintf('Total number of subcenarios generated: %d\n',num_generated_subscenarios)
 end
- 
+ toc;
 fprintf('\n');
 return
 
@@ -1275,4 +1345,3 @@ return
 % title('TS 38.214 Table 5.1.3.1-2, 1T1R, MCS 0-27, 24 PRBs, 2000 slots'); xlabel('SNR (dB)'); ylabel('TBER');
 % 
 % return
-

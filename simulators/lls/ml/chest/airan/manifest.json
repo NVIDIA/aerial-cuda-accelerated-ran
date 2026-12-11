@@ -1,0 +1,246 @@
+{
+  "schema_version": 2,
+  "schema": "lls.ml-chest-bundle.v2",
+  "name": "airan_bucketF10_mx2c_qat_79a421fe",
+  "description": "ai-ran bucketF10 one-symbol mx2c FP8 QAT model with type-aware band-edge padding",
+  "backend": "airan_qat_spec",
+  "vendor_package": "vendor",
+  "engines": {
+    "qat_spec": {
+      "default": true,
+      "module": "vendor",
+      "description": "executable PyTorch spec of the CUDA chain (fp32 arithmetic, FP8 fake-quant) with the lls wrapper"
+    },
+    "mxkn": {
+      "default": false,
+      "module": "vendor.mxkn",
+      "description": "launch-by-launch CUDA arithmetic emulation with the kernels roundings and the F10 type-aware wrapper",
+      "build": "libmxkn_prims.so from mxkn/mxkn_prims.cu: nvcc -O3 --use_fast_math -shared -Xcompiler -fPIC for the current GPU",
+      "bit_exact_expected": "compute capability 12.x (MMA model fitted on sm_120)"
+    }
+  },
+  "device": "cuda",
+  "precision": {
+    "io": "float16",
+    "compute": "float32 spec with FP8 E4M3FN fake-quant Q-ops (except fp16_ops) and the FP8 inter-kernel ABI; output rounded to float16",
+    "kernel_numerics_emulation": false
+  },
+  "files": {
+    "hc_params": {
+      "path": "hc_params_qat_clip425.pt",
+      "sha256": "a1a963d1e65d804871403eccba73871090646678eaafe18a8cbd398d7af88a59"
+    },
+    "fp8_state": {
+      "path": "fp8_state_qat.pt",
+      "sha256": "41b7443493a12b73cf69eee25995383d5cdcf1e3e680a829f16130461e4f7358"
+    },
+    "abi8_scales": {
+      "path": "abi8_scales_init.pt",
+      "sha256": "ec3e4c9a2cb16f019e0f99802b6e51d61744e8a65904bdcc2159d3dca4d2020d"
+    }
+  },
+  "spec": {
+    "split": "mx2c",
+    "abi8": "S2:qop,PS0:qop,U0:pt,PS1:qop,PS2:qop",
+    "p2_fold": 1,
+    "fp16_ops": [
+      "enc_stages.0.swin.block.window_attention.to_qkv",
+      "enc_stages.0.swin.block.window_attention.to_out",
+      "enc_stages.0.swin.block.feed_forward.net.0",
+      "enc_stages.0.swin.block.feed_forward.net.2",
+      "dec_stages.2.up.cg_reduce",
+      "dec_stages.2.up.cg_pw",
+      "dec_stages.2.up.cg_expand",
+      "dec_stages.2.swin.block.feed_forward.value_proj",
+      "dec_stages.2.swin.block.feed_forward.gate_proj",
+      "dec_stages.2.up.linear",
+      "dec_stages.1.up.cg_reduce",
+      "dec_stages.1.up.cg_geglu_pw",
+      "dec_stages.1.up.cg_expand",
+      "dec_stages.2.swin.block.feed_forward.fc2"
+    ],
+    "hc_config": {
+      "pn": "hard",
+      "guard": "hard",
+      "gmc": "smooth",
+      "site": {
+        "dec_stages.1.up.skip_norm": "smooth",
+        "dec_stages.2.up.skip_norm": "smooth",
+        "enc_stages.0.swin.block#attn": "smooth",
+        "enc_stages.0.swin.block#ffn": "smooth",
+        "dec_stages.2.swin.block#attn": "smooth",
+        "dec_stages.2.swin.block#ffn": "smooth",
+        "dec_stages.2.swin.block.feed_forward": "smooth"
+      }
+    }
+  },
+  "upstream": {
+    "repository": "ai-ran",
+    "commit": "79a421feed416334d24d23601b5287007669d7ec",
+    "deploy_dir": "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/deploy",
+    "sha256": {
+      "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/deploy/hc_params_qat.pt": "3f89d5726e06942e33484776b62683e3ac9883bbc52f84cb6b9019e67f761e3e",
+      "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/deploy/fp8_state_qat.pt": "148fd2073cbb3df9ad25c5a65269c2a884c64b3b07b9870fc4f0f4cc84c2ad53",
+      "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/deploy/abi8_scales_init.pt": "ff816e61df06fcca97a22eae44ec04416068389c26fa92b0d6762b840bdf40a8",
+      "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/deploy/deploy_meta.json": "07a85759eb8c1306f75f846fc7314b8e0bc4d851ea91b886b12d4304873a45e5",
+      "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/bundle/hc_params_qat_clip425.pt": "a1a963d1e65d804871403eccba73871090646678eaafe18a8cbd398d7af88a59",
+      "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/bundle/fp8_state_qat.pt": "41b7443493a12b73cf69eee25995383d5cdcf1e3e680a829f16130461e4f7358",
+      "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/bundle/abi8_scales_init.pt": "ec3e4c9a2cb16f019e0f99802b6e51d61744e8a65904bdcc2159d3dca4d2020d",
+      "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/bundle/README.md": "acfcab78b6a6a7a1ee12d2f505d58b95d460172db1940ec328313d4dbc381118",
+      "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/bundle/make_bundle.py": "0624570d6b1a5e42fd815b9228d892652e9ebc687c5e7b9e62f93472b5e3ad3b"
+    },
+    "provenance_only_sha256": {
+      "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/deploy/hc_numerics_init.pt": "abc56dd35a9f0aaae246e5e93a2e9293aad225ca4547b8eb73bee32bc2b6094c",
+      "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/bundle/launch_config.json": "e9f7bb893c00a46e4dd735dddb933f9df17e69ac8bd037235206ad20f28fbd59"
+    },
+    "transformations": [
+      {
+        "tensor": "embed_skip_feat.direct_norm._pw.hc_hi",
+        "operation": "min(x, 4.25)",
+        "dtype": "float32",
+        "shape": [
+          32
+        ],
+        "before": {
+          "min": 4.3671875,
+          "max": 4.3671875
+        },
+        "after": {
+          "min": 4.25,
+          "max": 4.25
+        },
+        "reason": "Applied by the pinned upstream bundle converter before export to satisfy the CUDA K11 GELU polynomial domain; all other parameters, including hc_lo, are unchanged."
+      }
+    ],
+    "payload_conversion": {
+      "hc_params": "Use the upstream bundle tensor dictionary verbatim; its converter extracts P and clips the final head hc_hi to 4.25. meta.cfg remains in spec.hc_config.",
+      "fp8_state": "flat {'sA/<qop>': float64 scalar, 'adj/<qop>': tensor}; sA restored as Python floats, meta dropped",
+      "abi8_scales": "flat {'<boundary>/pt': float64 scalar, '<boundary>/pc|pc2': tensor}; pt restored as Python floats, meta dropped"
+    },
+    "checkpoint_commit": "e04b368dfd477283ec7e999aaa1c19ebf89fb2cc",
+    "bundle_dir": "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/bundle"
+  },
+  "contract": {
+    "version": 5,
+    "n_symbols": 1,
+    "rx_antennas": 4,
+    "input": {
+      "layout": "[B][F][8]",
+      "dtype": "float16"
+    },
+    "output": {
+      "layout": "[B][F][8]",
+      "dtype": "float16"
+    },
+    "channels": [
+      "Re rx0",
+      "Re rx1",
+      "Re rx2",
+      "Re rx3",
+      "Im rx0",
+      "Im rx1",
+      "Im rx2",
+      "Im rx3"
+    ],
+    "spec_layout": "the vendored run() takes and returns channel-first [B][8][F]"
+  },
+  "plans": [
+    {
+      "max_prb": 32,
+      "frequency_extent": 192,
+      "routing_max_prb": 32
+    },
+    {
+      "max_prb": 64,
+      "frequency_extent": 384,
+      "routing_max_prb": 64
+    },
+    {
+      "max_prb": 128,
+      "frequency_extent": 768,
+      "routing_max_prb": 128
+    },
+    {
+      "max_prb": 273,
+      "frequency_extent": 1664,
+      "routing_max_prb": 273
+    }
+  ],
+  "key_mask": {
+    "frame": "rows of the plan window [0, F)",
+    "valid": "inclusive [start + 1, start + nsc - 2], start = floor((F - nsc) / 12) * 6",
+    "empty_when_nsc_at_most": 6,
+    "empty_encoding": "vhi < vlo (cuPHY writes {F, -1})"
+  },
+  "wrapper": {
+    "placement": "center_floor_prb_aligned",
+    "padding": "type_aware",
+    "input_scale": 0.7071067811865475,
+    "normalization": {
+      "kind": "rms_over_padded_window",
+      "eps": 1e-09,
+      "formula": "x * input_scale / (rms + eps), rms over all F rows with the selected padding, 4 rx, complex"
+    },
+    "output": {
+      "crop": "band rows [start, start + nsc)",
+      "denormalize": "multiply by rms (without eps)",
+      "cdm_groups_without_data_scale": "none: as the cuPHY wrapper, the output keeps the LS pilot scale for every cdmGroupsWithoutData (the MMSE filter's sqrt(2) for cdmGroupsWithoutData == 1 is not applied)",
+      "interpolation": "catmull_rom_x2 midpoint (9 (p1 + p2) - (p0 + p3)) / 16, stencil clamped to the band",
+      "interpolation_window": "band"
+    },
+    "cdm_selection": "a layer uses edge-pair padding when its zero-based DMRS port has its frequency-domain OCC partner (port xor 1) in the allocation; SIMO/FDM use replication"
+  },
+  "routing": {
+    "max_layers": 2,
+    "rx_antennas": [
+      4
+    ],
+    "max_dmrs_occasions": 2,
+    "max_length": [
+      1
+    ],
+    "configuration_type": [
+      0
+    ],
+    "min_prb": 1,
+    "max_prb": 273,
+    "transform_precoding": false,
+    "per_prg": false
+  },
+  "version": "F10-epcdm-mx2cqat-ep25",
+  "source_sha256": {
+    "vendor/__init__.py": "0a25d170ff94550df9939a554546330920479259308b3c8fbf4a137bbe152612",
+    "vendor/abi8_lib.py": "89b25cdfbbf791a03100285e7b3a5843d5548cc6ceb9f6bbe121ab33f30f8e5f",
+    "vendor/fp8_lib.py": "5835d306838e9e8ffa42b0a69803477a52e0c1e95eb48528cf4370d7eac5bb4b",
+    "vendor/mxkn/__init__.py": "269c17e6c18366380ddd22c9e52b1cc57300d8ff7207e9d9b83cc0a76684d723",
+    "vendor/mxkn/enhb_mxkn.py": "0e5890ce8a554efd61b9eada780d4dd462e8bb18182f45983509bdc62a4ffd32",
+    "vendor/mxkn/hc_lib.py": "5360c9b004b7e55fcffde68183f3c60d69506ea69dc36bf63e8d5a852c1e43b4",
+    "vendor/mxkn/mxkn_chain.py": "a429f669c43fb561f31df9888e8dd07b5eed211f88dd978e22fbeca715b65f14",
+    "vendor/mxkn/mxkn_g1.py": "dee55123eaa61e7918a9b6d4cd5d0f6845de21c04dba86d0da0a438f15bbe09f",
+    "vendor/mxkn/mxkn_g2.py": "e0b362c87d48b1e99fc10f92b4df002ad7ea274dc55d4a099e4fffb5883a841d",
+    "vendor/mxkn/mxkn_g4b.py": "aae420741c36631746fe255108ab572f111a302b46ea80784765bfc85614e6ca",
+    "vendor/mxkn/mxkn_infer.py": "0f0e2a434a56a490b44102ea8c6916737ccffddd8836151bf6b0c9e166fe3092",
+    "vendor/mxkn/mxkn_k2f8.py": "a8b40df6645881a2bb5589e1d41eae1dc98b634ec544c1de2f39658045c2ba71",
+    "vendor/mxkn/mxkn_k78.py": "2a31bf3bf836a40124ce0892adff7898514526787ead0e2f934288255205c588",
+    "vendor/mxkn/mxkn_k78b.py": "fa34d693b9611e65bc9e57717422b4a74bc0315a0ce38c599c0d57fe4c78ff6f",
+    "vendor/mxkn/mxkn_lib.py": "997f2a10695fa2a72e3ecb0068e717ee86a3dc1d74e312292f7897ca05eb3e1e",
+    "vendor/mxkn/mxkn_prims.cu": "f74b109ceb3381424e3616d0d80f9117c922a2e241219221740a66759995038c",
+    "vendor/ref12_abi8.py": "62cc800e69358981b59df0f0dbb6baa44c7ca710a8dd2f1baa4ff74556cd189c",
+    "vendor/ref12_hc.py": "bdb696ad24c03c45c33549289c00c0eb9561f100dc142c28312192e6d6318cb1",
+    "vendor/ref12_hc_fp8.py": "d1bc5e698a59cff3ee277b41cb2f2aaf1cb7800e963ca0c8fca064a167e3c734",
+    "padding.py": "35bca00c2a47c18260cfa890aa9c8fed11c6da1cfc5a4f2e8bd48fafbf71357f"
+  },
+  "native_compatibility": {
+    "status": "unqualified",
+    "reason": "The clipped bundle pins the matching F10 parameter export and requires a wrapper with type-aware padding. Parameter identity is checked separately from native wrapper/model execution, which is not qualified by these Python tests.",
+    "required_padding": "type_aware",
+    "required_alignment": "prb"
+  },
+  "mr_reference": {
+    "commit": "70810d6ef030ff705f37e653f9beb6d55f4d85e1",
+    "params_bin": "cuPHY/src/cuphy/ml_chest/model/weights/qat_bucket/params.bin",
+    "params_bin_sha256": "b85069f08eb2bc74a3fc1664bc1c78b9ddd7c62026b3820a2386727e6080c062",
+    "params_bin_size": 1394496,
+    "upstream_export_dir": "experiments/arch_mlchest_bucketF10_epcdm_mx2cqat_ep25/deploy/aerial_qat_bucket"
+  }
+}

@@ -400,6 +400,46 @@ __device__ inline uint32_t gold32(uint32_t seed2, uint32_t n)
     return output1 ^ output2;
 }
 
+// Incremental variant of gold32() for callers that emit a CONTIGUOUS span of 32-bit words.
+//
+// gold32() pays a polynomial-product jump (mulModPoly31LUT) for every word, because it can start
+// at an arbitrary n. A caller walking consecutive words can instead pay that jump once at the head
+// of its span and then advance both LFSRs 32 steps per word, which is a handful of shifts/xors.
+//
+//   uint32_t seed_state = gold32_seed2_state(cinit);            // once per span, seed-only
+//   gold32_init_word_states(seed_state, first_word, s1, s2);    // one jump
+//   for (...) out[i] = gold32_advance_word(s1, s2);             // cheap per word
+[[nodiscard]] __device__ inline uint32_t gold32_seed2_state(uint32_t seed2)
+{
+    return polyBMulHigh31(__brev(seed2) >> 1);
+}
+
+__device__ inline void gold32_init_word_states(uint32_t  seed2_state,
+                                               uint32_t  word_idx,
+                                               uint32_t& state1,
+                                               uint32_t& state2)
+{
+    state1         = GOLD_1_SEQ_LUT[word_idx] & 0x7FFFFFFF;
+    uint32_t prod2 = mulModPoly31LUT(seed2_state,
+                                     GOLD_2_32_P_LUT[word_idx],
+                                     POLY_2);
+    state2         = galois31MaskLFSRWord(prod2);
+}
+
+// Advances both LFSRs one word; the caller must consume the returned word, since the state update
+// is not repeatable. Discarding the result silently skips 32 bits of the sequence.
+//
+// Produces the same word as gold32(seed2, word_idx * 32) at word-aligned positions. That is not
+// obvious from the code: gold32() takes LFSR2 through fibonacciLFSR2_1bit() while this uses
+// fibonacciLFSR2_n32(). They agree because galois31MaskLFSRWord() has already converted the Galois
+// product into the Fibonacci state both consume, so the two helpers differ only in how many steps
+// they emit, not in the sequence. Verified bit-identical over 163,840 words across 4096 random
+// (cinit, base_word) cases. Re-check that if either LFSR helper is refactored.
+[[nodiscard]] __device__ inline uint32_t gold32_advance_word(uint32_t& state1, uint32_t& state2)
+{
+    return fibonacciLFSR1_n32(state1) ^ fibonacciLFSR2_n32(state2);
+}
+
 // Compute 32 bits of the Gold sequence starting from bit n
 __device__ inline uint32_t gold32n(uint32_t seed2, uint32_t n)
 {

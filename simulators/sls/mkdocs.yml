@@ -1,0 +1,186 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Hosted documentation: uv run mkdocs build --strict
+# Offline documentation:
+# MKDOCS_OFFLINE=true MKDOCS_NAV=navigation.top uv run mkdocs build --strict -d site-offline
+
+site_name: Aerial SLS — Docs
+site_description: A soft, beginner-friendly introduction to the Aerial 5G system-level simulator.
+site_url: !ENV [MKDOCS_SITE_URL, ""]
+
+docs_dir: docs
+
+# Exclude theme templates and dev planning docs from the published site.
+exclude_docs: |
+  overrides/
+  plans/
+  superpowers/
+
+theme:
+  name: material
+  custom_dir: docs/overrides
+  favicon: img/favicon.svg
+  icon:
+    logo: aerial-sls/network-simulation
+  features:
+    - !ENV [MKDOCS_NAV, navigation.instant]
+    - navigation.top
+    - content.code.copy
+    - content.footnote.tooltips
+    - content.tooltips
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - footnotes
+  - md_in_html
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.details
+  - pymdownx.tabbed:
+      alternate_style: true
+  # Include external files (e.g. the live params.toml) into a page.
+  - pymdownx.snippets:
+      base_path: [.]
+      check_paths: true
+  - pymdownx.superfences
+
+plugins:
+  # `search` is on by default, but declaring a `plugins:` block disables the
+  # implicit default — so it must be listed explicitly to keep it.
+  search: {}
+  material/offline:
+    enabled: !ENV [MKDOCS_OFFLINE, false]
+  material/privacy:
+    enabled: !ENV [MKDOCS_OFFLINE, false]
+  mkdocstrings:
+    handlers:
+      python:
+        # Import root for the `aerial_sls` package (griffe analyses src/).
+        paths: [src]
+        options:
+          docstring_style: google
+          show_source: true
+          show_root_heading: true
+          show_if_no_docstring: false
+          members_order: source
+          inherited_members: false
+          filters: ["!^_"]
+          docstring_section_style: list
+          separate_signature: true
+          show_signature_annotations: true
+          signature_crossrefs: true
+          line_length: 72
+          show_root_full_path: false
+          show_root_members_full_path: false
+          show_object_full_path: false
+  mkdocs-jupyter:
+    include: ["tutorials/*.ipynb"]
+    execute: false
+    include_source: true
+    no_prompt: true
+
+extra:
+  repository_url: https://github.com/NVIDIA/aerial-cuda-accelerated-ran
+  branch_name: main
+  branch_url: https://github.com/NVIDIA/aerial-cuda-accelerated-ran/tree/main/simulators/sls
+
+extra_css:
+  - stylesheets/extra.css
+  - stylesheets/header.css
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - javascripts/diagram-zoom.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+nav:
+  - Overview: index.md
+  - Quickstart: quickstart.md
+
+  - User guide:
+      - Simulation: guide/simulation.md
+      - Scene: guide/scene.md
+      - Channel: guide/channel.md
+      - CSI feedback: guide/feedback.md
+      - Scheduler: guide/scheduler.md
+      - Receiver: guide/receiver.md
+      - PHY abstraction: guide/phy.md
+      - Link adaptation: guide/la.md
+      - HARQ: guide/harq.md
+      - Traffic: guide/traffic.md
+      - Results & Plots: guide/results.md
+      - Parameters: parameters.md
+
+  - Tutorials:
+      - Introduction: tutorials/walkthrough.ipynb
+      - Advanced: tutorials/baseline_scheduler.ipynb
+
+  - Performance:
+      - Overview: performance/index.md
+      - Breakdown: performance/profiling.md
+      - CPU–GPU split: performance/cpu-gpu.md
+      - Scaling: performance/scaling.md
+      - Controls: performance/tricks.md
+      - Trade-offs: performance/alternatives.md
+
+  - API Reference:
+      - Overview: reference/index.md
+      - Public API:
+          - Simulation & blocks: reference/public.md
+          - Results: reference/results.md
+          - Device & dtype: reference/core.md
+      - Developer reference:
+          - Runtime:
+              - engine: reference/engine.md
+              - sim: reference/sim.md
+              - sim_params: reference/sim_params.md
+              - state: reference/state.md
+              - frame: reference/frame.md
+          - Models and kernels:
+              - geometry: reference/geometry.md
+              - channel: reference/channel.md
+              - feedback: reference/feedback.md
+              - scheduler: reference/scheduler.md
+              - HARQ: reference/harq.md
+              - link_adaptation: reference/link_adaptation.md
+              - traffic: reference/traffic.md
+              - receiver: reference/receiver.md
+              - PHY: reference/phy.md
+          - Infrastructure:
+              - loader: reference/loader.md
+              - memory: reference/memory.md
+              - report: reference/report.md
+              - shared: reference/shared.md
+
+  - Glossary: glossary.md
+
+# Hosting: published via GitLab Pages by the repo-root .gitlab-ci.yml `pages` job
+# (builds into `public/`). See that file for the live URL.

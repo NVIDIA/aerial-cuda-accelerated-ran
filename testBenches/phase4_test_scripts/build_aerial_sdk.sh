@@ -21,29 +21,22 @@
 #-----------------------------------------------------------------------------------
 
 # Identify SCRIPT_DIR
-SCRIPT=$(readlink -f $0)
-SCRIPT_DIR=$(dirname $SCRIPT)
+SCRIPT=$(readlink -f "$0")
+SCRIPT_DIR=$(dirname "$SCRIPT")
 
-cuBB_SDK=${cuBB_SDK:-$(realpath $SCRIPT_DIR/../..)}
-
-if [ ! -f "/.dockerenv" ]; then
-  echo "You need to run this script inside the container"
-  echo "Please run the following command to build the SDK:"
-  echo " ./cuPHY-CP/container/run_aerial.sh"
-  echo "  and then run this script"
-  echo "  testBenches/phase4_test_scripts/build_aerial_sdk.sh"
-  exit 1
-fi
+cuBB_SDK=${cuBB_SDK:-$(realpath "$SCRIPT_DIR/../..")}
 
 ARCH=$(uname -m)
 TOOLCHAIN_FILE=""
-DEFAULT_TOOLCHAIN=""
 
 CUDA_ARCHITECTURES=""
 DEFAULT_CUDA_ARCHITECTURES="80;90;100;120;121"
 
 valid_tc_files=("bf3" "devkit" "grace-cross" "native" "r750" "x86-64")
-valid_presets=("perf" "10_02" "10_04" "10_04_TM" "10_04_low_memory" "10_02_SRS_10_04")
+
+# Jenkins discovers Phase4 profiles from this compatibility contract.
+# CMakePresets.json remains the source of truth for phase4 build policy.
+valid_presets=("perf" "perf_mlchest" "perf_mlbfw" "10_02" "10_04" "10_04_TM" "10_04_low_memory" "10_02_SRS_10_04" "10_04_MLBFW")
 
 show_usage() {
   echo "Usage: $0 [options]"
@@ -65,33 +58,40 @@ show_usage() {
   echo "                                Specify build targets to pass to cmake --build"
   echo "                                Example: --targets target1 target2"
   echo
-  echo "  --preset, -p                  Preset build options:"
-  echo "                                perf             - Performance build (default)"
-  echo "                                10_02            - FAPI 10_02"
-  echo "                                10_04            - FAPI 10_04"
-  echo "                                10_04_TM         - FAPI 10_04 with conformance test mode (PDSCH/PDCCH TM)"
-  echo "                                10_04_low_memory - FAPI 10_04 with -DENABLE_20C=OFF"
-  echo "                                10_02_SRS_10_04  - FAPI 10_02 with SRS FAPI 10_04"
+  echo "  --preset, -p <profile>        Specify the Phase4 build profile."
+  echo "                                ${valid_presets[*]}"
+  echo "                                Resolves to phase4-<profile>-\$(uname -m) in CMakePresets.json."
   echo
   echo "  --dry-run, -d                 Display the CMake command without executing it"
   echo
   echo "  -- [cmake_options]            Pass additional options to CMake"
-  echo "                                Takes precedence over cmake options in preset"
+  echo "                                Takes precedence over CMake preset cache variables"
   echo
   echo "  -h, --help                    Show this help message and exit"
   echo
   echo "Default Values:"
   echo "  Build directory: <cuBB_SDK>/build.\$ARCH"
-  echo "  Toolchain file: grace-cross (for aarch64) or devkit (for x86_64)"
   echo "  Preset: perf"
+  echo "  Toolchain preset defaults: grace-cross (for aarch64) or devkit (for x86_64)"
   echo "  CUDA_ARCHITECTURES: \"$DEFAULT_CUDA_ARCHITECTURES\""
+  echo "  BUILD_JOBS: Ninja default (nproc); auto-read ACAR_RECOMMENDED_BUILD_JOBS from"
+  echo "             job_pool_config.txt when the build was configured with Ninja job pools, or set BUILD_JOBS=<n>."
   echo
   echo "Examples:"
   echo "  $0 --build_dir build --toolchain native --preset perf -- -DCMAKE_BUILD_TYPE=Debug"
-  echo "                                Configures a build in 'build' with the 'native' toolchain using the perf preset and Debug mode."
+  echo "                                Configures a build in 'build' with the native toolchain using the phase4 perf preset and Debug mode."
   echo
   echo "  $0 --build-only --targets my_target1 my_target2"
   echo "                                Builds only the specified targets without reconfiguring."
+}
+
+quote_cmd() {
+  local arg quoted_arg output=""
+  for arg in "$@"; do
+    printf -v quoted_arg "%q" "$arg"
+    output+="${output:+ }$quoted_arg"
+  done
+  printf "%s" "$output"
 }
 
 # Parse command-line arguments
@@ -153,10 +153,6 @@ while [[ $# -gt 0 ]]; do
     --preset|-p)
       if [[ -n "$2" && ! "$2" =~ ^- ]]; then
         PRESET="$2"
-        if [[ ! " ${valid_presets[*]} " =~ $2 ]]; then
-            echo "Error: Invalid preset '$2'. Please provide one of the following: ${valid_presets[*]}"
-            exit 1
-        fi
         shift 2
       else
         echo "Error: --preset requires a non-empty argument."
@@ -190,93 +186,38 @@ extra_cmake_options=("$@")
 # Set default values
 BUILD_ONLY=${BUILD_ONLY:-0}
 PRESET=${PRESET:-perf}
+CMAKE_PRESET="phase4-${PRESET}-${ARCH}"
+
+if [ ! -f "/.dockerenv" ]; then
+  echo "You need to run this script inside the container"
+  echo "Please run the following command to build the SDK:"
+  echo " ./cuPHY-CP/container/run_aerial.sh"
+  echo "  and then run this script"
+  echo "  testBenches/phase4_test_scripts/build_aerial_sdk.sh"
+  exit 1
+fi
+
+if ! cmake -S "$cuBB_SDK" --list-presets 2>/dev/null | grep -Fq "\"$CMAKE_PRESET\""; then
+  echo "Error: Unknown CMake preset '$CMAKE_PRESET'."
+  exit 1
+fi
 
 # Initialize BUILD_DIR if not set via argument
 if [[ -z "$BUILD_DIR" ]]; then
   BUILD_DIR="build.$ARCH"
 fi
 
-# Determine the default toolchain based on architecture if not provided
-if [ "$ARCH" = "aarch64" ]; then
-  DEFAULT_TOOLCHAIN="$cuBB_SDK/cuPHY/cmake/toolchains/grace-cross"
-elif [ "$ARCH" = "x86_64" ]; then
-  DEFAULT_TOOLCHAIN="$cuBB_SDK/cuPHY/cmake/toolchains/devkit"
+CMAKE_CONFIGURE_ARGS=(-S "$cuBB_SDK" --preset "$CMAKE_PRESET" -B "$BUILD_DIR" --log-level=debug)
+if [[ -n "$TOOLCHAIN_FILE" ]]; then
+  CMAKE_CONFIGURE_ARGS+=("-DCMAKE_TOOLCHAIN_FILE=$TOOLCHAIN_FILE")
 fi
-
-if [[ -z "$TOOLCHAIN_FILE" ]]; then
-  TOOLCHAIN_FILE="$DEFAULT_TOOLCHAIN"
+if [[ -n "$CUDA_ARCHITECTURES" ]]; then
+  CMAKE_CONFIGURE_ARGS+=("-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCHITECTURES")
 fi
-
-if [[ -z "$CUDA_ARCHITECTURES" ]]; then
-  CUDA_ARCHITECTURES="$DEFAULT_CUDA_ARCHITECTURES"
+if [[ ${#extra_cmake_options[@]} -gt 0 ]]; then
+  CMAKE_CONFIGURE_ARGS+=("${extra_cmake_options[@]}")
 fi
-
-# Use $ORIGIN-relative RPATH so shared libraries are found at runtime
-# regardless of the absolute path of the build directory (e.g. build.aarch64
-# vs build.perf.aarch64, local vs CI container). Without this, CMake embeds
-# the absolute build-time path into the binary's RUNPATH, which breaks when
-# the binary is run from a container where the build directory is at a
-# different absolute path.
-COMMON_CMAKE_FLAGS="-DCMAKE_BUILD_RPATH_USE_ORIGIN=ON"
-
-if [[ "$PRESET" == "perf" ]]; then
-  CMAKE_FLAGS="-GNinja \
-    --log-level=debug \
-    -DCMAKE_TOOLCHAIN_FILE=\"$TOOLCHAIN_FILE\" \
-    -DCMAKE_CUDA_ARCHITECTURES=\"$CUDA_ARCHITECTURES\" \
-    -DSCF_FAPI_10_04=ON \
-    -DENABLE_CONFORMANCE_TM_PDSCH_PDCCH=ON \
-    -DENABLE_20C=ON \
-    $COMMON_CMAKE_FLAGS \
-    ${extra_cmake_options[@]}"
-elif [[ "$PRESET" == "10_02" ]]; then
-  CMAKE_FLAGS="-GNinja \
-    --log-level=debug \
-    -DCMAKE_TOOLCHAIN_FILE=\"$TOOLCHAIN_FILE\" \
-    -DCMAKE_CUDA_ARCHITECTURES=\"$CUDA_ARCHITECTURES\" \
-    -DSCF_FAPI_10_04=OFF \
-    $COMMON_CMAKE_FLAGS \
-    ${extra_cmake_options[@]}"
-elif [[ "$PRESET" == "10_04" ]]; then
-  CMAKE_FLAGS="-GNinja \
-    --log-level=debug \
-    -DCMAKE_TOOLCHAIN_FILE=\"$TOOLCHAIN_FILE\" \
-    -DCMAKE_CUDA_ARCHITECTURES=\"$CUDA_ARCHITECTURES\" \
-    -DSCF_FAPI_10_04=ON \
-    $COMMON_CMAKE_FLAGS \
-    ${extra_cmake_options[@]}"
-elif [[ "$PRESET" == "10_04_TM" ]]; then
-  CMAKE_FLAGS="-GNinja \
-    --log-level=debug \
-    -DCMAKE_TOOLCHAIN_FILE=\"$TOOLCHAIN_FILE\" \
-    -DCMAKE_CUDA_ARCHITECTURES=\"$CUDA_ARCHITECTURES\" \
-    -DSCF_FAPI_10_04=ON \
-    -DENABLE_CONFORMANCE_TM_PDSCH_PDCCH=ON \
-    $COMMON_CMAKE_FLAGS \
-    ${extra_cmake_options[@]}"
-elif [[ "$PRESET" == "10_04_low_memory" ]]; then
-  CMAKE_FLAGS="-GNinja \
-    --log-level=debug \
-    -DCMAKE_TOOLCHAIN_FILE=\"$TOOLCHAIN_FILE\" \
-    -DCMAKE_CUDA_ARCHITECTURES=\"$CUDA_ARCHITECTURES\" \
-    -DSCF_FAPI_10_04=ON \
-    -DENABLE_CONFORMANCE_TM_PDSCH_PDCCH=ON \
-    -DENABLE_20C=OFF \
-    $COMMON_CMAKE_FLAGS \
-    ${extra_cmake_options[@]}"
-elif [[ "$PRESET" == "10_02_SRS_10_04" ]]; then
-  CMAKE_FLAGS="-GNinja \
-    --log-level=debug \
-    -DCMAKE_TOOLCHAIN_FILE=\"$TOOLCHAIN_FILE\" \
-    -DCMAKE_CUDA_ARCHITECTURES=\"$CUDA_ARCHITECTURES\" \
-    -DSCF_FAPI_10_04=OFF \
-    -DSCF_FAPI_10_04_SRS=ON \
-    $COMMON_CMAKE_FLAGS \
-    ${extra_cmake_options[@]}"
-else
-  echo "ERROR: Unknown preset - $PRESET"
-  exit 1
-fi
+CONFIGURE_CMD=$(quote_cmd cmake "${CMAKE_CONFIGURE_ARGS[@]}")
 
 rt_wrapper() {
     local uid gid
@@ -287,20 +228,85 @@ rt_wrapper() {
         setpriv --reuid "$uid" --regid "$gid" --init-groups env PATH=$PATH LD_LIBRARY_PATH=$LD_LIBRARY_PATH "$@" || "$@"
 }
 
-# Build the target arguments string
-TARGET_ARGS=""
-if [[ -n "${BUILD_TARGETS:-}" && ${#BUILD_TARGETS[@]} -gt 0 ]]; then
-  TARGET_ARGS="--target ${BUILD_TARGETS[*]}"
-fi
+prepare_build_command() {
+  BUILD_ARGS=(cmake --build "$BUILD_DIR")
+  if [[ -n "${BUILD_TARGETS:-}" && ${#BUILD_TARGETS[@]} -gt 0 ]]; then
+    BUILD_ARGS+=(--target "${BUILD_TARGETS[@]}")
+  fi
+  # If BUILD_JOBS is set explicitly, honor it. Otherwise use the recommendation
+  # produced by the completed configure, or fall back to Ninja's default.
+  if [[ -n "${BUILD_JOBS:-}" ]]; then
+    if ! [[ "${BUILD_JOBS}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "Error: BUILD_JOBS must be a positive integer, got '${BUILD_JOBS}'." >&2
+      exit 1
+    fi
+    BUILD_ARGS+=(--parallel "$BUILD_JOBS")
+  elif [[ -f "${BUILD_DIR}/job_pool_config.txt" ]]; then
+    _rec=$(awk -F= '/^ACAR_RECOMMENDED_BUILD_JOBS=/{print $2}' "${BUILD_DIR}/job_pool_config.txt")
+    if [[ -n "${_rec:-}" ]]; then
+      if ! [[ "${_rec}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Error: invalid ACAR_RECOMMENDED_BUILD_JOBS in ${BUILD_DIR}/job_pool_config.txt: '${_rec}'." >&2
+        exit 1
+      fi
+      BUILD_ARGS+=(--parallel "${_rec}")
+    else
+      BUILD_ARGS+=(--parallel)
+    fi
+  else
+    BUILD_ARGS+=(--parallel)
+  fi
+  BUILD_CMD="rt_wrapper $(quote_cmd "${BUILD_ARGS[@]}")"
+}
 
-BUILD_CMD="rt_wrapper cmake --build \"$BUILD_DIR\" $TARGET_ARGS --parallel"
-if [[ "$BUILD_ONLY" != "1" ]]; then
-  BUILD_CMD="cmake -B$BUILD_DIR $CMAKE_FLAGS && $BUILD_CMD"
-fi
 
-# Execute or display based on dry-run
+# Pre-configure sanity check of the build path.  CMake's first configure step
+# (mkdir of CMakeFiles/pkgRedirects) fails with a cryptic
+# "Unable to (re)create the private pkgRedirects directory" error when the
+# build dir or the source checkout is not usable by the current user
+# (root-owned leftovers, foreign-uid ownership, non-directory entries).
+# Exits with an actionable message; auto-heals stale leaf artifacts.
+check_build_path() {
+  local p
+  # An ancestor path existing as a non-directory (regular file, dangling
+  # symlink - e.g. a --build_dir typo, or a stray CMakeFiles file) fails
+  # CMake's mkdir with ENOTDIR and would otherwise be misreported below.
+  for p in "${BUILD_DIR}" "${BUILD_DIR}/CMakeFiles"; do
+    if [[ ( -e "$p" || -L "$p" ) && ! -d "$p" ]]; then
+      echo "Error: '$p' exists but is not a directory."
+      echo "  Fix: rm -f '$p' (or point --build_dir elsewhere)."
+      exit 1
+    fi
+  done
+  mkdir -p "${BUILD_DIR}/CMakeFiles" 2>/dev/null
+  # Clear any leftover probe entry first: a stale file (e.g. root-owned after
+  # an interrupted run under sudo) must not cause a false "not writable" error.
+  rm -f "${BUILD_DIR}/CMakeFiles/.writability_probe" 2>/dev/null
+  if ! touch "${BUILD_DIR}/CMakeFiles/.writability_probe" 2>/dev/null; then
+    echo "Error: Cannot write to '${BUILD_DIR}/CMakeFiles' - build path not writable."
+    echo "  Source checkout owner: $(stat -c '%U(%u):%G %a' "$cuBB_SDK" 2>/dev/null || echo 'unavailable')"
+    echo "  Build dir owner:       $(stat -c '%U(%u):%G %a' "$BUILD_DIR" 2>/dev/null || echo 'does not exist (parent unwritable?)')"
+    echo "  Current user:          $(id -un)($(id -u):$(id -g))"
+    echo "  Fix: sudo chown -R $(id -u):$(id -g) \"${BUILD_DIR}\" \"${cuBB_SDK}\" (or align your uid with the owner(s))."
+    exit 1
+  fi
+  rm -f "${BUILD_DIR}/CMakeFiles/.writability_probe"
+  # CMake also recreates CMakeFiles/pkgRedirects on every configure and fails
+  # with the same cryptic error if it exists as something other than a directory.
+  if [[ ( -e "${BUILD_DIR}/CMakeFiles/pkgRedirects" || -L "${BUILD_DIR}/CMakeFiles/pkgRedirects" ) && ! -d "${BUILD_DIR}/CMakeFiles/pkgRedirects" ]]; then
+    # Stale non-directory entry at a path CMake must recreate.  Remove it: the
+    # writability probe above already established this user can write to CMakeFiles.
+    if ! rm -f "${BUILD_DIR}/CMakeFiles/pkgRedirects"; then
+      echo "Error: Cannot remove stale non-directory '${BUILD_DIR}/CMakeFiles/pkgRedirects'."
+      echo "  Fix: rm -f '${BUILD_DIR}/CMakeFiles/pkgRedirects' (or remove it with appropriate privileges)."
+      exit 1
+    fi
+    echo "Warning: removed stale non-directory entry '${BUILD_DIR}/CMakeFiles/pkgRedirects'."
+  fi
+}
+
 if [[ -z "${DRY_RUN:-}" || "$DRY_RUN" != "1" ]]; then
 
+  check_build_path
   # Detect and clear a stale CMakeCache.  This check runs even in --build-only
   # mode because cmake --build invokes Ninja, which automatically tries to
   # re-run cmake when build.ninja is stale.  If the cache references a source
@@ -321,19 +327,30 @@ if [[ -z "${DRY_RUN:-}" || "$DRY_RUN" != "1" ]]; then
       rm -rf "${BUILD_DIR}/CMakeFiles"
       if [[ "$BUILD_ONLY" == "1" ]]; then
         echo "  --build-only cannot be honoured with a stale cache; falling back to configure+build."
-        BUILD_CMD="cmake -B$BUILD_DIR $CMAKE_FLAGS && $BUILD_CMD"
+        BUILD_ONLY=0
       fi
     fi
   fi
 
-  eval $BUILD_CMD
-  # Check if build succeeded
-  if [[ $? -ne 0 ]]; then
+  if [[ "$BUILD_ONLY" != "1" ]]; then
+    if ! eval "$CONFIGURE_CMD"; then
+      echo "Error: Configure failed."
+      exit 1
+    fi
+  fi
+
+  # Configure writes job_pool_config.txt, so resolve build parallelism only now.
+  prepare_build_command
+  if ! eval "$BUILD_CMD"; then
     echo "Error: Build failed."
     exit 1
   fi
   echo "Build completed successfully."
 else
+  prepare_build_command
   echo "Dry run:"
+  if [[ "$BUILD_ONLY" != "1" ]]; then
+    echo "$CONFIGURE_CMD"
+  fi
   echo "$BUILD_CMD"
 fi

@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include <map>
+#include <optional>
 #include <vector>
 #include <atomic>
 #include <iostream>
@@ -67,6 +68,7 @@ static constexpr uint8_t MAX_DCI_PAYLOAD_SIZE = CUPHY_PDCCH_MAX_DCI_PAYLOAD_BYTE
 #define VALD_TOLERANCE_UL_CQI_BFP9 (6)
 
 #define VALD_TOLERANCE_SINR_PF1_20DB (1500)
+#define VALD_TOLERANCE_UL_CQI_PF1_20DB (6) // +-3 dB at 0.5 dB per count, same as VALD_TOLERANCE_SINR_PF1_20DB
 
 #define VALD_TOLERANCE_MEAS_RACH_AVG_NOISE (10)
 #define VALD_TOLERANCE_MEAS_PUSCH_NOISE (10)
@@ -99,6 +101,9 @@ typedef enum
     UL_BFW_CVI_REQ= 5,
     FAPI_REQ_SIZE = 6
 } fapi_group_t;
+
+//! Depth of @c fapi_handler::fapi_scheds; GpuTbCopy ring size is derived from this.
+inline constexpr int FAPI_SCHED_BUFFER_SIZE = 4;
 
 typedef enum
 {
@@ -655,13 +660,14 @@ typedef struct
     tx_beamforming_data_t tx_beam_data;
 } pdsch_tv_data_t;
 
-typedef struct
+typedef struct pdsch_tv_t
 {
     tv_type_t type; // Whether it is a PRACH Msg 2~4, HARQ or not
     size_t    data_size;
 
     std::vector<uint8_t>    data_buf;
     std::vector<pdsch_tv_data_t*> data;
+    bool host_registered{}; //!< true after successful cuMemHostRegister of data_buf
 } pdsch_tv_t;
 
 typedef enum
@@ -898,7 +904,7 @@ typedef struct {
     cv_membank_config_list data;
 } cv_membank_config_req_t;
 
-typedef struct {
+struct bfw_cv_ue_data_t {
     uint16_t RNTI;
     uint32_t srsChestBufferIndex;
     uint16_t pduIndex;
@@ -906,7 +912,8 @@ typedef struct {
     std::vector<uint8_t> ueAntIndexes;
     uint8_t gNbAntIdxStart;
     uint8_t gNbAntIdxEnd;
-} bfw_cv_ue_data_t;
+    std::optional<float> snrDb{}; //!< Per-UE DL target SNR from the FAPI TV; absent for legacy TVs and UL.
+};
 
 using bfw_cv_ue_grp_data_t = std::vector<bfw_cv_ue_data_t>;
 typedef struct {

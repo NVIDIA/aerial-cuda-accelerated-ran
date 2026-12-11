@@ -103,10 +103,16 @@ def parse_field(val: str, convert: Callable[[str], T]) -> Optional[T]:
 if __name__ == "__main__":
 
     from measure.cli import arguments
+    from measure.gpu_selection import cuda_device_identity
 
     sudo_prefix: List[str] = [] if os.geteuid() == 0 else ["sudo"]
 
     base, args = arguments()
+
+    if args.mig is None:
+        # Resolve before changing clocks or power; CUDA and nvidia-smi may order devices differently.
+        device_uuid = cuda_device_identity(args)
+        print(f"Selected GPU {args.gpu}: {device_uuid}")
 
     # save GPU status (current clock frequency, power limit, persistence mode) restore after running test
     gpuStatSave = {}
@@ -140,7 +146,7 @@ if __name__ == "__main__":
     # even if a mid-setup _nvsmi() call or the measure.*.measure() body raises. _nvsmi
     # uses check=True (raises on non-zero nvidia-smi exit), so without the finally a
     # failed power-limit set after a successful clock-freq set would leave the GPU in
-    # a modified state until the next reboot. See MR !5385 (Greptile P1).
+    # a modified state until the next reboot.
     try:
         if gpuStatSave['clockFreq'] is not None and gpuStatSave['clockFreq'] != args.freq:
             lgc_args = ["-i", str(args.gpu), "-lgc", str(args.freq)]
@@ -219,8 +225,7 @@ if __name__ == "__main__":
     finally:
         # restore GPU status — each step independent (own suppress() guard) so a failure
         # in one nvidia-smi call doesn't block the others. Without this, a clock-freq
-        # restore failure would leave power-limit and persistence-mode unrestored
-        # (Greptile P2 on MR !5385).
+        # restore failure would leave power-limit and persistence-mode unrestored.
         if gpuStatSave['clockFreq'] is not None and gpuStatSave['clockFreq'] != args.freq:
             lgc_args = ["-i", str(args.gpu), "-lgc", str(gpuStatSave['clockFreq'])]
             if args.is_GH200:

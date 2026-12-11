@@ -52,6 +52,8 @@ void usage()
     printf("    -d                     Enable debug\n");
     printf("    -D                     Enable de-rate-match debug\n");
     printf("    -E                     Enable post-equalized debug output\n");
+    printf("    -V                     Enable frontend correctness validation (EQ coefficient + LLR SNR); requires -o; single pipeline only\n");
+    printf("    -W  warmup_skip        Initial iterations to exclude from statistics (default: 1)\n");
     printf("    -i  input_filenames    Input filename (h5 for single-cell, yaml for multi-cell)\n");
     printf("    -l  log_filename       filename to save log output\n");
     printf("    -n  # of pipelines     Number of pipelines to run (currently only 1 supported)\n");
@@ -80,6 +82,11 @@ void usage()
     printf("    --S slot index in yaml Slot index in yaml file to use\n");
     printf("    --G SM count           Use green contexts with specified SM count per context. Do not use in combination with --M (MPS)\n");
     printf("    --timing-json file     Write timing summary and histogram JSON to the specified file\n");
+    printf("    --check-run-outputs    Check that the validated results come from the last iteration's timed run phases:\n");
+    printf("                           junk-fill the host outputs before every iteration, scramble the samples during setup,\n");
+    printf("                           compare the outputs at the end of Run-P3, and require every TB that passes its CRC to\n");
+    printf("                           fail it in an extra decoy iteration on scrambled samples (the last iteration's timing\n");
+    printf("                           overwrites the decoy's); single pipeline only\n");
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -104,7 +111,6 @@ int main(int argc, char* argv[])
         std::string        inputFileName;
         std::string        outputFileName;
         std::string        trtYamlInput;
-        bool               enableOutputFileLog = false;
         bool               b16                 = false;
         uint32_t           nInst = 1;
         int32_t            nGPUs = 0;
@@ -136,6 +142,9 @@ int main(int argc, char* argv[])
         uint32_t harq_attempts = 1;
         bool drmDebug = false;
         bool debugEqualizer = false;
+        bool validateFrontend = false;
+        bool checkRunOutputs = false;
+        uint32_t warmupSkipCount = 1;
         int slotIdxInYaml = -1; // to specify a single slot
         std::string timingJsonPath;
 
@@ -274,12 +283,25 @@ int main(int argc, char* argv[])
                     debugEqualizer = true;
                     ++iArg;
                     break;
-                case 'o':
-                    enableOutputFileLog = true;
-                    if(++iArg < argc)
+                case 'V':
+                    validateFrontend = true;
+                    ++iArg;
+                    break;
+                case 'W':
+                    if((++iArg >= argc) || (1 != sscanf(argv[iArg], "%u", &warmupSkipCount)))
                     {
-                        outputFileName.assign(argv[iArg++]);
+                        NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "ERROR: Invalid warmup skip count");
+                        exit(1);
                     }
+                    ++iArg;
+                    break;
+                case 'o':
+                    if(++iArg >= argc)
+                    {
+                        NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "ERROR: -o requires an output filename");
+                        exit(1);
+                    }
+                    outputFileName.assign(argv[iArg++]);
                     break;
                 case 't':
                     if(++iArg < argc)
@@ -349,6 +371,12 @@ int main(int argc, char* argv[])
                             exit(1);
                         }
                         timingJsonPath.assign(argv[iArg++]);
+                        break;
+                    }
+                    if(0 == strcmp(argv[iArg], "--check-run-outputs"))
+                    {
+                        checkRunOutputs = true;
+                        ++iArg;
                         break;
                     }
                     if(0 == strcmp(argv[iArg], "--early-sch-cb-mode"))
@@ -439,6 +467,29 @@ int main(int argc, char* argv[])
             usage();
             exit(1);
         }
+        if(validateFrontend && outputFileName.empty())
+        {
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "ERROR: -V requires -o <outfile> (validation reads the tensor dump)");
+            exit(1);
+        }
+        if(checkRunOutputs && nInst > 1)
+        {
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "ERROR: --check-run-outputs supports a single pipeline only (-n 1)");
+            exit(1);
+        }
+        if(validateFrontend && nInst > 1)
+        {
+            NVLOGE_FMT(NVLOG_PUSCH, AERIAL_CUPHY_EVENT, "ERROR: -V supports a single pipeline only (-n 1)");
+            exit(1);
+        }
+        if(warmupSkipCount >= nIterations)
+        {
+            NVLOGI_FMT(NVLOG_PUSCH,
+                       "Warmup skip count ({}) >= iterations ({}), clamping to 0",
+                       warmupSkipCount,
+                       nIterations);
+            warmupSkipCount = 0;
+        }
 
         log_thread_id = nvlog_fmtlog_init(nvlog_yaml_file, log_name.c_str(),NULL);
         nvlog_fmtlog_thread_init();
@@ -448,7 +499,7 @@ int main(int argc, char* argv[])
             NVLOGI_FMT(NVLOG_PUSCH, "CUDA graph enabled!");
         } else {
             NVLOGI_FMT(NVLOG_PUSCH, "CUDA stream mode!");
-            if(openRanFunctionalSplitMode==PUSCH_7_2_E)
+            if(openRanFunctionalSplitMode==PUSCH_ULPIA)
             {
                 openRanFunctionalSplitMode = PUSCH_7_2_A;
                 NVLOGC_FMT(NVLOG_PUSCH, "Only PUSCH 7.2a O-RAN functional split is supported by CUDA stream mode");
@@ -564,20 +615,6 @@ int main(int argc, char* argv[])
                 inputFileNameVec[0].emplace_back(inputFileName);
         }
 
-        if(enableOutputFileLog && outputFileName.empty())
-        {
-            // If possible use input file name as suffix for output
-            size_t startPos = inputFileName.rfind('/', inputFileName.length());
-            if(startPos != std::string::npos)
-            {
-                size_t extnLen = inputFileName.length() - inputFileName.find_last_of(".") + 1;
-                size_t endPos  = inputFileName.length() - startPos - extnLen;
-                outputFileName = "gpu_out_" + inputFileName.substr(startPos + 1, endPos) + ".h5";
-                
-                printf("outputFileName: %s\n", outputFileName.c_str());
-            }
-        }
-
         if((useCuCtxs) && (mpsActiveThrdPcts.empty() || mpsActiveThrdPcts.size() < nInst))
         {
             for(uint32_t i = mpsActiveThrdPcts.size(); i < nInst; ++i) mpsActiveThrdPcts.emplace_back(defaultMpsActiveThrdPct);
@@ -606,6 +643,9 @@ int main(int argc, char* argv[])
         puschRxTestOptions.useCbLdpc            = useCbLdpc;
         puschRxTestOptions.earlySchCbDecodeMode = static_cast<cuphyPuschEarlySchCbDecodeMode_t>(earlySchCbDecodeMode);
         puschRxTestOptions.timingJsonPath       = timingJsonPath;
+        puschRxTestOptions.validateFrontend     = validateFrontend;
+        puschRxTestOptions.warmupSkipCount      = warmupSkipCount;
+        puschRxTestOptions.checkRunOutputs      = checkRunOutputs;
         PuschRxTest                puschRxTest("PuschRx", nInst, useCuCtxs, delayCuStrm, cuStrmPrios, startSyncPt, cvStartSyncPtMutex, cvStartSyncPt, atmSyncPtWaitCnt, mpsActiveThrdPcts, harq_attempts, 1<<ldpcLaunchMode, nMaxLdpcHetConfigs, drmDebug, debug, debugEqualizer, useGreenCtxs, nMaxTbPerNode, openRanFunctionalSplitMode, kernelSelMode, uciKernelSelMode, delayUs, subSlotDelayUs, std::move(puschRxTestOptions));
 
         //cudaSetDevice(gpuId); // reminder that this wil bind the primary context of this device to the calling thread; see cudaSetDevice documentation
