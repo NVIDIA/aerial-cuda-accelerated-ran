@@ -1,8 +1,9 @@
 # ASLO tasks
 
-Task definitions for ASLO, the agentic optimization loop. Each task points an
-LLM agent at a cuPHY hotspot in this repo, lets it edit the source in place,
-and scores the result against the benchmark harness.
+Task definitions for [ASLO](https://github.com/NVIDIA/aslo), the agentic
+optimization loop. Each task points an LLM agent at a cuPHY hotspot in this
+repo, lets it edit the source in place, and scores the result against the
+benchmark harness.
 
 Three tasks live here:
 

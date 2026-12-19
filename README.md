@@ -10,6 +10,7 @@ The following AI Aerial™ software is available as open source:
 - [NVIDIA Aerial™ Framework](https://github.com/NVIDIA/aerial-framework)
 - [NVIDIA Aerial™ Omniverse Digital Twin (client)](https://github.com/NVIDIA/aerial-omniverse-digital-twin)
 - [NVIDIA AI Aerial™ Sample Applications](https://github.com/NVIDIA/aerial-sample-apps)
+- [NVIDIA Agentic System Level Optimizer (ASLO)](https://github.com/NVIDIA/aslo)
 
 Updates on new software releases, NVIDIA 6G events and technical training for AI Aerial™ are available via the [NVIDIA 6G Developer Program](https://developer.nvidia.com/6g-program).
 
@@ -42,6 +43,7 @@ aerial-cuda-accelerated-ran/
 ├── 5GModel/            # TV generation for cuPHY and cuBB verification
 ├── testBenches/        # Test benches and performance measurement tools
 ├── testVectors/        # Test vectors for validation
+├── agentic_workflows/  # Agentic optimization tasks (ASLO)
 └── cubb_scripts/       # Build and automation scripts
 ```
 
