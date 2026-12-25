@@ -177,7 +177,8 @@ class ONNXExporter:
             dynamic_axes=dynamic_axes,
             opset_version=opset_version,
             do_constant_folding=True,
-            verbose=False
+            verbose=False,
+            dynamo=False,
         )
         export_time = time.time() - start_time
 
